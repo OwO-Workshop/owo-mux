@@ -906,9 +906,7 @@ impl PreparedPresetFrame {
             Self::WaveTank(ref frame) => shade_wave_tank_pixel(u * frame.aspect, v, frame),
             Self::ReactionDiffusion(ref frame) => shade_reaction_diffusion_pixel(u, v, frame),
             Self::AntColony(ref frame) => shade_ant_colony_pixel(u, v, frame),
-            Self::GravityOrbits(ref frame) => {
-                shade_gravity_orbits_pixel(u * frame.aspect, v, frame)
-            }
+            Self::GravityOrbits(ref frame) => shade_gravity_orbits_pixel(u * frame.aspect, v, frame),
         };
         [
             channel_to_u8(r),
@@ -4892,8 +4890,7 @@ impl RainOnGlassFrame {
             let base_v = 0.16 + 0.72 * deterministic_unit_f32(101, idx * 3 + 2);
             let speed = 0.015 + 0.018 * deterministic_unit_f32(101, idx * 3 + 3);
             let sx = wrap_positive(base_u * span + secs * speed * span * 0.35, span);
-            let pulse =
-                0.65 + 0.35 * fast_sin(secs * (0.45 + 0.08 * (i as f32)) + (i as f32) * 1.4);
+            let pulse = 0.65 + 0.35 * fast_sin(secs * (0.45 + 0.08 * (i as f32)) + (i as f32) * 1.4);
             *orb = RainBokehOrb {
                 sx,
                 v: base_v + 0.04 * fast_sin(secs * 0.32 + (i as f32) * 0.9),
@@ -5172,15 +5169,9 @@ impl KoiPondFrame {
 /// Shades one Koi Pond pixel with ink-blue water, concentric ripples, koi, and lily pads.
 #[inline]
 fn shade_koi_pond_pixel(u: f32, sx: f32, v: f32, frame: &KoiPondFrame) -> (f32, f32, f32) {
-    let shimmer = 0.5
-        + 0.5
-            * fast_sin(sx * 1.6 + v * 3.2 + frame.secs * 0.55)
-            * fast_cos(sx * 1.1 - v * 2.4 - frame.secs * 0.42);
-    let mut rgb = lerp_rgb(
-        (0.025, 0.082, 0.155),
-        (0.055, 0.160, 0.245),
-        v * 0.75 + u * 0.25,
-    );
+    let shimmer = 0.5 + 0.5 * fast_sin(sx * 1.6 + v * 3.2 + frame.secs * 0.55)
+        * fast_cos(sx * 1.1 - v * 2.4 - frame.secs * 0.42);
+    let mut rgb = lerp_rgb((0.025, 0.082, 0.155), (0.055, 0.160, 0.245), v * 0.75 + u * 0.25);
     rgb = add_rgb(rgb, (0.07, 0.18, 0.24), shimmer * 0.22);
 
     for fish in &frame.koi {
@@ -5372,11 +5363,7 @@ fn shade_solar_eclipse_pixel(sx: f32, v: f32, frame: &SolarEclipseFrame) -> (f32
     let dist = (dx * dx + dy * dy).sqrt();
 
     let horizon_glow = (1.0 / (1.0 + (dx * dx) * 0.22 + (dy * dy) * 1.8)).clamp(0.0, 1.0);
-    let mut rgb = lerp_rgb(
-        (0.020, 0.024, 0.058),
-        (0.095, 0.055, 0.110),
-        horizon_glow * 0.75,
-    );
+    let mut rgb = lerp_rgb((0.020, 0.024, 0.058), (0.095, 0.055, 0.110), horizon_glow * 0.75);
 
     if dist > frame.disc_r * 1.15 {
         for star in &frame.stars {
@@ -5403,8 +5390,7 @@ fn shade_solar_eclipse_pixel(sx: f32, v: f32, frame: &SolarEclipseFrame) -> (f32
     let outer_corona = (1.0 / (1.0 + outside * 3.4 * outside * 3.4)) * streamer;
     let inner_rim = smoothstep(0.09, 0.0, (dist - frame.disc_r).abs());
     let diamond = (nx * frame.flare_dir.0 + ny * frame.flare_dir.1).max(0.0);
-    let diamond_glow =
-        diamond * diamond * diamond * smoothstep(0.18, 0.0, (dist - frame.disc_r).abs());
+    let diamond_glow = diamond * diamond * diamond * smoothstep(0.18, 0.0, (dist - frame.disc_r).abs());
 
     rgb = add_rgb(rgb, (0.88, 0.46, 0.12), outer_corona * 0.72);
     rgb = add_rgb(rgb, (1.0, 0.82, 0.38), inner_rim * 0.92);
@@ -5529,7 +5515,10 @@ impl NeonSkylineFrame {
             let speed = 1.15 + 0.85 * deterministic_unit_f32(610, idx);
             let phase = deterministic_unit_f32(611, idx);
             let v = wrap_positive(phase + secs * speed, 1.4) - 0.2;
-            let sx = wrap_positive(deterministic_unit_f32(612, idx) * span - v * 0.22, span);
+            let sx = wrap_positive(
+                deterministic_unit_f32(612, idx) * span - v * 0.22,
+                span,
+            );
             *drop = NeonRainDrop {
                 sx,
                 v,
@@ -5724,7 +5713,9 @@ impl CampfireNightFrame {
         let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * 0.001;
         let span = aspect.max(1.0);
         let fire_sx = span * 0.50;
-        let flicker = 1.0 + 0.11 * fast_sin(secs * 7.3) + 0.07 * fast_cos(secs * 12.7 + 1.1);
+        let flicker = 1.0
+            + 0.11 * fast_sin(secs * 7.3)
+            + 0.07 * fast_cos(secs * 12.7 + 1.1);
 
         let mut stars = [CampfireStar {
             sx: 0.0,
@@ -5735,8 +5726,7 @@ impl CampfireNightFrame {
             let idx = i as u64;
             let sx = deterministic_unit_f32(701, idx * 2 + 1) * span;
             let v = 0.06 + 0.44 * deterministic_unit_f32(701, idx * 2 + 2);
-            let twinkle =
-                0.45 + 0.55 * fast_sin(secs * (1.2 + 0.15 * (i as f32)) + (i as f32) * 2.1);
+            let twinkle = 0.45 + 0.55 * fast_sin(secs * (1.2 + 0.15 * (i as f32)) + (i as f32) * 2.1);
             *star = CampfireStar {
                 sx,
                 v,
@@ -5834,8 +5824,7 @@ fn shade_campfire_night_pixel(sx: f32, v: f32, frame: &CampfireNightFrame) -> (f
     let pine_local = wrap_positive(sx, pine_period) / pine_period - 0.5;
     let pine_h = 0.24 + 0.22 * deterministic_unit_f32(730, (pine_cell.rem_euclid(64)) as u64);
     let clearing_factor = smoothstep(0.55, 1.35, clearing_dist);
-    let tree_top = 0.86
-        - (pine_h * (0.38 + 0.62 * clearing_factor)) * (1.0 - pine_local.abs() * 1.85).max(0.0);
+    let tree_top = 0.86 - (pine_h * (0.38 + 0.62 * clearing_factor)) * (1.0 - pine_local.abs() * 1.85).max(0.0);
     if v >= tree_top && v < 0.88 {
         let rim = smoothstep(1.8, 0.45, clearing_dist) * frame.flicker;
         rgb = lerp_rgb((0.020, 0.032, 0.035), (0.14, 0.08, 0.04), rim * 0.65);
@@ -5843,11 +5832,7 @@ fn shade_campfire_night_pixel(sx: f32, v: f32, frame: &CampfireNightFrame) -> (f
 
     if v >= 0.86 {
         let ground_warm = smoothstep(2.2, 0.0, clearing_dist) * frame.flicker;
-        rgb = lerp_rgb(
-            (0.025, 0.028, 0.038),
-            (0.28, 0.13, 0.05),
-            ground_warm * 0.85,
-        );
+        rgb = lerp_rgb((0.025, 0.028, 0.038), (0.28, 0.13, 0.05), ground_warm * 0.85);
     }
 
     if dx_fire.abs() < 0.34 && v > 0.28 {
@@ -5978,9 +5963,7 @@ fn gol_seed_epoch(grid: &mut [GolRow; GOL_H], seed: u64) {
     ];
 
     for cluster in 0..10u64 {
-        let bx = ((cluster * 16) as usize
-            + (deterministic_unit_f32(seed, cluster * 3 + 1) * 10.0) as usize)
-            % GOL_W;
+        let bx = ((cluster * 16) as usize + (deterministic_unit_f32(seed, cluster * 3 + 1) * 10.0) as usize) % GOL_W;
         let by = (deterministic_unit_f32(seed, cluster * 3 + 2) * 14.0) as usize;
         let kind = cluster % 3;
         if kind == 0 {
@@ -6099,11 +6082,7 @@ fn shade_game_of_life_pixel(u: f32, v: f32, frame: &GameOfLifeFrame) -> (f32, f3
     let gy = ((v * (GOL_H as f32)) as usize).min(GOL_H - 1);
 
     let bg_wave = 0.5 + 0.5 * fast_sin(u * 6.0 + frame.shimmer * 0.6);
-    let mut rgb = lerp_rgb(
-        (0.020, 0.032, 0.068),
-        (0.042, 0.058, 0.115),
-        v * 0.7 + bg_wave * 0.3,
-    );
+    let mut rgb = lerp_rgb((0.020, 0.032, 0.068), (0.042, 0.058, 0.115), v * 0.7 + bg_wave * 0.3);
 
     if gol_get(&frame.alive, gx, gy) {
         let cell_rgb = if gol_get(&frame.age2, gx, gy) {
@@ -6183,8 +6162,7 @@ impl BoidsFlockFrame {
             let fi = i as f32;
             let flock_group = (i % 2) as f32;
             let base_x = wrap_positive(
-                t0 * (0.95 + 0.18 * flock_group)
-                    + fi * (span / (BOID_COUNT as f32)) * 0.85
+                t0 * (0.95 + 0.18 * flock_group) + fi * (span / (BOID_COUNT as f32)) * 0.85
                     + 0.35 * fast_sin(t0 * 0.45 + fi * 0.7),
                 span,
             );
@@ -6306,11 +6284,7 @@ impl BoidsFlockFrame {
 fn shade_boids_flock_pixel(sx: f32, v: f32, frame: &BoidsFlockFrame) -> (f32, f32, f32) {
     let span = frame.aspect.max(1.0);
     let wind = 0.5 + 0.5 * fast_sin(sx * 0.85 - frame.secs * 0.45 + v * 2.2);
-    let mut rgb = lerp_rgb(
-        (0.022, 0.044, 0.095),
-        (0.056, 0.105, 0.165),
-        v * 0.75 + wind * 0.25,
-    );
+    let mut rgb = lerp_rgb((0.022, 0.044, 0.095), (0.056, 0.105, 0.165), v * 0.75 + wind * 0.25);
 
     for boid in &frame.boids {
         for (t_idx, &(bx, by)) in boid.trail.iter().enumerate() {
@@ -6320,11 +6294,7 @@ fn shade_boids_flock_pixel(sx: f32, v: f32, frame: &BoidsFlockFrame) -> (f32, f3
             }
             let dy = v - by;
             let d2 = dx * dx + dy * dy;
-            let radius = if t_idx == 0 {
-                0.115
-            } else {
-                0.088 - (t_idx as f32) * 0.012
-            };
+            let radius = if t_idx == 0 { 0.115 } else { 0.088 - (t_idx as f32) * 0.012 };
             let r2 = radius * radius;
             if d2 < r2 {
                 let falloff = smoothstep(r2, 0.0, d2);
@@ -6462,11 +6432,7 @@ fn sand_palette_rgb(grain: u8) -> (f32, f32, f32) {
     } else if t < 3.0 {
         lerp_rgb((0.86, 0.28, 0.44), (0.28, 0.76, 0.78), t - 2.0)
     } else {
-        lerp_rgb(
-            (0.28, 0.76, 0.78),
-            (0.96, 0.82, 0.42),
-            (t - 3.0).clamp(0.0, 1.0),
-        )
+        lerp_rgb((0.28, 0.76, 0.78), (0.96, 0.82, 0.42), (t - 3.0).clamp(0.0, 1.0))
     }
 }
 
@@ -6494,11 +6460,7 @@ fn shade_sandpile_pixel(u: f32, v: f32, frame: &SandpileFrame) -> (f32, f32, f32
     }
 
     let sky_shimmer = 0.5 + 0.5 * fast_sin(u * 5.0 + frame.secs * 0.35);
-    let mut rgb = lerp_rgb(
-        (0.035, 0.032, 0.088),
-        (0.14, 0.075, 0.125),
-        v * 0.8 + sky_shimmer * 0.2,
-    );
+    let mut rgb = lerp_rgb((0.035, 0.032, 0.088), (0.14, 0.075, 0.125), v * 0.8 + sky_shimmer * 0.2);
     for &nozzle in &frame.nozzles {
         let dist = gx.abs_diff(nozzle);
         if dist <= 1 && gy <= 2 {
@@ -6586,8 +6548,7 @@ fn eval_wave_impulse(r: f32, age: f32, amp: f32) -> f32 {
 /// Shades one Wave Tank pixel with damped raindrop interference and top/bottom wall reflections.
 #[inline]
 fn shade_wave_tank_pixel(sx: f32, v: f32, frame: &WaveTankFrame) -> (f32, f32, f32) {
-    let mut height =
-        0.06 * fast_sin(sx * 1.8 + frame.secs * 0.9) * fast_cos(v * 3.1 - frame.secs * 0.6);
+    let mut height = 0.06 * fast_sin(sx * 1.8 + frame.secs * 0.9) * fast_cos(v * 3.1 - frame.secs * 0.6);
     let mut splash = 0.0f32;
 
     for drop in &frame.drops {
@@ -6658,8 +6619,7 @@ impl ReactionDiffusionFrame {
             let fy = (y as f32) / (RD_H as f32);
             for x in 0..RD_W {
                 let fx = (x as f32) / (RD_W as f32);
-                let w1 =
-                    fast_sin(fx * TAU * 4.0 + secs * 0.55 + fast_cos(fy * TAU * 2.0 - secs * 0.35));
+                let w1 = fast_sin(fx * TAU * 4.0 + secs * 0.55 + fast_cos(fy * TAU * 2.0 - secs * 0.35));
                 let w2 = fast_cos(fx * TAU * 7.0 - secs * 0.42 + fy * TAU * 3.0);
                 let w3 = fast_sin((fx * 5.0 - fy * 2.0) * TAU + secs * 0.31);
                 let seed = ((w1 * 0.45 + w2 * 0.35 + w3 * 0.20) * 0.5 + 0.5).clamp(0.0, 1.0);
@@ -6703,7 +6663,8 @@ impl ReactionDiffusionFrame {
                         - v_c;
                     let uvv = u_c * v_c * v_c;
                     u_next[idx] = (u_c + 0.18 * lap_u - uvv + feed * (1.0 - u_c)).clamp(0.0, 1.0);
-                    v_next[idx] = (v_c + 0.09 * lap_v + uvv - (feed + kill) * v_c).clamp(0.0, 1.0);
+                    v_next[idx] =
+                        (v_c + 0.09 * lap_v + uvv - (feed + kill) * v_c).clamp(0.0, 1.0);
                 }
             }
             u_buf = u_next;
@@ -6719,11 +6680,7 @@ impl ReactionDiffusionFrame {
 
 /// Shades one Reaction-Diffusion pixel via toroidal bilinear sampling of the Gray-Scott `V` field.
 #[inline]
-fn shade_reaction_diffusion_pixel(
-    u: f32,
-    v: f32,
-    frame: &ReactionDiffusionFrame,
-) -> (f32, f32, f32) {
+fn shade_reaction_diffusion_pixel(u: f32, v: f32, frame: &ReactionDiffusionFrame) -> (f32, f32, f32) {
     let gx = u * (RD_W as f32);
     let gy = v * (RD_H as f32);
     let x0 = (gx.floor() as usize) % RD_W;
@@ -6785,10 +6742,10 @@ impl AntColonyFrame {
         let epoch_f = epoch as f32;
         for x in 0..ANT_W {
             let u = (x as f32) / (ANT_W as f32);
-            let path_a = ((0.5 + 0.32 * fast_sin(u * TAU * 2.0 + epoch_f * 0.7))
-                * ((ANT_H - 1) as f32)) as usize;
-            let path_b = ((0.5 + 0.30 * fast_cos(u * TAU * 3.0 - epoch_f * 0.5))
-                * ((ANT_H - 1) as f32)) as usize;
+            let path_a = ((0.5 + 0.32 * fast_sin(u * TAU * 2.0 + epoch_f * 0.7)) * ((ANT_H - 1) as f32))
+                as usize;
+            let path_b = ((0.5 + 0.30 * fast_cos(u * TAU * 3.0 - epoch_f * 0.5)) * ((ANT_H - 1) as f32))
+                as usize;
             pheromone[path_a.min(ANT_H - 1) * ANT_W + x] = 90;
             pheromone[path_b.min(ANT_H - 1) * ANT_W + x] =
                 pheromone[path_b.min(ANT_H - 1) * ANT_W + x].saturating_add(70);
@@ -6833,21 +6790,13 @@ impl AntColonyFrame {
                 let pr = sample(d_right);
 
                 if here > 180 {
-                    *dir = if ((i + step) & 1) == 0 {
-                        d_right
-                    } else {
-                        d_left
-                    };
+                    *dir = if ((i + step) & 1) == 0 { d_right } else { d_left };
                 } else if pl > pf && pl >= pr {
                     *dir = d_left;
                 } else if pr > pf && pr > pl {
                     *dir = d_right;
                 } else if (step + i) % 5 == 0 {
-                    *dir = if ((step ^ i) & 1) == 0 {
-                        d_left
-                    } else {
-                        d_right
-                    };
+                    *dir = if ((step ^ i) & 1) == 0 { d_left } else { d_right };
                 }
 
                 let (dx, dy) = DIRS[*dir];
@@ -6952,22 +6901,10 @@ impl GravityOrbitsFrame {
 
         let star_sep = span * 0.18;
         let star_ang = t0 * 0.18;
-        pos[0] = (
-            cx - star_sep * fast_cos(star_ang),
-            0.50 + 0.10 * fast_sin(star_ang),
-        );
-        vel[0] = (
-            star_sep * 0.18 * fast_sin(star_ang),
-            0.10 * 0.18 * fast_cos(star_ang),
-        );
-        pos[1] = (
-            cx + star_sep * fast_cos(star_ang),
-            0.50 - 0.10 * fast_sin(star_ang),
-        );
-        vel[1] = (
-            -star_sep * 0.18 * fast_sin(star_ang),
-            -0.10 * 0.18 * fast_cos(star_ang),
-        );
+        pos[0] = (cx - star_sep * fast_cos(star_ang), 0.50 + 0.10 * fast_sin(star_ang));
+        vel[0] = (star_sep * 0.18 * fast_sin(star_ang), 0.10 * 0.18 * fast_cos(star_ang));
+        pos[1] = (cx + star_sep * fast_cos(star_ang), 0.50 - 0.10 * fast_sin(star_ang));
+        vel[1] = (-star_sep * 0.18 * fast_sin(star_ang), -0.10 * 0.18 * fast_cos(star_ang));
 
         for i in 2..ORBIT_BODY_COUNT {
             let k = (i - 2) as f32;
@@ -7058,11 +6995,7 @@ impl GravityOrbitsFrame {
 #[inline]
 fn shade_gravity_orbits_pixel(sx: f32, v: f32, frame: &GravityOrbitsFrame) -> (f32, f32, f32) {
     let neb = 0.5 + 0.5 * fast_sin(sx * 0.72 + frame.secs * 0.18 + fast_cos(v * 2.4));
-    let mut rgb = lerp_rgb(
-        (0.012, 0.016, 0.048),
-        (0.038, 0.032, 0.095),
-        neb * 0.7 + v * 0.3,
-    );
+    let mut rgb = lerp_rgb((0.012, 0.016, 0.048), (0.038, 0.032, 0.095), neb * 0.7 + v * 0.3);
 
     for (b_idx, body) in frame.bodies.iter().enumerate() {
         for (t_idx, &(bx, by)) in body.trail.iter().enumerate() {
@@ -7596,18 +7529,16 @@ impl PreparedFrameTables {
                 }
                 Self::CampfireNight(tables)
             }
-            AmbientPreset::GameOfLife => Self::GameOfLife(CoordFrameTables::with_u(
-                GameOfLifeFrame::new(phase_ms),
-                width,
-            )),
+            AmbientPreset::GameOfLife => {
+                Self::GameOfLife(CoordFrameTables::with_u(GameOfLifeFrame::new(phase_ms), width))
+            }
             AmbientPreset::BoidsFlock => {
                 let frame = BoidsFlockFrame::new(phase_ms, aspect);
                 Self::BoidsFlock(CoordFrameTables::with_sx(frame, width, frame.aspect))
             }
-            AmbientPreset::Sandpile => Self::Sandpile(CoordFrameTables::with_u(
-                SandpileFrame::new(phase_ms),
-                width,
-            )),
+            AmbientPreset::Sandpile => {
+                Self::Sandpile(CoordFrameTables::with_u(SandpileFrame::new(phase_ms), width))
+            }
             AmbientPreset::WaveTank => {
                 let frame = WaveTankFrame::new(phase_ms, aspect);
                 Self::WaveTank(CoordFrameTables::with_sx(frame, width, frame.aspect))
@@ -7616,10 +7547,9 @@ impl PreparedFrameTables {
                 ReactionDiffusionFrame::new(phase_ms),
                 width,
             )),
-            AmbientPreset::AntColony => Self::AntColony(CoordFrameTables::with_u(
-                AntColonyFrame::new(phase_ms),
-                width,
-            )),
+            AmbientPreset::AntColony => {
+                Self::AntColony(CoordFrameTables::with_u(AntColonyFrame::new(phase_ms), width))
+            }
             AmbientPreset::GravityOrbits => {
                 let frame = GravityOrbitsFrame::new(phase_ms, aspect);
                 Self::GravityOrbits(CoordFrameTables::with_sx(frame, width, frame.aspect))
@@ -7647,9 +7577,9 @@ impl PreparedFrameTables {
             Self::GameOfLife(tables) => {
                 synthesize_coord_row(tables, width, row, |u, f| shade_game_of_life_pixel(u, v, f))
             }
-            Self::BoidsFlock(tables) => synthesize_coord_row(tables, width, row, |sx, f| {
-                shade_boids_flock_pixel(sx, v, f)
-            }),
+            Self::BoidsFlock(tables) => {
+                synthesize_coord_row(tables, width, row, |sx, f| shade_boids_flock_pixel(sx, v, f))
+            }
             Self::Sandpile(tables) => {
                 synthesize_coord_row(tables, width, row, |u, f| shade_sandpile_pixel(u, v, f))
             }
@@ -8657,7 +8587,12 @@ fn synthesize_solar_eclipse_row(
 }
 
 /// Synthesizes one Neon Skyline scanline in O(width) using hoisted skyline and traffic tables.
-fn synthesize_neon_skyline_row(tables: &NeonSkylineTables, v: f32, width: usize, row: &mut RgbRow) {
+fn synthesize_neon_skyline_row(
+    tables: &NeonSkylineTables,
+    v: f32,
+    width: usize,
+    row: &mut RgbRow,
+) {
     let frame = &tables.frame;
     for x in 0..width {
         let rgb = shade_neon_skyline_pixel(tables.sx[x], v, frame);

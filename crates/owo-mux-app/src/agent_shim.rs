@@ -6,11 +6,12 @@
 //! Sessions start with `ZDOTDIR` pointed at it; remote Hosts are untouched.
 
 use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_mux_core::{
     AgentRegistry, CoreError, ensure_private_directory, find_real_agent_binary,
@@ -163,10 +164,25 @@ fn write_if_changed(path: &Path, body: &str, mode: u32) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    let tmp = path.with_extension(format!("owo-tmp-{}", std::process::id()));
-    fs::write(&tmp, body)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-    fs::rename(&tmp, path)
+    static NEXT_SHIM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_SHIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("owo-tmp-{}-{seq}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    let write_res = file.write_all(body.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Env for a local default-shell Session: `ZDOTDIR` → the installed zsh shim, carrying the user's own `ZDOTDIR`

@@ -34,7 +34,7 @@ use owo_mux_core::{
     UiNavigationTarget, classify_peer_origin_with_session, current_epoch_ms,
     decode_control_health_response, decode_control_socket_response, encode_control_ctl_request,
     encode_control_health_request, encode_control_socket_request,
-    encode_control_watch_stage_request, ensure_private_directory, expand_tilde_path,
+    encode_control_watch_stage_request, ensure_private_directory_strict, expand_tilde_path,
     handle_control_socket_line_with_health_origin_and_session, is_valid_agent_command,
     jsonrpc_error_line, parse_ambient_or_custom_arg, parse_attention_color_spec,
     parse_control_watch_stage_request, parse_default_sidebar_mode_arg, parse_hex_rgb_color,
@@ -4909,7 +4909,7 @@ fn prepare_socket_directory(socket_path: &Path) -> Result<(), ControlError> {
         });
     }
 
-    ensure_private_directory(parent).map_err(|(context, err)| {
+    ensure_private_directory_strict(parent).map_err(|(context, err)| {
         if err.kind() == ErrorKind::InvalidInput {
             ControlError::UnsafeSocketPath {
                 path: parent.to_path_buf(),

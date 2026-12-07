@@ -31,7 +31,8 @@ FALLBACK_LOCAL_TMUX_SESSION = "owo-mux-local"
 ENV_LOCAL_HOST = os.environ.get("OWO_MUX_LOCAL_HOST", "").strip()
 ENV_LOCAL_TMUX_SOCKET = os.environ.get("OWO_MUX_LOCAL_TMUX_SOCKET", "").strip()
 ENV_LOCAL_TMUX_SESSION = os.environ.get("OWO_MUX_LOCAL_TMUX_SESSION", "").strip()
-APP_SUPPORT_DIR = pathlib.Path.home() / "Library" / "Application Support" / "owo-mux"
+APP_SUPPORT_DIR = pathlib.Path.home() / "Library" / "Application Support" / "owo" / "mux"
+LEGACY_APP_SUPPORT_DIR = pathlib.Path.home() / "Library" / "Application Support" / "owo-mux"
 DEFAULT_SESSIONS_FILE = os.environ.get(
     "OWO_MUX_SESSIONS_FILE",
     str(APP_SUPPORT_DIR / "sessions.json"),
@@ -370,9 +371,50 @@ def merge_sessions(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return merged
 
 
+def ensure_private_parent(parent: pathlib.Path) -> None:
+    parts = parent.parts
+    owo_idx = None
+    for idx in range(len(parts) - 2):
+        if parts[idx : idx + 3] == ("Library", "Application Support", "owo"):
+            owo_idx = idx
+    if owo_idx is not None:
+        base = pathlib.Path(*parts[: owo_idx + 2])
+        base.mkdir(parents=True, exist_ok=True)
+        cursor = base
+        for part in parts[owo_idx + 2 :]:
+            cursor = cursor / part
+            if cursor.is_symlink() or (cursor.exists() and not cursor.is_dir()):
+                raise OSError(f"refusing symlink or non-directory private path: {cursor}")
+            cursor.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(cursor, 0o700)
+        return
+    if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+        raise OSError(f"refusing symlink or non-directory parent path: {parent}")
+    parent.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_with_legacy_fallback(path: pathlib.Path, explicit: bool) -> pathlib.Path:
+    if path.is_symlink():
+        raise OSError(f"refusing symlink state file: {path}")
+    if path.exists() or explicit:
+        return path
+    try:
+        rel = path.relative_to(APP_SUPPORT_DIR)
+    except ValueError:
+        return path
+    legacy = LEGACY_APP_SUPPORT_DIR / rel
+    if legacy.is_symlink():
+        raise OSError(f"refusing symlink legacy state file: {legacy}")
+    if legacy.is_file():
+        return legacy
+    return path
+
+
 def write_json_atomic(path_str: str, payload: dict[str, Any]) -> None:
     target = pathlib.Path(path_str)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise OSError(f"refusing to overwrite symlink: {target}")
+    ensure_private_parent(target.parent)
     fd, tmp_name = tempfile.mkstemp(prefix=".snapshot-", suffix=".tmp", dir=str(target.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -404,7 +446,10 @@ def run_snapshot(ns: argparse.Namespace) -> int:
         if ctl_warn:
             warnings.append(ctl_warn)
 
-        sessions_path = pathlib.Path(ns.sessions_file or DEFAULT_SESSIONS_FILE)
+        sessions_path = resolve_with_legacy_fallback(
+            pathlib.Path(ns.sessions_file or DEFAULT_SESSIONS_FILE),
+            explicit=ns.sessions_file is not None,
+        )
         if sessions_path.exists():
             try:
                 raw_json = json.loads(sessions_path.read_text(encoding="utf-8"))
@@ -558,7 +603,10 @@ def run_restore(ns: argparse.Namespace) -> int:
             raw_text = sys.stdin.read()
             origin = "<stdin>"
         else:
-            snapshot_path = pathlib.Path(from_path)
+            snapshot_path = resolve_with_legacy_fallback(
+                pathlib.Path(from_path),
+                explicit=from_path != DEFAULT_SNAPSHOT_FILE,
+            )
             if not snapshot_path.is_file():
                 return emit_error("snapshot_not_found", f"snapshot file not found: `{snapshot_path}`", 1)
             raw_text = snapshot_path.read_text(encoding="utf-8")

@@ -14,7 +14,7 @@ use owo_mux_core::{CoreError, Host, PowerSource, Session, SessionStatus};
 /// Battery percentage below which the override is dropped so a closed lid cannot drain the Mac flat.
 pub(crate) const LID_SLEEP_MIN_BATTERY_PERCENT: u8 = 20;
 
-/// Marker file name under `~/Library/Application Support/owo-mux/` written while OwO owns `disablesleep`.
+/// Marker file name under `~/Library/Application Support/owo/mux/` written while OwO owns `disablesleep`.
 pub(crate) const LID_SLEEP_MARKER_FILE_NAME: &str = "lid-sleep-disabled.marker";
 
 /// Upper bound for the watchdog to notice a removed marker (`sleep 2` poll plus slack).
@@ -150,12 +150,8 @@ pub(crate) fn engage_lid_sleep_override<S: SleepOverride>(
     if port.sleep_disabled()? {
         return Ok(EngageOutcome::AlreadyDisabled);
     }
-    if let Some(parent) = marker.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| io_error("create marker dir", marker, &err))?;
-    }
-    std::fs::write(marker, std::process::id().to_string())
-        .map_err(|err| io_error("write marker", marker, &err))?;
+    owo_mux_core::write_text_file_atomic(marker, &std::process::id().to_string())
+        .map_err(|(context, err)| io_error(&context, marker, &err))?;
     if let Err(err) = port.disable_sleep_until_released(marker) {
         if let Err(cleanup) = remove_marker(marker) {
             eprintln!("owo-mux failed to remove lid sleep marker after failed prompt: {cleanup}");
@@ -177,17 +173,37 @@ pub(crate) fn recover_stale_lid_sleep_marker<S: SleepOverride>(
     port: &mut S,
     marker: &Path,
 ) -> Result<bool, CoreError> {
-    let exists = marker
-        .try_exists()
-        .map_err(|err| io_error("probe marker", marker, &err))?;
-    if !exists {
+    let found_marker = match probe_regular_marker(marker)? {
+        true => Some(marker.to_path_buf()),
+        false => match owo_mux_core::legacy_app_support_fallback_path(marker) {
+            Some(legacy) if probe_regular_marker(&legacy)? => Some(legacy),
+            _ => None,
+        },
+    };
+    let Some(active_marker) = found_marker else {
         return Ok(false);
-    }
+    };
     if port.sleep_disabled()? {
         port.restore_sleep()?;
     }
-    remove_marker(marker)?;
+    remove_marker(&active_marker)?;
     Ok(true)
+}
+
+fn probe_regular_marker(marker: &Path) -> Result<bool, CoreError> {
+    match std::fs::symlink_metadata(marker) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => Err(io_error(
+            "probe marker",
+            marker,
+            &std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "lid sleep marker must be a regular file, not a symlink",
+            ),
+        )),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(io_error("probe marker", marker, &err)),
+    }
 }
 
 fn remove_marker(marker: &Path) -> Result<(), CoreError> {

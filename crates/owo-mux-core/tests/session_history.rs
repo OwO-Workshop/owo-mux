@@ -460,3 +460,42 @@ fn closing_a_webview_session_records_no_history_entry() -> Result<(), Box<dyn st
     );
     Ok(())
 }
+
+#[test]
+fn session_history_falls_back_to_legacy_owo_mux_and_migrates_with_0700_0600()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDirGuard::new("history-migrate")?;
+    let canonical = default_session_history_path(home.path());
+    let legacy = home
+        .path()
+        .join(owo_mux_core::LEGACY_SESSION_HISTORY_RELATIVE_PATH);
+
+    let mut legacy_history = SessionHistory::new();
+    legacy_history.record(sample_entry("Legacy Closed", "local", Some("/tmp"), None, 100));
+    save_session_history_atomic(&legacy, &legacy_history)?;
+
+    assert_eq!(load_session_history(&canonical)?, Some(legacy_history));
+
+    let mut migrated = SessionHistory::new();
+    migrated.record(sample_entry("Canonical Closed", "local", Some("/tmp"), None, 200));
+    save_session_history_atomic(&canonical, &migrated)?;
+
+    let owo_dir = home.path().join("Library/Application Support/owo");
+    let mux_dir = owo_dir.join("mux");
+    assert_eq!(
+        fs::symlink_metadata(&owo_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&mux_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&canonical)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(load_session_history(&canonical)?, Some(migrated));
+    Ok(())
+}

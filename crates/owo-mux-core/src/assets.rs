@@ -11,7 +11,8 @@ use crate::buddies::{
 };
 use crate::json::{JsonValue, decode_base64_bounded, encode_base64, parse_json};
 use crate::session_persistence::{
-    legacy_app_support_fallback_path, write_bytes_file_atomic, write_text_file_atomic,
+    ensure_private_directory, legacy_app_support_fallback_path, write_bytes_file_atomic,
+    write_text_file_atomic,
 };
 use crate::theme::{ThemeColors, ThemePreset, format_hex_rgb_color, parse_hex_rgb_color};
 
@@ -217,20 +218,11 @@ pub fn default_assets_dir(home_dir: &Path) -> PathBuf {
     home_dir.join(DEFAULT_ASSETS_DIR_RELATIVE_PATH)
 }
 
-/// Resolves the directory to read assets from, falling back for 1 release to the legacy `owo-mux/assets`
-/// directory only when canonical `root_dir` does not exist and legacy is a real non-symlink directory.
-fn resolve_assets_read_dir(root_dir: &Path) -> PathBuf {
-    if fs::symlink_metadata(root_dir).is_ok() {
-        return root_dir.to_path_buf();
-    }
-    if let Some(legacy_dir) = legacy_app_support_fallback_path(root_dir)
-        && let Ok(meta) = fs::symlink_metadata(&legacy_dir)
-        && !meta.file_type().is_symlink()
-        && meta.file_type().is_dir()
-    {
-        return legacy_dir;
-    }
-    root_dir.to_path_buf()
+/// Returns the legacy 1-release `owo-mux/assets` directory when `root_dir` is canonical and legacy is a real non-symlink directory.
+fn legacy_assets_dir_if_present(root_dir: &Path) -> Option<PathBuf> {
+    let legacy_dir = legacy_app_support_fallback_path(root_dir)?;
+    let meta = fs::symlink_metadata(&legacy_dir).ok()?;
+    (!meta.file_type().is_symlink() && meta.file_type().is_dir()).then_some(legacy_dir)
 }
 
 /// Strictly validates an asset slug matching `^[a-z0-9][a-z0-9_-]{0,47}$` with zero path traversal (`PROG-064`).
@@ -3101,8 +3093,7 @@ impl AssetFileChange {
 /// Creates `dir`, atomically writes `files` into it in order, then removes any other regular file left in it.
 fn write_dir_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), AssetError> {
     reject_if_symlink(dir)?;
-    fs::create_dir_all(dir)
-        .map_err(|err| AssetError::io(format!("create {}", dir.display()), &err))?;
+    ensure_private_directory(dir).map_err(|(context, err)| AssetError::io(context, &err))?;
     for (name, bytes) in files {
         let path = dir.join(name);
         reject_if_symlink(&path)?;
@@ -3171,9 +3162,10 @@ impl AssetRegistry {
     }
 
     /// Loads all valid custom palettes, ambients, Buddy sprites, and local Buddy packs from `root_dir`,
-    /// falling back for 1 release to `~/Library/Application Support/owo-mux/assets` when canonical `root_dir`
-    /// is absent while keeping writes anchored at `root_dir` (`PROG-074`).
+    /// overlaying canonical `owo/mux/assets` on top of legacy `owo-mux/assets` for 1 release so partial
+    /// writes (such as `selections.json`) never hide unmigrated legacy assets (`PROG-074`).
     pub fn load_from_dir(root_dir: &Path) -> Result<Self, AssetError> {
+        reject_if_symlink(root_dir)?;
         let mut registry = Self {
             root_dir: Some(root_dir.to_path_buf()),
             palettes: BTreeMap::new(),
@@ -3181,20 +3173,35 @@ impl AssetRegistry {
             buddies: BTreeMap::new(),
             packs: BTreeMap::new(),
         };
-        let read_dir = resolve_assets_read_dir(root_dir);
-        registry.load_palettes_dir(&read_dir.join(PALETTES_SUBDIR))?;
-        registry.load_ambients_dir(&read_dir.join(AMBIENTS_SUBDIR))?;
-        registry.load_buddies_dir(&read_dir.join(BUDDIES_SUBDIR))?;
-        registry.packs = load_packs_dir(&read_dir.join(PACKS_SUBDIR))?;
+        if let Some(legacy_dir) = legacy_assets_dir_if_present(root_dir) {
+            registry.load_palettes_dir(&legacy_dir.join(PALETTES_SUBDIR))?;
+            registry.load_ambients_dir(&legacy_dir.join(AMBIENTS_SUBDIR))?;
+            registry.load_buddies_dir(&legacy_dir.join(BUDDIES_SUBDIR))?;
+            registry.packs = load_packs_dir(&legacy_dir.join(PACKS_SUBDIR))?;
+        }
+        registry.load_palettes_dir(&root_dir.join(PALETTES_SUBDIR))?;
+        registry.load_ambients_dir(&root_dir.join(AMBIENTS_SUBDIR))?;
+        registry.load_buddies_dir(&root_dir.join(BUDDIES_SUBDIR))?;
+        for (id, pack) in load_packs_dir(&root_dir.join(PACKS_SUBDIR))? {
+            registry.packs.insert(id, pack);
+        }
         Ok(registry)
     }
 
-    /// Reads every valid local Buddy sprite pack under `<root_dir>/packs/` (with 1-release legacy fallback when canonical `root_dir` is absent).
+    /// Reads every valid local Buddy sprite pack under `<root_dir>/packs/`, overlaying canonical packs on top
+    /// of legacy `owo-mux/assets/packs` for 1 release.
     pub fn scan_packs(
         root_dir: &Path,
     ) -> Result<BTreeMap<String, LocalBuddyPackAsset>, AssetError> {
-        let read_dir = resolve_assets_read_dir(root_dir);
-        load_packs_dir(&read_dir.join(PACKS_SUBDIR))
+        reject_if_symlink(root_dir)?;
+        let mut packs = match legacy_assets_dir_if_present(root_dir) {
+            Some(legacy_dir) => load_packs_dir(&legacy_dir.join(PACKS_SUBDIR))?,
+            None => BTreeMap::new(),
+        };
+        for (id, pack) in load_packs_dir(&root_dir.join(PACKS_SUBDIR))? {
+            packs.insert(id, pack);
+        }
+        Ok(packs)
     }
 
     /// Swaps in local Buddy sprite packs read by `scan_packs`.

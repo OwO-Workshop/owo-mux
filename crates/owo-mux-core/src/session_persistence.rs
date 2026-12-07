@@ -23,10 +23,6 @@ use crate::session_backend::SessionBackend;
 use crate::terminal::TerminalBackend;
 use crate::tickets::decode_working_directory_path;
 
-/// Canonical Zone 2 relative directory under `$HOME` for OwO Mux runtime state and IPC on macOS.
-pub const CANONICAL_APP_SUPPORT_RELATIVE_DIR: &str = "Library/Application Support/owo/mux";
-/// Legacy 1-release fallback relative directory under `$HOME` for OwO Mux runtime state and IPC.
-pub const LEGACY_APP_SUPPORT_RELATIVE_DIR: &str = "Library/Application Support/owo-mux";
 /// Relative path under `$HOME` for the persisted open-session state file on macOS.
 pub const DEFAULT_SESSIONS_STATE_RELATIVE_PATH: &str =
     "Library/Application Support/owo/mux/sessions.json";
@@ -603,9 +599,10 @@ fn load_sessions_state_exact(
     parse_sessions_state(&raw).map(Some)
 }
 
-/// Creates `dir` with `0o700` on Unix or validates an existing non-symlink directory and tightens it to `0o700`.
+/// Creates `dir` with `0o700` on Unix or validates an existing non-symlink directory, tightening to `0o700` when `tighten_existing` is true.
 fn create_or_tighten_private_dir(
     dir: &Path,
+    tighten_existing: bool,
     skip_shared: bool,
 ) -> Result<(), (String, std::io::Error)> {
     let mut builder = DirBuilder::new();
@@ -628,7 +625,7 @@ fn create_or_tighten_private_dir(
                 ));
             }
             #[cfg(unix)]
-            {
+            if tighten_existing {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = meta.permissions().mode();
                 let is_shared_sticky = skip_shared && (mode & 0o1000) != 0;
@@ -645,12 +642,36 @@ fn create_or_tighten_private_dir(
     }
 }
 
-/// Ensures `dir` exists as a non-symlink `0o700` directory on Unix.
-///
-/// When `dir` targets `.../Library/Application Support/owo/...`, enforces non-symlink + `0o700`
-/// on `owo`, `owo/mux`, and every private descendant without modifying `Application Support`.
+/// Ensures `dir` exists as a non-symlink directory, enforcing `0o700` on `owo`, `owo/mux`, and every
+/// private descendant under `.../Library/Application Support/owo/...` without modifying `Application Support`
+/// or pre-existing non-OwO directories (such as `~/.claude`).
 pub fn ensure_private_directory(dir: &Path) -> Result<(), (String, std::io::Error)> {
+    ensure_private_directory_inner(dir, false)
+}
+
+/// Like `ensure_private_directory`, also tightening pre-existing dedicated non-OwO directories (such as custom
+/// control socket parent directories) to `0o700` while skipping shared sticky directories and `$HOME`.
+pub fn ensure_private_directory_strict(dir: &Path) -> Result<(), (String, std::io::Error)> {
+    ensure_private_directory_inner(dir, true)
+}
+
+fn ensure_private_directory_inner(
+    dir: &Path,
+    tighten_non_owo_existing: bool,
+) -> Result<(), (String, std::io::Error)> {
     let components: Vec<std::path::Component<'_>> = dir.components().collect();
+    if components
+        .iter()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err((
+            format!("validate {}", dir.display()),
+            std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "private directory path must not contain `..` traversal",
+            ),
+        ));
+    }
     let owo_needle = ["Library", "Application Support", "owo"];
     let owo_start = (components.len() >= owo_needle.len())
         .then(|| {
@@ -678,7 +699,7 @@ pub fn ensure_private_directory(dir: &Path) -> Result<(), (String, std::io::Erro
         }
         for component in &components[match_start + 2..] {
             cursor.push(component.as_os_str());
-            create_or_tighten_private_dir(&cursor, false)?;
+            create_or_tighten_private_dir(&cursor, true, false)?;
         }
         return Ok(());
     }
@@ -689,7 +710,7 @@ pub fn ensure_private_directory(dir: &Path) -> Result<(), (String, std::io::Erro
         fs::create_dir_all(grandparent)
             .map_err(|err| (format!("create {}", grandparent.display()), err))?;
     }
-    create_or_tighten_private_dir(dir, true)
+    create_or_tighten_private_dir(dir, tighten_non_owo_existing, true)
 }
 
 /// Writes raw `payload` bytes atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.

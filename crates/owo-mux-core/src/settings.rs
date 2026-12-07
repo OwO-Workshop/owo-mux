@@ -19,7 +19,8 @@ use crate::theme::{ThemePreset, format_hex_rgb_color, parse_hex_rgb_color};
 pub const DEFAULT_SETTINGS_RELATIVE_PATH: &str =
     "Library/Application Support/owo/mux/settings.json";
 /// Legacy 1-release fallback relative path under `$HOME` for `settings.json`.
-pub const LEGACY_SETTINGS_RELATIVE_PATH: &str = "Library/Application Support/owo-mux/settings.json";
+pub const LEGACY_SETTINGS_RELATIVE_PATH: &str =
+    "Library/Application Support/owo-mux/settings.json";
 /// Current schema version written to and accepted from `settings.json`.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 /// Default terminal font size in logical pixels (`13 px` standard Retina monospace size).
@@ -520,10 +521,7 @@ pub(crate) fn status_bar_settings_to_json_map(
         "show_subagents".into(),
         JsonValue::Bool(status_bar.show_subagents),
     );
-    obj.insert(
-        "show_folder".into(),
-        JsonValue::Bool(status_bar.show_folder),
-    );
+    obj.insert("show_folder".into(), JsonValue::Bool(status_bar.show_folder));
     obj.insert(
         "show_audit_button".into(),
         JsonValue::Bool(status_bar.show_audit_button),
@@ -993,10 +991,7 @@ fn infer_owo_config_dir_for_settings_path(settings_path: &Path) -> Option<PathBu
             }
         }
     }
-    for rel_path in [
-        DEFAULT_SETTINGS_RELATIVE_PATH,
-        LEGACY_SETTINGS_RELATIVE_PATH,
-    ] {
+    for rel_path in [DEFAULT_SETTINGS_RELATIVE_PATH, LEGACY_SETTINGS_RELATIVE_PATH] {
         let rel_components = Path::new(rel_path).components().count();
         if settings_path.ends_with(rel_path) {
             let mut base = settings_path;
