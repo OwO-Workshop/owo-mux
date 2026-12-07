@@ -1752,9 +1752,10 @@ fn is_bare_tui_prompt_line(trimmed: &str) -> bool {
     BARE_TUI_PROMPT_GLYPHS.contains(&inner)
 }
 
-/// Returns `true` when `lines[index]` is a coding-agent input box: a bare prompt glyph, or one holding a
-/// placeholder or unsent draft (`❯ Try "…"`) between horizontal rules, as Claude Code draws it. A multi-line or
-/// wrapped draft's indented continuation rows sit between the prompt row and the closing rule.
+/// Returns `true` when `lines[index]` is a coding-agent input box: a bare prompt glyph, one holding a
+/// placeholder or unsent draft (`❯ Try "…"`) between horizontal rules (as Claude Code draws it), or a
+/// borderless Codex composer (`› <placeholder or draft>`) directly above a Codex statusline row. A multi-line
+/// or wrapped draft's indented continuation rows sit between the prompt row and the closing rule or statusline.
 /// shortcut: a draft taller than the 14-row footer tail pushes its `❯` row out of view and reads Unknown; key on the closing rule and footer if that matters.
 /// Rules are only the heavy box glyphs Claude draws, so ASCII `---` around a `> quote` never reads as an input box.
 fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {

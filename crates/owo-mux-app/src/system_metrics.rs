@@ -13,7 +13,8 @@ use owo_mux_core::{
     UsageCacheState, audit_log_candidate_slugs, build_remote_daily_audit_script,
     build_remote_daily_audit_script_for_cwd, build_remote_metrics_collection_script_with_agy_mode,
     build_remote_usage_cache_script_for_agent, build_remote_usage_cache_script_for_provider,
-    build_ssh_multiplexed_command_args, collect_ps_tree_pids, compute_cpu_metrics, current_epoch_ms,
+    build_ssh_multiplexed_command_args, collect_codex_ps_tree_pids, compute_cpu_metrics,
+    current_epoch_ms,
     days_since_epoch_to_civil_date, expand_tilde_path_with_home,
     extract_agy_conversation_id_from_ps_tree, extract_claude_session_id_from_ps_tree,
     extract_codex_rollout_path_from_lsof, extract_codex_session_id_from_ps_tree,
@@ -776,7 +777,7 @@ fn resolve_local_codex_pane_binding(pane_pid: Option<u32>) -> (Option<PathBuf>, 
         return (None, None);
     };
     let session_id = extract_codex_session_id_from_ps_tree(&ps_output, pid);
-    let pids = collect_ps_tree_pids(&ps_output, pid);
+    let pids = collect_codex_ps_tree_pids(&ps_output, pid);
     let rollout_path = if pids.is_empty() {
         None
     } else {
@@ -785,8 +786,19 @@ fn resolve_local_codex_pane_binding(pane_pid: Option<u32>) -> (Option<PathBuf>, 
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        run_local_command("lsof", &["-Fn", "-p", &pid_arg])
-            .and_then(|out| extract_codex_rollout_path_from_lsof(&out))
+        // `-nP` skips DNS/port lookups on active HTTPS sockets; accept non-empty stdout even on exit 1
+        // because `lsof` exits 1 whenever any PID in `-p` exited between `ps` and `lsof`.
+        Command::new("lsof")
+            .args(["-nP", "-w", "-Fn", "-p", &pid_arg])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| !out.stdout.is_empty())
+            .and_then(|out| {
+                let text = String::from_utf8_lossy(&out.stdout);
+                extract_codex_rollout_path_from_lsof(&text)
+            })
     };
     (rollout_path, session_id)
 }

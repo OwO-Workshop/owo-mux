@@ -2057,7 +2057,7 @@ for line in reversed(tail.splitlines()):
 }
 
 /// Builds a remote POSIX shell fragment emitting `===CODEX_TELEMETRY===` with strictly numeric
-/// `last_token_usage`, `model_context_window`, `rate_limits`, and `model` fields from `~/.codex/sessions`.
+/// `last_token_usage`, `model_context_window`, `rate_limits`, and `model`/`effort` fields from `~/.codex/sessions`.
 fn remote_codex_telemetry_shell_snippet(active_cwd: &str) -> String {
     let quoted_cwd = shell_single_quote(active_cwd);
     let python_script = format!(
@@ -2113,7 +2113,6 @@ for _,p in files[:{CODEX_MAX_RECENT_ROLLOUTS}]:
 if not target: sys.exit(0)
 try: sz=os.path.getsize(target)
 except OSError: sys.exit(0)
-last_info=None; last_rl=None; model=None; effort=None; compacted=False
 win={AGY_TRANSCRIPT_TAIL_BYTES}
 while True:
     try:
@@ -2157,7 +2156,7 @@ while True:
                         clean_rl[wk]=cw
                 if clean_rl: last_rl=clean_rl
         if (last_info is not None or compacted) and last_rl is not None and model is not None and effort is not None: break
-    if last_info is not None or last_rl is not None or sz<=win or win>={CODEX_ROLLOUT_MAX_TAIL_BYTES}: break
+    if last_info is not None or (compacted and last_rl is not None) or sz<=win or win>={CODEX_ROLLOUT_MAX_TAIL_BYTES}: break
     win=min(win*2,{CODEX_ROLLOUT_MAX_TAIL_BYTES})
 if model is None: model=head_model
 if effort is None: effort=head_effort
@@ -3767,34 +3766,54 @@ fn is_codex_executable_token(token: &str) -> bool {
     base.eq_ignore_ascii_case("codex") || base.eq_ignore_ascii_case("codex-cli")
 }
 
-/// Extracts a validated session UUID from a `codex resume <UUID>` command line, rejecting flags and non-Codex commands.
+/// Extracts a validated session UUID from a `codex resume <UUID>` command line, rejecting flags,
+/// non-Codex commands, and `"resume"` occurring inside a prompt argument or another subcommand.
 fn extract_codex_session_id_from_argv(argv: &str) -> Option<String> {
     let tokens: Vec<&str> = argv.split_whitespace().collect();
     let codex_pos = tokens.iter().position(|tok| is_codex_executable_token(tok))?;
-    let mut has_only_wrappers = true;
     for &prefix in &tokens[..codex_pos] {
         let base = strip_matching_quotes(prefix)
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or(prefix);
         if !matches!(base, "env" | "node" | "npx" | "bun" | "deno") && !prefix.contains('=') {
-            has_only_wrappers = false;
-            break;
+            return None;
         }
     }
-    if !has_only_wrappers {
-        return None;
-    }
-    let resume_offset = tokens[codex_pos + 1..]
-        .iter()
-        .position(|&tok| tok == "resume")?;
-    for &tok in &tokens[codex_pos + 1 + resume_offset + 1..] {
-        if tok.starts_with('-') {
-            continue;
+    let mut idx = codex_pos + 1;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "resume" {
+            for &arg in &tokens[idx + 1..] {
+                if arg.starts_with('-') {
+                    continue;
+                }
+                let candidate = strip_matching_quotes(arg);
+                if is_valid_agy_conversation_uuid(candidate) {
+                    return Some(candidate.to_string());
+                }
+            }
+            return None;
         }
-        let candidate = strip_matching_quotes(tok);
-        if is_valid_agy_conversation_uuid(candidate) {
-            return Some(candidate.to_string());
+        if matches!(
+            tok,
+            "-m" | "--model"
+                | "-c"
+                | "--config"
+                | "-C"
+                | "--cd"
+                | "-p"
+                | "--profile"
+                | "-s"
+                | "--sandbox"
+                | "-a"
+                | "--ask-for-approval"
+        ) {
+            idx += 2;
+        } else if tok.starts_with('-') {
+            idx += 1;
+        } else {
+            return None;
         }
     }
     None
@@ -3808,9 +3827,40 @@ pub fn extract_codex_session_id_from_ps_tree(ps_output: &str, root_pid: u32) -> 
         .next()
 }
 
-/// Collects `root_pid` and all descendant PIDs from `ps -axo pid=,ppid=,args=` output breadth-first.
-pub fn collect_ps_tree_pids(ps_output: &str, root_pid: u32) -> Vec<u32> {
+/// Returns `true` when a process argv represents Codex or a JS/runtime wrapper that may host Codex.
+fn is_codex_or_runtime_argv(argv: &str) -> bool {
+    argv.split_whitespace().take(4).any(|tok| {
+        is_codex_executable_token(tok)
+            || matches!(
+                strip_matching_quotes(tok)
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(tok),
+                "node" | "bun" | "deno"
+            )
+    })
+}
+
+/// Collects PIDs of Codex (or JS runtime wrapper) processes under `root_pid` in `ps -axo pid=,ppid=,args=`
+/// output breadth-first, avoiding unrelated build/tool children during `lsof` FD inspection.
+pub fn collect_codex_ps_tree_pids(ps_output: &str, root_pid: u32) -> Vec<u32> {
     let (children_by_ppid, args_by_pid) = parse_ps_tree(ps_output);
+    walk_ps_tree_pids(&children_by_ppid, &args_by_pid, root_pid)
+        .into_iter()
+        .filter(|pid| {
+            args_by_pid
+                .get(pid)
+                .is_some_and(|args| is_codex_or_runtime_argv(args))
+        })
+        .collect()
+}
+
+/// Walks `root_pid` and all descendant PIDs breadth-first from pre-parsed `ps` maps.
+fn walk_ps_tree_pids(
+    children_by_ppid: &BTreeMap<u32, Vec<u32>>,
+    args_by_pid: &BTreeMap<u32, &str>,
+    root_pid: u32,
+) -> Vec<u32> {
     if !args_by_pid.contains_key(&root_pid) && !children_by_ppid.contains_key(&root_pid) {
         return Vec::new();
     }
@@ -3897,30 +3947,10 @@ fn extract_from_ps_tree(
     extract: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
     let (children_by_ppid, args_by_pid) = parse_ps_tree(ps_output);
-
-    let mut queue = VecDeque::new();
-    let mut visited = HashSet::new();
-    let mut found = Vec::new();
-    queue.push_back(root_pid);
-
-    while let Some(pid) = queue.pop_front() {
-        if !visited.insert(pid) {
-            continue;
-        }
-        if let Some(&args) = args_by_pid.get(&pid)
-            && let Some(cid) = extract(args)
-        {
-            found.push(cid);
-        }
-        if let Some(children) = children_by_ppid.get(&pid) {
-            for &child in children {
-                if !visited.contains(&child) {
-                    queue.push_back(child);
-                }
-            }
-        }
-    }
-    found
+    walk_ps_tree_pids(&children_by_ppid, &args_by_pid, root_pid)
+        .into_iter()
+        .filter_map(|pid| args_by_pid.get(&pid).and_then(|&args| extract(args)))
+        .collect()
 }
 
 /// Resolves all distinct safe `agy` conversation UUIDs matching `cwd` from `last_conversations.json`,
@@ -4126,18 +4156,20 @@ fn compute_codex_context_percent(tokens: u64, window: u64) -> u8 {
 
 /// Extracts Codex reasoning effort from `payload.effort` or `payload.collaboration_mode.settings.reasoning_effort`.
 fn extract_codex_effort_from_payload(payload: &JsonValue) -> Option<String> {
-    payload
-        .get("effort")
-        .and_then(JsonValue::as_str)
+    fn non_empty(val: Option<&JsonValue>) -> Option<&str> {
+        val.and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+    }
+    non_empty(payload.get("effort"))
         .or_else(|| {
-            payload
-                .get("collaboration_mode")
-                .and_then(|cm| cm.get("settings"))
-                .and_then(|s| s.get("reasoning_effort"))
-                .and_then(JsonValue::as_str)
+            non_empty(
+                payload
+                    .get("collaboration_mode")
+                    .and_then(|cm| cm.get("settings"))
+                    .and_then(|s| s.get("reasoning_effort")),
+            )
         })
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
         .map(str::to_ascii_lowercase)
 }
 
@@ -4411,7 +4443,7 @@ fn read_codex_rollout_head_meta(path: &Path) -> Option<CodexRolloutHeadMeta> {
 }
 
 /// Parses a Codex rollout file's tail, stepping from `AGY_TRANSCRIPT_TAIL_BYTES` (64 KiB) up to
-/// `CODEX_ROLLOUT_MAX_TAIL_BYTES` (512 KiB) when a large tool output pushes `token_count` past 64 KiB.
+/// `CODEX_ROLLOUT_MAX_TAIL_BYTES` (512 KiB) when a large tool output pushes `last_token_usage` past 64 KiB.
 fn load_codex_rollout_with_head_fallback(
     path: &Path,
     head_model: Option<String>,
@@ -4419,12 +4451,15 @@ fn load_codex_rollout_with_head_fallback(
 ) -> Option<CodexSessionTelemetry> {
     let file_len = fs::metadata(path).ok()?.len();
     let mut window = AGY_TRANSCRIPT_TAIL_BYTES;
-    let mut parsed = None;
+    let mut parsed: Option<CodexSessionTelemetry> = None;
     loop {
         let tail_text = read_file_tail_bounded(path, window)?;
         if let Some(found) = parse_codex_rollout_tail(&tail_text) {
+            let has_context = found.context.is_some();
             parsed = Some(found);
-            break;
+            if has_context {
+                break;
+            }
         }
         if file_len <= window as u64 || window >= CODEX_ROLLOUT_MAX_TAIL_BYTES {
             break;
@@ -4446,7 +4481,8 @@ fn load_codex_rollout_with_head_fallback(
             }
             ctx.raw_model = head_model;
         }
-    } else if let Some(ctx) = parsed.context.as_mut()
+    }
+    if let Some(ctx) = parsed.context.as_mut()
         && ctx.effort_label.is_none()
         && head_effort.is_some()
     {
@@ -4480,10 +4516,11 @@ pub fn load_codex_session_telemetry_from_home_with_session(
     collect_codex_rollout_files(&sessions_dir, 0, &mut files);
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    if let Some(sid) = explicit_session_id
+    let validated_sid = explicit_session_id
         .map(str::trim)
-        .filter(|s| is_valid_agy_conversation_uuid(s))
-    {
+        .filter(|s| is_valid_agy_conversation_uuid(s));
+
+    if let Some(sid) = validated_sid {
         let suffix = format!("-{sid}.jsonl");
         if let Some((_, path)) = files.iter().find(|(_, p)| {
             p.file_name()
@@ -4493,46 +4530,49 @@ pub fn load_codex_session_telemetry_from_home_with_session(
         {
             return Some(parsed);
         }
-        for (_, path) in files.iter().take(CODEX_MAX_RECENT_ROLLOUTS) {
-            let Some(head) = read_codex_rollout_head_meta(path) else {
-                continue;
-            };
-            if head.session_id.as_deref() == Some(sid)
-                && let Some(parsed) =
-                    load_codex_rollout_with_head_fallback(path, head.model, head.effort)
-            {
-                return Some(parsed);
-            }
-        }
     }
 
     let normalized_cwd = normalize_workspace_path_key(cwd);
-    if normalized_cwd.is_empty() {
-        return None;
-    }
-    let canonical_cwd = fs::canonicalize(normalized_cwd)
-        .ok()
-        .and_then(|path| path.to_str().map(ToString::to_string));
+    let canonical_cwd = (!normalized_cwd.is_empty())
+        .then(|| {
+            fs::canonicalize(normalized_cwd)
+                .ok()
+                .and_then(|path| path.to_str().map(ToString::to_string))
+        })
+        .flatten();
     let canonical_norm = canonical_cwd.as_deref().map(normalize_workspace_path_key);
 
+    // Single pass over the most recent rollouts: prefer head session_id match, remembering newest cwd match.
+    let mut cwd_fallback: Option<(PathBuf, Option<String>, Option<String>)> = None;
     for (_, path) in files.into_iter().take(CODEX_MAX_RECENT_ROLLOUTS) {
         let Some(head) = read_codex_rollout_head_meta(&path) else {
             continue;
         };
-        let matched = head
-            .cwd
-            .as_deref()
-            .is_some_and(|entry_cwd| workspace_paths_match(entry_cwd, normalized_cwd, canonical_norm));
-        if !matched {
-            continue;
-        }
-        if let Some(parsed) =
-            load_codex_rollout_with_head_fallback(&path, head.model, head.effort)
+        if let Some(sid) = validated_sid
+            && head.session_id.as_deref() == Some(sid)
+            && let Some(parsed) =
+                load_codex_rollout_with_head_fallback(&path, head.model.clone(), head.effort.clone())
         {
             return Some(parsed);
         }
+        if !normalized_cwd.is_empty()
+            && head.cwd.as_deref().is_some_and(|entry_cwd| {
+                workspace_paths_match(entry_cwd, normalized_cwd, canonical_norm)
+            })
+        {
+            if validated_sid.is_none() {
+                if let Some(parsed) =
+                    load_codex_rollout_with_head_fallback(&path, head.model, head.effort)
+                {
+                    return Some(parsed);
+                }
+            } else if cwd_fallback.is_none() {
+                cwd_fallback = Some((path, head.model, head.effort));
+            }
+        }
     }
-    None
+    let (path, head_model, head_effort) = cwd_fallback?;
+    load_codex_rollout_with_head_fallback(&path, head_model, head_effort)
 }
 
 /// Reads the newest Codex CLI `rollout-*.jsonl` under `home_dir/.codex/sessions` matching `cwd`

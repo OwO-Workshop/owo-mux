@@ -422,7 +422,7 @@ pub use system_metrics::{
     build_remote_usage_cache_script_with_options, claude_context_window_for_model,
     claude_telemetry_session_path, classify_load_level, classify_pace_mood,
     classify_status_bar_context_tone, classify_status_bar_pace_tone, classify_status_bar_plan_tone,
-    clear_claude_hook_telemetry_dir_in_home, collect_ps_tree_pids, compute_cpu_metrics,
+    clear_claude_hook_telemetry_dir_in_home, collect_codex_ps_tree_pids, compute_cpu_metrics,
     extract_agy_conversation_id_from_argv, extract_agy_conversation_id_from_ps_tree,
     extract_claude_session_id_from_ps_tree, extract_codex_rollout_path_from_lsof,
     extract_codex_session_id_from_ps_tree,

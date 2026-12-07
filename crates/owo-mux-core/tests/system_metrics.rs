@@ -3666,9 +3666,10 @@ fn codex_rollout_handles_baseline_tokens_compaction_large_head_and_widened_tail(
     fs::write(
         &rollout_path,
         format!(
-            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"0194b1a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b\",\"base_instructions\":\"{big_instructions}\",\"cwd\":{},\"model\":\"gpt-5.4\"}}}}\n\
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"0194b1a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b\",\"base_instructions\":\"{big_instructions}\",\"cwd\":{},\"model\":\"gpt-5.4\",\"effort\":\"\",\"collaboration_mode\":{{\"settings\":{{\"reasoning_effort\":\"medium\"}}}}}}}}\n\
 {{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":61280,\"cached_input_tokens\":40000,\"output_tokens\":0}},\"model_context_window\":258400}}}}}}\n\
-{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"output\":\"{big_tool_output}\"}}}}\n",
+{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"output\":\"{big_tool_output}\"}}}}\n\
+{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":null,\"rate_limits\":{{\"primary\":{{\"used_percent\":14.0,\"resets_at\":2099000000}}}}}}}}\n",
             JsonValue::String(repo_dir.to_string_lossy().into_owned()).to_json_string()
         ),
     )?;
@@ -3680,6 +3681,8 @@ fn codex_rollout_handles_baseline_tokens_compaction_large_head_and_widened_tail(
     // (61_280 - 12_000) / (258_400 - 12_000) = 20.0%
     assert_eq!(ctx.context_used_percent, 20);
     assert_eq!(ctx.model_label.as_deref(), Some("GPT 5.4"));
+    assert_eq!(ctx.effort_label.as_deref(), Some("medium"));
+    assert!(loaded.primary_rate_limit.is_some());
 
     fs::remove_dir_all(&root)?;
     Ok(())
@@ -3742,6 +3745,31 @@ fn remote_codex_script_tracks_mid_session_model_effort_reasoning_fallback_and_co
     assert_eq!(ctx.effort_label.as_deref(), Some("xhigh"));
     assert_eq!(ctx.context_used_percent, 20);
 
+    // Appending context_compacted invalidates stale pre-compaction context while preserving rate_limits.
+    let rollout_file = codex_dir.join("rollout-2026-12-07T11-00-00-override.jsonl");
+    let mut compacted_content = fs::read_to_string(&rollout_file)?;
+    compacted_content
+        .push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"context_compacted\"}}\n");
+    fs::write(&rollout_file, compacted_content)?;
+    let compacted_out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .env("HOME", &root)
+        .env("PATH", "/usr/bin:/bin")
+        .output()?;
+    assert!(compacted_out.status.success());
+    let compacted_stdout = String::from_utf8_lossy(&compacted_out.stdout).into_owned();
+    let compacted_parsed =
+        parse_collected_usage_and_context_output(&compacted_stdout, 1_796_350_000);
+    let compacted_tel = compacted_parsed
+        .codex_telemetry
+        .ok_or("expected remote codex telemetry after compaction")?;
+    assert!(
+        compacted_tel.context.is_none(),
+        "remote context_compacted must clear stale pre-compaction tokens"
+    );
+    assert!(compacted_tel.primary_rate_limit.is_some());
+
     fs::remove_dir_all(&root)?;
     Ok(())
 }
@@ -3749,7 +3777,7 @@ fn remote_codex_script_tracks_mid_session_model_effort_reasoning_fallback_and_co
 #[test]
 fn codex_per_pane_binding_extracts_resume_uuid_lsof_fd_and_isolates_parallel_panes() -> TestResult {
     use owo_mux_core::{
-        collect_ps_tree_pids, extract_codex_rollout_path_from_lsof,
+        collect_codex_ps_tree_pids, extract_codex_rollout_path_from_lsof,
         extract_codex_session_id_from_ps_tree,
         load_codex_session_telemetry_from_home_with_session,
         load_codex_session_telemetry_from_rollout_path,
@@ -3762,7 +3790,9 @@ fn codex_per_pane_binding_extracts_resume_uuid_lsof_fd_and_isolates_parallel_pan
   101  100 /opt/homebrew/bin/codex resume --full-auto {sid_a}\n\
   102  101 /bin/sh -c git commit -m 'codex resume {sid_b}'\n\
   200    1 -zsh\n\
-  201  200 node /usr/local/bin/codex resume {sid_b}\n"
+  201  200 node /usr/local/bin/codex resume {sid_b}\n\
+  300    1 -zsh\n\
+  301  300 codex exec \"resume {sid_b}\"\n"
     );
     assert_eq!(
         extract_codex_session_id_from_ps_tree(&ps_output, 100).as_deref(),
@@ -3772,7 +3802,12 @@ fn codex_per_pane_binding_extracts_resume_uuid_lsof_fd_and_isolates_parallel_pan
         extract_codex_session_id_from_ps_tree(&ps_output, 200).as_deref(),
         Some(sid_b)
     );
-    assert_eq!(collect_ps_tree_pids(&ps_output, 100), vec![100, 101, 102]);
+    assert_eq!(
+        extract_codex_session_id_from_ps_tree(&ps_output, 300),
+        None,
+        "resume inside another subcommand or prompt must not bind"
+    );
+    assert_eq!(collect_codex_ps_tree_pids(&ps_output, 100), vec![101]);
 
     let lsof_out = format!(
         "p101\nf3\nn/dev/ttys001\nf12\nn/Users/me/.codex/sessions/2026/12/07/rollout-2026-12-07T10-00-00-{sid_a}.jsonl\n"
