@@ -108,35 +108,46 @@ jobs = wf_json.get("jobs") or {}
 assert jobs, "workflow must define at least one job"
 
 top_perms = wf_json.get("permissions") or {}
-release_job = None
-for job_id, job in jobs.items():
-    if job.get("runs-on") == "macos-15":
-        release_job = job
-        break
-assert release_job is not None, f"expected a job running on macos-15; jobs={list(jobs.keys())}"
+assert top_perms.get("contents") == "read", f"expected top-level permissions.contents == read, got {top_perms}"
 
-job_perms = release_job.get("permissions") or top_perms
-assert job_perms.get("contents") == "write", f"expected permissions.contents == write, got {job_perms}"
+# Verify reusable verify-version-sync job.
+sync_job = jobs.get("verify-version-sync")
+assert isinstance(sync_job, dict), f"missing verify-version-sync job; jobs={list(jobs.keys())}"
+assert sync_job.get("uses") == "OwO-Workshop/.github/.github/workflows/verify-version-sync.yml@main", (
+    f"unexpected verify-version-sync uses: {sync_job.get('uses')}"
+)
+sync_with = sync_job.get("with") or {}
+assert sync_with.get("cargo_toml") == "Cargo.toml", f"expected cargo_toml=Cargo.toml, got {sync_with}"
+assert sync_with.get("info_plist") == "packaging/Info.plist", f"expected info_plist=packaging/Info.plist, got {sync_with}"
+assert "expected_tag" in sync_with, f"missing expected_tag in verify-version-sync: {sync_with}"
+
+release_job = jobs.get("release")
+assert isinstance(release_job, dict) and release_job.get("runs-on") == "macos-15", (
+    f"expected release job running on macos-15; jobs={list(jobs.keys())}"
+)
+rel_needs = release_job.get("needs")
+if isinstance(rel_needs, str):
+    rel_needs = [rel_needs]
+assert "verify-version-sync" in (rel_needs or []), f"release job must need verify-version-sync: {rel_needs}"
 
 steps = release_job.get("steps") or []
 assert len(steps) >= 6, f"expected at least 6 steps, got {len(steps)}"
 
-# Pin every third-party action to a 40-char commit SHA (PROG-030).
+# Pin every third-party action across all jobs to a 40-char commit SHA (PROG-030).
 sha_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 uses_list = [s["uses"] for s in steps if "uses" in s]
 assert any(u.startswith("actions/checkout@") for u in uses_list), f"missing actions/checkout: {uses_list}"
-for u in uses_list:
-    assert sha_re.match(u), f"action must be pinned to a full 40-hex commit SHA (PROG-030): {u}"
-
-# Guard against GitHub Actions expression injection: forbid any `${{` directly in run:.
-for idx, step in enumerate(steps):
-    run_src = step.get("run") or ""
-    if run_src:
-        assert "${{" not in run_src, (
-            f"step {step.get('name')!r} interpolates GitHub expression directly in run: (use env: instead)"
-        )
-        step_id = step.get("id") or f"step-{idx}"
-        (steps_dir / f"{idx:02d}-{step_id}.sh").write_text(run_src, encoding="utf-8")
+for job_id, job in jobs.items():
+    for idx, step in enumerate(job.get("steps") or []):
+        if "uses" in step:
+            assert sha_re.match(step["uses"]), f"{job_id} action must be pinned to 40-hex SHA (PROG-030): {step['uses']}"
+        run_src = step.get("run") or ""
+        if run_src:
+            assert "${{" not in run_src, (
+                f"{job_id} step {step.get('name')!r} interpolates GitHub expression directly in run: (use env: instead)"
+            )
+            step_id = step.get("id") or f"step-{idx}"
+            (steps_dir / f"{job_id}-{idx:02d}-{step_id}.sh").write_text(run_src, encoding="utf-8")
 
 all_runs = "\n".join(s.get("run") or "" for s in steps)
 
@@ -148,6 +159,8 @@ assert "./scripts/test-release-workflow-and-wizard.sh" in all_runs, "missing ./s
 assert "OWO_MUX_TEST_TMP_ROOT" in all_runs or "OWO_MUX_TEST_TMP_ROOT" in wf_raw, (
     "workflow must set OWO_MUX_TEST_TMP_ROOT for test-ship-and-update.sh on macos-15"
 )
+assert "--lint-entitlements" in all_runs, "release job must run zero-network entitlements lint"
+assert "OwO-Mux-" in wf_raw and "OwOMux-" not in wf_raw, "workflow must use hyphenated OwO-Mux-<X.Y.Z>-arm64.dmg naming"
 
 # Verify all 6 required signing/notarization secrets are referenced.
 expected_secrets = {
@@ -191,21 +204,37 @@ assert "security delete-keychain" in cleanup_runs, "cleanup step must delete eph
 assert 'rm -f "${SIGNING_DIR}/"*.p12 "${SIGNING_DIR}/"*.p8' in cleanup_runs, "cleanup step must rm -f .p12 and .p8 files"
 assert 'rm -rf "${SIGNING_DIR}"' in cleanup_runs, "cleanup step must remove SIGNING_DIR"
 
-# Verify GitHub Release creation/upload attaches DMG + SHA256SUMS.txt and guards against mismatched/ad-hoc runs.
-release_steps = [s for s in steps if "gh release " in (s.get("run") or "")]
-assert release_steps, "workflow must include a gh release publish step"
-rel_step = release_steps[0]
-rel_if = str(rel_step.get("if") or "")
-assert "signed_mode == 'true'" in rel_if, f"release step must guard on signed_mode == 'true': {rel_if}"
-assert "refs/tags/v" in rel_if, f"release step must only publish on v* tags: {rel_if}"
-assert "release_version == github.ref_name" in rel_if, f"release step must verify release_version matches tag: {rel_if}"
-rel_run = rel_step.get("run") or ""
-assert "gh release create" in rel_run, "release step must use gh release create"
-assert "gh release upload" in rel_run and "--clobber" in rel_run, "release step must support idempotent gh release upload --clobber"
-assert "OwOMux-" in rel_run and "-arm64.dmg" in rel_run, "release step must attach OwOMux-<ver>-arm64.dmg"
-assert "SHA256SUMS.txt" in rel_run, "release step must attach SHA256SUMS.txt"
-assert "OwO Mux.app" in rel_run and "Applications" in rel_run, "release notes must include drag-to-Applications install note"
-assert "shasum" in rel_run, "release notes must include checksum verification instructions"
+# Verify reusable attest-and-verify-release.yml job replaces inline gh release publish.
+attest_job = jobs.get("attest-and-verify")
+assert isinstance(attest_job, dict), f"missing attest-and-verify job; jobs={list(jobs.keys())}"
+assert attest_job.get("uses") == "OwO-Workshop/.github/.github/workflows/attest-and-verify-release.yml@main", (
+    f"unexpected attest-and-verify uses: {attest_job.get('uses')}"
+)
+attest_if = str(attest_job.get("if") or "")
+assert "signed_mode == 'true'" in attest_if, f"attest job must guard on signed_mode == 'true': {attest_if}"
+assert "refs/tags/v" in attest_if, f"attest job must only publish on v* tags: {attest_if}"
+assert "release_version == github.ref_name" in attest_if, f"attest job must verify release_version matches tag: {attest_if}"
+attest_perms = attest_job.get("permissions") or {}
+assert attest_perms.get("contents") == "write", f"attest job needs contents: write: {attest_perms}"
+assert attest_perms.get("id-token") == "write", f"attest job needs id-token: write: {attest_perms}"
+assert attest_perms.get("attestations") == "write", f"attest job needs attestations: write: {attest_perms}"
+attest_with = attest_job.get("with") or {}
+assert attest_with.get("verify_macos") is True, f"attest job must enable verify_macos: {attest_with}"
+assert attest_with.get("allow_network_entitlements") is False, f"attest job must enforce zero-network entitlements: {attest_with}"
+assert attest_with.get("create_release") is True, f"attest job must create release: {attest_with}"
+
+# Verify homebrew-owo cask bump dispatch runs after attest-and-verify.
+tap_job = jobs.get("dispatch-homebrew-tap")
+assert isinstance(tap_job, dict), f"missing dispatch-homebrew-tap job; jobs={list(jobs.keys())}"
+tap_needs = tap_job.get("needs")
+if isinstance(tap_needs, str):
+    tap_needs = [tap_needs]
+assert "attest-and-verify" in (tap_needs or []), f"dispatch-homebrew-tap must depend on attest-and-verify: {tap_needs}"
+tap_runs = "\n".join(s.get("run") or "" for s in (tap_job.get("steps") or []))
+assert "repos/OwO-Workshop/homebrew-owo/dispatches" in tap_runs, "missing homebrew-owo dispatch endpoint"
+assert "event_type=bump-release" in tap_runs, "missing bump-release event_type"
+assert "client_payload[kind]=cask" in tap_runs, "homebrew-owo dispatch must use kind=cask"
+assert "client_payload[target]=owo-mux" in tap_runs, "homebrew-owo dispatch must target owo-mux"
 PY
 
     # Syntax-check every extracted workflow run: block with macOS /bin/bash.
@@ -215,7 +244,7 @@ PY
     done
 
     # Behavioral check of the extracted `config` step under /bin/bash 3.2.
-    local config_script="${steps_dir}/01-config.sh"
+    local config_script="${steps_dir}/release-01-config.sh"
     assert_file_exists "${config_script}"
 
     local gh_out="${dir}/github_output"
@@ -290,6 +319,105 @@ PY
     )
     assert_contains "$(cat "${gh_out}")" "signed_mode=false" "dispatch allow_adhoc sets signed_mode=false"
     assert_contains "$(cat "${gh_out}")" "release_version=" "dispatch resolves default version"
+    assert_contains "$(cat "${gh_out}")" "dmg_name=OwO-Mux-" "dispatch resolves hyphenated DMG name"
+
+    # Tag push v0.1.0 resolves stripped semver_version and hyphenated OwO-Mux-0.1.0-arm64.dmg.
+    : > "${gh_out}"
+    (
+        cd "${REPO_ROOT}" && \
+        GITHUB_EVENT_NAME="push" \
+        GITHUB_REF_TYPE="tag" \
+        GITHUB_REF_NAME="v0.1.0" \
+        INPUT_VERSION="" \
+        ALLOW_ADHOC="false" \
+        SECRET_P12_B64="x" SECRET_P12_PASS="x" SECRET_SIGN_ID="x" \
+        SECRET_NOTARY_P8_B64="x" SECRET_NOTARY_KEY_ID="x" SECRET_NOTARY_ISSUER_ID="x" \
+        GITHUB_OUTPUT="${gh_out}" \
+            /bin/bash "${config_script}" >/dev/null
+    )
+    assert_contains "$(cat "${gh_out}")" "signed_mode=true" "tag push sets signed_mode=true"
+    assert_contains "$(cat "${gh_out}")" "release_version=v0.1.0" "tag push preserves tag in release_version"
+    assert_contains "$(cat "${gh_out}")" "semver_version=0.1.0" "tag push strips v in semver_version"
+    assert_contains "$(cat "${gh_out}")" "dmg_name=OwO-Mux-0.1.0-arm64.dmg" "tag push emits canonical DMG filename"
+    assert_contains "$(cat "${gh_out}")" "artifact_name=OwO-Mux-0.1.0-arm64" "tag push emits canonical artifact name"
+}
+
+test_ci_and_codeql_workflows_contract() {
+    local dir="$1"
+    local ci_wf="${REPO_ROOT}/.github/workflows/ci.yml"
+    local codeql_wf="${REPO_ROOT}/.github/workflows/codeql.yml"
+    assert_file_exists "${ci_wf}"
+    assert_file_exists "${codeql_wf}"
+
+    local ci_json="${dir}/ci.json"
+    local codeql_json="${dir}/codeql.json"
+    local steps_dir="${dir}/ci-steps"
+    mkdir -p "${steps_dir}"
+
+    ruby -ryaml -rjson -e '
+        data = YAML.safe_load(File.read(ARGV[0]), aliases: true)
+        File.write(ARGV[1], JSON.generate(data))
+    ' "${ci_wf}" "${ci_json}"
+    ruby -ryaml -rjson -e '
+        data = YAML.safe_load(File.read(ARGV[0]), aliases: true)
+        File.write(ARGV[1], JSON.generate(data))
+    ' "${codeql_wf}" "${codeql_json}"
+
+    python3 - "${ci_json}" "${codeql_json}" "${steps_dir}" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+ci = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+codeql = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+steps_dir = pathlib.Path(sys.argv[3])
+sha_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+
+# Validate ci.yml
+assert (ci.get("permissions") or {}).get("contents") == "read", "ci.yml must default permissions.contents to read"
+ci_jobs = ci.get("jobs") or {}
+sync = ci_jobs.get("verify-version-sync")
+assert isinstance(sync, dict) and sync.get("uses") == "OwO-Workshop/.github/.github/workflows/verify-version-sync.yml@main", (
+    f"ci.yml must call verify-version-sync.yml: {sync}"
+)
+sync_with = sync.get("with") or {}
+assert sync_with.get("cargo_toml") == "Cargo.toml" and sync_with.get("info_plist") == "packaging/Info.plist"
+
+ci_runs = []
+for jid, job in ci_jobs.items():
+    for idx, step in enumerate(job.get("steps") or []):
+        if "uses" in step:
+            assert sha_re.match(step["uses"]), f"ci.yml {jid} action must be 40-hex SHA pinned: {step['uses']}"
+        run_src = step.get("run") or ""
+        if run_src:
+            assert "${{" not in run_src, f"ci.yml {jid} step {step.get('name')!r} interpolates in run:"
+            ci_runs.append(run_src)
+            (steps_dir / f"ci-{jid}-{idx:02d}.sh").write_text(run_src, encoding="utf-8")
+
+all_ci_runs = "\n".join(ci_runs)
+assert "cargo test --workspace --locked" in all_ci_runs, "ci.yml must run cargo test --workspace --locked"
+assert "cargo clippy --workspace --all-targets --locked -- -D warnings" in all_ci_runs, "ci.yml must run clippy -D warnings"
+assert "cargo audit" in all_ci_runs, "ci.yml must run cargo audit"
+assert "ADR-0002" in all_ci_runs or "PRIVATE KEY" in all_ci_runs, "ci.yml must include ADR-0002 leak gate"
+
+# Validate codeql.yml
+assert (codeql.get("permissions") or {}).get("contents") == "read", "codeql.yml must default permissions.contents to read"
+cq_jobs = codeql.get("jobs") or {}
+langs = set()
+for jid, job in cq_jobs.items():
+    for step in job.get("steps") or []:
+        if "uses" in step:
+            assert sha_re.match(step["uses"]), f"codeql.yml {jid} action must be 40-hex SHA pinned: {step['uses']}"
+            if step["uses"].startswith("github/codeql-action/init@"):
+                langs.add((step.get("with") or {}).get("languages"))
+assert {"actions", "rust"}.issubset(langs), f"codeql.yml must analyze actions and rust, got {langs}"
+PY
+
+    local step_script
+    for step_script in "${steps_dir}"/*.sh; do
+        /bin/bash -n "${step_script}"
+    done
 }
 
 test_wizard_script_syntax_executable_and_secret_parity() {
@@ -316,7 +444,7 @@ wf_raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 wiz_raw = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
 
 wf_secrets = sorted(set(re.findall(r"secrets\.([A-Z0-9_]+)", wf_raw)))
-expected = sorted([
+expected_signing = sorted([
     "MACOS_SIGNING_CERT_P12_BASE64",
     "MACOS_SIGNING_CERT_PASSWORD",
     "MACOS_SIGN_IDENTITY",
@@ -324,9 +452,11 @@ expected = sorted([
     "APPLE_NOTARY_KEY_ID",
     "APPLE_NOTARY_ISSUER_ID",
 ])
-assert wf_secrets == expected, f"workflow secrets mismatch: {wf_secrets} != {expected}"
+optional_workflow_secrets = {"HOMEBREW_TAP_DISPATCH_TOKEN"}
+signing_wf_secrets = sorted(s for s in wf_secrets if s not in optional_workflow_secrets)
+assert signing_wf_secrets == expected_signing, f"workflow signing secrets mismatch: {signing_wf_secrets} != {expected_signing}"
 
-for secret_name in expected:
+for secret_name in expected_signing:
     assert secret_name in wiz_raw, f"wizard missing secret name {secret_name}"
 
 assert "# STAGES:" in wiz_raw, "wizard must retain the /wizard template STAGES marker"
@@ -836,6 +966,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 run_test test_release_workflow_yaml_and_contract
+run_test test_ci_and_codeql_workflows_contract
 run_test test_wizard_script_syntax_executable_and_secret_parity
 run_test test_wizard_help_and_cli_validation
 run_test test_wizard_check_all_present_vs_missing_and_errors_with_mock_gh

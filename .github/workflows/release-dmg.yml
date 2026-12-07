@@ -17,17 +17,33 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-dmg-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  verify-version-sync:
+    name: Verify Version Sync
+    uses: OwO-Workshop/.github/.github/workflows/verify-version-sync.yml@main
+    with:
+      cargo_toml: Cargo.toml
+      info_plist: packaging/Info.plist
+      expected_tag: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+
   release:
     name: Build, Sign, Notarize & Package DMG
+    needs: verify-version-sync
     runs-on: macos-15
     timeout-minutes: 60
+    outputs:
+      signed_mode: ${{ steps.config.outputs.signed_mode }}
+      release_version: ${{ steps.config.outputs.release_version }}
+      semver_version: ${{ steps.config.outputs.semver_version }}
+      dmg_name: ${{ steps.config.outputs.dmg_name }}
+      artifact_name: ${{ steps.config.outputs.artifact_name }}
+      dmg_sha256: ${{ steps.package.outputs.dmg_sha256 }}
 
     steps:
       - name: Checkout repository
@@ -87,6 +103,10 @@ jobs:
             exit 1
           fi
 
+          semver_version="${release_version#v}"
+          dmg_name="OwO-Mux-${semver_version}-arm64.dmg"
+          artifact_name="OwO-Mux-${semver_version}-arm64"
+
           # Preflight all 6 signing/notarization secrets before compiling Rust (PROG-064, PROG-075).
           if [[ "${signed_mode}" == "true" ]]; then
             missing=()
@@ -103,9 +123,15 @@ jobs:
             fi
           fi
 
-          echo "signed_mode=${signed_mode}" >> "${GITHUB_OUTPUT}"
-          echo "release_version=${release_version}" >> "${GITHUB_OUTPUT}"
-          printf 'Resolved release config: version=%s signed_mode=%s\n' "${release_version}" "${signed_mode}"
+          {
+            echo "signed_mode=${signed_mode}"
+            echo "release_version=${release_version}"
+            echo "semver_version=${semver_version}"
+            echo "dmg_name=${dmg_name}"
+            echo "artifact_name=${artifact_name}"
+          } >> "${GITHUB_OUTPUT}"
+          printf 'Resolved release config: version=%s semver=%s dmg=%s signed_mode=%s\n' \
+            "${release_version}" "${semver_version}" "${dmg_name}" "${signed_mode}"
 
       - name: Install pinned Rust toolchain from rust-toolchain.toml
         shell: bash
@@ -199,12 +225,14 @@ jobs:
           echo "OWO_MUX_SIGNING_KEYCHAIN=${KEYCHAIN_PATH}" >> "${GITHUB_ENV}"
 
       - name: Build, sign, notarize, and package DMG
+        id: package
         shell: bash
         env:
           CI: 'true'
           OWO_MUX_SKIP_FINDER_LAYOUT: '1'
           SIGNED_MODE: ${{ steps.config.outputs.signed_mode }}
           RELEASE_VERSION: ${{ steps.config.outputs.release_version }}
+          DMG_NAME: ${{ steps.config.outputs.dmg_name }}
           OWO_MUX_SIGN_IDENTITY: ${{ steps.config.outputs.signed_mode == 'true' && secrets.MACOS_SIGN_IDENTITY || '' }}
           APPLE_NOTARY_KEY_ID: ${{ steps.config.outputs.signed_mode == 'true' && secrets.APPLE_NOTARY_KEY_ID || '' }}
           APPLE_NOTARY_ISSUER_ID: ${{ steps.config.outputs.signed_mode == 'true' && secrets.APPLE_NOTARY_ISSUER_ID || '' }}
@@ -221,10 +249,11 @@ jobs:
 
           ./scripts/package-dmg.sh "${pkg_args[@]}"
 
-          dmg_name="OwOMux-${RELEASE_VERSION}-arm64.dmg"
-          [[ -f "${GITHUB_WORKSPACE}/dist/${dmg_name}" ]] || { echo "error: missing ${dmg_name}" >&2; exit 1; }
+          [[ -f "${GITHUB_WORKSPACE}/dist/${DMG_NAME}" ]] || { echo "error: missing ${DMG_NAME}" >&2; exit 1; }
           [[ -f "${GITHUB_WORKSPACE}/dist/SHA256SUMS.txt" ]] || { echo "error: missing SHA256SUMS.txt" >&2; exit 1; }
           (cd "${GITHUB_WORKSPACE}/dist" && shasum -a 256 -c SHA256SUMS.txt)
+          dmg_sha256="$(shasum -a 256 "${GITHUB_WORKSPACE}/dist/${DMG_NAME}" | awk '{ print $1 }')"
+          echo "dmg_sha256=${dmg_sha256}" >> "${GITHUB_OUTPUT}"
 
       - name: Lint zero-network entitlements
         shell: bash
@@ -249,51 +278,57 @@ jobs:
       - name: Upload packaged DMG artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: OwOMux-${{ steps.config.outputs.release_version }}-arm64
+          name: ${{ steps.config.outputs.artifact_name }}
           path: |
-            dist/OwOMux-${{ steps.config.outputs.release_version }}-arm64.dmg
+            dist/${{ steps.config.outputs.dmg_name }}
             dist/SHA256SUMS.txt
           retention-days: 14
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') && steps.config.outputs.signed_mode == 'true' && steps.config.outputs.release_version == github.ref_name
+  attest-and-verify:
+    name: Attest, Publish & Self-Verify Release
+    needs: [verify-version-sync, release]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.release.outputs.signed_mode == 'true' && needs.release.outputs.release_version == github.ref_name
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: OwO-Workshop/.github/.github/workflows/attest-and-verify-release.yml@main
+    with:
+      tag: ${{ github.ref_name }}
+      artifact_name: ${{ needs.release.outputs.artifact_name }}
+      verify_macos: true
+      allow_network_entitlements: false
+      create_release: true
+
+  dispatch-homebrew-tap:
+    name: Dispatch Verified Homebrew Cask Bump
+    needs: [verify-version-sync, release, attest-and-verify]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.release.outputs.signed_mode == 'true' && needs.release.outputs.release_version == github.ref_name
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_DISPATCH_TOKEN }}
+      TAG: ${{ github.ref_name }}
+      ARTIFACT: ${{ needs.release.outputs.dmg_name }}
+      SHA256: ${{ needs.release.outputs.dmg_sha256 }}
+    steps:
+      - name: Dispatch bump-release to OwO-Workshop/homebrew-owo
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          RELEASE_VERSION: ${{ steps.config.outputs.release_version }}
         run: |
           set -euo pipefail
-
-          DMG_NAME="OwOMux-${RELEASE_VERSION}-arm64.dmg"
-          DMG_PATH="${GITHUB_WORKSPACE}/dist/${DMG_NAME}"
-          SUMS_PATH="${GITHUB_WORKSPACE}/dist/SHA256SUMS.txt"
-          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
-
-          cat > "${NOTES_FILE}" <<EOF
-          ## OwO Mux ${RELEASE_TAG} (macOS Apple Silicon)
-
-          Signed with Developer ID Application, Apple-notarized, and stapled for macOS 13+ (Apple Silicon).
-
-          ### Install
-          1. Download \`${DMG_NAME}\` and open it.
-          2. Drag **OwO Mux.app** into **Applications**.
-
-          ### Verify
-          \`\`\`bash
-          shasum -a 256 -c SHA256SUMS.txt
-          spctl --assess --type open --context context:primary-signature --verbose=2 "${DMG_NAME}"
-          codesign --verify --deep --strict "/Applications/OwO Mux.app"
-          \`\`\`
-          EOF
-
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" "${DMG_PATH}" "${SUMS_PATH}" --clobber
-            gh release edit "${RELEASE_TAG}" --notes-file "${NOTES_FILE}"
-          else
-            gh release create "${RELEASE_TAG}" "${DMG_PATH}" "${SUMS_PATH}" \
-              --title "OwO Mux ${RELEASE_TAG}" \
-              --notes-file "${NOTES_FILE}" \
-              --verify-tag
+          if [[ -z "${TAP_TOKEN}" ]]; then
+            echo "::notice::HOMEBREW_TAP_DISPATCH_TOKEN not configured; skipping automated homebrew-owo cask bump dispatch."
+            exit 0
           fi
+          GH_TOKEN="${TAP_TOKEN}" gh api \
+            --method POST \
+            repos/OwO-Workshop/homebrew-owo/dispatches \
+            -f event_type=bump-release \
+            -f "client_payload[repo]=owo-mux" \
+            -f "client_payload[tag]=${TAG}" \
+            -f "client_payload[artifact]=${ARTIFACT}" \
+            -f "client_payload[sha256]=${SHA256}" \
+            -f "client_payload[kind]=cask" \
+            -f "client_payload[target]=owo-mux"

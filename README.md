@@ -96,15 +96,15 @@ Build a local release into gitignored `play-kit/` (and `~/.cargo/bin/owo-mux`), 
 
 ## Download & Releases
 
-Signed and Apple-notarized Apple Silicon (macOS 13+) installers are published on [GitHub Releases](https://github.com/OwO-Workshop/owo-mux/releases) for every `v*` tag (`OwOMux-<tag>-arm64.dmg` and `SHA256SUMS.txt`):
+Signed and Apple-notarized Apple Silicon (macOS 13+) installers are published on [GitHub Releases](https://github.com/OwO-Workshop/owo-mux/releases) for every `v*` tag (`OwO-Mux-<version>-arm64.dmg`, `SHA256SUMS.txt`, and offline `.sigstore.json` bundles):
 
-1. Download `OwOMux-<tag>-arm64.dmg` (and optionally `SHA256SUMS.txt`) from the latest release.
+1. Download `OwO-Mux-<version>-arm64.dmg` (and optionally `SHA256SUMS.txt`) from the latest release.
 2. Open the `.dmg` and drag **OwO Mux.app** into **Applications**.
 3. Verify integrity and Apple notarization if desired:
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt
-spctl --assess --type open --context context:primary-signature --verbose=2 OwOMux-<tag>-arm64.dmg
+spctl --assess --type open --context context:primary-signature --verbose=2 OwO-Mux-<version>-arm64.dmg
 codesign --verify --deep --strict "/Applications/OwO Mux.app"
 ```
 
@@ -127,7 +127,7 @@ For local ad-hoc development `.app` / `.dmg` packaging without Apple credentials
 
 ## macOS App Bundle & `.dmg` Packaging
 
-Package an Apple Silicon `OwO Mux.app` (`dev.constdecimalserrno.owo-mux`), compressed `OwOMux-<version>-arm64.dmg` (with Figma-sourced `AppIcon.icns`, Retina `.background/background.tiff`, `/Applications` symlink, and volume icon), and `SHA256SUMS.txt` into gitignored `dist/`:
+Package an Apple Silicon `OwO Mux.app` (`dev.constdecimalserrno.owo-mux`), compressed `OwO-Mux-<version>-arm64.dmg` (with Figma-sourced `AppIcon.icns`, Retina `.background/background.tiff`, `/Applications` symlink, and volume icon), and `SHA256SUMS.txt` into gitignored `dist/`:
 
 ```bash
 # Local ad-hoc signed .app + .dmg

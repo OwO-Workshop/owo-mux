@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# package-dmg.sh: build OwO Mux.app and compressed Apple Silicon OwOMux-<ver>-arm64.dmg + SHA256SUMS.txt.
+# package-dmg.sh: build OwO Mux.app and compressed Apple Silicon OwO-Mux-<X.Y.Z>-arm64.dmg + SHA256SUMS.txt.
 # Supports Developer ID signing + notarytool + stapler (when OWO_MUX_SIGN_IDENTITY is set) and ad-hoc local dev fallback.
 set -euo pipefail
 
 APP_NAME="OwO Mux"
-DMG_PREFIX="OwOMux"
+DMG_PREFIX="OwO-Mux"
 EXECUTABLE_NAME="owo-mux"
 FINDER_CUSTOM_ICON_HEX="0000000000000000040000000000000000000000000000000000000000000000"
 
@@ -368,7 +368,7 @@ MODCACHE_DIR="${WORK_DIR}/swift-modcache"
 APP_BUNDLE="${WORK_DIR}/${APP_NAME}.app"
 DMG_SRC="${WORK_DIR}/dmg-src"
 RW_DMG="${WORK_DIR}/rw.dmg"
-DMG_NAME="${DMG_PREFIX}-${VERSION}-arm64.dmg"
+DMG_NAME="${DMG_PREFIX}-${PLIST_VERSION}-arm64.dmg"
 DMG_STAGE="${WORK_DIR}/${DMG_NAME}"
 
 mkdir -p "${ASSETS_DIR}" "${MODCACHE_DIR}" "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
