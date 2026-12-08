@@ -3023,6 +3023,7 @@ impl AgySessionContext {
             model_label: self.model_label.clone(),
             effort_label: None,
             raw_model: self.model_label.clone(),
+            agent_session_id: None,
         }
     }
 }
@@ -3044,6 +3045,8 @@ pub struct AgentContextSnapshot {
     pub effort_label: Option<String>,
     /// Optional raw unformatted model identifier for pool classification (for example `"claude-opus-4-6"`).
     pub raw_model: Option<String>,
+    /// Coding agent's own session or conversation ID discovered alongside this context snapshot, when known.
+    pub agent_session_id: Option<String>,
 }
 
 impl AgentContextSnapshot {
@@ -4188,17 +4191,16 @@ pub fn load_agy_session_context_for_conversation_from_home(
 }
 
 /// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of an `agy` conversation transcript under `home_dir`,
-/// preferring `explicit_conversation_id` (from per-pane `--conversation=<UUID>` argv) before falling back
-/// to symlink-safe `last_conversations.json` with newest-`transcript.jsonl` mtime tie-breaking.
-pub fn load_agy_session_context_from_home_with_conversation(
+/// returning both the parsed context and the resolved `conversation_id`.
+fn load_agy_session_context_with_id_from_home(
     home_dir: &Path,
     cwd: &str,
     explicit_conversation_id: Option<&str>,
-) -> Option<AgySessionContext> {
+) -> Option<(AgySessionContext, String)> {
     if let Some(cid) = explicit_conversation_id.map(str::trim)
         && let Some(context) = load_agy_session_context_for_conversation_from_home(home_dir, cid)
     {
-        return Some(context);
+        return Some((context, cid.to_string()));
     }
 
     let trimmed_cwd = cwd.trim();
@@ -4243,10 +4245,35 @@ pub fn load_agy_session_context_from_home_with_conversation(
     }
     for cid in candidate_ids {
         if let Some(context) = load_agy_session_context_for_conversation_from_home(home_dir, &cid) {
-            return Some(context);
+            return Some((context, cid));
         }
     }
     None
+}
+
+/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of an `agy` conversation transcript under `home_dir`,
+/// preferring `explicit_conversation_id` (from per-pane `--conversation=<UUID>` argv) before falling back
+/// to symlink-safe `last_conversations.json` with newest-`transcript.jsonl` mtime tie-breaking.
+pub fn load_agy_session_context_from_home_with_conversation(
+    home_dir: &Path,
+    cwd: &str,
+    explicit_conversation_id: Option<&str>,
+) -> Option<AgySessionContext> {
+    load_agy_session_context_with_id_from_home(home_dir, cwd, explicit_conversation_id)
+        .map(|(ctx, _)| ctx)
+}
+
+/// Reads an `agy` conversation's context snapshot and attaches its resolved `conversation_id` as `agent_session_id`.
+pub fn load_agy_agent_context_from_home_with_conversation(
+    home_dir: &Path,
+    cwd: &str,
+    explicit_conversation_id: Option<&str>,
+) -> Option<AgentContextSnapshot> {
+    let (ctx, cid) =
+        load_agy_session_context_with_id_from_home(home_dir, cwd, explicit_conversation_id)?;
+    let mut snapshot = ctx.to_agent_context_snapshot();
+    snapshot.agent_session_id = Some(cid);
+    Some(snapshot)
 }
 
 /// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of the active `agy` conversation transcript under `home_dir`
@@ -4443,6 +4470,7 @@ pub fn parse_codex_rollout_tail(jsonl_tail: &str) -> Option<CodexSessionTelemetr
             model_label,
             effort_label,
             raw_model: raw_model.clone(),
+            agent_session_id: None,
         }
     });
 
@@ -4577,6 +4605,7 @@ fn load_codex_rollout_with_head_fallback(
     path: &Path,
     head_model: Option<String>,
     head_effort: Option<String>,
+    head_session_id: Option<String>,
 ) -> Option<CodexSessionTelemetry> {
     let file_len = fs::metadata(path).ok()?.len();
     let mut window = AGY_TRANSCRIPT_TAIL_BYTES;
@@ -4611,11 +4640,13 @@ fn load_codex_rollout_with_head_fallback(
             ctx.raw_model = head_model;
         }
     }
-    if let Some(ctx) = parsed.context.as_mut()
-        && ctx.effort_label.is_none()
-        && head_effort.is_some()
-    {
-        ctx.effort_label = head_effort;
+    if let Some(ctx) = parsed.context.as_mut() {
+        if ctx.effort_label.is_none() && head_effort.is_some() {
+            ctx.effort_label = head_effort;
+        }
+        if ctx.agent_session_id.is_none() && head_session_id.is_some() {
+            ctx.agent_session_id = head_session_id;
+        }
     }
     Some(parsed)
 }
@@ -4626,7 +4657,7 @@ pub fn load_codex_session_telemetry_from_rollout_path(
     path: &Path,
 ) -> Option<CodexSessionTelemetry> {
     let head = read_codex_rollout_head_meta(path)?;
-    load_codex_rollout_with_head_fallback(path, head.model, head.effort)
+    load_codex_rollout_with_head_fallback(path, head.model, head.effort, head.session_id)
 }
 
 /// Reads Codex CLI `rollout-*.jsonl` telemetry under `home_dir/.codex/sessions`, preferring an explicit
@@ -4672,15 +4703,19 @@ pub fn load_codex_session_telemetry_from_home_with_session(
     let canonical_norm = canonical_cwd.as_deref().map(normalize_workspace_path_key);
 
     // Single pass over the most recent rollouts: prefer head session_id match, remembering newest cwd match.
-    let mut cwd_fallback: Option<(PathBuf, Option<String>, Option<String>)> = None;
+    let mut cwd_fallback: Option<(PathBuf, Option<String>, Option<String>, Option<String>)> = None;
     for (_, path) in files.into_iter().take(CODEX_MAX_RECENT_ROLLOUTS) {
         let Some(head) = read_codex_rollout_head_meta(&path) else {
             continue;
         };
         if let Some(sid) = validated_sid
             && head.session_id.as_deref() == Some(sid)
-            && let Some(parsed) =
-                load_codex_rollout_with_head_fallback(&path, head.model.clone(), head.effort.clone())
+            && let Some(parsed) = load_codex_rollout_with_head_fallback(
+                &path,
+                head.model.clone(),
+                head.effort.clone(),
+                head.session_id.clone(),
+            )
         {
             return Some(parsed);
         }
@@ -4690,18 +4725,21 @@ pub fn load_codex_session_telemetry_from_home_with_session(
             })
         {
             if validated_sid.is_none() {
-                if let Some(parsed) =
-                    load_codex_rollout_with_head_fallback(&path, head.model, head.effort)
-                {
+                if let Some(parsed) = load_codex_rollout_with_head_fallback(
+                    &path,
+                    head.model,
+                    head.effort,
+                    head.session_id,
+                ) {
                     return Some(parsed);
                 }
             } else if cwd_fallback.is_none() {
-                cwd_fallback = Some((path, head.model, head.effort));
+                cwd_fallback = Some((path, head.model, head.effort, head.session_id));
             }
         }
     }
-    let (path, head_model, head_effort) = cwd_fallback?;
-    load_codex_rollout_with_head_fallback(&path, head_model, head_effort)
+    let (path, head_model, head_effort, head_session_id) = cwd_fallback?;
+    load_codex_rollout_with_head_fallback(&path, head_model, head_effort, head_session_id)
 }
 
 /// Reads the newest Codex CLI `rollout-*.jsonl` under `home_dir/.codex/sessions` matching `cwd`
@@ -4778,6 +4816,7 @@ pub fn parse_claude_transcript_tail(jsonl_tail: &str) -> Option<AgentContextSnap
             model_label,
             effort_label,
             raw_model: raw_model.map(ToString::to_string),
+            agent_session_id: None,
         });
     }
     None
@@ -5029,6 +5068,7 @@ impl ClaudeHookTelemetryState {
                     model_label,
                     effort_label: effort_from_root.or(parsed_effort),
                     raw_model: raw_model_id.map(ToString::to_string),
+                    agent_session_id: self.claude_session_id.clone(),
                 });
             }
         }
@@ -5355,6 +5395,10 @@ impl ClaudeHookTelemetryState {
                     .get("raw_model")
                     .and_then(JsonValue::as_str)
                     .map(ToString::to_string),
+                agent_session_id: root
+                    .get("claude_session_id")
+                    .and_then(JsonValue::as_str)
+                    .map(ToString::to_string),
             })
         });
         let active_subagent_ids = root
@@ -5661,6 +5705,10 @@ pub fn load_claude_session_context_from_home(
         return project_dirs.iter().find_map(|dir| {
             read_file_tail_bounded(&dir.join(format!("{id}.jsonl")), AGY_TRANSCRIPT_TAIL_BYTES)
                 .and_then(|tail| parse_claude_transcript_tail(&tail))
+                .map(|mut parsed| {
+                    parsed.agent_session_id = Some(id.to_string());
+                    parsed
+                })
         });
     }
 
@@ -5683,8 +5731,15 @@ pub fn load_claude_session_context_from_home(
 
     for (_, path) in jsonl_files.into_iter().take(4) {
         if let Some(tail) = read_file_tail_bounded(&path, AGY_TRANSCRIPT_TAIL_BYTES)
-            && let Some(parsed) = parse_claude_transcript_tail(&tail)
+            && let Some(mut parsed) = parse_claude_transcript_tail(&tail)
         {
+            if let Some(stem) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| is_valid_agy_conversation_uuid(s))
+            {
+                parsed.agent_session_id = Some(stem.to_string());
+            }
             return Some(parsed);
         }
     }
@@ -5753,6 +5808,7 @@ pub fn parse_gemini_cli_chat_usage(json_text: &str) -> Option<AgentContextSnapsh
             model_label,
             effort_label,
             raw_model: raw_model.map(ToString::to_string),
+            agent_session_id: None,
         });
     }
     None
@@ -6117,6 +6173,7 @@ fn build_grok_context_snapshot(
         model_label,
         effort_label,
         raw_model,
+        agent_session_id: None,
     }
 }
 

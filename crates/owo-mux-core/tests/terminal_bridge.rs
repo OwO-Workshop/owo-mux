@@ -32,6 +32,7 @@ fn make_session(id: u64, title: &str, status: SessionStatus) -> Session {
         unread_attention: status == SessionStatus::NeedsAttention,
         telemetry: SessionTelemetry::default(),
         detected_agent: DetectedAgentKind::default(),
+        agent_session_id: None,
         agent_profile: None,
         folder_id: None,
         external_app: None,

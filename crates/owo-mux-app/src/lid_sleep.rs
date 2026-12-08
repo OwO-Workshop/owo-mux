@@ -507,6 +507,7 @@ mod tests {
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
             detected_agent: DetectedAgentKind::Shell,
+            agent_session_id: None,
             agent_profile: None,
             folder_id: None,
             external_app: None,

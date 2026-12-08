@@ -9185,8 +9185,11 @@ impl CockpitShell {
         let fallback_pct = next_context
             .as_ref()
             .and_then(AgentContextSnapshot::context_percent);
+        let polled_agent_session_id = next_context
+            .as_ref()
+            .and_then(|ctx| ctx.agent_session_id.clone());
         let now_ms = self.elapsed_ms();
-        let telemetry_changed = match self.runtime.set_session_fallback_context_percent(
+        let mut telemetry_changed = match self.runtime.set_session_fallback_context_percent(
             session_id,
             fallback_pct,
             now_ms,
@@ -9199,6 +9202,19 @@ impl CockpitShell {
                 false
             }
         };
+        if let Some(agent_sid) = polled_agent_session_id {
+            match self
+                .runtime
+                .set_session_agent_session_id(session_id, Some(agent_sid))
+            {
+                Ok(changed) => telemetry_changed |= changed,
+                Err(err) => {
+                    eprintln!(
+                        "owo-mux failed to apply agent session ID for {session_id}: {err}"
+                    );
+                }
+            }
+        }
         (context_changed, telemetry_changed)
     }
 
@@ -25280,6 +25296,17 @@ fn poll_local_claude_hook_telemetry_from_home<S: SessionBackend, T: TerminalBack
                 eprintln!("owo-mux failed to apply Claude hook telemetry for {session_id}: {err}")
             }
         }
+        if state.claude_session_id.is_some() || clear_context {
+            match runtime.set_session_agent_session_id(session_id, state.claude_session_id.clone())
+            {
+                Ok(updated) => changed |= updated,
+                Err(err) => {
+                    eprintln!(
+                        "owo-mux failed to apply Claude session ID for {session_id}: {err}"
+                    );
+                }
+            }
+        }
         match state.context {
             Some(ctx) => {
                 let prev_ctx = status_bar_agent_context_by_session.get(&session_id);
@@ -30161,6 +30188,7 @@ command = "true"
             model_label: Some("Claude Opus 4.6".to_string()),
             effort_label: Some("high".to_string()),
             raw_model: Some("claude-opus-4-6".to_string()),
+            agent_session_id: None,
         };
 
         let mut seen = HashMap::new();

@@ -552,6 +552,7 @@ fn palette_surfaces_reopen_history_and_attach_unattached_panes_in_search_and_ses
         buddy_species: Some(BuddySpecies::Clack),
         buddy_icon: None,
         linked_ticket_id: None,
+        agent_session_id: None,
         closed_at_ms: 1_700_000_000_000,
     };
     let attach_item = build_attach_pane_palette_item(0, &unattached);
@@ -1460,6 +1461,7 @@ fn rank_palette_items_strictly_prioritizes_commands_sessions_artifacts_and_exclu
                 buddy_species: None,
                 buddy_icon: None,
                 linked_ticket_id: None,
+                agent_session_id: None,
                 closed_at_ms: 1_700_000_000_000,
             }),
         },

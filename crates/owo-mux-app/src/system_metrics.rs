@@ -18,8 +18,8 @@ use owo_mux_core::{
     days_since_epoch_to_civil_date, expand_tilde_path_with_home,
     extract_agy_conversation_id_from_ps_tree, extract_claude_session_id_from_ps_tree,
     extract_codex_rollout_path_from_lsof, extract_codex_session_id_from_ps_tree,
-    is_valid_civil_date, load_agy_session_context_from_home,
-    load_agy_session_context_from_home_with_conversation, load_claude_context_from_transcript_path,
+    is_valid_civil_date, load_agy_agent_context_from_home_with_conversation,
+    load_agy_session_context_from_home, load_claude_context_from_transcript_path,
     load_claude_hook_telemetry_from_home, load_claude_session_context_from_home,
     load_claude_transcript_tail_from_home, load_codex_session_telemetry_from_home_with_session,
     load_codex_session_telemetry_from_rollout_path,
@@ -827,12 +827,11 @@ pub(crate) fn read_local_agent_context_and_codex_quota(
                 target.pane_pid,
                 extract_agy_conversation_id_from_ps_tree,
             );
-            let ctx = load_agy_session_context_from_home_with_conversation(
+            let ctx = load_agy_agent_context_from_home_with_conversation(
                 home_path,
                 cwd,
                 explicit_cid.as_deref(),
-            )
-            .map(|agy| agy.to_agent_context_snapshot());
+            );
             (ctx, None)
         }
         DetectedAgentKind::Codex => {
@@ -847,9 +846,14 @@ pub(crate) fn read_local_agent_context_and_codex_quota(
                         explicit_sid.as_deref(),
                     )
                 });
-            let Some(codex) = codex else {
+            let Some(mut codex) = codex else {
                 return (None, None);
             };
+            if let Some(ctx) = codex.context.as_mut()
+                && ctx.agent_session_id.is_none()
+            {
+                ctx.agent_session_id = explicit_sid;
+            }
             let usage = codex.to_usage_metrics(now_epoch_secs);
             (codex.context, usage)
         }
@@ -860,7 +864,16 @@ pub(crate) fn read_local_agent_context_and_codex_quota(
             let claude_usage = hook_state
                 .as_ref()
                 .and_then(|state| state.to_usage_metrics(now_epoch_secs));
-            let ctx = hook_state
+            let resolved_sid = hook_state
+                .as_ref()
+                .and_then(|state| state.claude_session_id.clone())
+                .or_else(|| {
+                    resolve_local_pane_session_id(
+                        target.pane_pid,
+                        extract_claude_session_id_from_ps_tree,
+                    )
+                });
+            let mut ctx = hook_state
                 .as_ref()
                 .and_then(|state| state.context.clone())
                 .or_else(|| {
@@ -870,17 +883,13 @@ pub(crate) fn read_local_agent_context_and_codex_quota(
                         .and_then(load_claude_context_from_transcript_path)
                 })
                 .or_else(|| {
-                    let session_id = hook_state
-                        .as_ref()
-                        .and_then(|state| state.claude_session_id.clone())
-                        .or_else(|| {
-                            resolve_local_pane_session_id(
-                                target.pane_pid,
-                                extract_claude_session_id_from_ps_tree,
-                            )
-                        });
-                    load_claude_session_context_from_home(home_path, cwd, session_id.as_deref())
+                    load_claude_session_context_from_home(home_path, cwd, resolved_sid.as_deref())
                 });
+            if let Some(snapshot) = ctx.as_mut()
+                && snapshot.agent_session_id.is_none()
+            {
+                snapshot.agent_session_id = resolved_sid;
+            }
             (ctx, claude_usage)
         }
         DetectedAgentKind::GeminiCli => (
