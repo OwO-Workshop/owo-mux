@@ -552,6 +552,8 @@ pub struct Session {
     pub telemetry: SessionTelemetry,
     /// Live coding agent detected for this Session via multi-signal classification.
     pub detected_agent: DetectedAgentKind,
+    /// Coding agent's own session or conversation ID (e.g. Claude `session_id`, Antigravity `conversation_id`, Codex rollout ID), when known.
+    pub agent_session_id: Option<String>,
     /// Configured `[agents.<id>]` profile identifier that launched this Session, if any.
     pub agent_profile: Option<String>,
     /// Optional Sidebar folder identifier grouping this Session (`None` means root level).

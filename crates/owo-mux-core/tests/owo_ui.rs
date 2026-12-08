@@ -1296,6 +1296,10 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
     let live_id =
         controller.create_session(&local, "API Server".into(), Some("/work/api".into()))?;
     controller.set_session_detected_agent(live_id, DetectedAgentKind::ClaudeCode)?;
+    controller.set_session_agent_session_id(
+        live_id,
+        Some("11111111-2222-4333-8444-555555555555".into()),
+    )?;
     let _tracker_id =
         controller.open_built_in_webview_session(&local, MuxBuiltInSurface::SessionTracker)?;
 
@@ -1321,6 +1325,7 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
             buddy_species: Some(BuddySpecies::from_sequence(0)),
             buddy_icon: None,
             linked_ticket_id: None,
+            agent_session_id: None,
             closed_at_ms: 9_000,
         },
         // Closed history entry that should appear with original history_index = 1.
@@ -1332,6 +1337,7 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
             buddy_species: Some(BuddySpecies::from_sequence(0)),
             buddy_icon: None,
             linked_ticket_id: Some(TicketId::new("owo-workshop/owo-mux#436")),
+            agent_session_id: Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into()),
             closed_at_ms: 4_000,
         },
     ];
@@ -1370,6 +1376,10 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
     assert_eq!(
         active[0].get("agent").and_then(|v| v.as_str()),
         Some("Claude")
+    );
+    assert_eq!(
+        active[0].get("agent_session_id").and_then(|v| v.as_str()),
+        Some("11111111-2222-4333-8444-555555555555")
     );
     assert_eq!(
         active[0].get("is_active").and_then(|v| v.as_bool()),
@@ -1413,6 +1423,12 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
         history_out[0].get("closed_age").and_then(|v| v.as_str()),
         Some("2m ago")
     );
+    assert_eq!(
+        history_out[0]
+            .get("agent_session_id")
+            .and_then(|v| v.as_str()),
+        Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+    );
 
     let html = render_built_in_surface_html(
         MuxBuiltInSurface::SessionTracker,
@@ -1424,6 +1440,9 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
     assert!(html.contains("reopen_history"));
     assert!(html.contains("delete_history"));
     assert!(html.contains("clear_history"));
+    assert!(html.contains("agent_session_id"));
+    assert!(html.contains("session-id"));
+    assert!(html.contains("Copy ID"));
     assert!(html.contains("window.__owoMuxUpdate"));
     assert!(html.contains("window.ipc.postMessage"));
     assert!(!html.contains("innerHTML"));

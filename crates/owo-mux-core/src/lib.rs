@@ -445,6 +445,7 @@ pub use system_metrics::{
     extract_codex_session_id_from_ps_tree,
     format_agy_model_label, format_bytes, format_compact_tokens, format_duration_compact,
     format_reset_countdown, format_status_bar_pace, grok_context_window_for_model,
+    load_agy_agent_context_from_home_with_conversation,
     load_agy_session_context_for_conversation_from_home,
     load_agy_session_context_from_home, load_agy_session_context_from_home_with_conversation,
     load_claude_context_from_transcript_path, load_claude_hook_telemetry_from_home,

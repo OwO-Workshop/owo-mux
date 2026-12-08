@@ -901,6 +901,7 @@ fn build_showcase_history(
             buddy_species: Some(BuddySpecies::Neko),
             buddy_icon: None,
             linked_ticket_id: Some(linked_ticket_id.clone()),
+            agent_session_id: Some("11111111-2222-4333-8444-555555555555".into()),
             closed_at_ms: base_epoch_ms.saturating_sub(12 * MS_PER_MINUTE),
         },
         SessionHistoryEntry {
@@ -911,6 +912,7 @@ fn build_showcase_history(
             buddy_species: Some(BuddySpecies::Pincer),
             buddy_icon: None,
             linked_ticket_id: None,
+            agent_session_id: None,
             closed_at_ms: base_epoch_ms.saturating_sub(45 * MS_PER_MINUTE),
         },
         SessionHistoryEntry {
@@ -921,6 +923,7 @@ fn build_showcase_history(
             buddy_species: Some(BuddySpecies::Spark),
             buddy_icon: None,
             linked_ticket_id: None,
+            agent_session_id: None,
             closed_at_ms: base_epoch_ms.saturating_sub(180 * MS_PER_MINUTE),
         },
     ]

@@ -64,6 +64,7 @@ fn make_session(
         unread_attention: false,
         telemetry: SessionTelemetry::default(),
         detected_agent: DetectedAgentKind::default(),
+        agent_session_id: None,
         agent_profile: agent_profile.map(str::to_string),
         folder_id: folder_id.map(str::to_string),
         external_app: None,

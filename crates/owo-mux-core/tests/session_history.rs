@@ -62,6 +62,7 @@ fn sample_entry(
         buddy_species: Some(BuddySpecies::OwoBot),
         buddy_icon: None,
         linked_ticket_id: None,
+        agent_session_id: None,
         closed_at_ms,
     }
 }
@@ -95,6 +96,7 @@ fn save_and_load_round_trip_preserves_all_fields_and_sets_0600_mode()
         buddy_species: Some(BuddySpecies::Pip),
         buddy_icon: Some(BuddyIconId::OwOStandard(StandardBuddy::Spark)),
         linked_ticket_id: Some(TicketId::new("OwO-Workshop/owo-mux#164")),
+        agent_session_id: Some("11111111-2222-4333-8444-555555555555".into()),
         closed_at_ms: 1_700_000_000_000,
     });
     history.record(SessionHistoryEntry {
@@ -105,6 +107,7 @@ fn save_and_load_round_trip_preserves_all_fields_and_sets_0600_mode()
         buddy_species: Some(BuddySpecies::Pincer),
         buddy_icon: None,
         linked_ticket_id: None,
+        agent_session_id: None,
         closed_at_ms: 1_700_000_050_000,
     });
 
@@ -131,6 +134,11 @@ fn save_and_load_round_trip_preserves_all_fields_and_sets_0600_mode()
         loaded_history.entries()[1].linked_ticket_id,
         Some(TicketId::new("OwO-Workshop/owo-mux#164"))
     );
+    assert_eq!(
+        loaded_history.entries()[1].agent_session_id.as_deref(),
+        Some("11111111-2222-4333-8444-555555555555")
+    );
+    assert_eq!(loaded_history.entries()[0].agent_session_id, None);
 
     Ok(())
 }
@@ -497,5 +505,55 @@ fn session_history_falls_back_to_legacy_owo_mux_and_migrates_with_0700_0600()
         0o600
     );
     assert_eq!(load_session_history(&canonical)?, Some(migrated));
+    Ok(())
+}
+
+#[test]
+fn agent_session_id_is_backward_compatible_captured_on_close_and_searchable()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Legacy session-history.json without `agent_session_id` parses cleanly with `None`.
+    let legacy_json = r#"{"version":1,"entries":[{"title":"Legacy session","host_id":"local","working_directory":"/work/app","tmux_pane_id":null,"buddy_species":"owobot","buddy_icon":null,"linked_ticket_id":null,"closed_at_ms":1700000000000}]}"#;
+    let parsed_legacy = parse_session_history(legacy_json)?;
+    assert_eq!(parsed_legacy.len(), 1);
+    assert_eq!(parsed_legacy.entries()[0].agent_session_id, None);
+
+    // 2. Capture from a live Session copies `agent_session_id` into `SessionHistoryEntry`.
+    let local = HostId::new("local");
+    let mut controller = CockpitController::new(Host::local(local.clone(), "Local"));
+    let buddies = BuddyStateController::new();
+    let session_id =
+        controller.create_session(&local, "Claude Worker".into(), Some("/work/owo-mux".into()))?;
+    assert!(controller.set_session_agent_session_id(
+        session_id,
+        Some("  aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee  ".into()),
+    )?);
+    assert!(!controller.set_session_agent_session_id(
+        session_id,
+        Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into()),
+    )?);
+
+    let captured =
+        capture_closed_session_history_entry(&controller, &buddies, session_id, 1_700_000_123_000, |_| None)
+            .ok_or("expected captured history entry")?;
+    assert_eq!(
+        captured.agent_session_id.as_deref(),
+        Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+    );
+
+    // 3. Round-trip serialize -> parse preserves `agent_session_id`.
+    let mut history = SessionHistory::new();
+    history.record(captured.clone());
+    let serialized = serialize_session_history(&history);
+    assert!(serialized.contains("\"agent_session_id\":\"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\""));
+    let reparsed = parse_session_history(&serialized)?;
+    assert_eq!(reparsed, history);
+
+    // 4. Session Tracker search indexes `agent_session_id`.
+    let ranked = rank_session_tracker_items("8ddd-eeee", &[], reparsed.entries());
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].item.title(), "Claude Worker");
+    let no_match = rank_session_tracker_items("9999-zzzz", &[], reparsed.entries());
+    assert!(no_match.is_empty());
+
     Ok(())
 }

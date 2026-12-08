@@ -636,6 +636,16 @@ where
             .set_session_agent_profile(session_id, agent_profile)
     }
 
+    /// Updates a Session's discovered coding agent session/conversation ID, returning `true` when it changed.
+    pub fn set_session_agent_session_id(
+        &mut self,
+        session_id: SessionId,
+        agent_session_id: Option<String>,
+    ) -> Result<bool, CoreError> {
+        self.controller
+            .set_session_agent_session_id(session_id, agent_session_id)
+    }
+
     /// Marks or clears `session_id` as the dedicated OwO Helper session.
     pub fn set_session_helper(
         &mut self,

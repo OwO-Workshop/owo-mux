@@ -603,6 +603,7 @@ impl CockpitController {
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
             detected_agent: DetectedAgentKind::Shell,
+            agent_session_id: None,
             agent_profile: None,
             folder_id: None,
             external_app: None,
@@ -769,6 +770,7 @@ impl CockpitController {
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
             detected_agent: DetectedAgentKind::Shell,
+            agent_session_id: None,
             agent_profile: None,
             folder_id: resolved_folder_id,
             external_app: Some(validated_target),
@@ -1285,6 +1287,27 @@ impl CockpitController {
             .ok_or(CoreError::UnknownSession(session_id))?;
         session.detected_agent = detected_agent;
         Ok(())
+    }
+
+    /// Updates a Session's discovered coding agent session/conversation ID, returning `true` when it changed.
+    pub fn set_session_agent_session_id(
+        &mut self,
+        session_id: SessionId,
+        agent_session_id: Option<String>,
+    ) -> Result<bool, CoreError> {
+        let normalized = agent_session_id
+            .map(|raw| raw.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        if session.agent_session_id == normalized {
+            return Ok(false);
+        }
+        session.agent_session_id = normalized;
+        Ok(true)
     }
 
     /// Associates a validated `[agents.<id>]` profile identifier with `session_id`, or clears it when `None`.

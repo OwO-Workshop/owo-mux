@@ -48,6 +48,8 @@ pub struct SessionHistoryEntry {
     pub buddy_icon: Option<BuddyIconId>,
     /// Canonical Ticket identifier linked to this Session when closed, if any.
     pub linked_ticket_id: Option<TicketId>,
+    /// Coding agent's own session or conversation ID recorded when the Session closed, if known.
+    pub agent_session_id: Option<String>,
     /// Wall-clock UNIX epoch timestamp in milliseconds when this Session was closed.
     pub closed_at_ms: u64,
 }
@@ -358,6 +360,7 @@ where
         buddy_species,
         buddy_icon,
         linked_ticket_id: session.linked_ticket_id.clone(),
+        agent_session_id: session.agent_session_id.clone(),
         closed_at_ms,
     })
 }
@@ -581,6 +584,10 @@ pub(crate) fn history_entry_keywords(entry: &SessionHistoryEntry) -> String {
         keywords.push(' ');
         keywords.push_str(ticket_id.as_str());
     }
+    if let Some(agent_session_id) = entry.agent_session_id.as_deref() {
+        keywords.push(' ');
+        keywords.push_str(agent_session_id);
+    }
     if let Some(icon) = entry.buddy_icon {
         keywords.push(' ');
         keywords.push_str(icon.label());
@@ -701,6 +708,10 @@ fn history_entry_to_json(entry: &SessionHistoryEntry) -> JsonValue {
         "linked_ticket_id".into(),
         optional_string_to_json(entry.linked_ticket_id.as_ref().map(TicketId::as_str)),
     );
+    map.insert(
+        "agent_session_id".into(),
+        optional_string_to_json(entry.agent_session_id.as_deref()),
+    );
     let closed_at_i64 = i64::try_from(entry.closed_at_ms).unwrap_or(i64::MAX);
     map.insert("closed_at_ms".into(), JsonValue::Integer(closed_at_i64));
     JsonValue::Object(map)
@@ -742,6 +753,7 @@ fn parse_history_entry(
     };
     let linked_ticket_id =
         parse_optional_string(map, "linked_ticket_id", index)?.map(TicketId::new);
+    let agent_session_id = parse_optional_string(map, "agent_session_id", index)?;
     let closed_at_ms = map
         .get("closed_at_ms")
         .and_then(JsonValue::as_u64)
@@ -759,6 +771,7 @@ fn parse_history_entry(
         buddy_species,
         buddy_icon,
         linked_ticket_id,
+        agent_session_id,
         closed_at_ms,
     })
 }

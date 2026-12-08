@@ -2984,6 +2984,13 @@ pub fn build_session_tracker_webview_snapshot(
                     .map_or(JsonValue::Null, |t| JsonValue::String(t.as_str().to_string())),
             );
             item.insert(
+                "agent_session_id".into(),
+                session
+                    .agent_session_id
+                    .as_ref()
+                    .map_or(JsonValue::Null, |id| JsonValue::String(id.clone())),
+            );
+            item.insert(
                 "is_active".into(),
                 JsonValue::Bool(input.active_session_id == Some(session.id)),
             );
@@ -3099,6 +3106,13 @@ pub fn build_session_tracker_webview_snapshot(
                     .linked_ticket_id
                     .as_ref()
                     .map_or(JsonValue::Null, |t| JsonValue::String(t.as_str().to_string())),
+            );
+            item.insert(
+                "agent_session_id".into(),
+                entry
+                    .agent_session_id
+                    .as_ref()
+                    .map_or(JsonValue::Null, |id| JsonValue::String(id.clone())),
             );
             item.insert("badge".into(), JsonValue::String(badge.into()));
             item.insert(
@@ -4452,6 +4466,11 @@ button.danger:hover { border-color: var(--owo-status-error); }
   color: var(--owo-accent-primary);
   border-color: var(--owo-border-accent);
 }
+.badge.session-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 500;
+  color: var(--owo-text-secondary);
+}
 .row-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .empty {
   padding: 28px 16px;
@@ -4493,7 +4512,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
   </header>
   <div class="toolbar">
     <div id="filter-tabs" class="tabs" role="tablist"></div>
-    <input id="search-input" class="search-input" type="search" placeholder="Search sessions, hosts, folders, agents, tickets…" autocomplete="off">
+    <input id="search-input" class="search-input" type="search" placeholder="Search sessions, IDs, hosts, folders, agents, tickets…" autocomplete="off">
   </div>
   <main id="content" class="content"></main>
   <footer class="footer">
@@ -4597,6 +4616,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
       const badge = document.createElement("span");
       badge.className = b.cls ? "badge " + b.cls : "badge";
       badge.textContent = b.text;
+      if (b.title) badge.title = b.title;
       top.appendChild(badge);
     }
 
@@ -4619,6 +4639,23 @@ button.danger:hover { border-color: var(--owo-status-error); }
       opts.onActivate();
     });
     actions.appendChild(primaryBtn);
+
+    if (opts.copySessionId) {
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.textContent = "Copy ID";
+      copyBtn.title = "Copy coding agent session ID: " + opts.copySessionId;
+      copyBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(opts.copySessionId).then(function() {
+            copyBtn.textContent = "Copied";
+            setTimeout(function() { copyBtn.textContent = "Copy ID"; }, 1200);
+          }).catch(function() {});
+        }
+      });
+      actions.appendChild(copyBtn);
+    }
 
     if (opts.onDelete) {
       const delBtn = document.createElement("button");
@@ -4696,7 +4733,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
 
     const filteredActive = (activeTab === "all" || activeTab === "active")
       ? activeSessions.filter(function(s) {
-          return matchesQuery([s.title, s.host_id, s.status, s.agent, s.folder, s.working_directory, s.linked_ticket_id]);
+          return matchesQuery([s.title, s.host_id, s.status, s.agent, s.folder, s.working_directory, s.linked_ticket_id, s.agent_session_id]);
         })
       : [];
     const filteredUnattached = (activeTab === "all" || activeTab === "unattached")
@@ -4706,7 +4743,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
       : [];
     const filteredHistory = (activeTab === "all" || activeTab === "history")
       ? historyEntries.filter(function(h) {
-          return matchesQuery([h.title, h.host_id, h.working_directory, h.tmux_pane_id, h.linked_ticket_id, h.badge, h.subtitle]);
+          return matchesQuery([h.title, h.host_id, h.working_directory, h.tmux_pane_id, h.linked_ticket_id, h.agent_session_id, h.badge, h.subtitle]);
         })
       : [];
 
@@ -4729,6 +4766,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
         if (s.agent) badges.push({ text: s.agent, cls: "" });
         if (s.folder) badges.push({ text: s.folder, cls: "" });
         if (s.linked_ticket_id) badges.push({ text: s.linked_ticket_id, cls: "ticket" });
+        if (s.agent_session_id) badges.push({ text: s.agent_session_id, cls: "session-id", title: "Agent session ID: " + s.agent_session_id });
         const metaParts = [s.host_id];
         if (s.working_directory) metaParts.push(s.working_directory);
         const activate = function() { postIpc({ type: "focus_session", session_id: s.id }); };
@@ -4739,6 +4777,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
           badges: badges,
           meta: metaParts.join(" · "),
           actionLabel: "Focus",
+          copySessionId: s.agent_session_id || null,
           onActivate: activate
         }, flatIdx++);
       });
@@ -4777,6 +4816,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
           badges.push({ text: h.badge, cls: "" });
         }
         if (h.linked_ticket_id) badges.push({ text: h.linked_ticket_id, cls: "ticket" });
+        if (h.agent_session_id) badges.push({ text: h.agent_session_id, cls: "session-id", title: "Agent session ID: " + h.agent_session_id });
         if (h.closed_age) badges.push({ text: h.closed_age, cls: "" });
         const historyKey = { host_id: h.host_id, title: h.title, closed_at_ms: h.closed_at_ms };
         const activate = isLive
@@ -4789,6 +4829,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
           badges: badges,
           meta: h.subtitle,
           actionLabel: isLive ? "Focus" : "Reopen",
+          copySessionId: h.agent_session_id || null,
           onActivate: activate,
           onDelete: function() { postAction("delete_history", historyKey); }
         }, flatIdx++);

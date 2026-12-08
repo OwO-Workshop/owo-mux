@@ -2698,6 +2698,7 @@ fn projects_tailored_per_agent_statusline_layouts_and_per_field_telemetry_merge(
         model_label: Some("Claude Opus 4.6".into()),
         effort_label: Some("high".into()),
         raw_model: Some("claude-opus-4-6".into()),
+        agent_session_id: None,
     };
     let merged_match = merge_session_telemetry_with_structured(
         SessionTelemetry {
@@ -2754,6 +2755,7 @@ fn projects_tailored_per_agent_statusline_layouts_and_per_field_telemetry_merge(
         model_label: Some("GPT-5.3 Codex".into()),
         effort_label: None,
         raw_model: Some("gpt-5.3-codex".into()),
+        agent_session_id: None,
     };
     let merged_unknown_window = merge_session_telemetry_with_structured(
         SessionTelemetry {
@@ -2777,6 +2779,7 @@ fn projects_tailored_per_agent_statusline_layouts_and_per_field_telemetry_merge(
         model_label: Some("GPT-5.3 Codex".into()),
         effort_label: None,
         raw_model: Some("gpt-5.3-codex".into()),
+        agent_session_id: None,
     };
     let merged_zero_unknown_window = merge_session_telemetry_with_structured(
         SessionTelemetry {
