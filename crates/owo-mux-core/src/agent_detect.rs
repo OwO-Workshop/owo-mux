@@ -70,6 +70,8 @@ pub struct HarnessProfile {
     pub supports_session_status: bool,
     /// Session (left panel): supports session naming (OSC / auto-title / first prompt, respecting `user_named`).
     pub supports_session_name: bool,
+    /// Two-way rename sync: supports the `/rename <name>` slash command inside the agent TUI.
+    pub supports_rename_slash_command: bool,
     /// Session (left panel): supports live active subagent counts.
     pub supports_subagents: bool,
     /// Terminal (middle panel): exposes an active model label.
@@ -169,6 +171,7 @@ impl DetectedAgentKind {
             is_big_five: false,
             supports_session_status: true,
             supports_session_name: true,
+            supports_rename_slash_command: false,
             supports_subagents: false,
             supports_model: true,
             supports_context_percent: true,
@@ -185,6 +188,7 @@ impl DetectedAgentKind {
         match self {
             Self::ClaudeCode => HarnessProfile {
                 is_big_five: true,
+                supports_rename_slash_command: true,
                 supports_subagents: true,
                 supports_quota_pace: true,
                 supports_lifecycle_hooks: true,
@@ -193,6 +197,7 @@ impl DetectedAgentKind {
             },
             Self::GeminiAntigravity => HarnessProfile {
                 is_big_five: true,
+                supports_rename_slash_command: true,
                 supports_subagents: true,
                 supports_quota_pace: true,
                 supports_structured_telemetry: true,
@@ -200,6 +205,7 @@ impl DetectedAgentKind {
             },
             Self::Codex => HarnessProfile {
                 is_big_five: true,
+                supports_rename_slash_command: true,
                 supports_subagents: true,
                 supports_quota_pace: true,
                 supports_structured_telemetry: true,
@@ -207,11 +213,13 @@ impl DetectedAgentKind {
             },
             Self::Grok => HarnessProfile {
                 is_big_five: true,
+                supports_rename_slash_command: true,
                 supports_structured_telemetry: true,
                 ..base
             },
             Self::Kimi => HarnessProfile {
                 is_big_five: true,
+                supports_rename_slash_command: true,
                 ..base
             },
             Self::GeminiCli => HarnessProfile {

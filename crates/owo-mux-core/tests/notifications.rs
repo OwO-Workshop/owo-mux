@@ -296,6 +296,29 @@ fn toast_center_routes_lid_sleep_override_micro_approval_action() -> TestResult 
         center.trigger_toast_action(enable),
         Some(ToastClickOutcome::EnableStatusLine)
     );
+    let rename_action = ToastAction::SendRenameSlashCommand {
+        session_id: SessionId::new(9),
+        title: "Fix auth flow".to_string(),
+    };
+    assert_eq!(rename_action.as_str(), "send_rename_slash_command");
+    let rename_toast = center
+        .push(
+            ToastRequest::new(ToastKind::Info, "Sync Claude name?")
+                .with_body("/rename Fix auth flow")
+                .with_action(ToastActionButton::new("Send /rename", rename_action)),
+            &settings,
+            3_000,
+            &mut bell,
+        )
+        .toast_id
+        .ok_or("expected rename sync toast id")?;
+    assert_eq!(
+        center.trigger_toast_action(rename_toast),
+        Some(ToastClickOutcome::SendRenameSlashCommand {
+            session_id: SessionId::new(9),
+            title: "Fix auth flow".to_string(),
+        })
+    );
     Ok(())
 }
 
