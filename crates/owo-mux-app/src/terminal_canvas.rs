@@ -39,6 +39,8 @@ pub const TERMINAL_LINE_HEIGHT_PX: f32 = DEFAULT_TERMINAL_LINE_HEIGHT_PX;
 pub const TERMINAL_PADDING_PX: f32 = 10.0;
 /// Maximum lines scrolled per wheel event to keep viewport updates bounded and overflow-safe.
 pub const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
+/// Fraction of a terminal line height required to emit one discrete wheel report in mouse-tracking mode.
+const MOUSE_TRACKING_SCROLL_STEP_FACTOR: f32 = 0.5;
 /// Fallback monospace advance width when CoreText reports zero width.
 const FALLBACK_CELL_WIDTH_PX: f32 = 7.8;
 /// Most lines one autoscroll tick scrolls a selection drag.
@@ -3644,22 +3646,30 @@ fn split_scroll_lines(accumulated_px: f32, line_height_px: f32) -> (isize, f32) 
 }
 
 /// Turns one wheel event into whole lines to scroll plus the new pixel remainder: a trackpad gesture start drops
-/// the old remainder, and a wheel click scrolls at least one line before `scroll_multiplier` since macOS reports
-/// slow clicks as ~0.1 line. A non-finite delta scrolls nothing and keeps the remainder.
+/// the old remainder in local scrollback, and a wheel click scrolls at least one line before `scroll_multiplier` since
+/// macOS reports slow clicks as ~0.1 line. A non-finite delta scrolls nothing and keeps the remainder.
 ///
-/// While `remainder_is_painted` (the grid is drawn offset by it), trackpad deltas always carry it, even across a
-/// gesture start or direction flip, so the view never jumps.
+/// While `remainder_is_painted` (the grid is drawn offset by it) outside mouse-tracking mode, trackpad deltas always
+/// carry it, even across a gesture start or direction flip, so the view never jumps. In `mouse_tracking` mode
+/// (discrete TUI wheel reports without smooth pixel painting), trackpad deltas preserve the remainder across gesture
+/// starts and use a half-line step threshold so short flicks scroll responsively without a dead-zone.
 pub fn wheel_scroll_lines(
     event: &ScrollWheelEvent,
     remainder_px: f32,
     remainder_is_painted: bool,
+    mouse_tracking: bool,
     scroll_multiplier: f32,
     line_height_px: f32,
 ) -> (isize, f32) {
+    let step_px = if mouse_tracking {
+        (line_height_px * MOUSE_TRACKING_SCROLL_STEP_FACTOR).max(1.0)
+    } else {
+        line_height_px
+    };
     let delta_px = match event.delta {
         ScrollDelta::Lines(point) if point.y == 0.0 => 0.0,
         ScrollDelta::Lines(point) => {
-            point.y.signum() * point.y.abs().max(1.0) * scroll_multiplier * line_height_px
+            point.y.signum() * point.y.abs().max(1.0) * scroll_multiplier * step_px
         }
         ScrollDelta::Pixels(point) => {
             f32::from(point.y) * scroll_multiplier / f32::from(DEFAULT_MOUSE_SCROLL_MULTIPLIER)
@@ -3668,15 +3678,15 @@ pub fn wheel_scroll_lines(
     if !delta_px.is_finite() {
         return (0, remainder_px);
     }
-    if remainder_is_painted && matches!(event.delta, ScrollDelta::Pixels(_)) {
+    if !mouse_tracking && remainder_is_painted && matches!(event.delta, ScrollDelta::Pixels(_)) {
         return split_scroll_lines(remainder_px + delta_px, line_height_px);
     }
-    let carried_px = if matches!(event.touch_phase, TouchPhase::Started) {
+    let carried_px = if matches!(event.touch_phase, TouchPhase::Started) && !mouse_tracking {
         0.0
     } else {
         remainder_px
     };
-    accumulate_scroll_lines(carried_px, delta_px, line_height_px)
+    accumulate_scroll_lines(carried_px, delta_px, step_px)
 }
 
 #[cfg(test)]
@@ -6648,6 +6658,7 @@ mod tests {
                 &wheel_event(ScrollDelta::Lines(Point::new(0.0, y)), TouchPhase::Moved),
                 0.0,
                 false,
+                false,
                 multiplier,
                 16.0,
             )
@@ -6666,6 +6677,7 @@ mod tests {
                 &wheel_event(ScrollDelta::Pixels(Point::new(px(0.0), px(4.0))), phase),
                 10.0,
                 false,
+                false,
                 multiplier,
                 16.0,
             )
@@ -6682,6 +6694,7 @@ mod tests {
                 &wheel_event(ScrollDelta::Pixels(Point::new(px(0.0), px(y))), phase),
                 10.0,
                 painted,
+                false,
                 multiplier,
                 16.0,
             )
@@ -6698,10 +6711,88 @@ mod tests {
             &wheel_event(ScrollDelta::Lines(Point::new(0.0, -0.1)), TouchPhase::Moved),
             10.0,
             true,
+            false,
             multiplier,
             16.0,
         );
         assert_eq!(wheel, (-3, 0.0), "wheel clicks stay line-based");
+    }
+
+    #[test]
+    fn mouse_tracking_trackpad_preserves_remainder_across_gesture_starts_and_responds_to_short_flicks()
+    {
+        let multiplier = f32::from(DEFAULT_MOUSE_SCROLL_MULTIPLIER);
+        let line_height_px = 16.0;
+
+        // Two short TouchPhase::Started flicks in the same direction accumulate without a dead-zone.
+        let (lines1, rem1) = wheel_scroll_lines(
+            &wheel_event(
+                ScrollDelta::Pixels(Point::new(px(0.0), px(5.0))),
+                TouchPhase::Started,
+            ),
+            0.0,
+            false,
+            true,
+            multiplier,
+            line_height_px,
+        );
+        assert_eq!((lines1, rem1), (0, 5.0));
+
+        let (lines2, rem2) = wheel_scroll_lines(
+            &wheel_event(
+                ScrollDelta::Pixels(Point::new(px(0.0), px(5.0))),
+                TouchPhase::Started,
+            ),
+            rem1,
+            false,
+            true,
+            multiplier,
+            line_height_px,
+        );
+        assert_eq!(
+            (lines2, rem2),
+            (1, 2.0),
+            "second short flick carries remainder across TouchPhase::Started and crosses half-line step"
+        );
+
+        // A single small intentional gesture (half a line) emits a wheel step immediately.
+        let (small_lines, small_rem) = wheel_scroll_lines(
+            &wheel_event(
+                ScrollDelta::Pixels(Point::new(px(0.0), px(-8.0))),
+                TouchPhase::Started,
+            ),
+            0.0,
+            false,
+            true,
+            multiplier,
+            line_height_px,
+        );
+        assert_eq!((small_lines, small_rem), (-1, 0.0));
+
+        // Direction flip still drops the carried remainder.
+        let (flip_lines, flip_rem) = wheel_scroll_lines(
+            &wheel_event(
+                ScrollDelta::Pixels(Point::new(px(0.0), px(-4.0))),
+                TouchPhase::Started,
+            ),
+            6.0,
+            false,
+            true,
+            multiplier,
+            line_height_px,
+        );
+        assert_eq!((flip_lines, flip_rem), (0, -4.0));
+
+        // Discrete mouse wheel clicks remain line-based (not doubled by half-line pixel step).
+        let (click_lines, click_rem) = wheel_scroll_lines(
+            &wheel_event(ScrollDelta::Lines(Point::new(0.0, 0.1)), TouchPhase::Moved),
+            0.0,
+            false,
+            true,
+            multiplier,
+            line_height_px,
+        );
+        assert_eq!((click_lines, click_rem), (3, 0.0));
     }
 
     #[test]
@@ -6710,7 +6801,10 @@ mod tests {
             ScrollDelta::Lines(Point::new(0.0, f32::NAN)),
             TouchPhase::Started,
         );
-        assert_eq!(wheel_scroll_lines(&event, 5.0, false, 3.0, 16.0), (0, 5.0));
+        assert_eq!(
+            wheel_scroll_lines(&event, 5.0, false, false, 3.0, 16.0),
+            (0, 5.0)
+        );
     }
 
     #[test]

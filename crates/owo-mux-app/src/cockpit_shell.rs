@@ -16720,8 +16720,7 @@ impl CockpitShell {
         sent
     }
 
-    /// Sends the reports `mouse_reports` holds (only those whose frame has passed when `due_only`), repainting once
-    /// when any went out.
+    /// Sends the reports `mouse_reports` holds (only those whose frame has passed when `due_only`).
     fn flush_mouse_reports(&mut self, due_only: bool, cx: &mut Context<Self>) {
         let now_ms = self.elapsed_ms();
         let reports = if due_only {
@@ -16733,9 +16732,8 @@ impl CockpitShell {
         if let Some(report) = motion {
             self.send_mouse_report(report, cx);
         }
-        // Only a wheel write repaints, as when sent at once; motion just marks the snapshot dirty.
-        if wheel.is_some_and(|report| self.send_mouse_report(report, cx)) {
-            self.notify_panels(scroll_dirty_mask(false), cx);
+        if let Some(report) = wheel {
+            self.send_mouse_report(report, cx);
         }
         self.arm_mouse_flush(cx);
     }
@@ -16789,7 +16787,6 @@ impl CockpitShell {
         {
             Ok(true) => {
                 self.last_error = None;
-                self.snapshot_dirty = true;
                 true
             }
             Ok(false) => false,
@@ -17592,18 +17589,20 @@ impl CockpitShell {
         let scroll_multiplier = f32::from(clamp_mouse_scroll_multiplier(
             self.app_settings.terminal.mouse_scroll_multiplier,
         ));
+        let mouse_tracking = self.query_active_mouse_tracking(cx);
+        let mouse_tracking_wheel = mouse_tracking && !event.modifiers.shift;
         let painted_offset_px = self.terminal_selection.scroll_offset_px();
         let (delta_lines, remainder) = wheel_scroll_lines(
             event,
             self.scroll_pixel_remainder,
             painted_offset_px != 0.0,
+            mouse_tracking_wheel,
             scroll_multiplier,
             self.active_terminal_line_height_px(),
         );
         self.scroll_pixel_remainder = remainder;
-        let mouse_tracking = self.query_active_mouse_tracking(cx);
-        self.scroll_remainder_is_precise = matches!(event.delta, ScrollDelta::Pixels(_))
-            && !(mouse_tracking && !event.modifiers.shift);
+        self.scroll_remainder_is_precise =
+            matches!(event.delta, ScrollDelta::Pixels(_)) && !mouse_tracking_wheel;
         self.smooth_scroll_anchor = None;
 
         let Some(inverted_delta) = delta_lines.checked_neg() else {
@@ -17641,7 +17640,8 @@ impl CockpitShell {
                     cell,
                     any_button_pressed: false,
                 };
-                if self.forward_coalesced_mouse_report(mouse_event, surface, steps, cx) {
+                self.forward_coalesced_mouse_report(mouse_event, surface, steps, cx);
+                if painted_offset_px != 0.0 {
                     self.notify_panels(scroll_dirty_mask(false), cx);
                 }
             }
