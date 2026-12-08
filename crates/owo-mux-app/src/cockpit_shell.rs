@@ -16861,6 +16861,12 @@ impl CockpitShell {
                 cx,
             );
         }
+        if !dropped_batches.is_empty() {
+            cx.spawn(async move |_this, cx| {
+                let _ = cx.update(|cx| cx.activate(true));
+            })
+            .detach();
+        }
         for paths in dropped_batches {
             self.handle_terminal_file_drop_paths(paths, true, cx);
         }

@@ -748,7 +748,8 @@ struct TerminalDropBridgeState {
 }
 
 /// Shared state bridging AppKit `NSDraggingDestination` events for modern drops (`public.file-url`,
-/// `NSFilePromiseReceiver`, `public.png`, `public.tiff`) into `CockpitShell` without polling.
+/// `NSFilePromiseReceiver`, `public.png`, `public.tiff`, `public.jpeg`, `public.heic`,
+/// `public.image`) into `CockpitShell` without polling.
 pub struct TerminalDropBridge {
     state: Mutex<TerminalDropBridgeState>,
     wakeup: WakeupSignal,
@@ -821,6 +822,38 @@ impl TerminalDropBridge {
             && local_y < b.y + b.height
     }
 
+    /// Returns `true` when the active center stage can currently accept a terminal drop.
+    pub fn can_accept_terminal_drop(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .can_accept_terminal_drop
+    }
+
+    /// Evaluates a modern AppKit drag event (`draggingEntered:` when `is_entry` is `true`,
+    /// `draggingUpdated:` when `false`), updating the hover highlight from `point_hits_terminal`
+    /// and returning whether AppKit should receive `NSDragOperation::Copy`.
+    ///
+    /// On window entry (`is_entry == true`), returns `true` whenever a terminal drop can be
+    /// accepted and the pasteboard carries a supported payload—even if the pointer enters over
+    /// chrome outside `terminal_bounds`—so AppKit keeps delivering `draggingUpdated:` as the
+    /// pointer moves into the terminal.
+    pub fn evaluate_modern_drag(
+        &self,
+        is_entry: bool,
+        has_supported_payload: bool,
+        location: Option<(f32, f32)>,
+    ) -> bool {
+        let hits_terminal = has_supported_payload
+            && location.is_some_and(|(x, y)| self.point_hits_terminal(x, y));
+        self.set_drag_hover(hits_terminal);
+        if is_entry {
+            has_supported_payload && self.can_accept_terminal_drop()
+        } else {
+            hits_terminal
+        }
+    }
+
     /// Updates the native drag-hover highlight state, signaling `wakeup` only on transitions.
     pub fn set_drag_hover(&self, active: bool) {
         let mut guard = self
@@ -888,6 +921,68 @@ impl TerminalDropBridge {
     }
 }
 
+/// Completion step returned by `InFlightPromiseRetainer::finish_one`.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromiseBatchStep {
+    /// More promise callbacks are still pending; retained resources remain alive.
+    Pending,
+    /// The final expected callback completed and released retained resources.
+    Completed,
+    /// An extra callback arrived after the batch had already completed.
+    Overflow,
+}
+
+/// Retains async file-promise resources (`NSOperationQueue` and `NSFilePromiseReceiver`s)
+/// until every expected promise callback has finished, then drops them exactly once.
+#[cfg(any(target_os = "macos", test))]
+struct InFlightPromiseRetainer<T> {
+    remaining: std::sync::atomic::AtomicUsize,
+    retained: Mutex<Option<T>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<T> InFlightPromiseRetainer<T> {
+    /// Creates a retainer keeping `payload` alive until `expected_callbacks` completions arrive.
+    fn new(expected_callbacks: usize, payload: T) -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicUsize::new(expected_callbacks),
+            retained: Mutex::new((expected_callbacks > 0).then_some(payload)),
+        }
+    }
+
+    /// Records one completed callback and drops the retained payload once the count reaches zero.
+    fn finish_one(&self) -> PromiseBatchStep {
+        let prev = self.remaining.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |current| current.checked_sub(1),
+        );
+        match prev {
+            Ok(1) => {
+                let released = self
+                    .retained
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                drop(released);
+                PromiseBatchStep::Completed
+            }
+            Ok(_) => PromiseBatchStep::Pending,
+            Err(_) => PromiseBatchStep::Overflow,
+        }
+    }
+
+    /// Returns `true` while the retained payload is still held alive.
+    #[cfg(test)]
+    fn is_retained(&self) -> bool {
+        self.retained
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+}
+
 /// RAII handle owning the AppKit `NSWindow` modern drag-and-drop bridge registration.
 pub struct TerminalDropObserver {
     #[cfg(target_os = "macos")]
@@ -896,8 +991,8 @@ pub struct TerminalDropObserver {
 
 impl TerminalDropObserver {
     /// Registers modern dragged types (`public.file-url`, `NSFilePromiseReceiver`, `public.png`,
-    /// `public.tiff`, preserving `NSFilenamesPboardType`) on the GPUI `NSWindow` and bridges
-    /// non-Finder drops into `bridge`.
+    /// `public.tiff`, `public.jpeg`, `public.heic`, `public.image`, preserving
+    /// `NSFilenamesPboardType`) on the GPUI `NSWindow` and bridges non-Finder drops into `bridge`.
     pub fn attach(window: &Window, bridge: Arc<TerminalDropBridge>) -> Option<Self> {
         #[cfg(target_os = "macos")]
         {
@@ -928,7 +1023,6 @@ mod macos_ffi {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::ptr::{self, NonNull};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
     use block2::RcBlock;
@@ -960,8 +1054,9 @@ mod macos_ffi {
     };
 
     use super::{
-        BorderlessFullScreenState, CocoaRect, FrontmostAppInfo, StageRectHub, TerminalDropBridge,
-        WindowStageMetrics, validate_cg_window_id,
+        BorderlessFullScreenState, CocoaRect, FrontmostAppInfo, InFlightPromiseRetainer,
+        PromiseBatchStep, StageRectHub, TerminalDropBridge, WindowStageMetrics,
+        validate_cg_window_id,
     };
 
     #[link(name = "objc")]
@@ -1482,13 +1577,16 @@ mod macos_ffi {
     }
 
     /// Builds the list of non-Finder pasteboard types accepted by the modern drop bridge.
-    fn modern_drag_types() -> Retained<NSArray<NSString>> {
+    pub(super) fn modern_drag_types() -> Retained<NSArray<NSString>> {
         let mut types: Vec<Retained<NSString>> = Vec::new();
         unsafe {
             types.push(Retained::from(NSPasteboardTypeFileURL));
             types.push(Retained::from(NSPasteboardTypePNG));
             types.push(Retained::from(NSPasteboardTypeTIFF));
         }
+        types.push(NSString::from_str("public.jpeg"));
+        types.push(NSString::from_str("public.heic"));
+        types.push(NSString::from_str("public.image"));
         let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
         for ty in promise_types.iter() {
             types.push(Retained::from(&*ty));
@@ -1577,14 +1675,27 @@ mod macos_ffi {
         let dest_str = NSString::from_str(&cache_dir.to_string_lossy());
         let dest_url = NSURL::fileURLWithPath_isDirectory(&dest_str, true);
         let options = NSDictionary::<AnyObject, AnyObject>::new();
-        let op_queue = NSOperationQueue::new();
+        struct RetainedFilePromises {
+            _op_queue: Retained<NSOperationQueue>,
+            _receivers: Retained<NSArray<NSFilePromiseReceiver>>,
+        }
+        // Objective-C reference release (`objc_release`) is thread-safe, and this wrapper
+        // only keeps the queue and receivers retained until dropped once on final callback.
+        unsafe impl Send for RetainedFilePromises {}
 
-        let remaining = Arc::new(AtomicUsize::new(expected_callbacks));
+        let op_queue = NSOperationQueue::new();
+        let retainer = Arc::new(InFlightPromiseRetainer::new(
+            expected_callbacks,
+            RetainedFilePromises {
+                _op_queue: Retained::clone(&op_queue),
+                _receivers: Retained::clone(&receivers),
+            },
+        ));
         let collected = Arc::new(Mutex::new(Vec::<PathBuf>::with_capacity(expected_callbacks)));
         let first_error = Arc::new(Mutex::new(None::<String>));
 
         for receiver in receivers.iter() {
-            let remaining = Arc::clone(&remaining);
+            let retainer = Arc::clone(&retainer);
             let collected = Arc::clone(&collected);
             let first_error = Arc::clone(&first_error);
             let bridge = Arc::clone(bridge);
@@ -1608,13 +1719,8 @@ mod macos_ffi {
                     resolved_path = resolve_local_file_url_path(url);
                 }
 
-                let prev_remaining = remaining.fetch_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |current| current.checked_sub(1),
-                );
-                match prev_remaining {
-                    Ok(1) => {
+                match retainer.finish_one() {
+                    PromiseBatchStep::Completed => {
                         let mut paths = std::mem::take(
                             &mut *collected
                                 .lock()
@@ -1639,7 +1745,7 @@ mod macos_ffi {
                             );
                         }
                     }
-                    Ok(_) => {
+                    PromiseBatchStep::Pending => {
                         if let Some(path) = resolved_path {
                             collected
                                 .lock()
@@ -1647,7 +1753,7 @@ mod macos_ffi {
                                 .push(path);
                         }
                     }
-                    Err(_) => {
+                    PromiseBatchStep::Overflow => {
                         if let Some(path) = resolved_path {
                             bridge.push_resolved_drop(vec![path]);
                         }
@@ -1669,8 +1775,9 @@ mod macos_ffi {
         Ok(true)
     }
 
-    /// Priority 3: extracts raw `public.png` or `public.tiff` bytes (converting TIFF -> PNG via
-    /// `NSBitmapImageRep`) and writes a timestamped `0600` `.png` in the `0700` drop cache.
+    /// Priority 3: extracts raw `public.png` or convertible image bytes (`public.tiff`,
+    /// `public.jpeg`, `public.heic`, `public.image` -> PNG via `NSBitmapImageRep`) and writes a
+    /// timestamped `0600` `.png` in the `0700` drop cache.
     fn materialize_pasteboard_image(
         pasteboard: &NSPasteboard,
         bridge: &TerminalDropBridge,
@@ -1680,12 +1787,20 @@ mod macos_ffi {
                 .dataForType(NSPasteboardTypePNG)
                 .filter(|data| !data.is_empty())
                 .or_else(|| {
-                    let tiff = pasteboard
-                        .dataForType(NSPasteboardTypeTIFF)
-                        .filter(|data| !data.is_empty())?;
-                    let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
-                    let props = NSDictionary::new();
-                    rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
+                    let convertible_types = [
+                        Retained::from(NSPasteboardTypeTIFF),
+                        NSString::from_str("public.jpeg"),
+                        NSString::from_str("public.heic"),
+                        NSString::from_str("public.image"),
+                    ];
+                    convertible_types.iter().find_map(|ty| {
+                        let raw = pasteboard
+                            .dataForType(ty)
+                            .filter(|data| !data.is_empty())?;
+                        let rep = NSBitmapImageRep::imageRepWithData(&raw)?;
+                        let props = NSDictionary::new();
+                        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
+                    })
                 })
         };
         let Some(png_data) = png_data else {
@@ -1701,21 +1816,21 @@ mod macos_ffi {
         Ok(Some(path))
     }
 
-    /// Handles `draggingEntered:` / `draggingUpdated:` for non-Finder drags; returns `None` when
-    /// the drag should fall through to GPUI's original IMP.
+    /// Handles `draggingEntered:` (`is_entry == true`) / `draggingUpdated:` (`is_entry == false`)
+    /// for non-Finder drags; returns `None` when the drag should fall through to GPUI's original IMP.
     unsafe fn handle_modern_drag_hover(
         this: *mut AnyObject,
         dragging_info: *mut AnyObject,
+        is_entry: bool,
     ) -> Option<NSDragOperation> {
         let bridge = lookup_bridge(this)?;
         let pasteboard = unsafe { dragging_pasteboard(dragging_info)? };
         if pasteboard_has_legacy_filenames(&pasteboard) {
             return None;
         }
-        let accepted = pasteboard_has_modern_payload(&pasteboard)
-            && unsafe { drag_location_in_window_top_left(this, dragging_info) }
-                .is_some_and(|(x, y)| bridge.point_hits_terminal(x, y));
-        bridge.set_drag_hover(accepted);
+        let has_payload = pasteboard_has_modern_payload(&pasteboard);
+        let location = unsafe { drag_location_in_window_top_left(this, dragging_info) };
+        let accepted = bridge.evaluate_modern_drag(is_entry, has_payload, location);
         Some(if accepted {
             NSDragOperation::Copy
         } else {
@@ -1728,7 +1843,7 @@ mod macos_ffi {
         sel: Sel,
         dragging_info: *mut AnyObject,
     ) -> NSDragOperation {
-        if let Some(op) = unsafe { handle_modern_drag_hover(this, dragging_info) } {
+        if let Some(op) = unsafe { handle_modern_drag_hover(this, dragging_info, true) } {
             return op;
         }
         if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.dragging_entered) {
@@ -1743,7 +1858,7 @@ mod macos_ffi {
         sel: Sel,
         dragging_info: *mut AnyObject,
     ) -> NSDragOperation {
-        if let Some(op) = unsafe { handle_modern_drag_hover(this, dragging_info) } {
+        if let Some(op) = unsafe { handle_modern_drag_hover(this, dragging_info, false) } {
             return op;
         }
         if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.dragging_updated) {
@@ -1878,14 +1993,16 @@ mod macos_ffi {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use owo_mux_core::{CoreError, ExternalAppTarget, SessionId};
 
     use super::{
-        CocoaRect, FrontmostAppInfo, StageLocalBounds, StageRectHub, TerminalDropBridge,
-        TopLeftScreenRect, WindowStageMetrics, cocoa_window_and_stage_to_top_left_screen_rect,
-        compute_mux_frontmost, validate_cg_window_id,
+        CocoaRect, FrontmostAppInfo, InFlightPromiseRetainer, PromiseBatchStep, StageLocalBounds,
+        StageRectHub, TerminalDropBridge, TopLeftScreenRect, WindowStageMetrics,
+        cocoa_window_and_stage_to_top_left_screen_rect, compute_mux_frontmost,
+        validate_cg_window_id,
     };
 
     #[test]
@@ -2283,5 +2400,99 @@ mod tests {
 
         assert_eq!(bridge.next_image_sequence(), 1);
         assert_eq!(bridge.next_image_sequence(), 2);
+    }
+
+    #[test]
+    fn terminal_drop_bridge_accepts_window_entry_outside_terminal_then_tracks_hover_and_drop() {
+        let (wakeup_signal, _wakeup_rx) = crate::wakeup::wakeup_channel();
+        let bridge = TerminalDropBridge::new(wakeup_signal);
+
+        bridge.set_terminal_bounds(StageLocalBounds {
+            x: 220.0,
+            y: 32.0,
+            width: 800.0,
+            height: 600.0,
+        });
+        bridge.set_can_accept_terminal_drop(true);
+
+        // Entering NSWindow over the left sidebar (outside terminal_bounds) must return true
+        // (NSDragOperation::Copy) so AppKit keeps sending draggingUpdated:, without highlighting.
+        assert!(bridge.evaluate_modern_drag(true, true, Some((40.0, 200.0))));
+        assert!(!bridge.drain_events().0);
+        assert!(!bridge.point_hits_terminal(40.0, 200.0));
+
+        // Moving across the sidebar still keeps hover off and rejects drop over chrome.
+        assert!(!bridge.evaluate_modern_drag(false, true, Some((100.0, 200.0))));
+        assert!(!bridge.drain_events().0);
+
+        // Moving into terminal_bounds turns hover highlight on and accepts the drag.
+        assert!(bridge.evaluate_modern_drag(false, true, Some((400.0, 200.0))));
+        assert!(bridge.drain_events().0);
+        assert!(bridge.point_hits_terminal(400.0, 200.0));
+
+        // Delivering the drop clears hover and queues the dropped path.
+        bridge.push_resolved_drop(vec![PathBuf::from("/tmp/screenshot.png")]);
+        let (hover, drops, errors) = bridge.drain_events();
+        assert!(!hover);
+        assert_eq!(drops, vec![vec![PathBuf::from("/tmp/screenshot.png")]]);
+        assert!(errors.is_empty());
+
+        // Unsupported pasteboard or occluded terminal rejects entry.
+        assert!(!bridge.evaluate_modern_drag(true, false, Some((400.0, 200.0))));
+        bridge.set_can_accept_terminal_drop(false);
+        assert!(!bridge.evaluate_modern_drag(true, true, Some((400.0, 200.0))));
+        assert!(!bridge.drain_events().0);
+    }
+
+    #[test]
+    fn in_flight_promise_retainer_keeps_resources_alive_until_final_callback() {
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let retainer = InFlightPromiseRetainer::new(3, DropCounter(Arc::clone(&dropped)));
+        assert!(retainer.is_retained());
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        assert_eq!(retainer.finish_one(), PromiseBatchStep::Pending);
+        assert!(retainer.is_retained());
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        assert_eq!(retainer.finish_one(), PromiseBatchStep::Pending);
+        assert!(retainer.is_retained());
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        assert_eq!(retainer.finish_one(), PromiseBatchStep::Completed);
+        assert!(!retainer.is_retained());
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+        assert_eq!(retainer.finish_one(), PromiseBatchStep::Overflow);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modern_drag_types_includes_image_utis() {
+        let types: Vec<String> = super::macos_ffi::modern_drag_types()
+            .iter()
+            .map(|ty| ty.to_string())
+            .collect();
+        for expected in [
+            "public.file-url",
+            "public.png",
+            "public.tiff",
+            "public.jpeg",
+            "public.heic",
+            "public.image",
+        ] {
+            assert!(
+                types.iter().any(|ty| ty == expected),
+                "modern_drag_types missing {expected}; got {types:?}"
+            );
+        }
     }
 }
