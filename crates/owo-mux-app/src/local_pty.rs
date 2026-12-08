@@ -64,6 +64,9 @@ pub(crate) fn default_scrubbed_env_vars() -> Vec<String> {
 /// Shared master PTY handle allowing safe resizing on the main thread and off-thread `tcgetpgrp` probing.
 type SharedMasterPty = Arc<Mutex<Box<dyn MasterPty + Send>>>;
 
+/// Foreground process names whose local `proc_pidinfo` cwd stays pinned to the launch directory while remote OSC 7 tracks the real path.
+const REMOTE_TRANSPORT_COMMANDS: [&str; 4] = ["ssh", "slogin", "mosh-client", "telnet"];
+
 /// Probe metadata for one live local PTY Session inspected by the background utility probe thread.
 struct ProbeTarget {
     /// Session identifier whose OS process state is being probed.
@@ -76,6 +79,8 @@ struct ProbeTarget {
     is_interactive_shell: bool,
     /// Deadline until which authoritative OSC 7 cwd updates suppress `proc_pidinfo` probes.
     osc7_fresh_until: Option<Instant>,
+    /// Whether `cached_cwds` currently holds an authoritative OSC 7 update that must not be overwritten while a remote transport is foreground.
+    osc7_cwd_authoritative: bool,
     /// Deadline until which recently spawned or submitted Sessions stay on the fast probe cadence.
     warmup_until: Option<Instant>,
 }
@@ -427,6 +432,7 @@ impl SessionBackend for LocalPtySessionBackend {
                     shell_pid,
                     is_interactive_shell,
                     osc7_fresh_until: None,
+                    osc7_cwd_authoritative: false,
                     warmup_until: Instant::now().checked_add(PROBE_WARMUP_DURATION),
                 });
                 guard.priority_session = Some(session_id);
@@ -824,6 +830,7 @@ impl SessionBackend for LocalPtySessionBackend {
                 .find(|target| target.session_id == session_id)
         {
             target.osc7_fresh_until = Instant::now().checked_add(OSC7_CWD_FRESHNESS_WINDOW);
+            target.osc7_cwd_authoritative = true;
             guard
                 .cached_cwds
                 .insert(session_id, working_directory.to_string());
@@ -941,6 +948,8 @@ struct ProbeSnapshot {
     is_interactive_shell: bool,
     /// When `true`, skips `proc_pidinfo` cwd lookup because a recent OSC 7 update is authoritative.
     skip_cwd: bool,
+    /// When `true`, skips `proc_pidinfo` cwd lookup whenever `foreground_command` is a remote transport.
+    osc7_cwd_authoritative: bool,
 }
 
 /// Builds a lock-free `ProbeSnapshot` for `target` at `now` given `cached_cwds`.
@@ -951,13 +960,85 @@ fn snapshot_probe_target(
 ) -> ProbeSnapshot {
     let has_cached_cwd = cached_cwds.contains_key(&target.session_id);
     let skip_cwd = has_cached_cwd && target.osc7_fresh_until.is_some_and(|until| now < until);
+    let osc7_cwd_authoritative = has_cached_cwd && target.osc7_cwd_authoritative;
     ProbeSnapshot {
         session_id: target.session_id,
         master: Arc::clone(&target.master),
         shell_pid: target.shell_pid,
         is_interactive_shell: target.is_interactive_shell,
         skip_cwd,
+        osc7_cwd_authoritative,
     }
+}
+
+/// Applies one background OS probe result into `state`, returning `true` when cached metadata changed.
+fn apply_probe_result(state: &mut PtyProbeState, result: ProbeResult) -> bool {
+    let ProbeResult {
+        session_id,
+        liveness: probed_liveness,
+        cwd: probed_cwd,
+        foreground_command: probed_cmd,
+    } = result;
+
+    let Some(target_idx) = state
+        .targets
+        .iter()
+        .position(|entry| entry.session_id == session_id)
+    else {
+        return false;
+    };
+
+    let mut changed = false;
+    if let Some(liveness) = probed_liveness
+        && state.cached_liveness.get(&session_id).copied() != Some(liveness)
+    {
+        state.cached_liveness.insert(session_id, liveness);
+        changed = true;
+    }
+
+    let remote_transport_active = probed_cmd
+        .as_deref()
+        .is_some_and(is_remote_transport_command);
+    let preserve_osc7_cwd = remote_transport_active
+        && state.targets[target_idx].osc7_cwd_authoritative
+        && state.cached_cwds.contains_key(&session_id);
+
+    if let Some(dir) = probed_cwd
+        && !preserve_osc7_cwd
+    {
+        if state.cached_cwds.get(&session_id).map(String::as_str) != Some(dir.as_str()) {
+            state.cached_cwds.insert(session_id, dir);
+            changed = true;
+        }
+        if !remote_transport_active {
+            state.targets[target_idx].osc7_cwd_authoritative = false;
+        }
+    }
+
+    match probed_cmd {
+        Some(cmd) => {
+            if state
+                .cached_foreground_commands
+                .get(&session_id)
+                .map(String::as_str)
+                != Some(cmd.as_str())
+            {
+                state.cached_foreground_commands.insert(session_id, cmd);
+                changed = true;
+            }
+        }
+        None if probed_liveness.is_some_and(|liveness| !liveness.foreground_job_active)
+            && state
+                .cached_foreground_commands
+                .remove(&session_id)
+                .is_some() =>
+        {
+            changed = true;
+        }
+        None => {}
+    }
+
+    changed
 }
 
 /// Background `QOS_CLASS_UTILITY` loop running staggered active probes and 1 Hz batched idle sweeps off the GPUI main thread.
@@ -1091,55 +1172,9 @@ fn run_pty_probe_loop(
                 if guard.shutdown {
                     return;
                 }
-                for ProbeResult {
-                    session_id,
-                    liveness: probed_liveness,
-                    cwd: probed_cwd,
-                    foreground_command: probed_cmd,
-                } in results
-                {
-                    if !guard
-                        .targets
-                        .iter()
-                        .any(|entry| entry.session_id == session_id)
-                    {
-                        continue;
-                    }
-                    if let Some(liveness) = probed_liveness
-                        && guard.cached_liveness.get(&session_id).copied() != Some(liveness)
-                    {
-                        guard.cached_liveness.insert(session_id, liveness);
+                for result in results {
+                    if apply_probe_result(&mut guard, result) {
                         changed = true;
-                    }
-                    if let Some(dir) = probed_cwd
-                        && guard.cached_cwds.get(&session_id).map(String::as_str)
-                            != Some(dir.as_str())
-                    {
-                        guard.cached_cwds.insert(session_id, dir);
-                        changed = true;
-                    }
-                    match probed_cmd {
-                        Some(cmd) => {
-                            if guard
-                                .cached_foreground_commands
-                                .get(&session_id)
-                                .map(String::as_str)
-                                != Some(cmd.as_str())
-                            {
-                                guard.cached_foreground_commands.insert(session_id, cmd);
-                                changed = true;
-                            }
-                        }
-                        None if probed_liveness
-                            .is_some_and(|liveness| !liveness.foreground_job_active)
-                            && guard
-                                .cached_foreground_commands
-                                .remove(&session_id)
-                                .is_some() =>
-                        {
-                            changed = true;
-                        }
-                        None => {}
                     }
                 }
             }
@@ -1219,7 +1254,12 @@ fn probe_single_pty_target(snapshot: &ProbeSnapshot) -> ProbeResult {
     let liveness = None;
 
     #[cfg(target_os = "macos")]
-    let cwd = if snapshot.skip_cwd {
+    let cwd = if snapshot.skip_cwd
+        || (snapshot.osc7_cwd_authoritative
+            && foreground_command
+                .as_deref()
+                .is_some_and(is_remote_transport_command))
+    {
         None
     } else {
         let mut resolved = foreground_pgid.and_then(macos_proc::process_working_directory);
@@ -1274,6 +1314,19 @@ fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> Result<String, CoreE
         let joined = std::path::Path::new(resolved_home).join(trimmed_rest);
         Ok(joined.to_string_lossy().into_owned())
     }
+}
+
+/// Returns `true` when `command` is a remote shell transport (`ssh`, `slogin`, `mosh-client`, `telnet`).
+fn is_remote_transport_command(command: &str) -> bool {
+    let basename = command
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('-');
+    REMOTE_TRANSPORT_COMMANDS
+        .iter()
+        .any(|&name| basename.eq_ignore_ascii_case(name))
 }
 
 /// Returns `true` when `program` is a known shell invoked interactively (including `-i -c` wrappers) where POSIX job control applies.
@@ -1510,13 +1563,20 @@ mod macos_proc {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use portable_pty::{PtySize, native_pty_system};
 
     use super::{
-        LocalPtySessionBackend, MAX_OUTPUT_BYTES_PER_POLL, PTY_READ_BUFFER_BYTES,
-        expand_tilde_with_home, is_interactive_shell_invocation,
+        LocalPtySessionBackend, MAX_OUTPUT_BYTES_PER_POLL, OSC7_CWD_FRESHNESS_WINDOW,
+        PTY_READ_BUFFER_BYTES, ProbeResult, ProbeTarget, PtyProbeState, apply_probe_result,
+        expand_tilde_with_home, is_interactive_shell_invocation, is_remote_transport_command,
+        snapshot_probe_target,
     };
-    use owo_mux_core::{CoreError, SessionBackend, SessionId, SessionOutputEvent};
+    use owo_mux_core::{
+        CoreError, SessionBackend, SessionId, SessionOutputEvent, SessionProcessLiveness,
+    };
 
     #[test]
     fn drain_session_channel_preserves_order_and_never_strands_exited_after_error()
@@ -1785,6 +1845,158 @@ scrub_env = ["MYBOT_SESSION_TOKEN", "TMUX"]
 
         let backend = LocalPtySessionBackend::with_wakeup_and_scrub_env(None, scrub_vars.clone());
         assert_eq!(backend.scrubbed_env_vars(), scrub_vars.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn is_remote_transport_command_matches_known_transports_case_insensitively() {
+        for transport in [
+            "ssh",
+            "SSH",
+            "/usr/bin/ssh",
+            "slogin",
+            "/usr/local/bin/SLOGIN",
+            "mosh-client",
+            "Mosh-Client",
+            "/opt/homebrew/bin/mosh-client",
+            "telnet",
+            "TELNET",
+            " -ssh ",
+        ] {
+            assert!(
+                is_remote_transport_command(transport),
+                "expected {transport:?} to match remote transport"
+            );
+        }
+        for local_cmd in [
+            "",
+            "   ",
+            "zsh",
+            "/bin/zsh",
+            "bash",
+            "ssh-agent",
+            "sshd",
+            "mosh-server",
+            "vim",
+        ] {
+            assert!(
+                !is_remote_transport_command(local_cmd),
+                "expected {local_cmd:?} not to match remote transport"
+            );
+        }
+    }
+
+    fn make_test_probe_target(session_id: SessionId) -> Result<ProbeTarget, CoreError> {
+        let pair = native_pty_system()
+            .openpty(PtySize::default())
+            .map_err(|err| CoreError::backend("open test pty", err.to_string()))?;
+        Ok(ProbeTarget {
+            session_id,
+            master: Arc::new(Mutex::new(pair.master)),
+            shell_pid: Some(1234),
+            is_interactive_shell: true,
+            osc7_fresh_until: None,
+            osc7_cwd_authoritative: false,
+            warmup_until: None,
+        })
+    }
+
+    #[test]
+    fn osc7_cwd_is_preserved_past_freshness_window_while_remote_transport_is_foreground()
+    -> Result<(), CoreError> {
+        let session_id = SessionId::new(505);
+        let mut state = PtyProbeState::default();
+        let mut target = make_test_probe_target(session_id)?;
+        let osc7_at = Instant::now();
+        target.osc7_fresh_until = osc7_at.checked_add(OSC7_CWD_FRESHNESS_WINDOW);
+        target.osc7_cwd_authoritative = true;
+        state.targets.push(target);
+        state
+            .cached_cwds
+            .insert(session_id, "/home/remote/project".into());
+
+        let after_window = osc7_at + OSC7_CWD_FRESHNESS_WINDOW + Duration::from_secs(5);
+        let snapshot = snapshot_probe_target(&state.targets[0], &state.cached_cwds, after_window);
+        assert!(
+            !snapshot.skip_cwd,
+            "freshness window has expired so skip_cwd should be false"
+        );
+        assert!(
+            snapshot.osc7_cwd_authoritative,
+            "snapshot must carry osc7_cwd_authoritative past the freshness window"
+        );
+
+        let changed = apply_probe_result(
+            &mut state,
+            ProbeResult {
+                session_id,
+                liveness: Some(SessionProcessLiveness {
+                    foreground_job_active: true,
+                }),
+                cwd: Some("/Users/local".into()),
+                foreground_command: Some("ssh".into()),
+            },
+        );
+        assert!(changed, "liveness and foreground_command updated");
+        assert_eq!(
+            state.cached_cwds.get(&session_id).map(String::as_str),
+            Some("/home/remote/project"),
+            "proc_pidinfo local ssh cwd must not overwrite authoritative OSC 7 cwd"
+        );
+        assert_eq!(
+            state
+                .cached_foreground_commands
+                .get(&session_id)
+                .map(String::as_str),
+            Some("ssh")
+        );
+        assert!(state.targets[0].osc7_cwd_authoritative);
+        Ok(())
+    }
+
+    #[test]
+    fn local_cwd_is_restored_once_foreground_command_returns_to_local_shell()
+    -> Result<(), CoreError> {
+        let session_id = SessionId::new(506);
+        let mut state = PtyProbeState::default();
+        let mut target = make_test_probe_target(session_id)?;
+        target.osc7_cwd_authoritative = true;
+        state.targets.push(target);
+        state
+            .cached_cwds
+            .insert(session_id, "/home/remote/project".into());
+        state
+            .cached_foreground_commands
+            .insert(session_id, "ssh".into());
+
+        let changed = apply_probe_result(
+            &mut state,
+            ProbeResult {
+                session_id,
+                liveness: Some(SessionProcessLiveness {
+                    foreground_job_active: false,
+                }),
+                cwd: Some("/Users/local".into()),
+                foreground_command: Some("zsh".into()),
+            },
+        );
+        assert!(changed);
+        assert_eq!(
+            state.cached_cwds.get(&session_id).map(String::as_str),
+            Some("/Users/local"),
+            "local cwd must be restored once ssh exits back to zsh"
+        );
+        assert_eq!(
+            state
+                .cached_foreground_commands
+                .get(&session_id)
+                .map(String::as_str),
+            Some("zsh")
+        );
+        assert!(
+            !state.targets[0].osc7_cwd_authoritative,
+            "osc7_cwd_authoritative must be cleared once local proc_pidinfo updates cwd"
+        );
         Ok(())
     }
 }
