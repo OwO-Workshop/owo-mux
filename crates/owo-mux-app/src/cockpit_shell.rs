@@ -11706,8 +11706,12 @@ impl CockpitShell {
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
                 self.sync_modal_webview_occlusion();
-                self.focus_handle.focus(window);
-                cx.notify();
+                if self.addons_state.is_installed(OwOAddonId::Control) {
+                    self.open_owo_control_webview(Some(window), cx);
+                } else {
+                    self.focus_handle.focus(window);
+                    cx.notify();
+                }
             }
             ContextPluginId::Wasm(panel_id) => {
                 if !self.registered_wasm_panels.contains_key(&panel_id) {
