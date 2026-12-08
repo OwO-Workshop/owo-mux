@@ -26,6 +26,7 @@ fn make_session(id: u64, title: &str, status: SessionStatus) -> Session {
         host_id: HostId::new("local"),
         working_directory: Some("/secret/private-repo/src/passwords.rs".to_string()),
         status,
+        error_message: None,
         buddy_id: BuddyId::new(id),
         linked_ticket_id: None,
         unread_attention: status == SessionStatus::NeedsAttention,

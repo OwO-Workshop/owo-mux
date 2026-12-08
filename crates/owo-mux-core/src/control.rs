@@ -7313,6 +7313,10 @@ pub fn serialize_session_payload(
         JsonValue::String(session.status.as_str().into()),
     );
     obj.insert(
+        "error_message".into(),
+        optional_str_to_json(session.error_message.as_deref()),
+    );
+    obj.insert(
         "unread_attention".into(),
         JsonValue::Bool(session.unread_attention),
     );
