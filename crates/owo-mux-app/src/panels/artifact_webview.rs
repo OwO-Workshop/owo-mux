@@ -1,17 +1,17 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, FontWeight, ImageSource, MouseButton, ObjectFit, RenderImage, div, img,
-    prelude::*, px, rgb,
+    AnyElement, Context, FontWeight, ImageSource, MouseButton, ObjectFit, RenderImage,
+    SharedString, div, img, prelude::*, px, rgb,
 };
 #[cfg(test)]
 use owo_mux_core::{ArtifactError, ArtifactResolver, DiscoveredArtifactKind};
 use owo_mux_core::{
-    CoreError, DiscoveredArtifact, DiscoveredArtifactTarget, HostId, ResolvedArtifact, SessionId,
-    ThemeColors, WebViewBounds, is_degenerate_artifact_title,
+    CockpitController, CoreError, DiscoveredArtifact, DiscoveredArtifactTarget, HostId,
+    ResolvedArtifact, SessionId, ThemeColors, WebViewBounds, is_degenerate_artifact_title,
 };
 use wry::WebView;
 
@@ -20,7 +20,9 @@ use crate::artifact_server::materialize_sample_wasm_artifact;
 use crate::artifact_server::{ArtifactHotReloadHandle, ArtifactServer};
 use crate::artifact_share::{discovered_artifact_share_key, is_shareable_discovered_artifact};
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::simple_tooltip_builder;
+use crate::panels::{
+    SessionSectionCollapseState, render_session_section_header, simple_tooltip_builder,
+};
 #[cfg(test)]
 use crate::remote_artifact::{
     FetchedRemoteArtifact, RemoteArtifactRequest, lookup_cached_remote_artifact,
@@ -441,6 +443,55 @@ pub(crate) fn filter_valid_artifacts(items: &[DiscoveredArtifact]) -> Vec<&Disco
         .collect()
 }
 
+/// One open Session's valid discovered Artifacts rendered under a collapsible header in Global Context (`#513`).
+#[derive(Debug, Clone)]
+pub(crate) struct SessionArtifactGroup<'a> {
+    /// Owning open Session identifier.
+    pub(crate) session_id: SessionId,
+    /// User-visible Session title displayed in the collapsible header.
+    pub(crate) session_title: &'a str,
+    /// `true` when this Session is the currently active Session (pinned first and expanded by default).
+    pub(crate) is_active: bool,
+    /// Valid non-degenerate discovered Artifacts belonging to this Session, ordered newest-first.
+    pub(crate) items: Vec<&'a DiscoveredArtifact>,
+}
+
+/// Groups valid discovered Artifacts across all open Sessions, pinning the active Session first and
+/// preserving `controller.sessions()` order for other open Sessions (`#513`).
+pub(crate) fn group_artifacts_by_session<'a>(
+    controller: &'a CockpitController,
+    items: &'a [DiscoveredArtifact],
+) -> Vec<SessionArtifactGroup<'a>> {
+    let mut by_session: HashMap<SessionId, Vec<&'a DiscoveredArtifact>> = HashMap::new();
+    for item in filter_valid_artifacts(items) {
+        by_session.entry(item.session_id).or_default().push(item);
+    }
+
+    let active_id = controller.active_session_id();
+    let mut groups: Vec<SessionArtifactGroup<'a>> = Vec::new();
+    for session in controller.sessions() {
+        let Some(session_items) = by_session.remove(&session.id) else {
+            continue;
+        };
+        if session_items.is_empty() {
+            continue;
+        }
+        let is_active = active_id == Some(session.id);
+        let group = SessionArtifactGroup {
+            session_id: session.id,
+            session_title: session.title.as_str(),
+            is_active,
+            items: session_items,
+        };
+        if is_active {
+            groups.insert(0, group);
+        } else {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
 /// Borrowed active hover-preview view model passed into `render_artifact_tab_content`.
 #[derive(Clone, Copy)]
 pub(crate) struct ArtifactPreviewProps<'a> {
@@ -452,11 +503,13 @@ pub(crate) struct ArtifactPreviewProps<'a> {
     pub(crate) layout: ArtifactPreviewLayout,
 }
 
-/// Borrowed active-Session HTML artifacts and inline status banners passed into `render_artifact_tab_content`.
+/// Borrowed Global Context HTML artifacts and inline status banners passed into `render_artifact_tab_content`.
 #[derive(Clone, Copy)]
 pub(crate) struct ArtifactListProps<'a> {
-    /// Auto-detected HTML artifacts for the currently active Session ordered newest-first.
+    /// Auto-detected HTML artifacts across all open Sessions ordered newest-first.
     pub(crate) items: &'a [DiscoveredArtifact],
+    /// Per-Session collapsible section state (active Session expanded by default; other Sessions collapsible).
+    pub(crate) section_collapse: &'a SessionSectionCollapseState,
     /// Local Host identifier used to format local vs. remote Host subtitles cleanly.
     pub(crate) local_host_id: &'a HostId,
     /// Optional non-blocking loading banner displayed while a remote SSH HTML artifact pull is in flight.
@@ -738,12 +791,13 @@ impl Default for ArtifactPanelHost {
     }
 }
 
-/// Renders the active-Session HTML Artifacts list and optional bottom-pinned 16:10 hover preview inside the unified right-hand drawer.
+/// Renders the Global Context HTML Artifacts list grouped by open Session and optional bottom-pinned 16:10 hover preview inside the unified right-hand drawer.
 ///
 /// Hovering a row renders a debounced miniature `WKWebView` preview pinned to the bottom (`<= 1/3` drawer height).
 /// Clicking any row or its right-side Open in Browser (`↗`) button opens local `.html` files
 /// directly in the system browser or pulls remote HTML files over SSH to the session cache first.
 pub(crate) fn render_artifact_tab_content(
+    controller: &CockpitController,
     list: ArtifactListProps<'_>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
@@ -843,7 +897,9 @@ pub(crate) fn render_artifact_tab_content(
             )
         })
         .child(render_discovered_items_scroll_region(
+            controller,
             list.items,
+            list.section_collapse,
             list.local_host_id,
             list.sharing_keys,
             colors,
@@ -993,16 +1049,18 @@ fn render_artifact_hover_preview_container(
         )
 }
 
-/// Renders the scrollable list of active-Session HTML artifacts or a clean empty state.
+/// Renders the scrollable list of Global Context HTML artifacts grouped by open Session or a clean empty state.
 fn render_discovered_items_scroll_region(
+    controller: &CockpitController,
     items: &[DiscoveredArtifact],
+    section_collapse: &SessionSectionCollapseState,
     local_host_id: &HostId,
     sharing_keys: &HashSet<String>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let valid_items = filter_valid_artifacts(items);
-    if valid_items.is_empty() {
+    let groups = group_artifacts_by_session(controller, items);
+    if groups.is_empty() {
         return div()
             .id("artifact-discovered-full-scroll")
             .flex_1()
@@ -1023,19 +1081,52 @@ fn render_discovered_items_scroll_region(
                     .child(EMPTY_ARTIFACTS_HEADING),
             )
             .child(div().text_xs().text_color(rgb(colors.text_muted)).child(
-                "HTML files and artifact.sh blocks from this Session appear here automatically.",
+                "HTML files and artifact.sh blocks from open Sessions appear here automatically.",
             ))
             .into_any_element();
     }
 
-    let rows: Vec<AnyElement> = valid_items
-        .into_iter()
-        .enumerate()
-        .map(|(idx, item)| {
-            render_discovered_artifact_row(idx, item, local_host_id, sharing_keys, colors, cx)
-                .into_any_element()
-        })
-        .collect();
+    let mut sections: Vec<AnyElement> = Vec::with_capacity(groups.len());
+    let mut row_index: usize = 0;
+    for group in groups {
+        let session_id = group.session_id;
+        let is_expanded = section_collapse.is_expanded(session_id, group.is_active);
+        let header = render_session_section_header(
+            SharedString::from(format!("artifact-session-header-{}", session_id.raw())),
+            group.session_title,
+            None,
+            group.items.len(),
+            group.is_active,
+            is_expanded,
+            colors,
+            move |shell, cx| shell.toggle_artifact_session_section(session_id, cx),
+            cx,
+        );
+
+        let mut section = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(header);
+
+        if is_expanded {
+            for item in group.items {
+                section = section.child(render_discovered_artifact_row(
+                    row_index,
+                    item,
+                    local_host_id,
+                    sharing_keys,
+                    colors,
+                    cx,
+                ));
+                row_index = row_index.saturating_add(1);
+            }
+        }
+        sections.push(section.into_any_element());
+    }
 
     div()
         .id("artifact-discovered-full-scroll")
@@ -1046,8 +1137,8 @@ fn render_discovered_items_scroll_region(
         .p_2()
         .flex()
         .flex_col()
-        .gap_1()
-        .children(rows)
+        .gap_2()
+        .children(sections)
         .into_any_element()
 }
 
@@ -1769,5 +1860,69 @@ mod tests {
                 ..
             }) if active_key == &key
         ));
+    }
+
+    #[test]
+    fn group_artifacts_by_session_pins_active_first_preserves_others_on_empty_active_and_toggles()
+    -> Result<(), CoreError> {
+        use owo_mux_core::{CockpitController, Host};
+
+        let host_id = HostId::new("local");
+        let mut controller = CockpitController::new(Host::local(host_id.clone(), "Local"));
+        let s1 = controller.create_session(&host_id, "alpha".into(), None)?;
+        let s2 = controller.create_session(&host_id, "beta".into(), None)?;
+        let s_helper = controller.create_session(&host_id, "helper".into(), None)?;
+        let closed_id = SessionId::new(999);
+
+        let make_item = |session_id: SessionId, seq: u64, title: &str| DiscoveredArtifact {
+            dedup_key: format!("file:/workspace/{}-{seq}.html", session_id.raw()),
+            session_id,
+            host_id: HostId::new("local"),
+            is_remote_file: false,
+            kind: DiscoveredArtifactKind::Html,
+            source: DiscoveredArtifactSource::Text,
+            title: title.into(),
+            target: DiscoveredArtifactTarget::FilePath(format!("/workspace/report-{seq}.html")),
+            last_seen_seq: seq,
+        };
+
+        let items = vec![
+            make_item(s1, 5, "Alpha Report"),
+            make_item(s2, 4, "Beta Plan"),
+            make_item(s2, 3, "..."),
+            make_item(s2, 2, "Beta Spec"),
+            make_item(closed_id, 1, "Orphan Closed Session Artifact"),
+        ];
+
+        controller.focus_session(s2)?;
+        let groups = super::group_artifacts_by_session(&controller, &items);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].session_id, s2);
+        assert!(groups[0].is_active);
+        assert_eq!(groups[0].items.len(), 2);
+        assert_eq!(groups[0].items[0].title, "Beta Plan");
+        assert_eq!(groups[0].items[1].title, "Beta Spec");
+        assert_eq!(groups[1].session_id, s1);
+        assert!(!groups[1].is_active);
+        assert_eq!(groups[1].items.len(), 1);
+
+        // Switching to a helper/non-artifact session never blanks out other open sessions' artifacts.
+        controller.focus_session(s_helper)?;
+        let groups_on_helper = super::group_artifacts_by_session(&controller, &items);
+        assert_eq!(groups_on_helper.len(), 2);
+        assert_eq!(groups_on_helper[0].session_id, s1);
+        assert!(!groups_on_helper[0].is_active);
+        assert_eq!(groups_on_helper[1].session_id, s2);
+        assert!(!groups_on_helper[1].is_active);
+
+        // Collapse/expand state defaults active expanded, inactive collapsed, and toggles cleanly.
+        let mut collapse = super::SessionSectionCollapseState::default();
+        assert!(collapse.is_expanded(s2, true));
+        assert!(!collapse.is_expanded(s1, false));
+        assert!(!collapse.toggle(s2, true));
+        assert!(collapse.toggle(s1, false));
+        assert!(!collapse.is_expanded(s2, true));
+        assert!(collapse.is_expanded(s1, false));
+        Ok(())
     }
 }
