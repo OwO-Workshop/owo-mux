@@ -708,16 +708,15 @@ fn session_agent_profile_validates_id_and_empty_folders_remain_collapsible_until
         Some("Work")
     );
 
-    assert!(controller.set_session_folder(s1, None)?);
-    assert!(controller.set_session_folder(s2, None)?);
-    assert_eq!(controller.folders().len(), 1);
-    assert!(controller.folder(&folder.id).is_some());
     assert!(controller.toggle_folder_collapsed(&folder.id)?);
     assert!(controller.folder(&folder.id).is_some_and(|f| f.collapsed));
     assert!(!controller.toggle_folder_collapsed(&folder.id)?);
 
-    assert_eq!(controller.delete_folder(&folder.id)?, 0);
+    assert!(controller.set_session_folder(s1, None)?);
+    assert_eq!(controller.folders().len(), 1);
+    assert!(controller.set_session_folder(s2, None)?);
     assert!(controller.folders().is_empty());
+    assert!(controller.folder(&folder.id).is_none());
     assert_eq!(controller.sessions().len(), 2);
 
     let f2 = controller.group_sessions_into_folder(s2, s1, "Release")?;
@@ -733,14 +732,51 @@ fn session_agent_profile_validates_id_and_empty_folders_remain_collapsible_until
         None
     );
 
-    let f3 = controller.create_folder("Persistent Empty")?;
+    let f3 = controller.create_folder("Auto Pruned")?;
+    assert_eq!(controller.folders().len(), 1);
     assert!(controller.set_session_folder(s2, Some(&f3.id))?);
     controller.close_session(s2)?;
-    assert_eq!(controller.folders().len(), 1);
-    assert_eq!(
-        controller.folder(&f3.id).map(|f| f.name.as_str()),
-        Some("Persistent Empty")
-    );
+    assert!(controller.folders().is_empty());
+    assert!(controller.folder(&f3.id).is_none());
+    Ok(())
+}
+
+#[test]
+fn empty_folders_auto_prune_on_close_move_and_explicit_prune() -> Result<(), CoreError> {
+    let local_id = HostId::new("local");
+    let mut controller = CockpitController::new(Host::local(local_id.clone(), "Local"));
+    let s1 = controller.create_session(&local_id, "s1".into(), None)?;
+    let s2 = controller.create_session(&local_id, "s2".into(), None)?;
+    let s3 = controller.create_session(&local_id, "s3".into(), None)?;
+
+    let f_a = controller.create_folder("Alpha")?;
+    let f_b = controller.create_folder("Beta")?;
+    let f_empty = controller.create_folder("Stale Empty")?;
+
+    // Assigning sessions from root into folders does not prematurely prune newly created folders.
+    assert!(controller.set_session_folder(s1, Some(&f_a.id))?);
+    assert!(controller.set_session_folder(s2, Some(&f_a.id))?);
+    assert!(controller.set_session_folder(s3, Some(&f_b.id))?);
+    assert_eq!(controller.folders().len(), 3);
+
+    // Explicit prune removes only folders with zero sessions.
+    assert_eq!(controller.prune_empty_folders(), 1);
+    assert!(controller.folder(&f_empty.id).is_none());
+    assert_eq!(controller.folders().len(), 2);
+
+    // Moving the last session out of Beta into Alpha prunes Beta while keeping Alpha.
+    assert!(controller.set_session_folder(s3, Some(&f_a.id))?);
+    assert!(controller.folder(&f_b.id).is_none());
+    assert!(controller.folder(&f_a.id).is_some());
+
+    // Closing sessions inside Alpha keeps Alpha until the final session closes.
+    controller.close_session(s1)?;
+    assert!(controller.folder(&f_a.id).is_some());
+    controller.close_session(s2)?;
+    assert!(controller.folder(&f_a.id).is_some());
+    controller.close_session(s3)?;
+    assert!(controller.folders().is_empty());
+    assert_eq!(controller.prune_empty_folders(), 0);
     Ok(())
 }
 

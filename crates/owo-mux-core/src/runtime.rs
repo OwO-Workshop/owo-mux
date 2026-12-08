@@ -711,6 +711,11 @@ where
         self.controller.delete_folder(folder_id)
     }
 
+    /// Removes any Sidebar folder with zero assigned Sessions, returning the number removed.
+    pub fn prune_empty_folders(&mut self) -> usize {
+        self.controller.prune_empty_folders()
+    }
+
     /// Moves `folder_id` to `target_index` (clamped to the last valid folder slot) in Sidebar display order.
     pub fn reorder_folder(
         &mut self,

@@ -1293,14 +1293,11 @@ fn restart_round_trip_persists_empty_folders_agent_profiles_cwds_ordering_and_mi
     runtime.set_session_agent_profile(s2, Some("codex".into()))?;
 
     let active_folder = runtime.group_sessions_into_folder(s2, s1, "Active")?;
+    assert!(runtime.set_session_folder(s2, None)?);
     let empty_collapsed = runtime.create_folder("Empty Collapsed")?;
     runtime.set_folder_collapsed(&empty_collapsed.id, true)?;
     let empty_expanded = runtime.create_folder("Empty Expanded")?;
-
-    assert!(runtime.set_session_folder(s2, None)?);
-    assert!(runtime.set_session_folder(s1, None)?);
     assert_eq!(runtime.controller().folders().len(), 3);
-    assert!(runtime.set_session_folder(s1, Some(&active_folder.id))?);
 
     let pending_remote = vec![PersistedSession {
         host_id: devbox_id.clone(),

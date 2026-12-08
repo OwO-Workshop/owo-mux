@@ -344,11 +344,15 @@ impl CockpitController {
         {
             return Err(CoreError::UnknownFolder(target_folder_id.to_string()));
         }
+        let previous_folder_id = self.sessions[session_index].folder_id.clone();
         let next_folder_id = folder_id.map(ToString::to_string);
-        if self.sessions[session_index].folder_id == next_folder_id {
+        if previous_folder_id == next_folder_id {
             return Ok(false);
         }
         self.sessions[session_index].folder_id = next_folder_id;
+        if previous_folder_id.is_some() {
+            self.prune_empty_folders();
+        }
         Ok(true)
     }
 
@@ -375,6 +379,8 @@ impl CockpitController {
         let normalized_name = normalize_folder_name(&default_name.into())?;
         let folder = self.create_folder(normalized_name)?;
 
+        let left_old_folder = self.sessions[target_index].folder_id.is_some()
+            || self.sessions[dragged_index].folder_id.is_some();
         self.sessions[target_index].folder_id = Some(folder.id.clone());
         self.sessions[dragged_index].folder_id = Some(folder.id.clone());
 
@@ -384,7 +390,21 @@ impl CockpitController {
             target_index.saturating_add(1)
         };
         let _ = self.reorder_session(dragged_id, desired_index)?;
+        if left_old_folder {
+            self.prune_empty_folders();
+        }
         Ok(folder)
+    }
+
+    /// Removes any Sidebar folder that has no Sessions assigned to it, returning the number of folders removed.
+    pub fn prune_empty_folders(&mut self) -> usize {
+        let before = self.folders.len();
+        self.folders.retain(|folder| {
+            self.sessions
+                .iter()
+                .any(|session| session.folder_id.as_deref() == Some(folder.id.as_str()))
+        });
+        before.saturating_sub(self.folders.len())
     }
 
     /// Removes `folder_id` and moves all its member Sessions back to root without closing any Session, returning the count of ungrouped Sessions.
@@ -1029,6 +1049,8 @@ impl CockpitController {
                 Some(self.sessions[next_index].id)
             };
         }
+
+        self.prune_empty_folders();
 
         Ok(())
     }
