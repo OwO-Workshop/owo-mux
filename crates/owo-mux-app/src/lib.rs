@@ -46,8 +46,8 @@ use std::rc::Rc;
 
 use gpui::{
     Action, AnyWindowHandle, App, Application, Bounds, Context, Entity, KeyBinding, Menu, MenuItem,
-    Render, SystemMenuType, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
-    WindowOptions, actions, prelude::*, px, size,
+    OsAction, Render, SystemMenuType, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowHandle, WindowOptions, actions, prelude::*, px, size,
 };
 use owo_mux_core::{
     AppSettings, BuddyStateController, CockpitRuntime, CoreError, PanelSlot, SessionBackend,
@@ -103,7 +103,13 @@ actions!(
         OpenSettings,
         ToggleCommandPalette,
         ToggleTicketsKanban,
-        ToggleSystemMonitor
+        ToggleSystemMonitor,
+        EditUndo,
+        EditRedo,
+        EditCut,
+        EditCopy,
+        EditPaste,
+        EditSelectAll,
     ]
 );
 
@@ -130,23 +136,39 @@ where
     Ok((settings.theme_preset, theme_colors))
 }
 
-/// Builds the canonical macOS application menu bar for OwO Mux.
+/// Builds the canonical macOS application menu bar for OwO Mux, including the standard `Edit`
+/// menu so AppKit's responder chain delivers `cut:`/`copy:`/`paste:`/`selectAll:` to focused `WKWebView`s.
 pub fn build_app_menus() -> Vec<Menu> {
-    vec![Menu {
-        name: APP_DISPLAY_NAME.into(),
-        items: vec![
-            MenuItem::action("Settings…", OpenSettings),
-            MenuItem::separator(),
-            MenuItem::action("Command Palette…", ToggleCommandPalette),
-            MenuItem::action("Tickets Kanban Board", ToggleTicketsKanban),
-            MenuItem::action("System Monitor", ToggleSystemMonitor),
-            MenuItem::action("Reset Panel Layout", ResetLayout),
-            MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action(format!("Quit {APP_DISPLAY_NAME}"), QuitApp),
-        ],
-    }]
+    vec![
+        Menu {
+            name: APP_DISPLAY_NAME.into(),
+            items: vec![
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Command Palette…", ToggleCommandPalette),
+                MenuItem::action("Tickets Kanban Board", ToggleTicketsKanban),
+                MenuItem::action("System Monitor", ToggleSystemMonitor),
+                MenuItem::action("Reset Panel Layout", ResetLayout),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action(format!("Quit {APP_DISPLAY_NAME}"), QuitApp),
+            ],
+        },
+        Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::os_action("Undo", EditUndo, OsAction::Undo),
+                MenuItem::os_action("Redo", EditRedo, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action("Cut", EditCut, OsAction::Cut),
+                MenuItem::os_action("Copy", EditCopy, OsAction::Copy),
+                MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
+                MenuItem::separator(),
+                MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
+            ],
+        },
+    ]
 }
 
 /// Runtime launch options controlling the desktop app's `0o600` Unix control socket.
@@ -202,6 +224,12 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             KeyBinding::new("cmd-shift-k", ToggleTicketsKanban, None),
             KeyBinding::new("cmd-s", ToggleSystemMonitor, None),
             KeyBinding::new("cmd-shift-0", ResetLayout, None),
+            // Scoped to an inactive context so GPUI populates NSMenuItem key equivalents (`Cmd+X/C/V/A`)
+            // without its own keymap swallowing chords before CockpitShell or AppKit's WKWebView responder chain.
+            KeyBinding::new("cmd-x", EditCut, Some("EditMenu")),
+            KeyBinding::new("cmd-c", EditCopy, Some("EditMenu")),
+            KeyBinding::new("cmd-v", EditPaste, Some("EditMenu")),
+            KeyBinding::new("cmd-a", EditSelectAll, Some("EditMenu")),
         ]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
         cx.set_menus(build_app_menus());
@@ -276,6 +304,18 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                         shell.toggle_system_monitor(window, cx);
                     },
                 );
+                on_window_action::<EditCut, _>(window_handle, cx, |shell, _window, cx| {
+                    shell.menu_edit_cut(cx);
+                });
+                on_window_action::<EditCopy, _>(window_handle, cx, |shell, _window, cx| {
+                    shell.menu_edit_copy(cx);
+                });
+                on_window_action::<EditPaste, _>(window_handle, cx, |shell, window, cx| {
+                    shell.menu_edit_paste(window, cx);
+                });
+                on_window_action::<EditSelectAll, _>(window_handle, cx, |shell, _window, cx| {
+                    shell.menu_edit_select_all(cx);
+                });
                 // Persist sessions, detach tmux clients, and unlink control.sock before `[NSApp terminate:]` bypasses Rust `Drop` on Cmd+Q.
                 cx.on_app_quit(move |cx| {
                     let flushed_via_window = window_handle
@@ -310,4 +350,69 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_app_menus_includes_standard_macos_edit_menu_os_actions() {
+        let menus = build_app_menus();
+        assert_eq!(menus.len(), 2);
+        let edit_menu = &menus[1];
+        assert_eq!(edit_menu.name.as_ref(), "Edit");
+
+        assert_eq!(edit_menu.items.len(), 8);
+        assert!(matches!(
+            &edit_menu.items[0],
+            MenuItem::Action {
+                name,
+                os_action: Some(OsAction::Undo),
+                ..
+            } if name.as_ref() == "Undo"
+        ));
+        assert!(matches!(
+            &edit_menu.items[1],
+            MenuItem::Action {
+                name,
+                os_action: Some(OsAction::Redo),
+                ..
+            } if name.as_ref() == "Redo"
+        ));
+        assert!(matches!(&edit_menu.items[2], MenuItem::Separator));
+        assert!(matches!(
+            &edit_menu.items[3],
+            MenuItem::Action {
+                name,
+                os_action: Some(OsAction::Cut),
+                ..
+            } if name.as_ref() == "Cut"
+        ));
+        assert!(matches!(
+            &edit_menu.items[4],
+            MenuItem::Action {
+                name,
+                os_action: Some(OsAction::Copy),
+                ..
+            } if name.as_ref() == "Copy"
+        ));
+        assert!(matches!(
+            &edit_menu.items[5],
+            MenuItem::Action {
+                name,
+                os_action: Some(OsAction::Paste),
+                ..
+            } if name.as_ref() == "Paste"
+        ));
+        assert!(matches!(&edit_menu.items[6], MenuItem::Separator));
+        assert!(matches!(
+            &edit_menu.items[7],
+            MenuItem::Action {
+                name,
+                os_action: Some(OsAction::SelectAll),
+                ..
+            } if name.as_ref() == "Select All"
+        ));
+    }
 }

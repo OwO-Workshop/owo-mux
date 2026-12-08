@@ -17504,6 +17504,47 @@ impl CockpitShell {
         }
     }
 
+    /// Returns `true` when standard edit shortcuts (`Cmd+A/C/X/V`) should flow to the active native `WKWebView` instead of terminal selection/clipboard handlers.
+    pub(crate) fn should_route_edit_shortcut_to_webview(&self) -> bool {
+        !self.center_webview.is_terminal() && !self.is_docked_helper_focused()
+    }
+
+    /// Executes `Edit -> Select All` from the macOS menu bar when a terminal target is active.
+    pub(crate) fn menu_edit_select_all(&mut self, cx: &mut Context<Self>) {
+        if self.should_route_edit_shortcut_to_webview() {
+            return;
+        }
+        self.select_all_terminal_text(cx);
+    }
+
+    /// Executes `Edit -> Copy` from the macOS menu bar when a terminal target is active.
+    pub(crate) fn menu_edit_copy(&mut self, cx: &mut Context<Self>) {
+        if self.should_route_edit_shortcut_to_webview() {
+            return;
+        }
+        let closed_menu = self.terminal_selection.dismiss_context_menu();
+        self.copy_selected_terminal_text(cx);
+        if closed_menu {
+            cx.notify();
+        }
+    }
+
+    /// Executes `Edit -> Cut` from the macOS menu bar when a terminal target is active.
+    pub(crate) fn menu_edit_cut(&mut self, cx: &mut Context<Self>) {
+        if self.should_route_edit_shortcut_to_webview() {
+            return;
+        }
+        self.cut_selected_terminal_text(cx);
+    }
+
+    /// Executes `Edit -> Paste` from the macOS menu bar when a terminal target is active.
+    pub(crate) fn menu_edit_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.should_route_edit_shortcut_to_webview() {
+            return;
+        }
+        self.paste_clipboard_to_active(window, cx);
+    }
+
     /// Executes cockpit `Cmd+<key>` shortcuts, leaving `Cmd+Ctrl+<key>` untouched for macOS/window-manager bindings; returns `true` if handled.
     fn handle_command_shortcut(
         &mut self,
@@ -17671,6 +17712,13 @@ impl CockpitShell {
                 platform: true,
             },
         ) {
+            if should_defer_plain_command_shortcut_to_webview(
+                shortcut,
+                self.center_webview.is_terminal(),
+                self.is_docked_helper_focused(),
+            ) {
+                return false;
+            }
             match shortcut {
                 PlainCommandShortcut::NewSession => self.spawn_new_session(window, cx),
                 PlainCommandShortcut::ToggleSystemMonitor => {
@@ -23043,6 +23091,24 @@ fn resolve_cmd_w_target(
     }
 }
 
+/// Returns `true` when `shortcut` is a standard text-edit command (`Cmd+A/C/X/V`) that should
+/// bypass terminal handling so AppKit's responder chain delivers it to the focused `WKWebView`.
+const fn should_defer_plain_command_shortcut_to_webview(
+    shortcut: PlainCommandShortcut,
+    center_is_terminal: bool,
+    docked_helper_focused: bool,
+) -> bool {
+    !center_is_terminal
+        && !docked_helper_focused
+        && matches!(
+            shortcut,
+            PlainCommandShortcut::SelectAll
+                | PlainCommandShortcut::Copy
+                | PlainCommandShortcut::Cut
+                | PlainCommandShortcut::Paste
+        )
+}
+
 /// Resolves plain `Cmd+<key>` cockpit shortcuts while leaving retired `Cmd+1..9` and unrelated chords unhandled.
 fn resolve_plain_command_shortcut(
     key: &str,
@@ -26638,6 +26704,47 @@ mod tests {
             resolve_plain_command_shortcut("v", cmd_only),
             Some(PlainCommandShortcut::Paste)
         );
+
+        for edit_shortcut in [
+            PlainCommandShortcut::SelectAll,
+            PlainCommandShortcut::Copy,
+            PlainCommandShortcut::Cut,
+            PlainCommandShortcut::Paste,
+        ] {
+            // Active WKWebView (Settings / OwO Control / Artifact) defers standard edit chords to AppKit.
+            assert!(should_defer_plain_command_shortcut_to_webview(
+                edit_shortcut,
+                false,
+                false,
+            ));
+            // Normal terminal center stage still handles terminal Copy/Paste/Cut/SelectAll.
+            assert!(!should_defer_plain_command_shortcut_to_webview(
+                edit_shortcut,
+                true,
+                false,
+            ));
+            // Docked Right Panel Helper PTY still receives Copy/Paste/Cut/SelectAll even while a WebView is open in Center Stage.
+            assert!(!should_defer_plain_command_shortcut_to_webview(
+                edit_shortcut,
+                false,
+                true,
+            ));
+        }
+
+        // Non-edit cockpit shortcuts remain active even while viewing a Center Stage WKWebView.
+        for nav_shortcut in [
+            PlainCommandShortcut::NewSession,
+            PlainCommandShortcut::ToggleSystemMonitor,
+            PlainCommandShortcut::CloseSession,
+            PlainCommandShortcut::CyclePanelLayout,
+            PlainCommandShortcut::ToggleTicketsKanban,
+        ] {
+            assert!(!should_defer_plain_command_shortcut_to_webview(
+                nav_shortcut,
+                false,
+                false,
+            ));
+        }
 
         assert!(is_selection_delete_key(&TerminalKeyInput {
             key: "backspace".into(),

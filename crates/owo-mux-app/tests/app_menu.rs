@@ -1,6 +1,6 @@
 //! App menu bar and startup settings tests for the OwO Mux desktop shell.
 
-use gpui::{MenuItem, SystemMenuType};
+use gpui::{MenuItem, OsAction, SystemMenuType};
 use owo_mux_app::{APP_DISPLAY_NAME, apply_startup_app_settings, build_app_menus};
 use owo_mux_core::{
     AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime, DefaultSidebarMode, Host,
@@ -15,7 +15,7 @@ fn macos_application_menu_includes_settings_services_and_separators() {
     assert_eq!(APP_DISPLAY_NAME, "OwO Mux");
 
     let menus = build_app_menus();
-    assert_eq!(menus.len(), 1);
+    assert_eq!(menus.len(), 2);
     let app_menu = &menus[0];
     assert_eq!(app_menu.name.as_ref(), "OwO Mux");
     assert_eq!(app_menu.items.len(), 10);
@@ -52,6 +52,36 @@ fn macos_application_menu_includes_settings_services_and_separators() {
     assert!(matches!(
         &app_menu.items[9],
         MenuItem::Action { name, .. } if name.as_ref() == "Quit OwO Mux"
+    ));
+
+    let edit_menu = &menus[1];
+    assert_eq!(edit_menu.name.as_ref(), "Edit");
+    assert_eq!(edit_menu.items.len(), 8);
+    assert!(matches!(
+        &edit_menu.items[0],
+        MenuItem::Action { name, os_action: Some(OsAction::Undo), .. } if name.as_ref() == "Undo"
+    ));
+    assert!(matches!(
+        &edit_menu.items[1],
+        MenuItem::Action { name, os_action: Some(OsAction::Redo), .. } if name.as_ref() == "Redo"
+    ));
+    assert!(matches!(&edit_menu.items[2], MenuItem::Separator));
+    assert!(matches!(
+        &edit_menu.items[3],
+        MenuItem::Action { name, os_action: Some(OsAction::Cut), .. } if name.as_ref() == "Cut"
+    ));
+    assert!(matches!(
+        &edit_menu.items[4],
+        MenuItem::Action { name, os_action: Some(OsAction::Copy), .. } if name.as_ref() == "Copy"
+    ));
+    assert!(matches!(
+        &edit_menu.items[5],
+        MenuItem::Action { name, os_action: Some(OsAction::Paste), .. } if name.as_ref() == "Paste"
+    ));
+    assert!(matches!(&edit_menu.items[6], MenuItem::Separator));
+    assert!(matches!(
+        &edit_menu.items[7],
+        MenuItem::Action { name, os_action: Some(OsAction::SelectAll), .. } if name.as_ref() == "Select All"
     ));
 }
 
