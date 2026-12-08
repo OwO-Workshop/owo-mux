@@ -1183,6 +1183,10 @@ pub struct TicketsConfig {
     pub default_host: HostId,
     /// Configured `[dispatch].default_agent` or neutral `DEFAULT_DISPATCH_AGENT` fallback (`"zsh"`).
     pub default_agent: String,
+    /// Optional `[dispatch].helper_agent` overriding which agent profile OwO Helper launches.
+    pub helper_agent: Option<String>,
+    /// Optional `[dispatch].helper_model` overriding the `--model` passed when OwO Helper launches.
+    pub helper_model: Option<String>,
     /// Mapping of normalized `RepoSlug` to checkout root path from `[repos]`.
     pub repo_paths: BTreeMap<RepoSlug, String>,
     /// Declarative built-in and user-configured `[agents.*]` dispatch profiles.
@@ -1215,6 +1219,8 @@ impl Default for TicketsConfig {
             watched_repos: Vec::new(),
             default_host: HostId::new(DEFAULT_DISPATCH_HOST),
             default_agent: DEFAULT_DISPATCH_AGENT.to_string(),
+            helper_agent: None,
+            helper_model: None,
             repo_paths: BTreeMap::new(),
             agents: AgentRegistry::builtin(),
             default_agent_configured: false,
@@ -1388,6 +1394,35 @@ fn apply_config_entry(
             }
             config.default_agent = trimmed.to_string();
             config.default_agent_configured = true;
+        }
+        ("" | "dispatch", "helper_agent") => {
+            let agent = parse_toml_string(raw_value, &qualified_key, line_number)?;
+            let trimmed = agent.trim();
+            if !is_valid_agent_command(trimmed) {
+                return Err(CoreError::InvalidConfig {
+                    key: qualified_key,
+                    message: format!(
+                        "helper_agent `{trimmed}` must be a single command name or path without whitespace (line {line_number})"
+                    ),
+                });
+            }
+            config.helper_agent = Some(trimmed.to_string());
+        }
+        ("" | "dispatch", "helper_model") => {
+            let model = parse_toml_string(raw_value, &qualified_key, line_number)?;
+            let trimmed = model.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || trimmed.chars().any(|ch| ch.is_whitespace() || ch == '\0')
+            {
+                return Err(CoreError::InvalidConfig {
+                    key: qualified_key,
+                    message: format!(
+                        "helper_model `{trimmed}` must be a non-empty model identifier without whitespace or leading `-` (line {line_number})"
+                    ),
+                });
+            }
+            config.helper_model = Some(trimmed.to_string());
         }
         ("repos", repo_key) => {
             let slug = RepoSlug::parse(repo_key).map_err(|_| CoreError::InvalidConfig {
