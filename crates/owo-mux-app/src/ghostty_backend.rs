@@ -529,6 +529,7 @@ pub struct GhosttyTerminalBackend {
         bool,
         bool,
         bool,
+        u16,
     )>,
     size: TerminalSize,
     queued_events: Vec<TerminalEvent>,
@@ -1158,10 +1159,48 @@ pub fn run_ghostty_debug_benchmark_suite() -> Result<DebugBenchmarkSuiteReport, 
     Ok(run_debug_benchmark_suite(&mut vt))
 }
 
+impl GhosttyTerminalBackend {
+    /// Bitmask of mouse tracking/encoding modes plus alternate-screen state for motion-dedup invalidation.
+    fn mouse_motion_mode_bits(&self) -> Result<u16, CoreError> {
+        const MOUSE_MODES: [Mode; 8] = [
+            Mode::X10_MOUSE,
+            Mode::NORMAL_MOUSE,
+            Mode::BUTTON_MOUSE,
+            Mode::ANY_MOUSE,
+            Mode::UTF8_MOUSE,
+            Mode::SGR_MOUSE,
+            Mode::URXVT_MOUSE,
+            Mode::SGR_PIXELS_MOUSE,
+        ];
+        let mut bits = 0_u16;
+        for (idx, mode) in MOUSE_MODES.into_iter().enumerate() {
+            if self
+                .terminal
+                .mode(mode)
+                .map_err(|err| CoreError::backend("ghostty mouse mode query", err.to_string()))?
+            {
+                bits |= 1 << idx;
+            }
+        }
+        if self.active_screen_is_alternate()? {
+            bits |= 1 << 8;
+        }
+        Ok(bits)
+    }
+
+    fn feed_bytes_preserve_or_clear_motion_dedup(&mut self) {
+        if let Some((_, _, _, _, _, saved_mode_bits)) = self.last_motion_report
+            && self.mouse_motion_mode_bits().ok() != Some(saved_mode_bits)
+        {
+            self.last_motion_report = None;
+        }
+    }
+}
+
 impl TerminalBackend for GhosttyTerminalBackend {
     fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         self.terminal.vt_write(bytes);
-        self.last_motion_report = None;
+        self.feed_bytes_preserve_or_clear_motion_dedup();
         self.collect_terminal_events();
         let prev_len = self.queued_events.len();
         self.signal_scanner.feed(bytes, &mut self.queued_events);
@@ -1588,26 +1627,30 @@ impl TerminalBackend for GhosttyTerminalBackend {
 
         let clamped_col = event.cell.col.min(self.size.cols().saturating_sub(1));
         let clamped_row = event.cell.row.min(self.size.rows().saturating_sub(1));
-        let motion_key = (
-            TerminalCellPoint {
-                col: clamped_col,
-                row: clamped_row,
-            },
-            event.button,
-            event.modifiers.shift,
-            event.modifiers.alt,
-            event.modifiers.control,
-        );
-        if sgr_pixels {
-            self.last_motion_report = None;
-        } else if event.action == TerminalMouseAction::Motion {
-            if self.last_motion_report == Some(motion_key) {
+        let motion_key = if !sgr_pixels && event.action == TerminalMouseAction::Motion {
+            let mode_bits = self.mouse_motion_mode_bits()?;
+            let key = (
+                TerminalCellPoint {
+                    col: clamped_col,
+                    row: clamped_row,
+                },
+                event.button,
+                event.modifiers.shift,
+                event.modifiers.alt,
+                event.modifiers.control,
+                mode_bits,
+            );
+            if self.last_motion_report == Some(key) {
                 return Ok(Vec::new());
             }
+            Some(key)
         } else {
             self.last_motion_report = None;
-            self.mouse_encoder.reset();
-        }
+            if !sgr_pixels {
+                self.mouse_encoder.reset();
+            }
+            None
+        };
 
         let (encoder_size, position) = if sgr_pixels {
             let screen_width = surface.width_px.max(1);
@@ -1675,7 +1718,9 @@ impl TerminalBackend for GhosttyTerminalBackend {
         self.mouse_encoder
             .encode_to_vec(&self.mouse_event, &mut encoded)
             .map_err(|err| CoreError::backend("ghostty encode mouse event", err.to_string()))?;
-        if event.action == TerminalMouseAction::Motion && !sgr_pixels && !encoded.is_empty() {
+        if let Some(motion_key) = motion_key
+            && !encoded.is_empty()
+        {
             self.last_motion_report = Some(motion_key);
         }
         Ok(encoded)
@@ -3754,6 +3799,73 @@ mod tests {
         assert_eq!(
             scrollback_rows, 0,
             "scrollback_limit_bytes = 0 must keep zero scrollback rows"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn ghostty_mouse_motion_dedup_persists_across_feed_bytes_and_resets_on_mode_alt_screen_or_resize()
+    -> Result<(), CoreError> {
+        let mut backend = GhosttyTerminalBackend::new(TerminalSize::new(80, 24, 8, 16)?)?;
+        backend.feed_bytes(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h")?;
+
+        let surface = TerminalMouseSurface {
+            width_px: 640,
+            height_px: 384,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            padding_x_px: 0,
+            padding_y_px: 0,
+        };
+        let motion_at = |col: u16, row: u16| TerminalMouseEvent {
+            action: TerminalMouseAction::Motion,
+            button: None,
+            modifiers: KeyModifiers::default(),
+            surface_x_px: f32::from(col) * 8.0 + 4.0,
+            surface_y_px: f32::from(row) * 16.0 + 8.0,
+            cell: TerminalCellPoint { col, row },
+            any_button_pressed: false,
+        };
+
+        let first = backend.encode_mouse_event(&motion_at(5, 3), surface)?;
+        assert_eq!(first, b"\x1b[<35;6;4M");
+
+        // Ordinary PTY updates (e.g. Claude Code spinner/status redraws) must not defeat same-cell dedup.
+        backend.feed_bytes(b"\x1b[1;1HWorking...\r\n")?;
+        assert!(
+            backend
+                .encode_mouse_event(&motion_at(5, 3), surface)?
+                .is_empty(),
+            "same-cell motion after ordinary feed_bytes must stay deduplicated"
+        );
+
+        // Moving to a different cell emits a new motion report.
+        assert_eq!(
+            backend.encode_mouse_event(&motion_at(6, 3), surface)?,
+            b"\x1b[<35;7;4M"
+        );
+
+        // Mouse-mode toggle resets dedup so re-enabling reports the cell again.
+        backend.feed_bytes(b"\x1b[?1003l")?;
+        backend.feed_bytes(b"\x1b[?1003h")?;
+        assert_eq!(
+            backend.encode_mouse_event(&motion_at(6, 3), surface)?,
+            b"\x1b[<35;7;4M"
+        );
+
+        // Alternate-screen toggle resets dedup.
+        backend.feed_bytes(b"\x1b[?1049l")?;
+        assert_eq!(
+            backend.encode_mouse_event(&motion_at(6, 3), surface)?,
+            b"\x1b[<35;7;4M"
+        );
+
+        // Terminal resize resets dedup.
+        backend.resize(TerminalSize::new(90, 24, 8, 16)?)?;
+        assert_eq!(
+            backend.encode_mouse_event(&motion_at(6, 3), surface)?,
+            b"\x1b[<35;7;4M"
         );
 
         Ok(())
