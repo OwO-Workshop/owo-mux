@@ -885,6 +885,8 @@ pub struct CockpitShell {
     status_bar_breathing_next_ms: Option<u64>,
     /// `true` while `mouse_hide_while_typing` has hidden the pointer over the terminal surface until the next mouse move.
     mouse_hidden_while_typing: bool,
+    /// `true` while the previous frame preserved a native `WKWebView` OS cursor via `set_window_cursor_style`, so the first GPUI `MouseMoveEvent` after leaving the WebView triggers a refresh.
+    webview_cursor_preserved: bool,
     /// Dimmed typed characters awaiting a slow remote echo (`terminal.predictive_echo`).
     predictive_echo: PredictiveEcho,
     /// Bounded per-`RowId` GPUI `ShapedLine` cache shared with the terminal canvas paint closure.
@@ -1858,6 +1860,7 @@ impl CockpitShell {
             sidebar_breathing_next_ms: None,
             status_bar_breathing_next_ms: None,
             mouse_hidden_while_typing: false,
+            webview_cursor_preserved: false,
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             last_terminal_pointer_position: None,
@@ -2356,6 +2359,7 @@ impl CockpitShell {
             sidebar_breathing_next_ms: None,
             status_bar_breathing_next_ms: None,
             mouse_hidden_while_typing: false,
+            webview_cursor_preserved: false,
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             last_terminal_pointer_position: None,
@@ -2971,14 +2975,15 @@ impl CockpitShell {
             .is_none()
     }
 
-    /// Returns `true` when at least one live Session displays a yellow (`NeedsAttention`) or red (`Error`) breathing outline.
+    /// Returns `true` when at least one live Session displays a yellow (unfocused `NeedsAttention` / `unread_attention`) or red (`Error`) breathing outline.
     fn any_session_needs_attention(&self) -> bool {
-        self.runtime.controller().sessions().iter().any(|session| {
-            session.unread_attention
-                || matches!(
-                    session.status,
-                    SessionStatus::NeedsAttention | SessionStatus::Error
-                )
+        let controller = self.runtime.controller();
+        let active_id = controller.active_session_id();
+        controller.sessions().iter().any(|session| {
+            let is_active = active_id == Some(session.id);
+            matches!(session.status, SessionStatus::Error)
+                || session.unread_attention
+                || (!is_active && matches!(session.status, SessionStatus::NeedsAttention))
         })
     }
 
@@ -15204,13 +15209,26 @@ impl CockpitShell {
         );
     }
 
-    /// Syncs GPUI Center Stage viewport slot bounds into the pooled native `WKWebView`.
+    /// Syncs GPUI Center Stage viewport slot bounds into the pooled native `WKWebView` and preserves
+    /// the live macOS `WKWebView` cursor across GPUI repaints while the OS pointer hovers the WebView.
     pub(crate) fn sync_center_stage_webview_bounds(
         &mut self,
         bounds: WebViewBounds,
-        window: &Window,
+        window: &mut Window,
     ) {
         self.center_webview.sync_bounds(bounds, window);
+        let gpui_drag_active = self.right_drawer_resize.is_dragging()
+            || self.sidebar_drag.as_ref().is_some_and(|drag| drag.is_dragging);
+        if !gpui_drag_active
+            && let Some(style) = self
+                .center_webview
+                .cursor_style_to_preserve_at_live_pointer(bounds, window)
+        {
+            window.set_window_cursor_style(style);
+            self.webview_cursor_preserved = true;
+        } else {
+            self.webview_cursor_preserved = false;
+        }
     }
 
     /// Opens a chat-discovered HTML Artifact directly inside the Center Stage `WKWebView`
@@ -16689,6 +16707,10 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.webview_cursor_preserved {
+            self.webview_cursor_preserved = false;
+            window.refresh();
+        }
         if self.mouse_hidden_while_typing {
             self.mouse_hidden_while_typing = false;
             self.notify_panels(PanelDirtyMask::TERMINAL, cx);
@@ -21917,6 +21939,7 @@ impl Render for CockpitShell {
         let terminal_panel =
             AnyView::from(self.terminal_view.clone()).cached(terminal_cached_style);
         let center_stage_panel: AnyElement = if self.center_webview.is_terminal() {
+            self.webview_cursor_preserved = false;
             terminal_panel.into_any_element()
         } else {
             let is_sharing_artifact = self

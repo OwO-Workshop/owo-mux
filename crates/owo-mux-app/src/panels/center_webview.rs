@@ -12,7 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, FontWeight, MouseButton, Window, canvas, div, prelude::*, px, rgb,
+    AnyElement, Context, CursorStyle, FontWeight, MouseButton, Window, canvas, div, prelude::*, px,
+    rgb,
 };
 #[cfg(unix)]
 use owo_mux_core::validate_owo_ui_socket_path_before_connect;
@@ -767,6 +768,24 @@ impl CenterStageWebViewHost {
         !self.sim_mode && !self.active_view.is_terminal() && !self.occluded
     }
 
+    /// Returns the live OS `CursorStyle` to preserve across GPUI repaints when the real macOS pointer
+    /// currently hovers this mounted, visible `WKWebView` (prevents GPUI's `reset_cursor_style` from
+    /// clobbering `WKWebView`'s `IBeamCursor` / `pointingHandCursor` back to `Arrow` on every frame).
+    pub(crate) fn cursor_style_to_preserve_at_live_pointer(
+        &self,
+        bounds: WebViewBounds,
+        window: &Window,
+    ) -> Option<CursorStyle> {
+        if !self.should_show_native_webview() || !window.is_window_active() {
+            return None;
+        }
+        let (x, y) = live_window_pointer_logical(window)?;
+        if !point_in_webview_bounds(x, y, bounds) {
+            return None;
+        }
+        current_macos_cursor_style()
+    }
+
     /// Lazily mounts the single pooled `wry::WebView` inside `window` and syncs logical viewport bounds.
     pub(crate) fn sync_bounds(&mut self, bounds: WebViewBounds, window: &Window) {
         if !self.should_show_native_webview() {
@@ -898,6 +917,102 @@ impl CenterStageWebViewHost {
         self.protocol_state.clear_ipc_queue();
         Ok(())
     }
+}
+
+/// Returns `true` when logical window coordinate `(x, y)` lies inside non-empty `bounds`.
+pub(crate) fn point_in_webview_bounds(x: f32, y: f32, bounds: WebViewBounds) -> bool {
+    if bounds.width == 0 || bounds.height == 0 {
+        return false;
+    }
+    let min_x = bounds.x as f32;
+    let min_y = bounds.y as f32;
+    let max_x = min_x + bounds.width as f32;
+    let max_y = min_y + bounds.height as f32;
+    x >= min_x && x < max_x && y >= min_y && y < max_y
+}
+
+/// Queries the live OS mouse location in GPUI top-left logical window coordinates even when a child `WKWebView` captures AppKit `mouseMoved:` events.
+#[cfg(target_os = "macos")]
+fn live_window_pointer_logical(window: &Window) -> Option<(f32, f32)> {
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let raw = HasWindowHandle::window_handle(window).ok()?.as_raw();
+    let RawWindowHandle::AppKit(handle) = raw else {
+        return None;
+    };
+    // SAFETY: `HasWindowHandle` guarantees `ns_view` is a live `NSView` for the lifetime of `&Window`,
+    // and GPUI `prepaint` always executes on the AppKit main thread.
+    let ns_view: &NSView = unsafe { &*(handle.ns_view.as_ptr().cast::<NSView>()) };
+    let ns_window = ns_view.window()?;
+    let pos = ns_window.mouseLocationOutsideOfEventStream();
+    let content_height = f32::from(window.viewport_size().height);
+    Some((pos.x as f32, content_height - pos.y as f32))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn live_window_pointer_logical(_window: &Window) -> Option<(f32, f32)> {
+    None
+}
+
+/// Maps the current AppKit `[NSCursor currentCursor]` singleton onto the matching GPUI `CursorStyle`
+/// so GPUI's `MacPlatform::set_cursor_style` sees `new_cursor == old_cursor` and skips `[new_cursor set]`.
+#[cfg(target_os = "macos")]
+fn current_macos_cursor_style() -> Option<CursorStyle> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    let cls = AnyClass::get(c"NSCursor")?;
+    // SAFETY: `NSCursor` class methods return singleton `NSCursor` instances on the AppKit main thread.
+    unsafe {
+        let current: *const AnyObject = msg_send![cls, currentCursor];
+        if current.is_null() {
+            return None;
+        }
+        let check = |candidate: *const AnyObject| std::ptr::eq(current, candidate);
+        if check(msg_send![cls, arrowCursor]) {
+            Some(CursorStyle::Arrow)
+        } else if check(msg_send![cls, IBeamCursor]) {
+            Some(CursorStyle::IBeam)
+        } else if check(msg_send![cls, pointingHandCursor]) {
+            Some(CursorStyle::PointingHand)
+        } else if check(msg_send![cls, openHandCursor]) {
+            Some(CursorStyle::OpenHand)
+        } else if check(msg_send![cls, closedHandCursor]) {
+            Some(CursorStyle::ClosedHand)
+        } else if check(msg_send![cls, crosshairCursor]) {
+            Some(CursorStyle::Crosshair)
+        } else if check(msg_send![cls, resizeLeftRightCursor]) {
+            Some(CursorStyle::ResizeLeftRight)
+        } else if check(msg_send![cls, resizeUpDownCursor]) {
+            Some(CursorStyle::ResizeUpDown)
+        } else if check(msg_send![cls, resizeLeftCursor]) {
+            Some(CursorStyle::ResizeLeft)
+        } else if check(msg_send![cls, resizeRightCursor]) {
+            Some(CursorStyle::ResizeRight)
+        } else if check(msg_send![cls, resizeUpCursor]) {
+            Some(CursorStyle::ResizeUp)
+        } else if check(msg_send![cls, resizeDownCursor]) {
+            Some(CursorStyle::ResizeDown)
+        } else if check(msg_send![cls, IBeamCursorForVerticalLayout]) {
+            Some(CursorStyle::IBeamCursorForVerticalLayout)
+        } else if check(msg_send![cls, operationNotAllowedCursor]) {
+            Some(CursorStyle::OperationNotAllowed)
+        } else if check(msg_send![cls, dragLinkCursor]) {
+            Some(CursorStyle::DragLink)
+        } else if check(msg_send![cls, dragCopyCursor]) {
+            Some(CursorStyle::DragCopy)
+        } else if check(msg_send![cls, contextualMenuCursor]) {
+            Some(CursorStyle::ContextualMenu)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn current_macos_cursor_style() -> Option<CursorStyle> {
+    None
 }
 
 /// Renders the Center Stage `WKWebView` container: slim `30 px` header bar + native WebView viewport slot.
@@ -1603,5 +1718,32 @@ mod tests {
         assert!(host.is_terminal());
         assert_eq!(host.last_pushed_snapshot(), None);
         Ok(())
+    }
+
+    #[test]
+    fn point_in_webview_bounds_checks_half_open_rect_and_empty_bounds() {
+        let bounds = owo_mux_core::WebViewBounds {
+            x: 240,
+            y: 30,
+            width: 800,
+            height: 600,
+        };
+        assert!(super::point_in_webview_bounds(240.0, 30.0, bounds));
+        assert!(super::point_in_webview_bounds(500.0, 120.0, bounds));
+        assert!(super::point_in_webview_bounds(1039.5, 629.5, bounds));
+        assert!(!super::point_in_webview_bounds(239.9, 120.0, bounds));
+        assert!(!super::point_in_webview_bounds(500.0, 29.9, bounds));
+        assert!(!super::point_in_webview_bounds(1040.0, 120.0, bounds));
+        assert!(!super::point_in_webview_bounds(500.0, 630.0, bounds));
+        assert!(!super::point_in_webview_bounds(
+            0.0,
+            0.0,
+            owo_mux_core::WebViewBounds {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 600,
+            },
+        ));
     }
 }

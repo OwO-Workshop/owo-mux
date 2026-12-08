@@ -1233,10 +1233,13 @@ pub(super) fn resolve_cmd_b_breathing_colors(
     }
 }
 
-/// Applies organic staggered-interval breathing outline and subtle surface tint to a Session needing attention (yellow) or in error (red) (`RULE-024`, `RULE-027`).
+/// Applies organic staggered-interval breathing outline and subtle surface tint to an unfocused Session needing attention (yellow), an unread-attention Session (yellow), or any Session in error (red) (`RULE-024`, `RULE-027`).
+///
+/// Active focused `NeedsAttention` Sessions with `unread_attention == false` keep their steady active accent palette instead of breathing yellow.
 fn apply_attention_breathing_palette(
     palette: SessionItemPalette,
     session_seed: u64,
+    is_active: bool,
     unread_attention: bool,
     status: SessionStatus,
     now_ms: u64,
@@ -1244,7 +1247,7 @@ fn apply_attention_breathing_palette(
 ) -> SessionItemPalette {
     let breathing_accent = if matches!(status, SessionStatus::Error) {
         Some(colors.status_error)
-    } else if unread_attention || matches!(status, SessionStatus::NeedsAttention) {
+    } else if unread_attention || (!is_active && matches!(status, SessionStatus::NeedsAttention)) {
         Some(colors.status_attention)
     } else {
         None
@@ -1279,8 +1282,8 @@ struct SessionItemPalette {
 
 /// Resolves border and background colors for a Session item across both Expanded and Condensed Sidebar modes (`RULE-027`).
 ///
-/// Prioritizes `Error` (red) and `NeedsAttention`/`unread_attention` (`status_attention`) borders
-/// ahead of active/picker accent borders so attention and error cues remain unmistakable even on the active Session.
+/// Prioritizes `Error` (red) ahead of unfocused `NeedsAttention`/`unread_attention` (`status_attention`) and active/picker accent borders,
+/// while letting an active focused `NeedsAttention` Session (`!unread_attention`) render steady active blue (`border_accent`).
 const fn resolve_session_item_palette(
     is_active: bool,
     unread_attention: bool,
@@ -1288,10 +1291,11 @@ const fn resolve_session_item_palette(
     is_picker_target: bool,
     colors: ThemeColors,
 ) -> SessionItemPalette {
-    let needs_attention = unread_attention || matches!(status, SessionStatus::NeedsAttention);
+    let show_attention =
+        unread_attention || (!is_active && matches!(status, SessionStatus::NeedsAttention));
     let border_color = if matches!(status, SessionStatus::Error) {
         Some(colors.status_error)
-    } else if needs_attention {
+    } else if show_attention {
         Some(colors.status_attention)
     } else if is_active || is_picker_target {
         Some(colors.border_accent)
@@ -1310,7 +1314,7 @@ const fn resolve_session_item_palette(
 }
 
 /// Applies the distinct purple OwO Helper chrome (purple border + subtle purple tint) when `is_helper` is `true`,
-/// while keeping `Error` and `NeedsAttention` border cues highest priority (`RULE-027`).
+/// while keeping `Error` and unfocused/unread `NeedsAttention` border cues highest priority (`RULE-027`).
 fn apply_helper_session_palette(
     palette: SessionItemPalette,
     is_helper: bool,
@@ -1321,8 +1325,9 @@ fn apply_helper_session_palette(
     if !is_helper {
         return palette;
     }
-    let has_urgent_border =
-        matches!(status, SessionStatus::Error | SessionStatus::NeedsAttention) || unread_attention;
+    let has_urgent_border = matches!(status, SessionStatus::Error)
+        || unread_attention
+        || (!is_active && matches!(status, SessionStatus::NeedsAttention));
     let border_color = if has_urgent_border {
         palette.border_color
     } else {
@@ -2123,6 +2128,7 @@ fn render_condensed_sidebar_panel(
                     colors,
                 ),
                 session_id.raw(),
+                is_active,
                 session.unread_attention,
                 session.status,
                 now_ms,
@@ -2722,6 +2728,7 @@ pub(crate) fn render_sidebar_panel(
                     colors,
                 ),
                 session_id.raw(),
+                is_active,
                 session.unread_attention,
                 session.status,
                 now_ms,
@@ -3938,6 +3945,13 @@ mod tests {
         assert_eq!(
             resolve_session_item_palette(true, false, SessionStatus::NeedsAttention, false, colors),
             SessionItemPalette {
+                border_color: Some(colors.border_accent),
+                bg_color: colors.bg_surface_active,
+            }
+        );
+        assert_eq!(
+            resolve_session_item_palette(true, true, SessionStatus::NeedsAttention, false, colors),
+            SessionItemPalette {
                 border_color: Some(colors.status_attention),
                 bg_color: colors.bg_surface_active,
             }
@@ -4991,6 +5005,7 @@ mod tests {
             super::apply_attention_breathing_palette(
                 running_palette,
                 7,
+                true,
                 false,
                 SessionStatus::Running,
                 1_200,
@@ -5005,12 +5020,43 @@ mod tests {
                 stopped_palette,
                 7,
                 false,
+                false,
                 SessionStatus::Stopped,
                 1_200,
                 colors,
             ),
             stopped_palette
         );
+
+        let active_focused_attention = resolve_session_item_palette(
+            true,
+            false,
+            SessionStatus::NeedsAttention,
+            false,
+            colors,
+        );
+        assert_eq!(
+            active_focused_attention,
+            SessionItemPalette {
+                border_color: Some(colors.border_accent),
+                bg_color: colors.bg_surface_active,
+            }
+        );
+        for t in (0..12_000u64).step_by(50) {
+            assert_eq!(
+                super::apply_attention_breathing_palette(
+                    active_focused_attention,
+                    2,
+                    true,
+                    false,
+                    SessionStatus::NeedsAttention,
+                    t,
+                    colors,
+                ),
+                active_focused_attention,
+                "active focused NeedsAttention session without unread_attention must stay steady active blue"
+            );
+        }
 
         let attention_base = resolve_session_item_palette(
             false,
@@ -5026,6 +5072,7 @@ mod tests {
             let modulated = super::apply_attention_breathing_palette(
                 attention_base,
                 2,
+                false,
                 false,
                 SessionStatus::NeedsAttention,
                 t,
@@ -5059,6 +5106,7 @@ mod tests {
                 error_base,
                 7,
                 false,
+                false,
                 SessionStatus::Error,
                 t,
                 colors,
@@ -5066,6 +5114,7 @@ mod tests {
             let modulated_b = super::apply_attention_breathing_palette(
                 error_base,
                 19,
+                false,
                 false,
                 SessionStatus::Error,
                 t,
