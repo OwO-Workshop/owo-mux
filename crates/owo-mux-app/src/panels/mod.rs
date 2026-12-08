@@ -95,13 +95,8 @@ const DICTATION_WAVEFORM_BAR_HEIGHTS_PX: [f32; 4] = [6.0, 12.0, 9.0, 5.0];
 const CONTEXT_MICRO_LABEL_FONT_PX: f32 = 10.5;
 /// Embedded canonical OwO Mux app icon (`docs/logo.png`, 512×512 8-bit RGBA PNG).
 const PRODUCT_LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../../docs/logo.png");
-/// Logical width and height in pixels of the top-right OwO Mux product logo badge.
+/// Logical width and height in pixels of the OwO Mux product logo badge in the sidebar header.
 const PRODUCT_LOGO_SIZE_PX: f32 = 28.0;
-/// Top inset in logical pixels vertically centering the product logo inside the 56 px top band.
-const PRODUCT_LOGO_TOP_INSET_PX: f32 =
-    (theme::PANEL_HEADER_HEIGHT_PX - PRODUCT_LOGO_SIZE_PX) / 2.0;
-/// Right inset in logical pixels aligning the floating center-column logo with the Right Drawer header (`px_3`).
-const PRODUCT_LOGO_RIGHT_INSET_PX: f32 = 12.0;
 
 static PRODUCT_LOGO_RENDER_IMAGE: OnceLock<Result<Arc<RenderImage>, SpriteError>> = OnceLock::new();
 
@@ -122,7 +117,7 @@ fn cached_product_logo_render_image() -> Result<Arc<RenderImage>, SpriteError> {
 }
 
 /// Renders the crisp `#owo-mux-product-logo` image badge when the embedded logo decoded cleanly.
-fn render_product_logo_badge() -> Option<Stateful<Div>> {
+pub(super) fn render_product_logo_badge() -> Option<Stateful<Div>> {
     let image = cached_product_logo_render_image().ok()?;
     Some(
         div()
@@ -137,17 +132,6 @@ fn render_product_logo_badge() -> Option<Stateful<Div>> {
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             ),
-    )
-}
-
-/// Renders the non-blocking top-right product logo overlay inside `#center-column` when the Right
-/// Context Drawer is closed, aligned vertically inside the 56 px top band.
-pub(crate) fn render_center_column_product_logo_overlay() -> Option<impl IntoElement + use<>> {
-    Some(
-        render_product_logo_badge()?
-            .absolute()
-            .top(px(PRODUCT_LOGO_TOP_INSET_PX))
-            .right(px(PRODUCT_LOGO_RIGHT_INSET_PX)),
     )
 }
 
@@ -268,8 +252,7 @@ const fn plugin_status_dot_color(dot: ContextPluginStatusDot, colors: ThemeColor
 }
 
 /// Renders the collapsible Context Drawer with a draggable left-edge resize handle,
-/// a 56 px header with the right-aligned OwO Mux product logo, the Plugin Tile Grid underneath,
-/// and the active plugin's panel body.
+/// the Plugin Tile Grid at the top, and the active plugin's panel body underneath.
 pub(crate) fn render_right_drawer(
     controller: &CockpitController,
     props: RightDrawerProps<'_>,
@@ -313,20 +296,6 @@ pub(crate) fn render_right_drawer(
     let total_slots = tiles.len();
     let cols = context_tile_grid_columns(total_slots, props.width_px);
     let row_ranges = context_tile_row_ranges(total_slots, cols);
-
-    let header = div()
-        .id("right-drawer-header")
-        .flex_shrink_0()
-        .w_full()
-        .h(px(theme::PANEL_HEADER_HEIGHT_PX))
-        .px_3()
-        .border_b_1()
-        .border_color(rgb(colors.border_subtle))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .when_some(render_product_logo_badge(), |el, logo| el.child(logo));
 
     let mut tile_grid = div()
         .id("context-drawer-plugin-tile-grid")
@@ -430,7 +399,6 @@ pub(crate) fn render_right_drawer(
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(header)
                 .child(tile_grid)
                 .child(
                     div()
@@ -830,9 +798,8 @@ mod tests {
     use super::{
         CONTEXT_TILE_HEIGHT_PX, CONTEXT_TILE_ICON_SIZE_PX, ContextTileIconKind,
         DICTATION_WAVEFORM_BAR_HEIGHTS_PX, DOCUMENT_ICON_FOLD_SIZE_PX, DOCUMENT_ICON_HEIGHT_PX,
-        DOCUMENT_ICON_LINE_WIDTHS_PX, DOCUMENT_ICON_WIDTH_PX, PRODUCT_LOGO_SIZE_PX,
-        PRODUCT_LOGO_TOP_INSET_PX, SimpleTooltip, TICKETS_ICON_BAR_WIDTHS_PX,
-        cached_product_logo_render_image, context_plugin_tile_colors,
+        DOCUMENT_ICON_LINE_WIDTHS_PX, DOCUMENT_ICON_WIDTH_PX, PRODUCT_LOGO_SIZE_PX, SimpleTooltip,
+        TICKETS_ICON_BAR_WIDTHS_PX, cached_product_logo_render_image, context_plugin_tile_colors,
         context_plugin_tile_element_id, context_tile_icon_kind, filter_valid_artifacts,
         valid_artifact_count,
     };
@@ -1028,11 +995,7 @@ mod tests {
         assert_eq!(size.width, gpui::DevicePixels(512));
         assert_eq!(size.height, gpui::DevicePixels(512));
         const {
-            assert!(
-                PRODUCT_LOGO_TOP_INSET_PX >= 0.0
-                    && PRODUCT_LOGO_TOP_INSET_PX + PRODUCT_LOGO_SIZE_PX
-                        <= theme::PANEL_HEADER_HEIGHT_PX
-            );
+            assert!(PRODUCT_LOGO_SIZE_PX <= theme::PANEL_HEADER_HEIGHT_PX);
         }
         Ok(())
     }

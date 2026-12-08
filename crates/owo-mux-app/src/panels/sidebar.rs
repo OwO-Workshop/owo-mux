@@ -2209,9 +2209,7 @@ fn render_condensed_sidebar_panel(
             .flex()
             .items_center()
             .justify_center()
-            .when(is_group_target, |el| {
-                el.border(px(DROP_TARGET_BORDER_PX))
-            })
+            .when(is_group_target, |el| el.border(px(DROP_TARGET_BORDER_PX)))
             .when(!is_group_target, |el| el.border_2())
             .bg(rgb(effective_bg))
             .when(session.is_helper && !is_group_target, |el| {
@@ -2889,9 +2887,7 @@ pub(crate) fn render_sidebar_panel(
             .py_1()
             .rounded_md()
             .cursor_pointer()
-            .when(is_group_target, |el| {
-                el.border(px(DROP_TARGET_BORDER_PX))
-            })
+            .when(is_group_target, |el| el.border(px(DROP_TARGET_BORDER_PX)))
             .when(!is_group_target, |el| el.border_2())
             .border_color(rgb(row_border_color))
             .bg(rgb(row_bg_hex))
@@ -3021,9 +3017,9 @@ pub(crate) fn render_sidebar_panel(
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |shell, _, window, cx| {
-                                    if shell.finish_close_session_button_release(
-                                        session_id, window, cx,
-                                    ) {
+                                    if shell
+                                        .finish_close_session_button_release(session_id, window, cx)
+                                    {
                                         cx.stop_propagation();
                                     }
                                 }),
@@ -3513,11 +3509,16 @@ pub(crate) fn render_sidebar_panel(
             div()
                 .flex_shrink_0()
                 .flex()
+                .flex_row()
                 .items_center()
+                .gap_2()
                 .px_3()
                 .h(px(theme::PANEL_HEADER_HEIGHT_PX))
                 .border_b_1()
                 .border_color(rgb(colors.border_subtle))
+                .when_some(super::render_product_logo_badge(), |el, logo| {
+                    el.child(logo)
+                })
                 .child(
                     div()
                         .min_w_0()
@@ -5336,13 +5337,8 @@ mod tests {
         );
         assert_eq!(non_helper, base_idle);
 
-        let base_error = super::resolve_session_item_palette(
-            true,
-            false,
-            SessionStatus::Error,
-            false,
-            colors,
-        );
+        let base_error =
+            super::resolve_session_item_palette(true, false, SessionStatus::Error, false, colors);
         let helper_error = super::apply_helper_session_palette(
             base_error,
             true,
@@ -5362,7 +5358,10 @@ mod tests {
             super::helper_launch_tooltip(false),
             "Launch OwO Helper session (/owo + OwO MCPs)"
         );
-        assert_eq!(super::helper_launch_tooltip(true), "Focus OwO Helper session");
+        assert_eq!(
+            super::helper_launch_tooltip(true),
+            "Focus OwO Helper session"
+        );
         assert_eq!(super::helper_session_glow_shadow().len(), 1);
     }
 }

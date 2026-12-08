@@ -158,11 +158,10 @@ use crate::panels::{
     compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
     drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
     project_panel_tickets_status_bar, render_ambient_sliver, render_buddy_character_picker,
-    render_center_column_product_logo_overlay, render_center_stage_webview_panel,
-    render_command_palette, render_debug_hud_left_overlay, render_debug_hud_right_overlay,
-    render_right_drawer, render_runbook_step_popover, render_sidebar_panel, render_status_bar,
-    render_toast_overlay, sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
-    select_buddy_picker_local_pack, select_buddy_picker_pack,
+    render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
+    render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
+    render_sidebar_panel, render_status_bar, render_toast_overlay, sanitize_lifecycle_error_output,
+    select_buddy_picker_custom_tab, select_buddy_picker_local_pack, select_buddy_picker_pack,
     toggle_buddy_character_picker_with_local_pack, uses_link_card_preview,
 };
 use crate::persistence_worker::PersistenceWorker;
@@ -6003,9 +6002,7 @@ impl CockpitShell {
                         let mut out = BTreeMap::new();
                         out.insert(
                             "session_id".into(),
-                            JsonValue::Integer(
-                                i64::try_from(session_id.raw()).unwrap_or(i64::MAX),
-                            ),
+                            JsonValue::Integer(i64::try_from(session_id.raw()).unwrap_or(i64::MAX)),
                         );
                         out.insert("title".into(), JsonValue::String(title));
                         (Ok(JsonValue::Object(out)), true)
@@ -21370,19 +21367,11 @@ impl Render for CockpitShell {
             colors,
             cx,
         );
-        let show_center_column_logo =
-            !right_drawer_open && (ambient_visible || self.center_webview.is_terminal());
         let debug_hud_overlays = (self.app_settings.debug_mode && self.debug_hud_open).then(|| {
             let hud_snapshot = self.build_debug_hud_snapshot(now_ms);
             (
                 render_debug_hud_left_overlay(&hud_snapshot, ambient_visible, colors, window, cx),
-                render_debug_hud_right_overlay(
-                    &hud_snapshot,
-                    ambient_visible || show_center_column_logo,
-                    colors,
-                    window,
-                    cx,
-                ),
+                render_debug_hud_right_overlay(&hud_snapshot, ambient_visible, colors, window, cx),
             )
         });
         if let Some(start) = debug_render_start {
@@ -21508,12 +21497,6 @@ impl Render for CockpitShell {
                             .child(center_stage_panel)
                             .when_some(status_bar_element, |el, bar| el.child(bar))
                             .when_some(ambient_panel, |el, sliver| el.child(sliver))
-                            .when_some(
-                                show_center_column_logo
-                                    .then(render_center_column_product_logo_overlay)
-                                    .flatten(),
-                                |el, logo| el.child(logo),
-                            )
                             .when_some(debug_hud_overlays, |el, (left_hud, right_hud)| {
                                 el.child(left_hud).child(right_hud)
                             }),
@@ -24648,8 +24631,9 @@ fn select_due_unfocused_local_agent_targets(
         .into_iter()
         .filter_map(|(session_id, probe)| {
             let last_polled = last_polled_at.get(&session_id).copied();
-            let is_due = last_polled
-                .is_none_or(|polled_at| now.saturating_duration_since(polled_at) >= refresh_interval);
+            let is_due = last_polled.is_none_or(|polled_at| {
+                now.saturating_duration_since(polled_at) >= refresh_interval
+            });
             is_due.then_some((last_polled, session_id, probe))
         })
         .collect();
@@ -29535,19 +29519,12 @@ command = "true"
     #[test]
     fn claude_lifecycle_hooks_without_context_preserve_telemetry_until_context_reset_seq_advances()
     -> Result<(), Box<dyn std::error::Error>> {
-        use owo_mux_core::{
-            ClaudeHookTelemetryState, save_claude_hook_telemetry_to_home,
-        };
+        use owo_mux_core::{ClaudeHookTelemetryState, save_claude_hook_telemetry_to_home};
 
         let mut runtime = build_sim_runtime()?;
         let local_host = runtime.local_host_id().clone();
-        let session_id = runtime.spawn_session(
-            &local_host,
-            "claude".to_string(),
-            None,
-            Vec::new(),
-            None,
-        )?;
+        let session_id =
+            runtime.spawn_session(&local_host, "claude".to_string(), None, Vec::new(), None)?;
         let sid_1 = "11111111-1111-4111-8111-111111111111";
         let sid_2 = "22222222-2222-4222-8222-222222222222";
         let home = std::env::temp_dir().join(format!(
