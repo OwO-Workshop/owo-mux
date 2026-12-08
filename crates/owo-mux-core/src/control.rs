@@ -65,6 +65,11 @@ use crate::owo_ui::{CenterStageView, MuxBuiltInSurface, OwOUiSurface, OwOUiWebVi
 use crate::power::KeepAliveSummary;
 #[cfg(any(test, feature = "sim"))]
 use crate::power::{KeepAliveController, PowerEnvironment, SimPowerAssertion};
+use crate::presets::{WorkspacePreset, validate_workspace_preset_slug};
+#[cfg(any(test, feature = "sim"))]
+use crate::presets::{
+    plan_preset_launch, resolve_workspace_preset_sessions_in_memory, snapshot_workspace_preset,
+};
 use crate::runtime::CockpitRuntime;
 use crate::session_backend::SessionBackend;
 #[cfg(any(test, feature = "sim"))]
@@ -381,6 +386,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "get_session_status"
         | "get_session_stage_rect"
         | "list_configured_apps"
+        | "list_presets"
         | "focus_session"
         | "cycle_session"
         | "focus_next_attention"
@@ -422,6 +428,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "create_buddy_sprite"
         | "list_buddy_sprites"
         | "delete_buddy_sprite"
+        | "save_preset"
         | "toggle_debug_hud"
         | "run_debug_benchmark" => Some(CapabilityTier::Customize),
         "create_session"
@@ -436,6 +443,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "read_terminal"
         | "capture_screenshot"
         | "launch_configured_app"
+        | "launch_preset"
         | "add_remote_host"
         | "remove_remote_host"
         | "manage_addon"
@@ -2238,6 +2246,20 @@ pub enum ControlCommand {
         /// Validated `[mux.apps.<id>]` identifier slug.
         app_id: String,
     },
+    /// Lists declarative workspace presets stored in `~/.config/owo/workspaces/<slug>.toml`.
+    ListPresets,
+    /// Idempotently launches a declarative workspace preset (expanding `include`, creating missing folders/sessions).
+    LaunchPreset {
+        /// Validated workspace preset slug (`[a-z0-9][a-z0-9_-]*`).
+        slug: String,
+    },
+    /// Snapshots currently open non-helper/non-webview sessions & folders into `~/.config/owo/workspaces/<slug>.toml`.
+    SavePreset {
+        /// Validated workspace preset slug (`[a-z0-9][a-z0-9_-]*`).
+        slug: String,
+        /// Optional human-readable preset label (defaults to `slug`).
+        label: Option<String>,
+    },
     /// Focuses a Session by stable ID or 1-based Sidebar index, optionally foregrounding the app window.
     FocusSession {
         /// Session selector (`SessionId` or 1-based Sidebar `Index`).
@@ -2378,6 +2400,7 @@ impl ControlCommand {
             | Self::GetSessionStatus { .. }
             | Self::GetSessionStageRect { .. }
             | Self::ListConfiguredApps
+            | Self::ListPresets
             | Self::FocusSession { .. }
             | Self::CycleSession { .. }
             | Self::FocusNextAttention { .. }
@@ -2425,6 +2448,7 @@ impl ControlCommand {
             | Self::CreateBuddySprite { .. }
             | Self::ListBuddySprites
             | Self::DeleteBuddySprite { .. }
+            | Self::SavePreset { .. }
             | Self::ToggleDebugHud { .. }
             | Self::RunDebugBenchmark => CapabilityTier::Customize,
             Self::CreateSession { .. }
@@ -2439,6 +2463,7 @@ impl ControlCommand {
             | Self::ReadTerminal { .. }
             | Self::CaptureScreenshot { .. }
             | Self::LaunchConfiguredApp { .. }
+            | Self::LaunchPreset { .. }
             | Self::AddRemoteHost { .. }
             | Self::RemoveRemoteHost { .. }
             | Self::ManageAddon { .. }
@@ -2498,6 +2523,9 @@ impl ControlCommand {
             Self::GetSessionStageRect { .. } => "get_session_stage_rect",
             Self::ListConfiguredApps => "list_configured_apps",
             Self::LaunchConfiguredApp { .. } => "launch_configured_app",
+            Self::ListPresets => "list_presets",
+            Self::LaunchPreset { .. } => "launch_preset",
+            Self::SavePreset { .. } => "save_preset",
             Self::FocusSession { .. } => "focus_session",
             Self::CycleSession { .. } => "cycle_session",
             Self::FocusNextAttention { .. } => "focus_next_attention",
@@ -3875,6 +3903,33 @@ impl ControlCommand {
                     })?;
                 Ok(Self::LaunchConfiguredApp { app_id })
             }
+            "list_presets" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ListPresets)
+            }
+            "launch_preset" => {
+                reject_unknown_keys(name, args, &["slug"])?;
+                let raw_slug = require_non_empty_string(name, args, "slug")?;
+                let slug = validate_workspace_preset_slug(&raw_slug).map_err(|err| {
+                    ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: err.to_string(),
+                    }
+                })?;
+                Ok(Self::LaunchPreset { slug })
+            }
+            "save_preset" => {
+                reject_unknown_keys(name, args, &["slug", "label"])?;
+                let raw_slug = require_non_empty_string(name, args, "slug")?;
+                let slug = validate_workspace_preset_slug(&raw_slug).map_err(|err| {
+                    ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: err.to_string(),
+                    }
+                })?;
+                let label = optional_non_empty_string(name, args, "label")?;
+                Ok(Self::SavePreset { slug, label })
+            }
             "focus_session" => {
                 reject_unknown_keys(name, args, &["session_id", "index", "activate"])?;
                 let has_session_id =
@@ -4754,6 +4809,16 @@ impl ControlCommand {
             Self::ListConfiguredApps => {}
             Self::LaunchConfiguredApp { app_id } => {
                 map.insert("app_id".into(), JsonValue::String(app_id.clone()));
+            }
+            Self::ListPresets => {}
+            Self::LaunchPreset { slug } => {
+                map.insert("slug".into(), JsonValue::String(slug.clone()));
+            }
+            Self::SavePreset { slug, label } => {
+                map.insert("slug".into(), JsonValue::String(slug.clone()));
+                if let Some(label) = label {
+                    map.insert("label".into(), JsonValue::String(label.clone()));
+                }
             }
             Self::FocusSession { target, activate } => {
                 match target {
@@ -7445,6 +7510,63 @@ pub fn serialize_launch_configured_app_payload(
     JsonValue::Object(out)
 }
 
+/// Serializes declarative workspace presets for `list_presets` responses.
+pub fn serialize_presets_list_payload(presets: &[WorkspacePreset]) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert(
+        "presets".into(),
+        JsonValue::Array(presets.iter().map(WorkspacePreset::to_json).collect()),
+    );
+    JsonValue::Object(out)
+}
+
+/// Serializes the idempotent launch outcome for `launch_preset` responses.
+pub fn serialize_launch_preset_payload(
+    slug: &str,
+    created_folders: &[String],
+    created_sessions: &[SessionId],
+    skipped_sessions: usize,
+) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("slug".into(), JsonValue::String(slug.to_string()));
+    out.insert(
+        "created_folders".into(),
+        JsonValue::Array(
+            created_folders
+                .iter()
+                .map(|name| JsonValue::String(name.clone()))
+                .collect(),
+        ),
+    );
+    out.insert(
+        "created_sessions".into(),
+        JsonValue::Array(
+            created_sessions
+                .iter()
+                .map(|id| session_id_to_json(*id))
+                .collect(),
+        ),
+    );
+    out.insert(
+        "skipped_sessions".into(),
+        JsonValue::Integer(i64::try_from(skipped_sessions).unwrap_or(i64::MAX)),
+    );
+    JsonValue::Object(out)
+}
+
+/// Serializes the saved workspace preset result for `save_preset` responses.
+pub fn serialize_save_preset_payload(preset: &WorkspacePreset, path: Option<&Path>) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("preset".into(), preset.to_json());
+    if let Some(path) = path {
+        out.insert(
+            "path".into(),
+            JsonValue::String(path.to_string_lossy().into_owned()),
+        );
+    }
+    JsonValue::Object(out)
+}
+
 /// Shared serializer for `list_palettes` responses (`RULE-027`).
 pub fn serialize_palettes_list_payload(
     registry: &AssetRegistry,
@@ -7970,6 +8092,9 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
             | "get_session_stage_rect"
             | "list_configured_apps"
             | "launch_configured_app"
+            | "list_presets"
+            | "launch_preset"
+            | "save_preset"
             | "focus_session"
             | "cycle_session"
             | "focus_next_attention"
@@ -10454,6 +10579,30 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
+            "list_presets",
+            "List declarative workspace presets configured under ~/.config/owo/workspaces/<slug>.toml.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "save_preset",
+            "Snapshot currently open non-helper/non-webview sessions and Sidebar folders to ~/.config/owo/workspaces/<slug>.toml.",
+            json_object_schema(
+                &[
+                    (
+                        "slug",
+                        SchemaType::Scalar("string"),
+                        "Validated workspace preset slug ([a-z0-9][a-z0-9_-]*)",
+                    ),
+                    (
+                        "label",
+                        SchemaType::Scalar("string"),
+                        "Optional human-readable display label (defaults to slug)",
+                    ),
+                ],
+                &["slug"],
+            ),
+        ),
+        tool_descriptor(
             "focus_session",
             "Switch active cockpit focus to a Session by session_id or 1-based Sidebar index, clear its unread attention badge, and optionally bring the macOS window to the foreground (default true).",
             json_object_schema(
@@ -10775,6 +10924,18 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     "Validated [mux.apps.<id>] table slug",
                 )],
                 &["app_id"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "launch_preset",
+            "[orchestrate] Idempotently launch a workspace preset from ~/.config/owo/workspaces/<slug>.toml (expanding includes and creating only missing folders and sessions).",
+            json_object_schema(
+                &[(
+                    "slug",
+                    SchemaType::Scalar("string"),
+                    "Validated workspace preset slug ([a-z0-9][a-z0-9_-]*)",
+                )],
+                &["slug"],
             ),
         ));
         tools.push(tool_descriptor(
@@ -11201,6 +11362,8 @@ pub struct SimControlServer {
     agent_registry: AgentRegistry,
     /// Declarative `[mux.apps.<id>]` launchers exposed to `list_configured_apps` and `launch_configured_app`.
     configured_apps: Vec<ConfiguredMuxApp>,
+    /// Simulated `~/.config/owo/workspaces/<slug>.toml` presets exposed to `list_presets`, `launch_preset`, and `save_preset`.
+    workspace_presets: BTreeMap<String, WorkspacePreset>,
     /// Latest simulated top-level cockpit error banner, if any.
     last_error: Option<String>,
     /// Simulated bottom-right toast queue backing `send_toast` and `dismiss_toasts`.
@@ -11292,6 +11455,7 @@ impl SimControlServer {
             dispatch_launcher: None,
             agent_registry: AgentRegistry::builtin(),
             configured_apps: Vec::new(),
+            workspace_presets: BTreeMap::new(),
             last_error: None,
             toasts: ToastCenter::new(),
             bell: SimBellPlayer::new(),
@@ -11345,6 +11509,14 @@ impl SimControlServer {
     /// Replaces the simulated `[mux.apps.<id>]` launchers exposed by `list_configured_apps` and `launch_configured_app`.
     pub fn set_configured_apps(&mut self, apps: Vec<ConfiguredMuxApp>) {
         self.configured_apps = apps;
+    }
+
+    /// Replaces the simulated workspace presets exposed by `list_presets`, `launch_preset`, and `save_preset`.
+    pub fn set_workspace_presets(&mut self, presets: Vec<WorkspacePreset>) {
+        self.workspace_presets = presets
+            .into_iter()
+            .map(|preset| (preset.slug.clone(), preset))
+            .collect();
     }
 
     /// Returns how many times a control command requested foreground window activation.
@@ -12902,6 +13074,73 @@ impl ControlServer for SimControlServer {
                 Ok(serialize_launch_configured_app_payload(
                     &app.id, session_id, true, app.dock,
                 ))
+            }
+            ControlCommand::ListPresets => {
+                let presets: Vec<WorkspacePreset> =
+                    self.workspace_presets.values().cloned().collect();
+                Ok(serialize_presets_list_payload(&presets))
+            }
+            ControlCommand::LaunchPreset { slug } => {
+                let resolved =
+                    resolve_workspace_preset_sessions_in_memory(&self.workspace_presets, &slug)
+                        .map_err(|err| ControlError::ExecutionFailed(err.to_string()))?;
+                let plan = plan_preset_launch(
+                    self.runtime.controller().folders(),
+                    self.runtime.controller().sessions(),
+                    &resolved,
+                );
+                let mut folder_id_by_name: HashMap<String, String> = self
+                    .runtime
+                    .controller()
+                    .folders()
+                    .iter()
+                    .map(|folder| (folder.name.clone(), folder.id.clone()))
+                    .collect();
+                let mut created_folders = Vec::new();
+                for folder_name in &plan.folders_to_create {
+                    let folder = self.runtime.create_folder(folder_name)?;
+                    folder_id_by_name.insert(folder.name.clone(), folder.id.clone());
+                    created_folders.push(folder.name);
+                }
+                let mut created_sessions = Vec::new();
+                for spec in &plan.sessions_to_spawn {
+                    let host_id = HostId::new(spec.host.clone());
+                    let program = spec
+                        .agent
+                        .as_deref()
+                        .map(|agent| self.agent_registry.resolve_command(agent));
+                    let session_id = self.runtime.spawn_session(
+                        &host_id,
+                        spec.title.clone(),
+                        program,
+                        Vec::new(),
+                        spec.cwd.clone(),
+                    )?;
+                    if let Some(folder_name) = spec.folder.as_deref()
+                        && let Some(folder_id) = folder_id_by_name.get(folder_name)
+                    {
+                        self.runtime.set_session_folder(session_id, Some(folder_id))?;
+                    }
+                    created_sessions.push(session_id);
+                }
+                Ok(serialize_launch_preset_payload(
+                    &slug,
+                    &created_folders,
+                    &created_sessions,
+                    plan.skipped_sessions,
+                ))
+            }
+            ControlCommand::SavePreset { slug, label } => {
+                let preset = snapshot_workspace_preset(
+                    &slug,
+                    label.as_deref().unwrap_or(&slug),
+                    self.runtime.controller().folders(),
+                    self.runtime.controller().sessions(),
+                )
+                .map_err(|err| ControlError::ExecutionFailed(err.to_string()))?;
+                self.workspace_presets
+                    .insert(preset.slug.clone(), preset.clone());
+                Ok(serialize_save_preset_payload(&preset, None))
             }
             ControlCommand::FocusSession { target, activate } => {
                 let mut focused_id = match target {

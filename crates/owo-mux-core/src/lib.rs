@@ -29,6 +29,7 @@ mod owo_ui;
 mod palette;
 mod peer_auth;
 mod power;
+mod presets;
 mod prompt_edit;
 mod runtime;
 mod selection;
@@ -189,8 +190,9 @@ pub use control::{
     serialize_configured_apps_payload, serialize_cycle_result, serialize_debug_hud_toggle_payload,
     serialize_dismiss_toasts_payload, serialize_dispatch_launcher_payload,
     serialize_dispatch_result, serialize_ghostty_import_payload, serialize_keep_alive_payload,
-    serialize_launch_configured_app_payload, serialize_layout_payload,
-    serialize_navigate_ui_payload, serialize_palettes_list_payload, serialize_panels_payload,
+    serialize_launch_configured_app_payload, serialize_launch_preset_payload,
+    serialize_layout_payload, serialize_navigate_ui_payload, serialize_palettes_list_payload,
+    serialize_panels_payload, serialize_presets_list_payload, serialize_save_preset_payload,
     serialize_send_toast_payload, serialize_session_payload, serialize_settings_state_payload,
     serialize_terminal_themes_payload, serialize_tickets_payload, serialize_tickets_state_payload,
     serialize_ui_state_payload, serialize_windows_state_payload, session_id_to_json,
@@ -338,6 +340,18 @@ pub use power::{
     ClamshellBehavior, DEFAULT_KEEP_ALIVE_REASON, KeepAliveController, KeepAliveSummary,
     PowerAssertion, PowerAssertionHandle, PowerEnvironment, PowerSource,
     classify_clamshell_behavior, lid_safe_badge_label,
+};
+pub use presets::{
+    DEFAULT_WORKSPACE_PRESET_HOST, DEFAULT_WORKSPACE_PRESETS_RELATIVE_DIR,
+    MAX_WORKSPACE_PRESET_CWD_BYTES, MAX_WORKSPACE_PRESET_FILE_BYTES,
+    MAX_WORKSPACE_PRESET_INCLUDE_DEPTH, MAX_WORKSPACE_PRESET_INCLUDES,
+    MAX_WORKSPACE_PRESET_LABEL_CHARS, MAX_WORKSPACE_PRESET_SESSIONS, MAX_WORKSPACE_PRESET_SLUG_LEN,
+    MAX_WORKSPACE_PRESET_TITLE_CHARS, WORKSPACE_PRESET_SCHEMA_VERSION, WorkspacePreset,
+    WorkspacePresetError, WorkspacePresetLaunchPlan, WorkspacePresetSession,
+    default_workspace_presets_dir, list_workspace_presets, load_workspace_preset,
+    parse_workspace_preset_toml, plan_preset_launch, resolve_workspace_preset_sessions,
+    resolve_workspace_preset_sessions_in_memory, save_workspace_preset,
+    serialize_workspace_preset_toml, snapshot_workspace_preset, validate_workspace_preset_slug,
 };
 pub use prompt_edit::{
     ClickCursorPlan, CursorSource, EffectiveCursor, MAX_SELECTION_DELETE_STEPS, MultiRowDeleteJob,

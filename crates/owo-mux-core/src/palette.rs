@@ -921,6 +921,13 @@ pub enum PaletteActionKind {
         /// Validated `[mux.apps.<id>]` table identifier slug.
         app_id: String,
     },
+    /// Launches a declarative workspace preset from `~/.config/owo/workspaces/<slug>.toml`.
+    LaunchWorkspacePreset {
+        /// Validated workspace preset filename slug.
+        slug: String,
+    },
+    /// Snapshots the currently open non-helper/non-webview sessions into `~/.config/owo/workspaces/default.toml`.
+    SaveWorkspacePreset,
 }
 
 /// Artifact and WASM Panel actions surfaced in the Command Palette.
