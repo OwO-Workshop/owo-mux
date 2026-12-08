@@ -392,6 +392,7 @@ pub const fn quota_provider_for_agent(agent: DetectedAgentKind) -> QuotaProvider
         DetectedAgentKind::Codex => QuotaProvider::Codex,
         DetectedAgentKind::GeminiCli
         | DetectedAgentKind::Grok
+        | DetectedAgentKind::Kimi
         | DetectedAgentKind::OpenCli
         | DetectedAgentKind::Shell => QuotaProvider::None,
     }
@@ -1709,12 +1710,7 @@ pub fn project_status_bar_for_agent(
         });
     }
 
-    let show_plan_quota = matches!(
-        agent_kind,
-        DetectedAgentKind::ClaudeCode
-            | DetectedAgentKind::GeminiAntigravity
-            | DetectedAgentKind::Codex
-    );
+    let show_plan_quota = agent_kind.harness_profile().supports_quota_pace;
     if show_plan_quota && input.settings.needs_usage_cache() {
         match input.usage {
             UsageCacheState::Available(usage) => {
@@ -2619,7 +2615,7 @@ pub fn build_remote_usage_cache_script_for_agent(
                 script.push_str(&remote_grok_context_shell_snippet(cwd));
             }
         }
-        DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => {}
+        DetectedAgentKind::Kimi | DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => {}
     }
     script
 }

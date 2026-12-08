@@ -1162,3 +1162,65 @@ fn footer_token_ratio_parser_extracts_grok_context_percent_and_rejects_noise() {
         );
     }
 }
+
+#[test]
+fn big_five_footer_telemetry_and_agent_detection_cover_all_harnesses() {
+    use owo_mux_core::{
+        DetectedAgentKind, is_builtin_statusline_keyword, parse_footer_telemetry_and_agent,
+    };
+
+    assert!(is_builtin_statusline_keyword("kimi"));
+    assert!(is_builtin_statusline_keyword("kimi-cli"));
+    assert!(is_builtin_statusline_keyword("kimi-"));
+
+    let cases: [(&str, DetectedAgentKind, u8, Option<u16>); 5] = [
+        (
+            "Claude Opus 4.6 │ ctx 42% │ 2 subagents │ 5h 18% · 7d 31%",
+            DetectedAgentKind::ClaudeCode,
+            42,
+            Some(2),
+        ),
+        (
+            "Antigravity │ ctx: 28% │ 1 agent",
+            DetectedAgentKind::GeminiAntigravity,
+            28,
+            Some(1),
+        ),
+        (
+            "gpt-5.4 high · 84% left · ~/owo-mux",
+            DetectedAgentKind::Codex,
+            16,
+            None,
+        ),
+        (
+            "grok-4.3 · 18k / 1.0M · ~/owo-mux",
+            DetectedAgentKind::Grok,
+            2,
+            None,
+        ),
+        (
+            "kimi-k2 · context: 31% · ~/owo-mux",
+            DetectedAgentKind::Kimi,
+            31,
+            None,
+        ),
+    ];
+
+    for (footer, expected_agent, expected_ctx, expected_subagents) in cases {
+        let parsed = parse_footer_telemetry_and_agent(&[footer.to_string()]);
+        assert_eq!(
+            parsed.detected_agent,
+            Some(expected_agent),
+            "wrong agent for footer `{footer}`"
+        );
+        assert_eq!(
+            parsed.telemetry.context_used_percent,
+            Some(expected_ctx),
+            "wrong ctx% for footer `{footer}`"
+        );
+        assert_eq!(
+            parsed.telemetry.active_subagents, expected_subagents,
+            "wrong subagents for footer `{footer}`"
+        );
+    }
+}

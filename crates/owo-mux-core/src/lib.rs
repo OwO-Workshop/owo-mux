@@ -48,7 +48,8 @@ mod tickets;
 mod tmux_control;
 
 pub use agent_detect::{
-    AGENT_BUDDY_FRAME_COUNT, CommandClassification, DetectedAgentKind, INTERACTIVE_SHELL_COMMANDS,
+    AGENT_BUDDY_FRAME_COUNT, BIG_FIVE_HARNESSES, CommandClassification, DetectedAgentKind,
+    FileDropQuoting, HarnessProfile, HarnessScrollBehavior, INTERACTIVE_SHELL_COMMANDS,
     SessionAgentDetector, classify_foreground_command, classify_title, is_idle_shell_command,
 };
 pub use agent_shim::{

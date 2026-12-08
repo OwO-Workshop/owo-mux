@@ -29,9 +29,9 @@ pub const BASE_SCRUBBED_PARENT_ENV_VARS: [&str; 4] = [
     "ITERM_SESSION_ID",
 ];
 
-/// Deterministic ordering of the 9 built-in declarative agent profiles shipped by `AgentRegistry`.
-pub const BUILTIN_AGENT_IDS: [&str; 9] = [
-    "agy", "claude", "codex", "grok", "opencode", "goose", "crush", "aider", "zsh",
+/// Deterministic ordering of the 10 built-in declarative agent profiles shipped by `AgentRegistry`.
+pub const BUILTIN_AGENT_IDS: [&str; 10] = [
+    "agy", "claude", "codex", "grok", "kimi", "opencode", "goose", "crush", "aider", "zsh",
 ];
 
 /// Inline `GROK_CONFIG` JSON overlay enabling Grok Build's built-in status line when unset (`#486`).
@@ -171,7 +171,7 @@ impl AgentProfile {
 /// Validated registry of built-in and user-configured `[agents.<id>]` dispatch profiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRegistry {
-    /// Ordered list of validated profiles: the 9 built-ins in canonical order followed by sorted custom profiles.
+    /// Ordered list of validated profiles: the 10 built-ins in canonical order followed by sorted custom profiles.
     profiles: Vec<AgentProfile>,
 }
 
@@ -182,8 +182,8 @@ impl Default for AgentRegistry {
 }
 
 impl AgentRegistry {
-    /// Returns the registry seeded with all 9 validated built-in agent profiles
-    /// (`agy`, `claude`, `codex`, `grok`, `opencode`, `goose`, `crush`, `aider`, `zsh`).
+    /// Returns the registry seeded with all 10 validated built-in agent profiles
+    /// (`agy`, `claude`, `codex`, `grok`, `kimi`, `opencode`, `goose`, `crush`, `aider`, `zsh`).
     pub fn builtin() -> Self {
         Self {
             profiles: builtin_agent_profiles(),
@@ -1022,7 +1022,7 @@ impl AgentProfileDraft {
     }
 }
 
-/// Constructs the 9 built-in declarative agent profiles in `BUILTIN_AGENT_IDS` order.
+/// Constructs the 10 built-in declarative agent profiles in `BUILTIN_AGENT_IDS` order.
 fn builtin_agent_profiles() -> Vec<AgentProfile> {
     vec![
         AgentProfile {
@@ -1090,6 +1090,20 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             skip_permissions_flag: Some("--yolo".to_string()),
             scrub_env: Vec::new(),
             telemetry_keywords: vec!["grok".to_string(), "grok-build".to_string()],
+            status_line: None,
+            session_id_flag: None,
+        },
+        AgentProfile {
+            id: "kimi".to_string(),
+            command: "kimi".to_string(),
+            prompt_args: vec!["--prompt".to_string(), PROMPT_PLACEHOLDER.to_string()],
+            skip_permissions_flag: Some("--yolo".to_string()),
+            scrub_env: Vec::new(),
+            telemetry_keywords: vec![
+                "kimi".to_string(),
+                "kimi-cli".to_string(),
+                "kimi-".to_string(),
+            ],
             status_line: None,
             session_id_flag: None,
         },

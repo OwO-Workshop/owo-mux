@@ -4086,3 +4086,69 @@ fn grok_model_windows_session_parser_remote_probe_and_status_bar_projection() ->
     fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+#[test]
+fn big_five_quota_provider_and_kimi_status_bar_projection() -> Result<(), Box<dyn std::error::Error>>
+{
+    use owo_mux_core::{
+        BIG_FIVE_HARNESSES, DetectedAgentKind, QuotaProvider, SessionTelemetry, StatusBarInput,
+        StatusBarSettings, UsageCacheState, project_status_bar_for_agent, quota_provider_for_agent,
+    };
+
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::ClaudeCode),
+        QuotaProvider::Claude
+    );
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::GeminiAntigravity),
+        QuotaProvider::Antigravity
+    );
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::Codex),
+        QuotaProvider::Codex
+    );
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::Grok),
+        QuotaProvider::None
+    );
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::Kimi),
+        QuotaProvider::None
+    );
+
+    for harness in BIG_FIVE_HARNESSES {
+        let profile = harness.harness_profile();
+        let has_provider = quota_provider_for_agent(harness) != QuotaProvider::None;
+        assert_eq!(
+            profile.supports_quota_pace, has_provider,
+            "HarnessProfile::supports_quota_pace must match quota_provider_for_agent for {harness:?}"
+        );
+    }
+
+    let kimi_view = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings: StatusBarSettings::default(),
+            telemetry: SessionTelemetry {
+                model_label: Some("Kimi K2".into()),
+                context_used_percent: Some(31),
+                ..SessionTelemetry::default()
+            },
+            usage: &UsageCacheState::Missing,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::Kimi,
+        None,
+        None,
+    )
+    .ok_or("expected kimi status bar view")?;
+    assert_eq!(
+        kimi_view.plain_text(),
+        "Kimi K2 · ctx 31% · CPU -- · RAM -- · Disk --",
+        "Kimi must render model + ctx% without Claude/Codex plan quota placeholders"
+    );
+
+    Ok(())
+}
