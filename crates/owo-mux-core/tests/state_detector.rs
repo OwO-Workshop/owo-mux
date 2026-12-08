@@ -1858,3 +1858,70 @@ fn codex_borderless_composer_above_codex_statusline_settles_to_stopped_in_2s()
     );
     Ok(())
 }
+
+#[test]
+fn big_five_viewport_activity_covers_claude_agy_codex_grok_and_kimi() {
+    let to_lines = |rows: &[&str]| rows.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+    // Idle prompts across all Big 5 harnesses.
+    for (name, lines) in [
+        (
+            "claude",
+            &[
+                "────────────────────────────────────────",
+                "❯ Try \"refactor state_detector\"",
+                "────────────────────────────────────────",
+                "Claude Opus 4.6 │ ctx 22%",
+            ][..],
+        ),
+        ("agy", &["❯", "Antigravity │ ctx 18%"][..]),
+        (
+            "codex",
+            &[
+                "› Ask Codex to do anything",
+                "  gpt-5.4 high · 95% left · ~/owo-mux",
+            ][..],
+        ),
+        ("grok", &[">", "grok-4.3 · 18k / 1.0M · ~/owo-mux"][..]),
+        ("kimi-bare", &["✨", "kimi-k2 · context: 14% · ~/owo-mux"][..]),
+        (
+            "kimi-borderless",
+            &[
+                "✨ Ask Kimi anything",
+                "  kimi-k2 · context: 14% · ~/owo-mux",
+            ][..],
+        ),
+    ] {
+        assert_eq!(
+            SessionStateDetector::classify_viewport_activity(&to_lines(lines)),
+            ViewportActivity::IdlePrompt,
+            "expected {name} idle viewport to classify as IdlePrompt"
+        );
+    }
+
+    // Active work cues across Big 5 (including Kimi braille spinner / interrupt hint).
+    for (name, lines) in [
+        ("claude", &["✢ Thinking… (4s · esc to interrupt)"][..]),
+        ("agy", &["● Agent(Explore codebase)"][..]),
+        ("codex", &["⠋ Working (3s • esc to interrupt)"][..]),
+        ("grok", &["⠹ Thinking... · ctrl+c to cancel"][..]),
+        ("kimi", &["⠙ Thinking… · ctrl-c to interrupt"][..]),
+    ] {
+        assert_eq!(
+            SessionStateDetector::classify_viewport_activity(&to_lines(lines)),
+            ViewportActivity::ActiveWork,
+            "expected {name} active viewport to classify as ActiveWork"
+        );
+    }
+
+    // Interactive prompt cue for Kimi.
+    let kimi_confirm = to_lines(&[
+        "Run shell command `cargo test`? [y/n]",
+        "✨",
+        "kimi-k2 · context: 14% · ~/owo-mux",
+    ]);
+    assert_eq!(
+        SessionStateDetector::classify_viewport_activity(&kimi_confirm),
+        ViewportActivity::InteractivePrompt
+    );
+}

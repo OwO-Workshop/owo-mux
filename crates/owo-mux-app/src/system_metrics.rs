@@ -894,7 +894,9 @@ pub(crate) fn read_local_agent_context_and_codex_quota(
                 None,
             )
         }
-        DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => (None, None),
+        DetectedAgentKind::Kimi | DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => {
+            (None, None)
+        }
     }
 }
 
@@ -1010,7 +1012,9 @@ pub fn collect_provider_usage_and_agent_context_for_host(
                 DetectedAgentKind::ClaudeCode => probe.claude_context,
                 DetectedAgentKind::GeminiCli => probe.gemini_context,
                 DetectedAgentKind::Grok => probe.grok_context,
-                DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => None,
+                DetectedAgentKind::Kimi | DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => {
+                    None
+                }
             };
             let quota = if !collect_usage {
                 ProviderQuotaResult::None

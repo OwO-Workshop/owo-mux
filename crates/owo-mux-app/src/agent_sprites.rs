@@ -164,7 +164,9 @@ pub fn render_agent_buddy_bgra(
         DetectedAgentKind::GeminiCli => render_gemini_star_bgra(pose, frame, true),
         DetectedAgentKind::Codex => render_codex_knot_bgra(pose, frame),
         DetectedAgentKind::Grok => render_grok_slash_bgra(pose, frame),
-        DetectedAgentKind::OpenCli => render_open_cli_buddy_bgra(pose, frame),
+        DetectedAgentKind::Kimi | DetectedAgentKind::OpenCli => {
+            render_open_cli_buddy_bgra(pose, frame)
+        }
         DetectedAgentKind::Shell => render_shell_buddy_bgra(pose, frame),
     }
 }

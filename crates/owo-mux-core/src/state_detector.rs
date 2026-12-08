@@ -117,8 +117,8 @@ const INTERACTIVE_PROMPT_CUES: &[&str] = &[
     "(yes/no)",
     "yes/no",
 ];
-/// Prompt glyphs marking bare coding-agent input boxes (`>` / `›` / `❯`) (`PROG-051`).
-const BARE_TUI_PROMPT_GLYPHS: [&str; 3] = [">", "›", "❯"];
+/// Prompt glyphs marking bare coding-agent input boxes (`>` / `›` / `❯` / `✨`) (`PROG-051`).
+const BARE_TUI_PROMPT_GLYPHS: [&str; 4] = [">", "›", "❯", "✨"];
 /// Numbered/selected approval choice prefixes distinguishing live option menus from prose (`PROG-051`).
 const INTERACTIVE_MENU_OPTION_PREFIXES: &[&str] = &[
     "> 1. yes",
@@ -1781,29 +1781,38 @@ fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {
     {
         return true;
     }
-    trimmed
+    if trimmed
         .strip_prefix('›')
         .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        && has_codex_statusline_below(&lines[index + 1..])
+        && has_agent_statusline_below(&lines[index + 1..], crate::agent_detect::DetectedAgentKind::Codex)
+    {
+        return true;
+    }
+    trimmed
+        .strip_prefix('✨')
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        && has_agent_statusline_below(&lines[index + 1..], crate::agent_detect::DetectedAgentKind::Kimi)
 }
 
-/// Returns `true` when `line` is a Codex CLI statusline row (`is_statusline_row` + Codex footer token).
-fn is_codex_statusline_row(line: &str) -> bool {
+/// Returns `true` when `line` is a statusline row matching `expected_agent` (`is_statusline_row` + footer token).
+fn is_agent_statusline_row(line: &str, expected_agent: crate::agent_detect::DetectedAgentKind) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
     crate::telemetry::is_statusline_row(&lower, &[])
-        && crate::agent_detect::classify_statusline_footer_line(&lower)
-            == Some(crate::agent_detect::DetectedAgentKind::Codex)
+        && crate::agent_detect::classify_statusline_footer_line(&lower) == Some(expected_agent)
 }
 
-/// Returns `true` when a Codex statusline row appears below a borderless `› <text>` composer without
+/// Returns `true` when a statusline row for `expected_agent` appears below a borderless composer without
 /// intervening non-indented prose rows (allowing blank lines, wrapped continuations, and `?` shortcut hints).
-fn has_codex_statusline_below(below: &[String]) -> bool {
+fn has_agent_statusline_below(
+    below: &[String],
+    expected_agent: crate::agent_detect::DetectedAgentKind,
+) -> bool {
     for line in below {
-        if is_codex_statusline_row(line) {
+        if is_agent_statusline_row(line, expected_agent) {
             return true;
         }
         let trimmed = line.trim();

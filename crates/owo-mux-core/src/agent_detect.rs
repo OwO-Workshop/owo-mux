@@ -20,6 +20,8 @@ pub enum DetectedAgentKind {
     Codex,
     /// xAI Grok Build (`grok` / `grok-build`) CLI session.
     Grok,
+    /// Moonshot AI Kimi CLI (`kimi` / `kimi-cli`) session.
+    Kimi,
     /// Open-source CLI coding agent session (`opencode`, `goose`, `aider`).
     OpenCli,
     /// Plain interactive shell or unrecognized non-agent foreground process.
@@ -27,14 +29,82 @@ pub enum DetectedAgentKind {
     Shell,
 }
 
+/// Ordered roster of the Big 5 first-class coding harnesses (`claude`, `agy`, `codex`, `grok`, `kimi`).
+pub const BIG_FIVE_HARNESSES: [DetectedAgentKind; 5] = [
+    DetectedAgentKind::ClaudeCode,
+    DetectedAgentKind::GeminiAntigravity,
+    DetectedAgentKind::Codex,
+    DetectedAgentKind::Grok,
+    DetectedAgentKind::Kimi,
+];
+
+/// Scroll stickiness behavior when new terminal output arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HarnessScrollBehavior {
+    /// Stay pinned to the bottom when already at live output, preserving scrollback when scrolled up.
+    #[default]
+    StickyBottom,
+    /// Keep the current viewport offset anchored even when at the bottom.
+    PreserveViewport,
+}
+
+/// Path-quoting strategy applied when files are dropped onto a harness terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FileDropQuoting {
+    /// Quote/escape paths for POSIX shells and CLI prompts (`format_shell_path`).
+    #[default]
+    ShellEscaped,
+    /// Insert raw unescaped filesystem paths.
+    RawPath,
+}
+
+/// Declarative per-harness capability and interaction contract for Session (left panel),
+/// Terminal (middle panel / status bar), and terminal input/scroll surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HarnessProfile {
+    /// Canonical agent kind this profile describes.
+    pub kind: DetectedAgentKind,
+    /// Whether this harness is one of the Big 5 first-class coding harnesses.
+    pub is_big_five: bool,
+    /// Session (left panel): supports live `working` / `idle` / `needs_attention` status classification.
+    pub supports_session_status: bool,
+    /// Session (left panel): supports session naming (OSC / auto-title / first prompt, respecting `user_named`).
+    pub supports_session_name: bool,
+    /// Session (left panel): supports live active subagent counts.
+    pub supports_subagents: bool,
+    /// Terminal (middle panel): exposes an active model label.
+    pub supports_model: bool,
+    /// Terminal (middle panel): exposes context window utilization (`ctx%`).
+    pub supports_context_percent: bool,
+    /// Terminal (middle panel): exposes rolling plan quota/pace (`5h` / `7d` / `pace`).
+    pub supports_quota_pace: bool,
+    /// Terminal (middle panel): exposes workspace (`cwd` / repo) context.
+    pub supports_workspace: bool,
+    /// Supports injected lifecycle hooks (`--settings` hooks).
+    pub supports_lifecycle_hooks: bool,
+    /// Supports structured session-file / JSONL / statusline telemetry.
+    pub supports_structured_telemetry: bool,
+    /// Supports OSC title / status / shell integration signals.
+    pub supports_osc_signals: bool,
+    /// Supports viewport TUI prompt, spinner, and footer telemetry cues.
+    pub supports_viewport_cues: bool,
+    /// Scroll stickiness behavior on new terminal output.
+    pub scroll_behavior: HarnessScrollBehavior,
+    /// Whether paste uses bracketed-paste sequences when enabled by the TUI.
+    pub bracketed_paste: bool,
+    /// Quoting strategy applied when files are dropped onto the terminal.
+    pub file_drop_quoting: FileDropQuoting,
+}
+
 impl DetectedAgentKind {
-    /// Ordered roster of all 7 Pack 2 `"Agent (Auto)"` icons.
-    pub const ALL: [Self; 7] = [
+    /// Ordered roster of all 8 Pack 2 `"Agent (Auto)"` icons.
+    pub const ALL: [Self; 8] = [
         Self::ClaudeCode,
         Self::GeminiAntigravity,
         Self::GeminiCli,
         Self::Codex,
         Self::Grok,
+        Self::Kimi,
         Self::OpenCli,
         Self::Shell,
     ];
@@ -47,8 +117,9 @@ impl DetectedAgentKind {
             Self::GeminiCli => 2,
             Self::Codex => 3,
             Self::Grok => 4,
-            Self::OpenCli => 5,
-            Self::Shell => 6,
+            Self::Kimi => 5,
+            Self::OpenCli => 6,
+            Self::Shell => 7,
         }
     }
 
@@ -66,6 +137,7 @@ impl DetectedAgentKind {
             Self::GeminiCli => "gemini_cli",
             Self::Codex => "codex",
             Self::Grok => "grok",
+            Self::Kimi => "kimi",
             Self::OpenCli => "open_cli",
             Self::Shell => "shell",
         }
@@ -79,8 +151,80 @@ impl DetectedAgentKind {
             Self::GeminiCli => "Gemini CLI",
             Self::Codex => "Codex",
             Self::Grok => "Grok",
+            Self::Kimi => "Kimi",
             Self::OpenCli => "Open CLI",
             Self::Shell => "Shell",
+        }
+    }
+
+    /// Returns `true` when this agent is one of the Big 5 first-class coding harnesses.
+    pub const fn is_big_five(self) -> bool {
+        self.harness_profile().is_big_five
+    }
+
+    /// Returns the declarative `HarnessProfile` describing Session, Terminal, signal, and interaction contracts.
+    pub const fn harness_profile(self) -> HarnessProfile {
+        let base = HarnessProfile {
+            kind: self,
+            is_big_five: false,
+            supports_session_status: true,
+            supports_session_name: true,
+            supports_subagents: false,
+            supports_model: true,
+            supports_context_percent: true,
+            supports_quota_pace: false,
+            supports_workspace: true,
+            supports_lifecycle_hooks: false,
+            supports_structured_telemetry: false,
+            supports_osc_signals: true,
+            supports_viewport_cues: true,
+            scroll_behavior: HarnessScrollBehavior::StickyBottom,
+            bracketed_paste: true,
+            file_drop_quoting: FileDropQuoting::ShellEscaped,
+        };
+        match self {
+            Self::ClaudeCode => HarnessProfile {
+                is_big_five: true,
+                supports_subagents: true,
+                supports_quota_pace: true,
+                supports_lifecycle_hooks: true,
+                supports_structured_telemetry: true,
+                ..base
+            },
+            Self::GeminiAntigravity => HarnessProfile {
+                is_big_five: true,
+                supports_subagents: true,
+                supports_quota_pace: true,
+                supports_structured_telemetry: true,
+                ..base
+            },
+            Self::Codex => HarnessProfile {
+                is_big_five: true,
+                supports_subagents: true,
+                supports_quota_pace: true,
+                supports_structured_telemetry: true,
+                ..base
+            },
+            Self::Grok => HarnessProfile {
+                is_big_five: true,
+                supports_structured_telemetry: true,
+                ..base
+            },
+            Self::Kimi => HarnessProfile {
+                is_big_five: true,
+                ..base
+            },
+            Self::GeminiCli => HarnessProfile {
+                supports_structured_telemetry: true,
+                ..base
+            },
+            Self::OpenCli => base,
+            Self::Shell => HarnessProfile {
+                supports_model: false,
+                supports_context_percent: false,
+                supports_viewport_cues: false,
+                ..base
+            },
         }
     }
 
@@ -97,6 +241,7 @@ impl DetectedAgentKind {
             "gemini_cli" | "gemini" => return Ok(Self::GeminiCli),
             "codex" | "openai" => return Ok(Self::Codex),
             "grok" | "grok_build" | "grok-build" | "xai" => return Ok(Self::Grok),
+            "kimi" | "kimi_cli" | "kimi-cli" | "moonshot" => return Ok(Self::Kimi),
             "open_cli" | "opencode" | "goose" | "aider" => return Ok(Self::OpenCli),
             "shell" | "terminal" => return Ok(Self::Shell),
             _ => {}
@@ -108,6 +253,7 @@ impl DetectedAgentKind {
             "geminicli" | "gemini" => Ok(Self::GeminiCli),
             "codex" | "openai" => Ok(Self::Codex),
             "grok" | "grokbuild" | "xai" => Ok(Self::Grok),
+            "kimi" | "kimicli" | "moonshot" => Ok(Self::Kimi),
             "opencli" | "openagent" | "opencode" | "goose" | "aider" => Ok(Self::OpenCli),
             "shell" | "terminal" | "terminalbuddy" => Ok(Self::Shell),
             _ => Err(BuddyError::UnknownIconId(raw.trim().to_string())),
@@ -170,6 +316,11 @@ pub fn classify_foreground_command(command: &str) -> CommandClassification {
     {
         return CommandClassification::Agent(DetectedAgentKind::Grok);
     }
+    if matches!(normalized.as_str(), "kimi" | "kimi-cli" | "kimi_cli")
+        || normalized.starts_with("kimi-cli-")
+    {
+        return CommandClassification::Agent(DetectedAgentKind::Kimi);
+    }
     if matches!(normalized.as_str(), "opencode" | "goose" | "aider")
         || normalized.starts_with("opencode-")
         || normalized.starts_with("goose-")
@@ -192,6 +343,8 @@ const TITLE_TOKEN_RULES: &[(&str, bool, DetectedAgentKind)] = &[
     ("codex", true, DetectedAgentKind::Codex),
     ("grok-build", true, DetectedAgentKind::Grok),
     ("grok", true, DetectedAgentKind::Grok),
+    ("kimi-cli", true, DetectedAgentKind::Kimi),
+    ("kimi", true, DetectedAgentKind::Kimi),
     ("opencode", true, DetectedAgentKind::OpenCli),
     ("goose", true, DetectedAgentKind::OpenCli),
     ("aider", true, DetectedAgentKind::OpenCli),
@@ -226,6 +379,9 @@ const FOOTER_TOKEN_RULES: &[(&str, bool, DetectedAgentKind)] = &[
     ("grok-build", true, DetectedAgentKind::Grok),
     ("grok", true, DetectedAgentKind::Grok),
     ("grok-", false, DetectedAgentKind::Grok),
+    ("kimi-cli", true, DetectedAgentKind::Kimi),
+    ("kimi", true, DetectedAgentKind::Kimi),
+    ("kimi-", false, DetectedAgentKind::Kimi),
     ("opencode", true, DetectedAgentKind::OpenCli),
     ("goose", true, DetectedAgentKind::OpenCli),
     ("aider", true, DetectedAgentKind::OpenCli),

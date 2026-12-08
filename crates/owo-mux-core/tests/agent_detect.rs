@@ -3,16 +3,17 @@
 use std::collections::{BTreeMap, HashSet};
 
 use owo_mux_core::{
-    AGENT_BUDDY_FRAME_COUNT, ArtifactStateSnapshot, BuddyError, BuddyIconId, BuddyPose,
-    BuddyStateController, CockpitRuntime, CockpitStateSnapshot, CommandClassification, CoreError,
-    DetectedAgentKind, DispatchLauncherSnapshot, Host, HostConnectionStatus, HostId, IconPackId,
-    KeepAliveController, PowerEnvironment, PowerSource, SessionAgentDetector, SessionBackend,
-    SessionIconContext, SessionProcessLiveness, SettingsStateSnapshot, SimPowerAssertion,
-    SimSessionBackend, SimTerminalBackend, StandardBuddy, TELEMETRY_POLL_INTERVAL_MS, TerminalSize,
-    ThemeColors, ThemePreset, TicketFilter, TicketSyncPhase, TicketsStateSnapshot, UiStateSnapshot,
-    WindowsStateSnapshot, classify_foreground_command, classify_title, encode_list_panes,
-    execute_get_session_status, execute_list_sessions, parse_footer_telemetry_and_agent,
-    parse_pane_row, serialize_cockpit_state,
+    AGENT_BUDDY_FRAME_COUNT, ArtifactStateSnapshot, BIG_FIVE_HARNESSES, BuddyError, BuddyIconId,
+    BuddyPose, BuddyStateController, CockpitRuntime, CockpitStateSnapshot, CommandClassification,
+    CoreError, DetectedAgentKind, DispatchLauncherSnapshot, FileDropQuoting, HarnessScrollBehavior,
+    Host, HostConnectionStatus, HostId, IconPackId, KeepAliveController, PowerEnvironment,
+    PowerSource, SessionAgentDetector, SessionBackend, SessionIconContext, SessionProcessLiveness,
+    SettingsStateSnapshot, SimPowerAssertion, SimSessionBackend, SimTerminalBackend, StandardBuddy,
+    TELEMETRY_POLL_INTERVAL_MS, TerminalSize, ThemeColors, ThemePreset, TicketFilter,
+    TicketSyncPhase, TicketsStateSnapshot, UiStateSnapshot, WindowsStateSnapshot,
+    classify_foreground_command, classify_title, encode_list_panes, execute_get_session_status,
+    execute_list_sessions, parse_footer_telemetry_and_agent, parse_pane_row,
+    serialize_cockpit_state,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -41,6 +42,7 @@ fn pack3_agent_registry_wire_ids_dense_indices_and_context_resolution() -> TestR
             DetectedAgentKind::GeminiCli,
             DetectedAgentKind::Codex,
             DetectedAgentKind::Grok,
+            DetectedAgentKind::Kimi,
             DetectedAgentKind::OpenCli,
             DetectedAgentKind::Shell,
         ]
@@ -118,6 +120,32 @@ fn pack3_agent_registry_wire_ids_dense_indices_and_context_resolution() -> TestR
         parse_footer_telemetry_and_agent(&["grok-4.3 · 18k / 1.0M · ~/repo".to_string()])
             .detected_agent,
         Some(DetectedAgentKind::Grok)
+    );
+    assert_eq!(
+        BuddyIconId::Agent(DetectedAgentKind::Kimi).wire_id(),
+        "agent:kimi"
+    );
+    assert_eq!(DetectedAgentKind::parse("kimi"), Ok(DetectedAgentKind::Kimi));
+    assert_eq!(
+        DetectedAgentKind::parse("kimi-cli"),
+        Ok(DetectedAgentKind::Kimi)
+    );
+    assert_eq!(
+        classify_foreground_command("kimi"),
+        CommandClassification::Agent(DetectedAgentKind::Kimi)
+    );
+    assert_eq!(
+        classify_foreground_command("/opt/homebrew/bin/kimi-cli"),
+        CommandClassification::Agent(DetectedAgentKind::Kimi)
+    );
+    assert_eq!(
+        classify_title("Kimi CLI — owo-mux"),
+        Some(DetectedAgentKind::Kimi)
+    );
+    assert_eq!(
+        parse_footer_telemetry_and_agent(&["kimi-k2 · context: 31% · ~/repo".to_string()])
+            .detected_agent,
+        Some(DetectedAgentKind::Kimi)
     );
     assert_eq!(
         BuddyIconId::parse_wire_id("agent:opencode"),
@@ -988,4 +1016,86 @@ fn footer_detects_claude_code_from_real_harness_statusline_row() {
     assert_eq!(scan.detected_agent, Some(DetectedAgentKind::ClaudeCode));
     assert_eq!(scan.telemetry.context_used_percent, Some(13));
     assert_eq!(scan.telemetry.active_subagents, None);
+}
+
+#[test]
+fn big_five_harness_profiles_cover_session_terminal_and_interaction_contracts() {
+    assert_eq!(
+        BIG_FIVE_HARNESSES,
+        [
+            DetectedAgentKind::ClaudeCode,
+            DetectedAgentKind::GeminiAntigravity,
+            DetectedAgentKind::Codex,
+            DetectedAgentKind::Grok,
+            DetectedAgentKind::Kimi,
+        ]
+    );
+
+    for kind in BIG_FIVE_HARNESSES {
+        let profile = kind.harness_profile();
+        assert_eq!(profile.kind, kind);
+        assert!(profile.is_big_five);
+        assert!(kind.is_big_five());
+        // Session (left panel) baseline contract
+        assert!(profile.supports_session_status);
+        assert!(profile.supports_session_name);
+        // Terminal (middle panel) baseline contract
+        assert!(profile.supports_model);
+        assert!(profile.supports_context_percent);
+        assert!(profile.supports_workspace);
+        // Signals baseline
+        assert!(profile.supports_osc_signals);
+        assert!(profile.supports_viewport_cues);
+        // Terminal interaction contract
+        assert_eq!(profile.scroll_behavior, HarnessScrollBehavior::StickyBottom);
+        assert!(profile.bracketed_paste);
+        assert_eq!(profile.file_drop_quoting, FileDropQuoting::ShellEscaped);
+    }
+
+    // Per-harness differentiation across the Big 5.
+    let claude = DetectedAgentKind::ClaudeCode.harness_profile();
+    assert!(claude.supports_subagents);
+    assert!(claude.supports_quota_pace);
+    assert!(claude.supports_lifecycle_hooks);
+    assert!(claude.supports_structured_telemetry);
+
+    let agy = DetectedAgentKind::GeminiAntigravity.harness_profile();
+    assert!(agy.supports_subagents);
+    assert!(agy.supports_quota_pace);
+    assert!(!agy.supports_lifecycle_hooks);
+    assert!(agy.supports_structured_telemetry);
+
+    let codex = DetectedAgentKind::Codex.harness_profile();
+    assert!(codex.supports_subagents);
+    assert!(codex.supports_quota_pace);
+    assert!(!codex.supports_lifecycle_hooks);
+    assert!(codex.supports_structured_telemetry);
+
+    let grok = DetectedAgentKind::Grok.harness_profile();
+    assert!(!grok.supports_subagents);
+    assert!(!grok.supports_quota_pace);
+    assert!(!grok.supports_lifecycle_hooks);
+    assert!(grok.supports_structured_telemetry);
+
+    let kimi = DetectedAgentKind::Kimi.harness_profile();
+    assert!(!kimi.supports_subagents);
+    assert!(!kimi.supports_quota_pace);
+    assert!(!kimi.supports_lifecycle_hooks);
+    assert!(!kimi.supports_structured_telemetry);
+
+    // Non-Big-5 agents and plain Shell.
+    for non_big_five in [
+        DetectedAgentKind::GeminiCli,
+        DetectedAgentKind::OpenCli,
+        DetectedAgentKind::Shell,
+    ] {
+        assert!(!non_big_five.is_big_five());
+        assert!(!non_big_five.harness_profile().is_big_five);
+    }
+    let shell = DetectedAgentKind::Shell.harness_profile();
+    assert!(!shell.supports_model);
+    assert!(!shell.supports_context_percent);
+    assert!(!shell.supports_quota_pace);
+    assert!(!shell.supports_viewport_cues);
+    assert!(shell.supports_workspace);
 }

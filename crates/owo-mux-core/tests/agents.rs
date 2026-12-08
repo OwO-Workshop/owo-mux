@@ -35,7 +35,7 @@ fn builtin_agent_registry_ships_all_nine_validated_profiles() -> Result<(), Core
     assert_eq!(
         BUILTIN_AGENT_IDS,
         [
-            "agy", "claude", "codex", "grok", "opencode", "goose", "crush", "aider", "zsh"
+            "agy", "claude", "codex", "grok", "kimi", "opencode", "goose", "crush", "aider", "zsh"
         ]
     );
 
@@ -628,6 +628,37 @@ fn grok_builtin_profile_and_status_line_overlay_respect_existing_config() -> Res
         }),
         None,
         "unreadable config.toml must fail closed without overwriting"
+    );
+    Ok(())
+}
+
+#[test]
+fn kimi_builtin_profile_supports_dispatch_and_telemetry_keywords() -> Result<(), CoreError> {
+    let registry = AgentRegistry::builtin();
+    let kimi = registry
+        .get("kimi")
+        .ok_or_else(|| CoreError::backend("test", "missing built-in kimi profile"))?;
+    assert_eq!(kimi.command, "kimi");
+    assert_eq!(kimi.skip_permissions_flag.as_deref(), Some("--yolo"));
+    assert_eq!(
+        kimi.telemetry_keywords,
+        vec![
+            "kimi".to_string(),
+            "kimi-cli".to_string(),
+            "kimi-".to_string()
+        ]
+    );
+    assert_eq!(
+        registry.build_invocation("kimi", "Fix #519"),
+        vec!["--prompt".to_string(), "Fix #519".to_string()]
+    );
+    assert_eq!(
+        registry.build_invocation_with_options("kimi", "Fix #519", true),
+        vec![
+            "--yolo".to_string(),
+            "--prompt".to_string(),
+            "Fix #519".to_string()
+        ]
     );
     Ok(())
 }
