@@ -6818,6 +6818,7 @@ impl CockpitShell {
                     session_id
                 }
                 Err(err) => {
+                    let _ = blur_docked_helper_pane(&mut self.helper_pane_focused);
                     self.last_error = Some(err.to_string());
                     cx.notify();
                     return None;
@@ -6885,6 +6886,11 @@ impl CockpitShell {
 
     /// Routes keyboard focus into the docked Right Panel OwO Helper PTY without stealing center-stage selection.
     pub(crate) fn focus_docked_helper_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runtime.controller().helper_session_id().is_none() {
+            let dirty_mask = blur_docked_helper_pane(&mut self.helper_pane_focused);
+            self.notify_panels(dirty_mask, cx);
+            return;
+        }
         let changed = !self.helper_pane_focused;
         self.helper_pane_focused = true;
         self.focus_handle.focus(window);
@@ -8908,6 +8914,7 @@ impl CockpitShell {
                     return (Err(ControlError::Core(err)), false);
                 }
                 self.active_context_override = None;
+                let _ = blur_docked_helper_pane(&mut self.helper_pane_focused);
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
                 if tab == RightDrawerTab::Transcripts && self.should_probe_speak_bridge() {
@@ -11524,6 +11531,7 @@ impl CockpitShell {
             }
         } else if mode == SpeakTabMode::Always {
             self.active_context_override = None;
+            let _ = blur_docked_helper_pane(&mut self.helper_pane_focused);
             match self
                 .runtime
                 .select_right_drawer_tab(RightDrawerTab::Transcripts)
@@ -12115,6 +12123,7 @@ impl CockpitShell {
     /// Toggles the `Tickets` tab inside the unified right drawer (`Cmd+Shift+T`).
     pub(crate) fn toggle_tickets_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_context_override = None;
+        let _ = blur_docked_helper_pane(&mut self.helper_pane_focused);
         match self.runtime.toggle_panel(PanelSlot::Tickets) {
             Ok(_) => {
                 self.last_error = None;
@@ -13206,6 +13215,7 @@ impl CockpitShell {
     /// Toggles the `Artifacts` tab inside the unified right drawer (`Cmd+Shift+A`).
     pub(crate) fn toggle_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_context_override = None;
+        let _ = blur_docked_helper_pane(&mut self.helper_pane_focused);
         match self.runtime.toggle_panel(PanelSlot::Artifact) {
             Ok(visible) => {
                 self.sync_right_drawer_side_effects(cx);
@@ -17042,13 +17052,15 @@ impl CockpitShell {
         }
     }
 
-    /// Focuses the terminal surface, dismisses non-terminal overlays, and stops event propagation.
+    /// Focuses the terminal surface, blurs docked Helper focus, dismisses non-terminal overlays, and stops event propagation.
     fn focus_terminal_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dirty_mask = blur_docked_helper_pane(&mut self.helper_pane_focused);
         self.focus_handle.focus(window);
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
         self.tickets.dismiss_runbook_popover();
+        self.notify_panels(dirty_mask, cx);
         cx.stop_propagation();
     }
 
@@ -22913,6 +22925,16 @@ const HELPER_INITIAL_PROMPT: &str = "/owo-harness:owo";
 const DEFAULT_AGY_HELPER_MODEL: &str = "gemini-4-neon-low";
 /// Default reasoning effort passed when OwO Helper launches Antigravity (`agy`) and `[dispatch].helper_effort` is unset.
 const DEFAULT_AGY_HELPER_EFFORT: &str = "low";
+
+/// Clears docked Helper pane focus and returns the `PanelDirtyMask` required to repaint focus rings
+/// (`RIGHT_DRAWER | TERMINAL` when focus changed, `PanelDirtyMask::NONE` when already blurred).
+fn blur_docked_helper_pane(helper_pane_focused: &mut bool) -> PanelDirtyMask {
+    if std::mem::replace(helper_pane_focused, false) {
+        PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::TERMINAL)
+    } else {
+        PanelDirtyMask::NONE
+    }
+}
 
 /// Resolves which terminal Session receives keyboard/paste input: the docked Right Panel Helper PTY when
 /// visible and focused, or the active center-stage Session otherwise.
@@ -29127,6 +29149,46 @@ command = "true"
             }),
             PanelDirtyMask::RIGHT_DRAWER
         );
+    }
+
+    #[test]
+    fn blur_docked_helper_pane_clears_focus_repaints_both_panes_and_restores_center_input() {
+        let center_id = SessionId::new(1);
+        let helper_id = SessionId::new(2);
+        let mut helper_pane_focused = true;
+
+        assert_eq!(
+            resolve_terminal_input_target(
+                Some(center_id),
+                Some(helper_id),
+                true,
+                helper_pane_focused,
+            ),
+            Some(helper_id)
+        );
+
+        let dirty = blur_docked_helper_pane(&mut helper_pane_focused);
+        assert!(!helper_pane_focused);
+        assert_eq!(
+            dirty,
+            PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::TERMINAL)
+        );
+        assert_eq!(
+            resolve_terminal_input_target(
+                Some(center_id),
+                Some(helper_id),
+                true,
+                helper_pane_focused,
+            ),
+            Some(center_id)
+        );
+
+        // Subsequent blurs while already unfocused are strict 0 Hz no-ops.
+        assert_eq!(
+            blur_docked_helper_pane(&mut helper_pane_focused),
+            PanelDirtyMask::NONE
+        );
+        assert!(!helper_pane_focused);
     }
 
     #[test]
