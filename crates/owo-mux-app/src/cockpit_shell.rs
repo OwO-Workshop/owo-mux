@@ -1131,6 +1131,8 @@ pub struct CockpitShell {
     close_button_hold: Option<CloseButtonHoldState>,
     /// Monotonic generation counter invalidating stale `on_next_frame` callbacks for `close_button_hold`.
     close_button_hold_generation: u64,
+    /// Last short-click on a Sidebar Session `×` button, used to detect double-clicks and show the "Hold to close" toast.
+    last_close_button_short_click: Option<(SessionId, Instant)>,
     /// `true` while the multi-line paste prompt is open; the macOS sheet opens a tick later, so without it a quick double Cmd+V pastes twice.
     paste_confirm_pending: bool,
     /// Live per-Host telemetry state for the built-in `owo-mux://system-monitor` WebView Session.
@@ -1968,6 +1970,7 @@ impl CockpitShell {
             close_confirm_modal: None,
             close_button_hold: None,
             close_button_hold_generation: 0,
+            last_close_button_short_click: None,
             paste_confirm_pending: false,
             system_monitor: None,
             system_monitor_poll_task: None,
@@ -2463,6 +2466,7 @@ impl CockpitShell {
             close_confirm_modal: None,
             close_button_hold: None,
             close_button_hold_generation: 0,
+            last_close_button_short_click: None,
             paste_confirm_pending: false,
             system_monitor: None,
             system_monitor_poll_task: None,
@@ -6980,38 +6984,20 @@ impl CockpitShell {
         self.dismiss_artifact_hover_preview_internal();
     }
 
-    /// Handles interactive UI requests to close `session_id` (Sidebar `×`, `⌘W`, or Sidebar context menu `Close`).
+    /// Handles interactive UI requests to close `session_id` (`⌘W` or Sidebar context menu `Close`).
     ///
-    /// Opens the centered confirmation modal when `app_settings.confirm_close_session` is enabled;
-    /// otherwise closes `session_id` immediately. Programmatic `ControlCommand::CloseSession` calls
-    /// `close_session_inner` directly and never blocks on this modal.
+    /// Closes `session_id` immediately without opening a blocking confirmation modal.
+    /// Sidebar `×` uses `begin_close_session_button_press` / `finish_close_session_button_release`,
+    /// where `app_settings.confirm_close_session` controls hold-to-close vs single-click close.
     pub(crate) fn close_session_by_id(
         &mut self,
         session_id: SessionId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let decision = {
-            let session_info = self
-                .runtime
-                .controller()
-                .session(session_id)
-                .map(|session| (session.title.as_str(), session.host_id.as_str()));
-            resolve_interactive_close_decision(
-                self.app_settings.confirm_close_session,
-                session_id,
-                session_info,
-            )
-        };
-        match decision {
-            InteractiveCloseDecision::Prompt(modal) => {
-                self.open_close_session_confirm(modal, cx);
-            }
-            InteractiveCloseDecision::CloseImmediately(target_id) => {
-                let _ = self.close_session_inner(target_id, Some(window), true, cx);
-                cx.notify();
-            }
-            InteractiveCloseDecision::IgnoreMissing => {}
+        if self.runtime.controller().session(session_id).is_some() {
+            let _ = self.close_session_inner(session_id, Some(window), true, cx);
+            cx.notify();
         }
     }
 
@@ -7057,11 +7043,22 @@ impl CockpitShell {
         match release_close_button_hold(&mut self.close_button_hold, session_id, Instant::now()) {
             CloseButtonHoldRelease::Ignored => false,
             CloseButtonHoldRelease::ShortClick(target_id) => {
+                let now = Instant::now();
+                if record_close_button_short_click(
+                    &mut self.last_close_button_short_click,
+                    target_id,
+                    now,
+                ) {
+                    self.push_toast(
+                        ToastRequest::new(ToastKind::Info, "Hold × to close session"),
+                        cx,
+                    );
+                }
                 self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
-                self.close_session_by_id(target_id, window, cx);
                 true
             }
             CloseButtonHoldRelease::Completed(target_id) => {
+                self.last_close_button_short_click = None;
                 if self.runtime.controller().session(target_id).is_some() {
                     let _ = self.close_session_inner(target_id, Some(window), true, cx);
                     cx.notify();
@@ -7118,25 +7115,6 @@ impl CockpitShell {
                 false
             }
         }
-    }
-
-    /// Opens the centered confirmation modal, occluding native `WKWebView`s and dismissing transient popovers.
-    fn open_close_session_confirm(
-        &mut self,
-        modal: CloseSessionConfirmModal,
-        cx: &mut Context<Self>,
-    ) {
-        self.runtime.cancel_pending_prompt_edits();
-        self.dismiss_transient_overlays();
-        self.terminal_selection.end_interaction();
-        if self.right_drawer_resize.end_drag() {
-            self.artifact_panel.invalidate_bounds();
-        }
-        self.close_confirm_modal = Some(modal);
-        self.pending_terminal_focus = true;
-        self.sync_modal_webview_occlusion();
-        self.reschedule_deadline_timer(cx);
-        cx.notify();
     }
 
     /// Dismisses the active Session close confirmation modal without closing the target Session.
@@ -23810,11 +23788,37 @@ impl CloseButtonHoldState {
 
     fn progress_at(&self, now: Instant) -> f32 {
         let elapsed = now.saturating_duration_since(self.started_at);
-        (elapsed.as_secs_f32() / CLOSE_BUTTON_HOLD_DURATION.as_secs_f32()).clamp(0.0, 1.0)
+        let raw = (elapsed.as_secs_f32() / CLOSE_BUTTON_HOLD_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        CLOSE_BUTTON_HOLD_INITIAL_FILL + (1.0 - CLOSE_BUTTON_HOLD_INITIAL_FILL) * raw
     }
 
     fn is_complete_at(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.started_at) >= CLOSE_BUTTON_HOLD_DURATION
+    }
+}
+
+/// Initial visual fill fraction shown immediately on `MouseDown` so users see the hold-to-close affordance.
+const CLOSE_BUTTON_HOLD_INITIAL_FILL: f32 = 0.5;
+/// Double-click window for short clicks on the Sidebar `×` button to trigger the "Hold to close" toast.
+const CLOSE_BUTTON_DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(600);
+
+/// Records a short click on `session_id`'s Sidebar `×` button and returns `true` when it completes
+/// a double-click within `CLOSE_BUTTON_DOUBLE_CLICK_WINDOW` (resetting the tracker so triple-clicks don't spam).
+fn record_close_button_short_click(
+    last_short_click: &mut Option<(SessionId, Instant)>,
+    session_id: SessionId,
+    now: Instant,
+) -> bool {
+    let is_double_click = last_short_click.is_some_and(|(prev_id, prev_at)| {
+        prev_id == session_id
+            && now.saturating_duration_since(prev_at) <= CLOSE_BUTTON_DOUBLE_CLICK_WINDOW
+    });
+    if is_double_click {
+        *last_short_click = None;
+        true
+    } else {
+        *last_short_click = Some((session_id, now));
+        false
     }
 }
 
@@ -28573,12 +28577,36 @@ command = "true"
         let hold = CloseButtonHoldState::new(target_id, start, 1);
 
         assert_eq!(CLOSE_BUTTON_HOLD_DURATION, Duration::from_millis(400));
-        assert!((hold.progress_at(start) - 0.0).abs() < f32::EPSILON);
-        assert!((hold.progress_at(start + Duration::from_millis(200)) - 0.5).abs() < 0.001);
+        assert!((hold.progress_at(start) - 0.5).abs() < f32::EPSILON);
+        assert!((hold.progress_at(start + Duration::from_millis(200)) - 0.75).abs() < 0.001);
         assert!((hold.progress_at(start + Duration::from_millis(400)) - 1.0).abs() < f32::EPSILON);
         assert!((hold.progress_at(start + Duration::from_millis(650)) - 1.0).abs() < f32::EPSILON);
         assert!(!hold.is_complete_at(start + Duration::from_millis(399)));
         assert!(hold.is_complete_at(start + Duration::from_millis(400)));
+
+        // Double-click detection on short clicks triggers "Hold to close" toast once and resets.
+        let mut last_short = None;
+        assert!(!record_close_button_short_click(&mut last_short, target_id, start));
+        assert!(record_close_button_short_click(
+            &mut last_short,
+            target_id,
+            start + Duration::from_millis(300)
+        ));
+        assert!(!record_close_button_short_click(
+            &mut last_short,
+            target_id,
+            start + Duration::from_millis(400)
+        ));
+        assert!(!record_close_button_short_click(
+            &mut last_short,
+            other_id,
+            start + Duration::from_millis(500)
+        ));
+        assert!(!record_close_button_short_click(
+            &mut last_short,
+            other_id,
+            start + Duration::from_millis(1200)
+        ));
 
         // Tick transitions: idle, stale generation, holding, blocked (blur/modal), missing session, completion.
         let mut active: Option<CloseButtonHoldState> = None;
