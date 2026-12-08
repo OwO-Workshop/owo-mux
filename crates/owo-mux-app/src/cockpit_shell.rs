@@ -6669,11 +6669,17 @@ impl CockpitShell {
             cx.notify();
             return;
         };
-        let default_agent = self.tickets.resolved_default_agent();
+        let helper_agent = self
+            .tickets
+            .config
+            .helper_agent
+            .clone()
+            .unwrap_or_else(|| self.tickets.resolved_default_agent());
         let login_shell = LocalPtySessionBackend::default_login_shell();
         let (profile_id, spawn_command) = resolve_helper_session_spawn_command(
             &self.tickets.config.agents,
-            &default_agent,
+            &helper_agent,
+            self.tickets.config.helper_model.as_deref(),
             self.app_settings.dangerously_skip_permissions,
             &local_host,
             &login_shell,
@@ -22205,12 +22211,19 @@ fn resolve_agent_profile_spawn_command(
     Some((profile.id.clone(), spawn))
 }
 
-/// Resolves the local spawn command for the dedicated OwO Helper session, launching the resolved
-/// coding agent profile with `/owo` pre-loaded (or falling back to an interactive local login shell
-/// when only `zsh` / no prompt-capable coding agent is available).
+/// Initial slash-command prompt sent to OwO Helper (uses the native `owo-harness` plugin prefix).
+const HELPER_INITIAL_PROMPT: &str = "/owo-harness:owo";
+/// Default model passed when OwO Helper launches Antigravity (`agy`) and `[dispatch].helper_model` is unset.
+const DEFAULT_AGY_HELPER_MODEL: &str = "gemini-4-neon-medium";
+
+/// Resolves the local spawn command for the dedicated OwO Helper session, launching the configured
+/// `[dispatch].helper_agent` (or default coding agent profile) with `/owo-harness:owo` pre-loaded
+/// and `--model` (defaulting to Neon on `agy`), or falling back to an interactive local login shell
+/// when only `zsh` / no prompt-capable coding agent is available.
 fn resolve_helper_session_spawn_command(
     agents: &AgentRegistry,
     profile_id: &str,
+    helper_model: Option<&str>,
     dangerously_skip_permissions: bool,
     host: &Host,
     login_shell: &str,
@@ -22235,11 +22248,23 @@ fn resolve_helper_session_spawn_command(
             },
         );
     }
-    let prompt_args: Vec<String> = profile
-        .prompt_args
-        .iter()
-        .map(|arg| arg.replace("{prompt}", "/owo"))
-        .collect();
+    let resolved_model = helper_model.or_else(|| {
+        profile
+            .id
+            .eq_ignore_ascii_case("agy")
+            .then_some(DEFAULT_AGY_HELPER_MODEL)
+    });
+    let mut prompt_args: Vec<String> = Vec::new();
+    if let Some(model) = resolved_model {
+        prompt_args.push("--model".to_string());
+        prompt_args.push(model.to_string());
+    }
+    prompt_args.extend(
+        profile
+            .prompt_args
+            .iter()
+            .map(|arg| arg.replace("{prompt}", HELPER_INITIAL_PROMPT)),
+    );
     let args =
         agents.apply_skip_permissions_flag(&profile.id, prompt_args, dangerously_skip_permissions);
     let args = if matches!(host.kind, HostKind::Local) {
@@ -22391,6 +22416,7 @@ fn restore_startup_sessions(
                     let (resolved_id, spawn_cmd) = resolve_helper_session_spawn_command(
                         agents,
                         profile_id,
+                        None,
                         dangerously_skip_permissions,
                         &local_host,
                         &login_shell,
@@ -29555,27 +29581,78 @@ command = "true"
         let agents = AgentRegistry::builtin();
         let local_host = Host::local(HostId::new("local"), "Local");
 
-        let (claude_id, claude_spawn) =
-            resolve_helper_session_spawn_command(&agents, "claude", false, &local_host, "/bin/zsh");
+        let (claude_id, claude_spawn) = resolve_helper_session_spawn_command(
+            &agents,
+            "claude",
+            None,
+            false,
+            &local_host,
+            "/bin/zsh",
+        );
         assert_eq!(claude_id.as_deref(), Some("claude"));
         assert!(claude_spawn.program.is_some());
         assert!(
-            claude_spawn.args.iter().any(|arg| arg.contains("/owo")),
-            "claude helper spawn must pass /owo prompt: {:?}",
+            claude_spawn
+                .args
+                .iter()
+                .any(|arg| arg.contains("/owo-harness:owo")),
+            "claude helper spawn must pass /owo-harness:owo prompt: {:?}",
             claude_spawn.args
         );
 
-        let (agy_id, agy_spawn) =
-            resolve_helper_session_spawn_command(&agents, "agy", false, &local_host, "/bin/zsh");
+        // Default agy helper passes Gemini 4 Neon model and /owo-harness:owo.
+        let (agy_id, agy_spawn) = resolve_helper_session_spawn_command(
+            &agents,
+            "agy",
+            None,
+            false,
+            &local_host,
+            "/bin/zsh",
+        );
         assert_eq!(agy_id.as_deref(), Some("agy"));
         assert!(
-            agy_spawn.args.iter().any(|arg| arg.contains("/owo")),
-            "agy helper spawn must pass /owo prompt: {:?}",
+            agy_spawn
+                .args
+                .iter()
+                .any(|arg| arg.contains("/owo-harness:owo")),
+            "agy helper spawn must pass /owo-harness:owo prompt: {:?}",
+            agy_spawn.args
+        );
+        assert!(
+            agy_spawn
+                .args
+                .iter()
+                .any(|arg| arg.contains("gemini-4-neon-medium")),
+            "agy helper spawn must default to Neon model: {:?}",
             agy_spawn.args
         );
 
-        let (zsh_id, zsh_spawn) =
-            resolve_helper_session_spawn_command(&agents, "zsh", false, &local_host, "/bin/zsh");
+        // Explicit helper_model overrides the default model.
+        let (_, custom_spawn) = resolve_helper_session_spawn_command(
+            &agents,
+            "agy",
+            Some("gemini-4-neon-high"),
+            false,
+            &local_host,
+            "/bin/zsh",
+        );
+        assert!(
+            custom_spawn
+                .args
+                .iter()
+                .any(|arg| arg.contains("gemini-4-neon-high")),
+            "explicit helper_model must override default: {:?}",
+            custom_spawn.args
+        );
+
+        let (zsh_id, zsh_spawn) = resolve_helper_session_spawn_command(
+            &agents,
+            "zsh",
+            None,
+            false,
+            &local_host,
+            "/bin/zsh",
+        );
         assert_eq!(zsh_id.as_deref(), Some("zsh"));
         assert!(zsh_spawn.program.is_none());
         assert!(zsh_spawn.args.is_empty());
