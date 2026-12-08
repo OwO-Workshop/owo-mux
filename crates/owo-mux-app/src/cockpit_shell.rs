@@ -1148,8 +1148,8 @@ pub struct CockpitShell {
     status_bar_agent_context_by_session: HashMap<SessionId, AgentContextSnapshot>,
     /// Per-Session last structured-context probe timestamp used to pace periodic unfocused local refreshes.
     status_bar_agent_context_polled_at: HashMap<SessionId, Instant>,
-    /// Per-Session highest applied Claude hook `(seq, lifecycle_seq, file_mtime)` (`#484`).
-    claude_hook_seen_by_session: HashMap<SessionId, (u64, u64, Option<std::time::SystemTime>)>,
+    /// Per-Session highest applied Claude hook `(seq, lifecycle_seq, context_reset_seq, file_mtime)` (`#484`, `#498`).
+    claude_hook_seen_by_session: HashMap<SessionId, ClaudeHookSeenState>,
     /// Last monotonic timestamp in ms when local Claude hook/statusLine files were polled (`#484`).
     last_claude_hook_poll_ms: u64,
     /// Background Utility-QoS refresh task active while window is active and status bar or unfocused local agents need polling (0 Hz when window inactive).
@@ -3521,92 +3521,13 @@ impl CockpitShell {
         let Some(home) = std::env::var_os("HOME").filter(|raw| !raw.is_empty()) else {
             return false;
         };
-        let home_path = Path::new(&home);
-        let local_host_id = self.runtime.local_host_id().clone();
-        let local_session_ids: Vec<SessionId> = self
-            .runtime
-            .controller()
-            .sessions()
-            .iter()
-            .filter(|s| {
-                s.host_id == local_host_id
-                    && matches!(
-                        s.detected_agent,
-                        DetectedAgentKind::ClaudeCode | DetectedAgentKind::Shell
-                    )
-            })
-            .map(|s| s.id)
-            .collect();
-        let mut changed = false;
-        for session_id in local_session_ids {
-            let path = claude_telemetry_session_path(home_path, session_id.raw());
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                continue;
-            }
-            let mtime = meta.modified().ok();
-            let (prev_seq, prev_lifecycle_seq, prev_mtime) = self
-                .claude_hook_seen_by_session
-                .get(&session_id)
-                .copied()
-                .unwrap_or((0, 0, None));
-            if mtime.is_some() && mtime == prev_mtime {
-                continue;
-            }
-            let Some(state) = load_claude_hook_telemetry_from_home(home_path, session_id.raw())
-            else {
-                continue;
-            };
-            if state.seq == 0 || state.seq <= prev_seq {
-                self.claude_hook_seen_by_session
-                    .insert(session_id, (prev_seq, prev_lifecycle_seq, mtime));
-                continue;
-            }
-            let lifecycle_advanced = state.lifecycle_seq > prev_lifecycle_seq;
-            self.claude_hook_seen_by_session.insert(
-                session_id,
-                (state.seq, state.lifecycle_seq.max(prev_lifecycle_seq), mtime),
-            );
-            let telemetry = state.to_session_telemetry();
-            let program_state = lifecycle_advanced
-                .then(|| state.lifecycle_program_status_state())
-                .flatten();
-            let clear_context = state.context.is_none();
-            match self.runtime.apply_layer1_agent_telemetry(
-                session_id,
-                program_state,
-                Some(telemetry),
-                clear_context,
-                now_ms,
-            ) {
-                Ok(updated) => changed |= updated,
-                Err(err) => eprintln!(
-                    "owo-mux failed to apply Claude hook telemetry for {session_id}: {err}"
-                ),
-            }
-            match state.context {
-                Some(ctx) => {
-                    let prev_ctx = self.status_bar_agent_context_by_session.get(&session_id);
-                    if prev_ctx != Some(&ctx) {
-                        self.status_bar_agent_context_by_session
-                            .insert(session_id, ctx);
-                        changed = true;
-                    }
-                }
-                None => {
-                    if self
-                        .status_bar_agent_context_by_session
-                        .remove(&session_id)
-                        .is_some()
-                    {
-                        changed = true;
-                    }
-                }
-            }
-        }
-        changed
+        poll_local_claude_hook_telemetry_from_home(
+            Path::new(&home),
+            &mut self.runtime,
+            &mut self.claude_hook_seen_by_session,
+            &mut self.status_bar_agent_context_by_session,
+            now_ms,
+        )
     }
 
     /// Returns live remote `tmux` panes that were left unattached so the Session Tracker can list and attach them on demand.
@@ -24765,6 +24686,110 @@ const fn should_allow_artifact_hover_preview(
     window_is_active && !has_open_modal_overlay && !buddy_picker_open && artifact_panel_visible
 }
 
+/// Per-Session highest applied Claude hook `(seq, lifecycle_seq, context_reset_seq, file_mtime)` (`#484`, `#498`).
+type ClaudeHookSeenState = (u64, u64, u64, Option<std::time::SystemTime>);
+
+/// Polls per-session structured Claude Code hook/statusLine files (`session-<id>.json`) under
+/// `home_path` and applies newly written Layer-1 state, `active_subagents`, and context only to
+/// local Claude/Shell sessions. Clears existing Layer 1/2/3 context and status-bar context cache
+/// only when `context_reset_seq` advances (`#484`, `#498`).
+fn poll_local_claude_hook_telemetry_from_home<S: SessionBackend, T: TerminalBackend>(
+    home_path: &Path,
+    runtime: &mut CockpitRuntime<S, T>,
+    claude_hook_seen_by_session: &mut HashMap<SessionId, ClaudeHookSeenState>,
+    status_bar_agent_context_by_session: &mut HashMap<SessionId, AgentContextSnapshot>,
+    now_ms: u64,
+) -> bool {
+    let local_host_id = runtime.local_host_id().clone();
+    let local_session_ids: Vec<SessionId> = runtime
+        .controller()
+        .sessions()
+        .iter()
+        .filter(|s| {
+            s.host_id == local_host_id
+                && matches!(
+                    s.detected_agent,
+                    DetectedAgentKind::ClaudeCode | DetectedAgentKind::Shell
+                )
+        })
+        .map(|s| s.id)
+        .collect();
+    let mut changed = false;
+    for session_id in local_session_ids {
+        let path = claude_telemetry_session_path(home_path, session_id.raw());
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let mtime = meta.modified().ok();
+        let (prev_seq, prev_lifecycle_seq, prev_context_reset_seq, prev_mtime) =
+            claude_hook_seen_by_session
+                .get(&session_id)
+                .copied()
+                .unwrap_or((0, 0, 0, None));
+        if mtime.is_some() && mtime == prev_mtime {
+            continue;
+        }
+        let Some(state) = load_claude_hook_telemetry_from_home(home_path, session_id.raw()) else {
+            continue;
+        };
+        if state.seq == 0 || state.seq <= prev_seq {
+            claude_hook_seen_by_session.insert(
+                session_id,
+                (prev_seq, prev_lifecycle_seq, prev_context_reset_seq, mtime),
+            );
+            continue;
+        }
+        let lifecycle_advanced = state.lifecycle_seq > prev_lifecycle_seq;
+        let clear_context = state.context_reset_seq > prev_context_reset_seq;
+        claude_hook_seen_by_session.insert(
+            session_id,
+            (
+                state.seq,
+                state.lifecycle_seq.max(prev_lifecycle_seq),
+                state.context_reset_seq.max(prev_context_reset_seq),
+                mtime,
+            ),
+        );
+        let telemetry = state.to_session_telemetry();
+        let program_state = lifecycle_advanced
+            .then(|| state.lifecycle_program_status_state())
+            .flatten();
+        match runtime.apply_layer1_agent_telemetry(
+            session_id,
+            program_state,
+            Some(telemetry),
+            clear_context,
+            now_ms,
+        ) {
+            Ok(updated) => changed |= updated,
+            Err(err) => {
+                eprintln!("owo-mux failed to apply Claude hook telemetry for {session_id}: {err}")
+            }
+        }
+        match state.context {
+            Some(ctx) => {
+                let prev_ctx = status_bar_agent_context_by_session.get(&session_id);
+                if prev_ctx != Some(&ctx) {
+                    status_bar_agent_context_by_session.insert(session_id, ctx);
+                    changed = true;
+                }
+            }
+            None if clear_context
+                && status_bar_agent_context_by_session
+                    .remove(&session_id)
+                    .is_some() =>
+            {
+                changed = true;
+            }
+            None => {}
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use owo_mux_core::{SimSessionBackend, SimTerminalBackend, save_sessions_state_atomic};
@@ -29499,5 +29524,146 @@ command = "true"
         assert_eq!(zsh_id.as_deref(), Some("zsh"));
         assert!(zsh_spawn.program.is_none());
         assert!(zsh_spawn.args.is_empty());
+    }
+
+    #[test]
+    fn claude_lifecycle_hooks_without_context_preserve_telemetry_until_context_reset_seq_advances()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use owo_mux_core::{
+            ClaudeHookTelemetryState, save_claude_hook_telemetry_to_home,
+        };
+
+        let mut runtime = build_sim_runtime()?;
+        let local_host = runtime.local_host_id().clone();
+        let session_id = runtime.spawn_session(
+            &local_host,
+            "claude".to_string(),
+            None,
+            Vec::new(),
+            None,
+        )?;
+        let sid_1 = "11111111-1111-4111-8111-111111111111";
+        let sid_2 = "22222222-2222-4222-8222-222222222222";
+        let home = std::env::temp_dir().join(format!(
+            "owo-mux-ctx-window-wipe-test-{}-{}",
+            std::process::id(),
+            session_id.raw()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+
+        let seeded_ctx = AgentContextSnapshot {
+            context_used_percent: 42,
+            context_tokens: 420_000,
+            context_window: 1_000_000,
+            formatted_tokens: "420k".to_string(),
+            model_label: Some("Claude Opus 4.6".to_string()),
+            effort_label: Some("high".to_string()),
+            raw_model: Some("claude-opus-4-6".to_string()),
+        };
+
+        let mut seen = HashMap::new();
+        let mut status_bar_ctx = HashMap::new();
+        runtime.set_session_fallback_context_percent(session_id, Some(42), 1_050)?;
+        status_bar_ctx.insert(session_id, seeded_ctx.clone());
+
+        // Lifecycle hooks with state.context == None must NOT wipe existing context telemetry.
+        let mut hook_state = ClaudeHookTelemetryState::default();
+        assert!(hook_state.apply_claude_lifecycle_hook_json(
+            "SessionStart",
+            &format!(r#"{{"session_id":"{sid_1}","source":"startup"}}"#),
+            1_100,
+        ));
+        assert!(hook_state.apply_claude_lifecycle_hook_json("UserPromptSubmit", "{}", 1_150));
+        assert_eq!(hook_state.context_reset_seq, 0);
+        assert!(hook_state.context.is_none());
+        save_claude_hook_telemetry_to_home(&home, session_id.raw(), &hook_state)?;
+
+        assert!(poll_local_claude_hook_telemetry_from_home(
+            &home,
+            &mut runtime,
+            &mut seen,
+            &mut status_bar_ctx,
+            1_200,
+        ));
+        let session = runtime
+            .controller()
+            .session(session_id)
+            .ok_or("missing session")?;
+        assert_eq!(session.telemetry.context_used_percent, Some(42));
+        assert_eq!(status_bar_ctx.get(&session_id), Some(&seeded_ctx));
+
+        // SessionStart(source="clear") increments context_reset_seq and clears stale context.
+        assert!(hook_state.apply_claude_lifecycle_hook_json(
+            "SessionStart",
+            &format!(r#"{{"session_id":"{sid_1}","source":"clear"}}"#),
+            1_300,
+        ));
+        assert_eq!(hook_state.context_reset_seq, 1);
+        save_claude_hook_telemetry_to_home(&home, session_id.raw(), &hook_state)?;
+
+        assert!(poll_local_claude_hook_telemetry_from_home(
+            &home,
+            &mut runtime,
+            &mut seen,
+            &mut status_bar_ctx,
+            1_350,
+        ));
+        let session = runtime
+            .controller()
+            .session(session_id)
+            .ok_or("missing session")?;
+        assert_eq!(session.telemetry.context_used_percent, None);
+        assert!(!status_bar_ctx.contains_key(&session_id));
+
+        // Subsequent lifecycle hook with same context_reset_seq preserves newly gathered context.
+        runtime.set_session_fallback_context_percent(session_id, Some(18), 1_400)?;
+        let fresh_ctx = AgentContextSnapshot {
+            context_used_percent: 18,
+            ..seeded_ctx.clone()
+        };
+        status_bar_ctx.insert(session_id, fresh_ctx.clone());
+        assert!(hook_state.apply_claude_lifecycle_hook_json("PreToolUse", "{}", 1_450));
+        assert_eq!(hook_state.context_reset_seq, 1);
+        save_claude_hook_telemetry_to_home(&home, session_id.raw(), &hook_state)?;
+
+        let _ = poll_local_claude_hook_telemetry_from_home(
+            &home,
+            &mut runtime,
+            &mut seen,
+            &mut status_bar_ctx,
+            1_500,
+        );
+        let session = runtime
+            .controller()
+            .session(session_id)
+            .ok_or("missing session")?;
+        assert_eq!(session.telemetry.context_used_percent, Some(18));
+        assert_eq!(status_bar_ctx.get(&session_id), Some(&fresh_ctx));
+
+        // claude_session_id change increments context_reset_seq and clears stale context again.
+        assert!(hook_state.apply_claude_lifecycle_hook_json(
+            "UserPromptSubmit",
+            &format!(r#"{{"session_id":"{sid_2}"}}"#),
+            1_550,
+        ));
+        assert_eq!(hook_state.context_reset_seq, 2);
+        save_claude_hook_telemetry_to_home(&home, session_id.raw(), &hook_state)?;
+
+        assert!(poll_local_claude_hook_telemetry_from_home(
+            &home,
+            &mut runtime,
+            &mut seen,
+            &mut status_bar_ctx,
+            1_600,
+        ));
+        let session = runtime
+            .controller()
+            .session(session_id)
+            .ok_or("missing session")?;
+        assert_eq!(session.telemetry.context_used_percent, None);
+        assert!(!status_bar_ctx.contains_key(&session_id));
+
+        let _ = std::fs::remove_dir_all(&home);
+        Ok(())
     }
 }
