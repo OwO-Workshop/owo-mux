@@ -16,6 +16,7 @@ fn make_session(id: u64, title: &str, status: SessionStatus, unread_attention: b
         host_id: HostId::new("local"),
         working_directory: Some("/workspace/demo".into()),
         status,
+        error_message: None,
         buddy_id: BuddyId::new(id),
         linked_ticket_id: None,
         unread_attention,

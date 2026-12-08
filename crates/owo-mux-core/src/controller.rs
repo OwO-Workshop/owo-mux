@@ -597,6 +597,7 @@ impl CockpitController {
             host_id: host_id.clone(),
             working_directory,
             status: SessionStatus::Running,
+            error_message: None,
             buddy_id,
             linked_ticket_id: None,
             unread_attention: false,
@@ -762,6 +763,7 @@ impl CockpitController {
             host_id: host_id.clone(),
             working_directory: None,
             status: SessionStatus::Running,
+            error_message: None,
             buddy_id,
             linked_ticket_id: None,
             unread_attention: false,
@@ -1153,8 +1155,29 @@ impl CockpitController {
             .ok_or(CoreError::UnknownSession(session_id))?;
 
         session.status = status;
+        if status != SessionStatus::Error {
+            session.error_message = None;
+        }
         session.unread_attention =
             status == SessionStatus::NeedsAttention && !is_effectively_focused;
+        Ok(())
+    }
+
+    /// Records or clears the retained error message for `session_id`.
+    pub fn set_session_error_message(
+        &mut self,
+        session_id: SessionId,
+        message: Option<String>,
+    ) -> Result<(), CoreError> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        session.error_message = message.and_then(|msg| {
+            let trimmed = msg.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
         Ok(())
     }
 

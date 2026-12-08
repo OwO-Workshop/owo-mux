@@ -1439,6 +1439,12 @@ where
                     let _ = self.clear_session_telemetry(session_id, now_ms);
                     let _ = self.reset_session_detected_agent(session_id);
                     let _ = self.sync_session_status(session_id, status);
+                    if status == SessionStatus::Error {
+                        let _ = ignore_unknown_session(
+                            self.controller
+                                .set_session_error_message(session_id, Some(message.clone())),
+                        );
+                    }
                     if first_error.is_none() {
                         first_error =
                             Some(CoreError::backend(format!("session {session_id}"), message));

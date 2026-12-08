@@ -2946,3 +2946,56 @@ fn runtime_apply_layer1_agent_telemetry_drives_status_and_subagents() -> Result<
     assert_eq!(cleared.telemetry.context_used_percent, None);
     Ok(())
 }
+
+#[test]
+fn backend_error_retains_session_error_message_in_ctl_state_and_clears_on_recovery()
+-> Result<(), CoreError> {
+    use owo_mux_core::{JsonValue, serialize_session_payload};
+
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("mini".into(), None)?;
+    runtime
+        .session_backend_mut()
+        .push_error(session_id, "tmux new-window failed: bad working directory")?;
+
+    let err = runtime.pump_events().err();
+    assert!(
+        err.is_some(),
+        "expected pump_events to surface backend error"
+    );
+
+    let session = runtime
+        .controller()
+        .session(session_id)
+        .ok_or(CoreError::UnknownSession(session_id))?;
+    assert_eq!(session.status, SessionStatus::Error);
+    assert_eq!(
+        session.error_message.as_deref(),
+        Some("tmux new-window failed: bad working directory")
+    );
+
+    let payload = serialize_session_payload(session, Some(session_id), None);
+    assert_eq!(
+        payload.get("status"),
+        Some(&JsonValue::String("error".into()))
+    );
+    assert_eq!(
+        payload.get("error_message"),
+        Some(&JsonValue::String(
+            "tmux new-window failed: bad working directory".into()
+        ))
+    );
+
+    runtime.set_session_status_with_subtitle(session_id, SessionStatus::Running, None)?;
+    let recovered = runtime
+        .controller()
+        .session(session_id)
+        .ok_or(CoreError::UnknownSession(session_id))?;
+    assert_eq!(recovered.error_message, None);
+    let recovered_payload = serialize_session_payload(recovered, Some(session_id), None);
+    assert_eq!(
+        recovered_payload.get("error_message"),
+        Some(&JsonValue::Null)
+    );
+    Ok(())
+}

@@ -501,6 +501,7 @@ mod tests {
             host_id: HostId::new(host),
             working_directory: None,
             status,
+            error_message: None,
             buddy_id: BuddyId::new(id),
             linked_ticket_id: None,
             unread_attention: false,

@@ -540,6 +540,8 @@ pub struct Session {
     pub working_directory: Option<String>,
     /// Current detected lifecycle status driving status dots and Buddy pose animations.
     pub status: SessionStatus,
+    /// Latest backend or spawn error message retained while `status == SessionStatus::Error` (`None` otherwise).
+    pub error_message: Option<String>,
     /// Identifier of the animated Buddy paired 1-to-1 with this Session.
     pub buddy_id: BuddyId,
     /// Linked GitHub Ticket identifier if this Session was dispatched from or attached to a Ticket.

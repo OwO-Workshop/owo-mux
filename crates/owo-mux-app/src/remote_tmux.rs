@@ -944,6 +944,14 @@ struct PendingSpawn {
     deferred: Vec<WorkerCommand>,
 }
 
+/// `new-window` spawn queued while a `Connecting` transport awaits its first wire frame (`handshake_confirmed`).
+struct DeferredSpawn {
+    session_id: SessionId,
+    command: String,
+    size: TerminalSize,
+    output_tx: SyncSender<Vec<u8>>,
+}
+
 /// Per-Session remote `tmux` pane state owned by `RemoteWorker`.
 struct BoundPane {
     pane_id: String,
@@ -995,6 +1003,8 @@ struct ActiveConnection {
     stdin: Option<Box<dyn Write + Send>>,
     shutdown: Option<Box<dyn FnOnce() + Send>>,
     pending_commands: VecDeque<PendingCommand>,
+    /// Spawns received while `!handshake_confirmed`, flushed in FIFO order once the handshake completes.
+    deferred_spawns: VecDeque<DeferredSpawn>,
 }
 
 impl ActiveConnection {
@@ -1731,14 +1741,14 @@ impl SessionBackend for RemoteTmuxSessionBackend {
     /// worker, which orders it after handshake replies already queued; `Disconnected` is idle and the worker reconnects.
     fn spawn_session(&mut self, config: SessionSpawnConfig) -> Result<(), CoreError> {
         let session_id = config.session_id;
-        if matches!(
-            self.connection_status(),
-            RemoteConnectionStatus::Reconnecting { .. }
-        ) {
-            return Err(CoreError::backend(
-                "spawn remote tmux session",
-                format!("remote host {} is not connected", self.host_id),
-            ));
+        if let RemoteConnectionStatus::Reconnecting { last_error, .. } = self.connection_status() {
+            let detail = match last_error {
+                Some(reason) if !reason.trim().is_empty() => {
+                    format!("remote host {} is not connected: {reason}", self.host_id)
+                }
+                _ => format!("remote host {} is not connected", self.host_id),
+            };
+            return Err(CoreError::backend("spawn remote tmux session", detail));
         }
         {
             let mut sessions = self.known_sessions.lock().map_err(|_| {
@@ -2165,12 +2175,18 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                                     .is_some_and(|conn| conn.generation == generation)
                                 {
                                     self.confirm_handshake_if_needed();
-                                    self.handle_wire_batch(
-                                        generation,
-                                        events,
-                                        &mut pending_outputs,
-                                        &mut needs_wakeup,
-                                    );
+                                    if self
+                                        .connection
+                                        .as_ref()
+                                        .is_some_and(|conn| conn.generation == generation)
+                                    {
+                                        self.handle_wire_batch(
+                                            generation,
+                                            events,
+                                            &mut pending_outputs,
+                                            &mut needs_wakeup,
+                                        );
+                                    }
                                 }
                             }
                             WorkerInput::Disconnected { generation, reason } => {
@@ -2268,13 +2284,66 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             .connection
             .as_ref()
             .is_some_and(|conn| !conn.handshake_confirmed);
-        if should_confirm {
-            if let Some(conn) = self.connection.as_mut() {
-                conn.handshake_confirmed = true;
+        if !should_confirm {
+            return;
+        }
+        let deferred_spawns = if let Some(conn) = self.connection.as_mut() {
+            conn.handshake_confirmed = true;
+            std::mem::take(&mut conn.deferred_spawns)
+        } else {
+            VecDeque::new()
+        };
+        self.reconnect_attempt = 0;
+        self.current_backoff = self.initial_reconnect_backoff;
+        self.set_status(RemoteConnectionStatus::Connected);
+
+        let mut remaining = deferred_spawns.into_iter();
+        while let Some(deferred) = remaining.next() {
+            let closed_while_connecting = self.spawning.get(&deferred.session_id).is_some_and(
+                |pending| {
+                    pending
+                        .deferred
+                        .iter()
+                        .any(|cmd| matches!(cmd, WorkerCommand::CloseSession { .. }))
+                },
+            );
+            if closed_while_connecting {
+                self.spawning.remove(&deferred.session_id);
+                continue;
             }
-            self.reconnect_attempt = 0;
-            self.current_backoff = self.initial_reconnect_backoff;
-            self.set_status(RemoteConnectionStatus::Connected);
+            let write_result = match self.connection.as_mut() {
+                Some(conn) => conn.write_raw(&deferred.command),
+                None => Err(CoreError::backend(
+                    "spawn remote session",
+                    format!("remote host {} is not connected", self.host_config.id),
+                )),
+            };
+            if let Err(err) = write_result {
+                let msg = err.to_string();
+                self.fail_spawn(deferred.session_id, &err);
+                for skipped in remaining {
+                    self.fail_spawn(
+                        skipped.session_id,
+                        &CoreError::backend(
+                            "remote tmux disconnected before spawn completed",
+                            msg.clone(),
+                        ),
+                    );
+                }
+                self.mark_disconnected(msg);
+                break;
+            }
+            if let Some(conn) = self.connection.as_mut() {
+                conn.pending_commands
+                    .push_back(PendingCommand::SpawnWindow {
+                        session_id: deferred.session_id,
+                        size: deferred.size,
+                        output_tx: deferred.output_tx,
+                    });
+            }
+            if let Some(pending) = self.spawning.get_mut(&deferred.session_id) {
+                pending.deadline = Instant::now() + SPAWN_REPLY_DEADLINE;
+            }
         }
     }
 
@@ -2311,6 +2380,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             stdin: Some(transport_conn.stdin),
             shutdown: Some(conn_shutdown),
             pending_commands: VecDeque::new(),
+            deferred_spawns: VecDeque::new(),
         };
 
         // Spawn stdout reader BEFORE writing commands so large capture-pane responses can never deadlock the pipe.
@@ -2457,6 +2527,15 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         ),
                     );
                 }
+            }
+            while let Some(deferred) = conn.deferred_spawns.pop_front() {
+                self.fail_spawn(
+                    deferred.session_id,
+                    &CoreError::backend(
+                        "remote tmux disconnected before spawn completed",
+                        reason.clone(),
+                    ),
+                );
             }
             drop(conn);
         }
@@ -2662,22 +2741,41 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     freshly_reconnected_from_idle = true;
                 }
                 let Some(conn) = self.connection.as_mut() else {
+                    let status_error = self.status.lock().ok().and_then(|guard| match &*guard {
+                        RemoteConnectionStatus::Reconnecting { last_error, .. } => {
+                            last_error.clone()
+                        }
+                        _ => None,
+                    });
+                    let reason = self
+                        .pending_reconnect_reason
+                        .as_deref()
+                        .or(status_error.as_deref());
+                    let detail = match reason {
+                        Some(msg) if !msg.trim().is_empty() => {
+                            format!("remote host {} is not connected: {msg}", self.host_config.id)
+                        }
+                        _ => format!("remote host {} is not connected", self.host_config.id),
+                    };
                     self.fail_spawn(
                         session_id,
-                        &CoreError::backend(
-                            "spawn remote session",
-                            format!("remote host {} is not connected", self.host_config.id),
-                        ),
+                        &CoreError::backend("spawn remote session", detail),
                     );
                     return;
                 };
                 if !freshly_reconnected_from_idle && !conn.handshake_confirmed {
-                    self.fail_spawn(
+                    conn.deferred_spawns.push_back(DeferredSpawn {
                         session_id,
-                        &CoreError::backend(
-                            "spawn remote session",
-                            format!("remote host {} is still connecting", self.host_config.id),
-                        ),
+                        command: cmd_str,
+                        size: config.initial_size,
+                        output_tx,
+                    });
+                    self.spawning.insert(
+                        session_id,
+                        PendingSpawn {
+                            deadline: Instant::now() + SPAWN_REPLY_DEADLINE,
+                            deferred: Vec::new(),
+                        },
                     );
                     return;
                 }

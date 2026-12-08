@@ -2742,3 +2742,226 @@ fn sim_transport_restores_bracketed_paste_mode_after_adopt_and_reconnect() -> Re
     drop(backend);
     Ok(())
 }
+
+#[test]
+fn spawn_while_connecting_defers_until_handshake_then_binds_and_replays_input()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        make_test_host_config()?,
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    // Wait for initial handshake commands to be written, but do NOT confirm handshake yet.
+    assert_eq!(
+        conn.recv_command(Duration::from_secs(2))?,
+        "refresh-client -f pause-after=5\n"
+    );
+    assert!(
+        conn.recv_command(Duration::from_secs(2))?
+            .starts_with("list-panes -s -F ")
+    );
+    assert_eq!(
+        backend.connection_status(),
+        RemoteConnectionStatus::Connecting
+    );
+
+    let session_id = SessionId::new(11);
+    backend.spawn_session(owo_mux_core::SessionSpawnConfig {
+        session_id,
+        host_id: HostId::new("devbox"),
+        title: Some("deferred-mini".into()),
+        working_directory: Some("~".into()),
+        program: None,
+        args: Vec::new(),
+        initial_size: TerminalSize::new(100, 30, 8, 16)?,
+    })?;
+    backend.write_input(session_id, b"echo ok\n")?;
+
+    // Must not fail immediately with "still connecting" or send new-window before handshake confirms.
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        backend.poll_events().is_empty(),
+        "spawn while Connecting must wait for handshake instead of emitting an immediate error"
+    );
+    assert!(
+        conn.recv_command(Duration::from_millis(50)).is_err(),
+        "new-window must not be sent before handshake confirmation"
+    );
+
+    // Confirm handshake and answer the two startup commands.
+    conn.send_wire("%begin 300 1 0\n%end 300 1 0\n");
+    conn.send_wire("%begin 300 2 1\n%end 300 2 1\n");
+    conn.send_wire("%begin 300 3 1\n%end 300 3 1\n");
+
+    let new_win = conn.recv_command(Duration::from_secs(2))?;
+    assert!(
+        new_win.starts_with("new-window -P -F "),
+        "expected deferred new-window after handshake, got {new_win:?}"
+    );
+    conn.send_wire(
+        "%begin 300 4 1\n$0\tdev\t@1\tdeferred-mini\t%1\t/home/dev\t0\t\t\t4242\tzsh\thost\n%end 300 4 1\n",
+    );
+
+    assert_eq!(
+        conn.recv_command(Duration::from_secs(2))?,
+        "set-option -p -t %1 remain-on-exit on\n"
+    );
+    conn.send_wire("%begin 300 5 1\n%end 300 5 1\n");
+    assert_eq!(
+        conn.recv_command(Duration::from_secs(2))?,
+        "refresh-client -C @1:100x30\n"
+    );
+    conn.send_wire("%begin 300 6 1\n%end 300 6 1\n");
+
+    let replayed_input = conn.recv_command(Duration::from_secs(2))?;
+    assert!(
+        replayed_input.starts_with("send-keys -t %1 -H "),
+        "expected deferred input to replay onto %1, got {replayed_input:?}"
+    );
+    conn.send_wire("%begin 300 7 1\n%end 300 7 1\n");
+
+    assert_eq!(backend.session_tmux_pane_id(session_id).as_deref(), Some("%1"));
+    drop(backend);
+    Ok(())
+}
+
+#[test]
+fn spawn_while_connecting_fails_with_disconnect_reason_when_connection_drops()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        make_test_host_config()?,
+        transport,
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+    )?;
+
+    assert_eq!(
+        conn.recv_command(Duration::from_secs(2))?,
+        "refresh-client -f pause-after=5\n"
+    );
+    assert!(
+        conn.recv_command(Duration::from_secs(2))?
+            .starts_with("list-panes -s -F ")
+    );
+    assert_eq!(
+        backend.connection_status(),
+        RemoteConnectionStatus::Connecting
+    );
+
+    let session_id = SessionId::new(12);
+    backend.spawn_session(owo_mux_core::SessionSpawnConfig {
+        session_id,
+        host_id: HostId::new("devbox"),
+        title: Some("dropped-mini".into()),
+        working_directory: None,
+        program: None,
+        args: Vec::new(),
+        initial_size: TerminalSize::new(80, 24, 8, 16)?,
+    })?;
+
+    // Signal EOF on server stream before handshake confirms.
+    conn.send_wire("");
+    drop(conn);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut error_message = None;
+    while Instant::now() < deadline {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Error {
+                session_id: sid,
+                message,
+            } = event
+                && sid == session_id
+            {
+                error_message = Some(message);
+                break;
+            }
+        }
+        if error_message.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let msg = error_message.ok_or_else(|| {
+        CoreError::backend("test", "expected SessionOutputEvent::Error on disconnect")
+    })?;
+    assert!(
+        msg.contains("EOF") || msg.contains("disconnected"),
+        "expected disconnect reason, got {msg:?}"
+    );
+    drop(backend);
+    Ok(())
+}
+
+#[test]
+fn spawn_while_reconnecting_includes_last_error_reason() -> Result<(), CoreError> {
+    struct AlwaysFailTransport {
+        reason: String,
+    }
+    impl TmuxTransport for AlwaysFailTransport {
+        fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError> {
+            Err(CoreError::backend("ssh connect", self.reason.clone()))
+        }
+    }
+
+    let expected_reason = "ssh: connect to host mini port 22: Connection refused";
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        make_test_host_config()?,
+        AlwaysFailTransport {
+            reason: expected_reason.into(),
+        },
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+    )?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if matches!(
+            backend.connection_status(),
+            RemoteConnectionStatus::Reconnecting {
+                last_error: Some(_),
+                ..
+            }
+        ) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        matches!(
+            backend.connection_status(),
+            RemoteConnectionStatus::Reconnecting {
+                last_error: Some(_),
+                ..
+            }
+        ),
+        "expected Reconnecting with last_error, got {:?}",
+        backend.connection_status()
+    );
+
+    let err = backend
+        .spawn_session(owo_mux_core::SessionSpawnConfig {
+            session_id: SessionId::new(13),
+            host_id: HostId::new("devbox"),
+            title: Some("mini".into()),
+            working_directory: None,
+            program: None,
+            args: Vec::new(),
+            initial_size: TerminalSize::new(80, 24, 8, 16)?,
+        })
+        .err()
+        .ok_or_else(|| CoreError::backend("test", "expected Reconnecting spawn to fail"))?;
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains(expected_reason),
+        "expected spawn error to include Reconnecting last_error {expected_reason:?}, got {err_str:?}"
+    );
+    drop(backend);
+    Ok(())
+}
