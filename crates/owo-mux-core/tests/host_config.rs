@@ -1306,3 +1306,143 @@ fn loads_shared_owo_toml_with_non_symlink_bounded_reads_and_mux_fallback()
 
     Ok(())
 }
+
+#[test]
+fn mux_toml_parse_accepts_schema_version_1_and_rejects_invalid_or_duplicate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let minimal = OwoMuxConfig::parse_toml("schema_version = 1\n")?;
+    assert!(minimal.hosts.is_empty());
+
+    let with_host = OwoMuxConfig::parse_toml(
+        "schema_version = 1 # canonical schema\n\n[hosts.devbox]\nssh_alias = \"devbox\"\n",
+    )?;
+    assert_eq!(with_host.hosts.len(), 1);
+    assert_eq!(with_host.hosts[0].id, HostId::new("devbox"));
+
+    for bad in [
+        "schema_version = 2\n",
+        "schema_version = 0\n",
+        "schema_version = \"1\"\n",
+        "schema_version = 1\nschema_version = 1\n",
+    ] {
+        assert!(
+            matches!(
+                OwoMuxConfig::parse_toml(bad),
+                Err(HostConfigError::Parse { .. })
+            ),
+            "expected parse error for `{bad}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn mux_toml_writes_always_include_schema_version_1_without_duplicating_and_round_trip()
+-> Result<(), Box<dyn std::error::Error>> {
+    let devbox = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")?;
+    let studio = RemoteHostConfig::new(HostId::new("studio"), "Mac Studio", "studio-ssh")?;
+
+    let from_empty = add_remote_host_to_toml("", &devbox)?;
+    assert!(from_empty.starts_with("schema_version = 1\n"));
+    assert_eq!(from_empty.matches("schema_version").count(), 1);
+    let parsed_empty = OwoMuxConfig::parse_toml(&from_empty)?;
+    assert_eq!(parsed_empty.hosts.len(), 1);
+    assert_eq!(parsed_empty.hosts[0].id, HostId::new("devbox"));
+
+    let legacy_without_schema = r#"# User OwO Mux config
+[local]
+id = "local"
+label = "Mac Mini"
+
+[theme]
+preset = "nord"
+
+[tickets]
+watched_repos = ["owo-workshop/owo-mux"]
+
+[hosts.devbox]
+label = "Dev Box"
+ssh_alias = "devbox"
+"#;
+    let upgraded = add_remote_host_to_toml(legacy_without_schema, &studio)?;
+    assert!(upgraded.starts_with("schema_version = 1\n"));
+    assert_eq!(upgraded.matches("schema_version").count(), 1);
+    assert!(upgraded.contains("# User OwO Mux config"));
+    assert_eq!(
+        parse_shared_theme_preset_toml(&upgraded)?,
+        Some(ThemePreset::Nord)
+    );
+    assert_eq!(
+        parse_tickets_config(&upgraded)?,
+        parse_tickets_config(legacy_without_schema)?
+    );
+
+    let third = RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini-ssh")?;
+    let already_versioned = add_remote_host_to_toml(&upgraded, &third)?;
+    assert_eq!(already_versioned.matches("schema_version").count(), 1);
+    let parsed_three = OwoMuxConfig::parse_toml(&already_versioned)?;
+    assert_eq!(parsed_three.hosts.len(), 3);
+
+    let (after_remove_last, removed_last) =
+        remove_remote_host_from_toml(&from_empty, &HostId::new("devbox"))?;
+    assert!(removed_last);
+    assert_eq!(after_remove_last, "schema_version = 1\n");
+    assert!(
+        OwoMuxConfig::parse_toml(&after_remove_last)?
+            .hosts
+            .is_empty()
+    );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn mux_toml_enforces_0600_file_0700_dir_and_tightens_legacy_0644_on_load_and_save()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempConfigDir::new("schema-perms")?;
+    let owo_dir = dir.path.join("owo");
+    let cfg_path = owo_dir.join("mux.toml");
+
+    fs::create_dir_all(&owo_dir)?;
+    fs::set_permissions(&owo_dir, fs::Permissions::from_mode(0o755))?;
+    fs::write(&cfg_path, "[hosts.devbox]\nssh_alias = \"devbox\"\n")?;
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644))?;
+
+    let loaded = OwoMuxConfig::load_from_path(&cfg_path)?;
+    assert_eq!(loaded.hosts.len(), 1);
+    assert_eq!(
+        fs::metadata(&cfg_path)?.permissions().mode() & 0o777,
+        0o600,
+        "loading legacy 0644 mux.toml owned by current UID must auto-tighten to 0600"
+    );
+
+    fs::set_permissions(&owo_dir, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644))?;
+
+    let studio = RemoteHostConfig::new(HostId::new("studio"), "Mac Studio", "studio-ssh")?;
+    add_remote_host_to_config_path(&cfg_path, &studio)?;
+    assert_eq!(fs::metadata(&cfg_path)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&owo_dir)?.permissions().mode() & 0o777, 0o700);
+    let saved = fs::read_to_string(&cfg_path)?;
+    assert!(saved.starts_with("schema_version = 1\n"));
+    assert_eq!(saved.matches("schema_version").count(), 1);
+    let round_tripped = OwoMuxConfig::load_from_path(&cfg_path)?;
+    assert_eq!(round_tripped.hosts.len(), 2);
+
+    fs::set_permissions(&owo_dir, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644))?;
+    assert!(remove_remote_host_from_config_path(
+        &cfg_path,
+        &HostId::new("studio")
+    )?);
+    assert_eq!(fs::metadata(&cfg_path)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&owo_dir)?.permissions().mode() & 0o777, 0o700);
+    let after_remove = fs::read_to_string(&cfg_path)?;
+    assert!(after_remove.starts_with("schema_version = 1\n"));
+    assert_eq!(after_remove.matches("schema_version").count(), 1);
+    assert_eq!(OwoMuxConfig::load_from_path(&cfg_path)?.hosts.len(), 1);
+
+    Ok(())
+}

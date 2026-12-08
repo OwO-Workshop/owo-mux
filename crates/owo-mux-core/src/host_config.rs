@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::domain::{Host, HostId};
 use crate::error::CoreError;
-use crate::session_persistence::write_text_file_atomic;
+use crate::session_persistence::{ensure_private_directory_strict, write_text_file_atomic};
 use crate::theme::ThemePreset;
 use crate::tmux_control::{DEFAULT_PAUSE_AFTER_SECS, quote_tmux_arg};
 
@@ -44,6 +44,11 @@ const OWO_SHARED_CONFIG_FILE_NAME: &str = "owo.toml";
 pub const MAX_OWO_SHARED_CONFIG_BYTES: usize = 65_536;
 /// Canonical OwO Mux configuration filename inside the OwO config directory.
 const MUX_CONFIG_FILE_NAME: &str = "mux.toml";
+/// Schema version required at the root of `~/.config/owo/mux.toml`.
+pub const MUX_CONFIG_SCHEMA_VERSION: u64 = 1;
+/// Owner-only POSIX permissions (`rw-------`) enforced on `~/.config/owo/mux.toml`.
+#[cfg(unix)]
+const MUX_CONFIG_FILE_MODE: u32 = 0o600;
 /// Legacy 1-release fallback config path under `$XDG_CONFIG_HOME` or `$HOME/.config`.
 const LEGACY_CONFIG_RELATIVE_PATH: &str = "code-buddy/config.toml";
 /// Subdirectory under macOS `DARWIN_USER_TEMP_DIR` holding per-user `0o700` OpenSSH control sockets.
@@ -798,6 +803,49 @@ pub struct LoadedConfigFile {
     pub used_legacy: bool,
 }
 
+/// Tightens a legacy `mux.toml` regular file owned by the current UID to `0o600` on Unix without following symlinks.
+#[cfg(unix)]
+fn tighten_owned_config_file_permissions(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_file() || meta.uid() != current_euid() {
+        return;
+    }
+    if (meta.permissions().mode() & 0o777) == MUX_CONFIG_FILE_MODE {
+        return;
+    }
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        open_options.custom_flags(MACOS_O_NOFOLLOW | MACOS_O_NONBLOCK);
+    }
+    let Ok(file) = open_options.open(path) else {
+        return;
+    };
+    let Ok(opened_meta) = file.metadata() else {
+        return;
+    };
+    if !opened_meta.file_type().is_file()
+        || meta.dev() != opened_meta.dev()
+        || meta.ino() != opened_meta.ino()
+        || opened_meta.uid() != current_euid()
+    {
+        return;
+    }
+    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(MUX_CONFIG_FILE_MODE)) {
+        eprintln!(
+            "owo-mux: failed to tighten permissions on {} to 0600: {err}",
+            path.display()
+        );
+    }
+}
+
+/// No-op permission tightening stub on non-Unix platforms.
+#[cfg(not(unix))]
+fn tighten_owned_config_file_permissions(_path: &Path) {}
+
 /// Reads `primary` config first, falling back to `legacy` only when `primary` is `NotFound` (`RULE-027`).
 ///
 /// Returns `Ok(Some(LoadedConfigFile))`, `Ok(None)` when neither file exists,
@@ -807,10 +855,13 @@ pub fn read_default_config_with_fallback(
     legacy: Option<&Path>,
 ) -> Result<Option<LoadedConfigFile>, (PathBuf, std::io::Error)> {
     match std::fs::read_to_string(primary) {
-        Ok(content) => Ok(Some(LoadedConfigFile {
-            content,
-            used_legacy: false,
-        })),
+        Ok(content) => {
+            tighten_owned_config_file_permissions(primary);
+            Ok(Some(LoadedConfigFile {
+                content,
+                used_legacy: false,
+            }))
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             let Some(legacy_path) = legacy else {
                 return Ok(None);
@@ -907,6 +958,7 @@ impl OwoMuxConfig {
         let mut local_draft: Option<LocalDraft> = None;
         let mut drafts: Vec<HostDraft> = Vec::new();
         let mut section = ParserSection::Root;
+        let mut seen_schema_version = false;
 
         for (index, raw_line) in source.lines().enumerate() {
             let line_num = index + 1;
@@ -973,10 +1025,30 @@ impl OwoMuxConfig {
                 }
                 ParserSection::Ignored => {}
                 ParserSection::Root => {
-                    return Err(HostConfigError::Parse {
-                        line: line_num,
-                        message: "key-value pair outside any table section".into(),
-                    });
+                    let (key, value) = parse_key_value(stripped, line_num)?;
+                    if key == "schema_version" {
+                        if seen_schema_version {
+                            return Err(HostConfigError::Parse {
+                                line: line_num,
+                                message: "duplicate `schema_version` in mux.toml".into(),
+                            });
+                        }
+                        let parsed = parse_toml_uint::<u64>(value, line_num)?;
+                        if parsed != MUX_CONFIG_SCHEMA_VERSION {
+                            return Err(HostConfigError::Parse {
+                                line: line_num,
+                                message: format!(
+                                    "unsupported `schema_version` {parsed} in mux.toml (expected {MUX_CONFIG_SCHEMA_VERSION})"
+                                ),
+                            });
+                        }
+                        seen_schema_version = true;
+                    } else {
+                        return Err(HostConfigError::Parse {
+                            line: line_num,
+                            message: "key-value pair outside any table section".into(),
+                        });
+                    }
                 }
             }
         }
@@ -2176,10 +2248,33 @@ fn format_remote_host_toml_section(host: &RemoteHostConfig) -> String {
     lines.join("\n")
 }
 
+/// Ensures `source` declares a root-level `schema_version = 1` without duplicating an existing entry.
+fn ensure_mux_toml_schema_version(source: &str) -> String {
+    let has_root_schema_version = source
+        .lines()
+        .enumerate()
+        .map(|(index, raw_line)| (index + 1, strip_toml_comment(raw_line).trim()))
+        .take_while(|(_, stripped)| !stripped.starts_with('['))
+        .filter(|(_, stripped)| !stripped.is_empty())
+        .any(|(line_num, stripped)| {
+            parse_key_value(stripped, line_num).is_ok_and(|(key, _)| key == "schema_version")
+        });
+    if has_root_schema_version {
+        return source.to_string();
+    }
+    let trimmed = source.trim_start_matches(['\n', '\r']);
+    if trimmed.trim().is_empty() {
+        format!("schema_version = {MUX_CONFIG_SCHEMA_VERSION}\n")
+    } else {
+        format!("schema_version = {MUX_CONFIG_SCHEMA_VERSION}\n\n{trimmed}")
+    }
+}
+
 /// Appends a validated `[hosts.<id>]` section to `source` while preserving all existing TOML sections verbatim (`PROG-064`, `PROG-075`).
 ///
-/// Fails without mutating when `host` is invalid, `source` is malformed TOML, `host.id` matches
-/// the resolved `[local]` Host ID, or `host.id` already exists in `source`.
+/// Ensures root-level `schema_version = 1` is present in the output. Fails without mutating when
+/// `host` is invalid, `source` is malformed TOML, `host.id` matches the resolved `[local]` Host ID,
+/// or `host.id` already exists in `source`.
 pub fn add_remote_host_to_toml(
     source: &str,
     host: &RemoteHostConfig,
@@ -2198,12 +2293,9 @@ pub fn add_remote_host_to_toml(
     }
 
     let section = format_remote_host_toml_section(host);
-    let updated = if source.trim().is_empty() {
-        format!("{section}\n")
-    } else {
-        let trimmed_end = source.trim_end_matches(['\n', '\r']);
-        format!("{trimmed_end}\n\n{section}\n")
-    };
+    let base = ensure_mux_toml_schema_version(source);
+    let trimmed_end = base.trim_end_matches(['\n', '\r']);
+    let updated = format!("{trimmed_end}\n\n{section}\n");
     OwoMuxConfig::parse_toml(&updated)?;
     Ok(updated)
 }
@@ -2322,13 +2414,14 @@ pub fn remove_remote_host_from_toml(
         kept_lines.pop();
     }
 
-    let updated = if kept_lines.is_empty() {
+    let raw_updated = if kept_lines.is_empty() {
         String::new()
     } else {
         let mut joined = kept_lines.join("\n");
         joined.push('\n');
         joined
     };
+    let updated = ensure_mux_toml_schema_version(&raw_updated);
     OwoMuxConfig::parse_toml(&updated)?;
     Ok((updated, removed))
 }
@@ -2345,6 +2438,23 @@ fn trailing_section_header_comments<'a, 'b>(lines: &'b [&'a str]) -> &'b [&'a st
     } else {
         &[]
     }
+}
+
+/// Atomically writes `mux.toml` with root `schema_version = 1`, `0o700` parent directory permissions,
+/// and `0o600` file permissions (safely tightening any legacy `0o644` file owned by the current UID).
+fn write_mux_config_atomic(primary: &Path, content: &str) -> Result<(), HostConfigError> {
+    let normalized = ensure_mux_toml_schema_version(content);
+    if let Some(parent) = primary.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        ensure_private_directory_strict(parent).map_err(|(context, err)| HostConfigError::Io {
+            path: primary.display().to_string(),
+            message: format!("{context}: {err}"),
+        })?;
+    }
+    tighten_owned_config_file_permissions(primary);
+    write_text_file_atomic(primary, &normalized).map_err(|(context, err)| HostConfigError::Io {
+        path: primary.display().to_string(),
+        message: format!("{context}: {err}"),
+    })
 }
 
 /// Reads `path` (creating it if absent), appends a validated `[hosts.<id>]` entry, and writes atomically (`0o600`, `sync_all`, `rename`).
@@ -2374,10 +2484,7 @@ pub fn add_remote_host_to_config_path_with_legacy(
         }
     };
     let updated = add_remote_host_to_toml(&existing, host)?;
-    write_text_file_atomic(primary, &updated).map_err(|(context, err)| HostConfigError::Io {
-        path: primary.display().to_string(),
-        message: format!("{context}: {err}"),
-    })
+    write_mux_config_atomic(primary, &updated)
 }
 
 /// Reads `path`, removes the remote Host matching `host_id` while preserving all other sections, and writes atomically if changed (`PROG-074`).
@@ -2407,12 +2514,7 @@ pub fn remove_remote_host_from_config_path_with_legacy(
     };
     let (updated, removed) = remove_remote_host_from_toml(&existing, host_id)?;
     if removed {
-        write_text_file_atomic(primary, &updated).map_err(|(context, err)| {
-            HostConfigError::Io {
-                path: primary.display().to_string(),
-                message: format!("{context}: {err}"),
-            }
-        })?;
+        write_mux_config_atomic(primary, &updated)?;
     }
     Ok(removed)
 }
