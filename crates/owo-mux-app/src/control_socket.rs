@@ -43,6 +43,7 @@ use owo_mux_core::{
     parse_default_sidebar_mode_arg, parse_hex_rgb_color, parse_json, parse_one_based_index_str,
     parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status,
     parse_sidebar_mode_arg, parse_terminal_font_size_f64, parse_terminal_key_name,
+    validate_workspace_preset_slug,
     parse_terminal_settings_update_strict, parse_theme_or_custom_palette_arg, parse_ticket_filter,
     parse_ticket_state, parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64,
     session_id_to_json, validate_asset_id, validate_custom_ambient_id, validate_custom_palette_id,
@@ -398,6 +399,7 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
         ),
         "session" | "sessions" => parse_ctl_sessions_args(cursor, socket_path),
         "app" | "apps" => parse_ctl_apps_args(cursor, socket_path),
+        "preset" | "presets" => parse_ctl_presets_args(cursor, socket_path),
         "send" => parse_ctl_send_args(cursor, socket_path),
         "read" => parse_ctl_read_args(cursor, socket_path),
         "panels" => parse_ctl_panels_args(cursor, socket_path),
@@ -535,6 +537,149 @@ fn parse_ctl_app_launch(
     let app_id = app_id.ok_or(CliError::MissingValue("--id"))?;
     Ok(CliCommand::Ctl {
         command: ControlCommand::LaunchConfiguredApp { app_id },
+        socket_path,
+    })
+}
+
+/// Parses `owo-mux ctl preset[s] <list|launch|save> ...`.
+fn parse_ctl_presets_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("owo-mux ctl presets", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+
+    match action.as_str() {
+        "list" => parse_ctl_no_arg_command(
+            "owo-mux ctl presets list",
+            ControlCommand::ListPresets,
+            cursor,
+            socket_path,
+        ),
+        "launch" => parse_ctl_preset_launch(cursor, socket_path),
+        "save" => parse_ctl_preset_save(cursor, socket_path),
+        _ => Err(CliError::UnknownArgument {
+            command: "owo-mux ctl presets",
+            argument: action,
+        }),
+    }
+}
+
+/// Parses `owo-mux ctl presets launch (--slug <slug> | <slug>)`.
+fn parse_ctl_preset_launch(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut slug: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--slug" {
+            let raw = cursor.next().ok_or(CliError::MissingValue("--slug"))?;
+            let validated =
+                validate_workspace_preset_slug(&raw).map_err(|err| CliError::InvalidValue {
+                    flag: "--slug",
+                    message: err.to_string(),
+                })?;
+            slug = Some(validated);
+            continue;
+        }
+        if !arg.starts_with('-') {
+            if slug.is_some() {
+                return Err(CliError::UnknownArgument {
+                    command: "owo-mux ctl presets launch",
+                    argument: arg,
+                });
+            }
+            let validated =
+                validate_workspace_preset_slug(&arg).map_err(|err| CliError::InvalidValue {
+                    flag: "--slug",
+                    message: err.to_string(),
+                })?;
+            slug = Some(validated);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "owo-mux ctl presets launch",
+            argument: arg,
+        });
+    }
+
+    let slug = slug.ok_or(CliError::MissingValue("--slug"))?;
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::LaunchPreset { slug },
+        socket_path,
+    })
+}
+
+/// Parses `owo-mux ctl presets save (--slug <slug> | <slug>) [--label <label>]`.
+fn parse_ctl_preset_save(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut slug: Option<String> = None;
+    let mut label: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--slug" {
+            let raw = cursor.next().ok_or(CliError::MissingValue("--slug"))?;
+            let validated =
+                validate_workspace_preset_slug(&raw).map_err(|err| CliError::InvalidValue {
+                    flag: "--slug",
+                    message: err.to_string(),
+                })?;
+            slug = Some(validated);
+            continue;
+        }
+        if arg == "--label" {
+            let raw = cursor.next().ok_or(CliError::MissingValue("--label"))?;
+            if raw.trim().is_empty() {
+                return Err(CliError::InvalidValue {
+                    flag: "--label",
+                    message: "label must not be empty".into(),
+                });
+            }
+            label = Some(raw);
+            continue;
+        }
+        if !arg.starts_with('-') {
+            if slug.is_some() {
+                return Err(CliError::UnknownArgument {
+                    command: "owo-mux ctl presets save",
+                    argument: arg,
+                });
+            }
+            let validated =
+                validate_workspace_preset_slug(&arg).map_err(|err| CliError::InvalidValue {
+                    flag: "--slug",
+                    message: err.to_string(),
+                })?;
+            slug = Some(validated);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "owo-mux ctl presets save",
+            argument: arg,
+        });
+    }
+
+    let slug = slug.ok_or(CliError::MissingValue("--slug"))?;
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::SavePreset { slug, label },
         socket_path,
     })
 }

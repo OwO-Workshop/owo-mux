@@ -92,8 +92,9 @@ use owo_mux_core::{
     serialize_cycle_result, serialize_debug_hud_toggle_payload, serialize_dismiss_toasts_payload,
     serialize_dispatch_launcher_payload, serialize_dispatch_result,
     serialize_ghostty_import_payload, serialize_keep_alive_payload,
-    serialize_launch_configured_app_payload, serialize_layout_payload,
-    serialize_navigate_ui_payload, serialize_palettes_list_payload, serialize_panels_payload,
+    serialize_launch_configured_app_payload, serialize_launch_preset_payload,
+    serialize_layout_payload, serialize_navigate_ui_payload, serialize_palettes_list_payload,
+    serialize_panels_payload, serialize_presets_list_payload, serialize_save_preset_payload,
     serialize_send_toast_payload, serialize_session_history, serialize_sessions_state,
     serialize_settings_state_payload, serialize_terminal_themes_payload, serialize_tickets_payload,
     serialize_tickets_state_payload, session_id_to_json, should_auto_adopt_discovered_remote_pane,
@@ -106,8 +107,10 @@ use owo_mux_core::{
     SessionTrackerWebViewAction, SystemMonitorHostSummary, SystemMonitorSnapshotInput,
     SystemMonitorWebViewAction, build_kanban_webview_snapshot,
     build_session_tracker_webview_snapshot, build_system_monitor_webview_snapshot,
-    built_in_surface_session_ids, is_built_in_surface_active, mux_settings_session_ids,
-    mux_settings_ui_state, plan_mux_settings_open,
+    built_in_surface_session_ids, default_workspace_presets_dir, is_built_in_surface_active,
+    list_workspace_presets, mux_settings_session_ids, mux_settings_ui_state, plan_mux_settings_open,
+    plan_preset_launch, resolve_workspace_preset_sessions, save_workspace_preset,
+    snapshot_workspace_preset, WorkspacePreset,
 };
 
 use crate::agent_shim::{apply_harness_status_line, apply_local_session_id, status_line_launcher};
@@ -5512,6 +5515,46 @@ impl CockpitShell {
                             &app_id, session_id, launched, dock,
                         )),
                         true,
+                    ),
+                    Err(err) => (Err(err), false),
+                }
+            }
+            ControlCommand::ListPresets => {
+                let Some(dir) = default_workspace_presets_dir() else {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "cannot resolve ~/.config/owo/workspaces directory".into(),
+                        )),
+                        false,
+                    );
+                };
+                match list_workspace_presets(&dir) {
+                    Ok(presets) => (Ok(serialize_presets_list_payload(&presets)), false),
+                    Err(err) => (Err(ControlError::ExecutionFailed(err.to_string())), false),
+                }
+            }
+            ControlCommand::LaunchPreset { slug } => {
+                match self.launch_workspace_preset(&slug, cx) {
+                    Ok((created_folders, created_sessions, skipped_sessions)) => {
+                        let changed = !created_folders.is_empty() || !created_sessions.is_empty();
+                        (
+                            Ok(serialize_launch_preset_payload(
+                                &slug,
+                                &created_folders,
+                                &created_sessions,
+                                skipped_sessions,
+                            )),
+                            changed,
+                        )
+                    }
+                    Err(err) => (Err(err), false),
+                }
+            }
+            ControlCommand::SavePreset { slug, label } => {
+                match self.save_current_workspace_preset(&slug, label.as_deref()) {
+                    Ok((preset, path)) => (
+                        Ok(serialize_save_preset_payload(&preset, Some(&path))),
+                        false,
                     ),
                     Err(err) => (Err(err), false),
                 }
@@ -14675,6 +14718,144 @@ impl CockpitShell {
         Ok((session_id, true, app.dock))
     }
 
+    /// Idempotently launches a declarative workspace preset from `~/.config/owo/workspaces/<slug>.toml`.
+    ///
+    /// Expands `include` recursively, creates any missing Sidebar folders, spawns any missing
+    /// sessions with their configured host/cwd/agent, assigns folders, and persists `sessions.json`.
+    fn launch_workspace_preset(
+        &mut self,
+        slug: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(Vec<String>, Vec<SessionId>, usize), ControlError> {
+        let Some(dir) = default_workspace_presets_dir() else {
+            return Err(ControlError::ExecutionFailed(
+                "cannot resolve ~/.config/owo/workspaces directory".into(),
+            ));
+        };
+        let resolved = resolve_workspace_preset_sessions(&dir, slug)
+            .map_err(|err| ControlError::ExecutionFailed(err.to_string()))?;
+        let plan = plan_preset_launch(
+            self.runtime.controller().folders(),
+            self.runtime.controller().sessions(),
+            &resolved,
+        );
+
+        let mut folder_id_by_name: HashMap<String, String> = self
+            .runtime
+            .controller()
+            .folders()
+            .iter()
+            .map(|folder| (folder.name.clone(), folder.id.clone()))
+            .collect();
+        let mut created_folders = Vec::new();
+        for folder_name in &plan.folders_to_create {
+            let folder = self.runtime.create_folder(folder_name)?;
+            folder_id_by_name.insert(folder.name.clone(), folder.id.clone());
+            created_folders.push(folder.name);
+        }
+
+        let login_shell = LocalPtySessionBackend::default_login_shell();
+        let mut created_sessions = Vec::new();
+        for spec in &plan.sessions_to_spawn {
+            let target_host_id = HostId::new(spec.host.clone());
+            let target_host = self
+                .runtime
+                .controller()
+                .hosts()
+                .iter()
+                .find(|host| host.id == target_host_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ControlError::ExecutionFailed(format!(
+                        "workspace preset `{slug}` references unknown host `{target_host_id}`"
+                    ))
+                })?;
+
+            let (program, args, canonical_agent_profile) =
+                if let Some(agent_id) = spec.agent.as_deref() {
+                    if let Some((canonical_id, spawn_cmd)) = resolve_agent_profile_spawn_command(
+                        &self.tickets.config.agents,
+                        agent_id,
+                        self.app_settings.dangerously_skip_permissions,
+                        spec.cwd.clone(),
+                        &target_host,
+                        &login_shell,
+                    ) {
+                        (spawn_cmd.program, spawn_cmd.args, Some(canonical_id))
+                    } else {
+                        let cmd = self.tickets.config.agents.resolve_command(agent_id);
+                        (Some(cmd), Vec::new(), Some(agent_id.to_string()))
+                    }
+                } else {
+                    (None, Vec::new(), None)
+                };
+
+            let session_id = self.runtime.spawn_session(
+                &target_host_id,
+                spec.title.clone(),
+                program,
+                args,
+                spec.cwd.clone(),
+            )?;
+            if &target_host_id != self.runtime.local_host_id() {
+                self.saved_remote_roster_hosts.insert(target_host_id);
+            }
+            if let Some(next_number) = self.next_session_label_number.checked_add(1) {
+                self.next_session_label_number = next_number;
+            }
+            if let Some(profile_id) = canonical_agent_profile
+                && let Err(err) = self
+                    .runtime
+                    .set_session_agent_profile(session_id, Some(profile_id))
+            {
+                eprintln!("owo-mux failed to record preset agent profile: {err}");
+            }
+            if let Some(folder_name) = spec.folder.as_deref()
+                && let Some(folder_id) = folder_id_by_name.get(folder_name)
+            {
+                self.runtime.set_session_folder(session_id, Some(folder_id))?;
+            }
+            created_sessions.push(session_id);
+        }
+
+        if !created_folders.is_empty() || !created_sessions.is_empty() {
+            self.last_error = None;
+            self.snapshot_dirty = true;
+            self.persist_sessions_now();
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR
+                    .union(PanelDirtyMask::TERMINAL)
+                    .union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
+        }
+
+        Ok((created_folders, created_sessions, plan.skipped_sessions))
+    }
+
+    /// Snapshots currently open non-helper/non-webview Sessions and Sidebar folders to `~/.config/owo/workspaces/<slug>.toml`.
+    fn save_current_workspace_preset(
+        &self,
+        slug: &str,
+        label: Option<&str>,
+    ) -> Result<(WorkspacePreset, PathBuf), ControlError> {
+        let Some(dir) = default_workspace_presets_dir() else {
+            return Err(ControlError::ExecutionFailed(
+                "cannot resolve ~/.config/owo/workspaces directory".into(),
+            ));
+        };
+        let preset = snapshot_workspace_preset(
+            slug,
+            label.unwrap_or(slug),
+            self.runtime.controller().folders(),
+            self.runtime.controller().sessions(),
+        )
+        .map_err(|err| ControlError::ExecutionFailed(err.to_string()))?;
+        let path = save_workspace_preset(&dir, slug, &preset)
+            .map_err(|err| ControlError::ExecutionFailed(err.to_string()))?;
+        Ok((preset, path))
+    }
+
     /// Switches Center Stage back to the active Terminal session while keeping open sidebar artifact tabs.
     pub(crate) fn show_terminal_keep_center_tabs(
         &mut self,
@@ -19879,6 +20060,52 @@ impl CockpitShell {
             action_priority = action_priority.saturating_add(1);
         }
 
+        if let Some(dir) = default_workspace_presets_dir()
+            && let Ok(presets) = list_workspace_presets(&dir)
+        {
+            for preset in presets {
+                let subtitle = if !preset.include.is_empty() {
+                    format!(
+                        "Workspace preset · includes {} ({} local)",
+                        preset.include.join(", "),
+                        preset.sessions.len()
+                    )
+                } else {
+                    format!("Workspace preset · {} session(s)", preset.sessions.len())
+                };
+                items.push(PaletteItem {
+                    id: format!("action:preset:{}", preset.slug),
+                    category: PaletteCategory::Action,
+                    title: format!("Launch Workspace: {}", preset.label),
+                    subtitle,
+                    keywords: format!(
+                        "workspace preset launch {} {} {}",
+                        preset.slug,
+                        preset.label,
+                        preset.include.join(" ")
+                    ),
+                    shortcut: None,
+                    default_priority: action_priority,
+                    kind: PaletteItemKind::Action(PaletteActionKind::LaunchWorkspacePreset {
+                        slug: preset.slug,
+                    }),
+                });
+                action_priority = action_priority.saturating_add(1);
+            }
+        }
+        items.push(PaletteItem {
+            id: "action:preset:save-current".into(),
+            category: PaletteCategory::Action,
+            title: "Save Current Workspace as Preset".into(),
+            subtitle: "Snapshot open folders and sessions to ~/.config/owo/workspaces/default.toml"
+                .into(),
+            keywords: "workspace preset save snapshot layout sessions folders".into(),
+            shortcut: None,
+            default_priority: action_priority,
+            kind: PaletteItemKind::Action(PaletteActionKind::SaveWorkspacePreset),
+        });
+        action_priority = action_priority.saturating_add(1);
+
         for preset in ThemePreset::ALL {
             let is_current = self.theme_preset == preset;
             items.push(PaletteItem {
@@ -20177,6 +20404,60 @@ impl CockpitShell {
                     if let Err(err) = self.launch_or_focus_configured_app(&app_id, Some(window), cx)
                     {
                         self.last_error = Some(err.to_string());
+                    }
+                    cx.notify();
+                }
+                PaletteActionKind::LaunchWorkspacePreset { slug } => {
+                    match self.launch_workspace_preset(&slug, cx) {
+                        Ok((created_folders, created_sessions, skipped_sessions)) => {
+                            let body = format!(
+                                "Created {} folder(s), {} session(s) ({} already open)",
+                                created_folders.len(),
+                                created_sessions.len(),
+                                skipped_sessions
+                            );
+                            let request = ToastRequest::new(
+                                ToastKind::Info,
+                                format!("Launched Workspace: {slug}"),
+                            )
+                            .with_body(body);
+                            let _ = self.push_toast(request, cx);
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            let request = ToastRequest::new(
+                                ToastKind::Error,
+                                format!("Workspace preset `{slug}` failed"),
+                            )
+                            .with_body(err.to_string());
+                            let _ = self.push_toast(request, cx);
+                        }
+                    }
+                    cx.notify();
+                }
+                PaletteActionKind::SaveWorkspacePreset => {
+                    match self.save_current_workspace_preset("default", Some("Default Workspace")) {
+                        Ok((preset, path)) => {
+                            let request = ToastRequest::new(
+                                ToastKind::Info,
+                                "Saved Workspace Preset: default",
+                            )
+                            .with_body(format!(
+                                "Saved {} session(s) to {}",
+                                preset.sessions.len(),
+                                path.display()
+                            ));
+                            let _ = self.push_toast(request, cx);
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            let request = ToastRequest::new(
+                                ToastKind::Error,
+                                "Couldn't save workspace preset",
+                            )
+                            .with_body(err.to_string());
+                            let _ = self.push_toast(request, cx);
+                        }
                     }
                     cx.notify();
                 }

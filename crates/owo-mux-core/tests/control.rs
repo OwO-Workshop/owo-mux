@@ -314,7 +314,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 51);
+    assert_eq!(tool_names.len(), 53);
     for expected in [
         "owo_mux_get_state",
         "owo_mux_get_settings",
@@ -360,6 +360,8 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "owo_mux_set_session_status",
         "owo_mux_get_session_stage_rect",
         "owo_mux_list_configured_apps",
+        "owo_mux_list_presets",
+        "owo_mux_save_preset",
         "owo_mux_focus_session",
         "owo_mux_cycle_session",
         "owo_mux_focus_next_attention",
@@ -386,6 +388,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "owo_mux_read_terminal",
         "owo_mux_capture_screenshot",
         "owo_mux_launch_configured_app",
+        "owo_mux_launch_preset",
         "owo_mux_add_remote_host",
         "owo_mux_remove_remote_host",
         "owo_mux_manage_addon",
@@ -411,7 +414,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 67);
+    assert_eq!(opt_in_names.len(), 70);
     for orchestrate_tool in [
         "owo_mux_create_session",
         "owo_mux_dispatch_ticket",
@@ -424,6 +427,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "owo_mux_close_session",
         "owo_mux_read_terminal",
         "owo_mux_capture_screenshot",
+        "owo_mux_launch_preset",
         "owo_mux_add_remote_host",
         "owo_mux_remove_remote_host",
         "owo_mux_manage_addon",
@@ -8792,6 +8796,152 @@ fn helper_pty_routes_orchestrate_through_micro_approval_while_normal_pty_stays_d
             .and_then(|e| e.get("code"))
             .and_then(JsonValue::as_i64),
         Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn mcp_workspace_presets_list_launch_and_save_round_trip() -> Result<(), Box<dyn std::error::Error>>
+{
+    use owo_mux_core::{WorkspacePreset, WorkspacePresetSession};
+
+    let mut sim = SimControlServer::new_with_local_session()?;
+    sim.set_workspace_presets(vec![
+        WorkspacePreset {
+            slug: "owo".into(),
+            schema_version: 1,
+            label: "OwO".into(),
+            include: vec![],
+            sessions: vec![WorkspacePresetSession {
+                folder: Some("OwO".into()),
+                title: "Spec".into(),
+                host: "local".into(),
+                cwd: Some("/tmp/owo-spec".into()),
+                agent: Some("agy".into()),
+            }],
+        },
+        WorkspacePreset {
+            slug: "all".into(),
+            schema_version: 1,
+            label: "All Workspaces".into(),
+            include: vec!["owo".into()],
+            sessions: vec![WorkspacePresetSession {
+                folder: Some("WSD".into()),
+                title: "wsd".into(),
+                host: "local".into(),
+                cwd: None,
+                agent: None,
+            }],
+        },
+    ]);
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
+
+    let listed = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"owo_mux_list_presets","arguments":{}}}"#,
+    )?;
+    let listed_payload = extract_tool_payload(&listed)?;
+    let presets = listed_payload
+        .get("presets")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing presets array")?;
+    assert_eq!(presets.len(), 2);
+
+    // First launch creates 2 folders (OwO, WSD) and 2 sessions (Spec, wsd).
+    let launch_1 = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"owo_mux_launch_preset","arguments":{"slug":"all"}}}"#,
+    )?;
+    let launch_1_payload = extract_tool_payload(&launch_1)?;
+    assert_eq!(
+        launch_1_payload
+            .get("created_folders")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(2)
+    );
+    assert_eq!(
+        launch_1_payload
+            .get("created_sessions")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(2)
+    );
+    assert_eq!(
+        launch_1_payload
+            .get("skipped_sessions")
+            .and_then(JsonValue::as_i64),
+        Some(0)
+    );
+
+    // Re-launching is idempotent: 0 created, 2 skipped.
+    let launch_2 = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"owo_mux_launch_preset","arguments":{"slug":"all"}}}"#,
+    )?;
+    let launch_2_payload = extract_tool_payload(&launch_2)?;
+    assert_eq!(
+        launch_2_payload
+            .get("created_folders")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(0)
+    );
+    assert_eq!(
+        launch_2_payload
+            .get("created_sessions")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(0)
+    );
+    assert_eq!(
+        launch_2_payload
+            .get("skipped_sessions")
+            .and_then(JsonValue::as_i64),
+        Some(2)
+    );
+
+    // Save current layout into a new preset slug.
+    let saved = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"owo_mux_save_preset","arguments":{"slug":"snap","label":"Snapshot"}}}"#,
+    )?;
+    let saved_payload = extract_tool_payload(&saved)?;
+    assert_eq!(
+        saved_payload
+            .get("preset")
+            .and_then(|p| p.get("slug"))
+            .and_then(JsonValue::as_str),
+        Some("snap")
+    );
+    assert_eq!(
+        saved_payload
+            .get("preset")
+            .and_then(|p| p.get("label"))
+            .and_then(JsonValue::as_str),
+        Some("Snapshot")
+    );
+    assert_eq!(
+        saved_payload
+            .get("preset")
+            .and_then(|p| p.get("sessions"))
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(3)
+    );
+
+    // Invalid slug is rejected with JSONRPC_INVALID_PARAMS.
+    let bad_slug = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"owo_mux_launch_preset","arguments":{"slug":"../evil"}}}"#,
+    )?;
+    assert_eq!(
+        bad_slug
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
     );
 
     Ok(())
