@@ -1043,6 +1043,7 @@ fn big_five_harness_profiles_cover_session_terminal_and_interaction_contracts() 
         assert!(profile.supports_model);
         assert!(profile.supports_context_percent);
         assert!(profile.supports_workspace);
+        assert!(profile.supports_rename_slash_command);
         // Signals baseline
         assert!(profile.supports_osc_signals);
         assert!(profile.supports_viewport_cues);
@@ -1091,6 +1092,7 @@ fn big_five_harness_profiles_cover_session_terminal_and_interaction_contracts() 
     ] {
         assert!(!non_big_five.is_big_five());
         assert!(!non_big_five.harness_profile().is_big_five);
+        assert!(!non_big_five.harness_profile().supports_rename_slash_command);
     }
     let shell = DetectedAgentKind::Shell.harness_profile();
     assert!(!shell.supports_model);

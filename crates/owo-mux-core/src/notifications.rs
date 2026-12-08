@@ -147,6 +147,13 @@ pub enum ToastAction {
     ApproveLidSleepOverride,
     /// Micro-Approval writing only the shared harness `statusLine` key into the agent's user settings (`#371`).
     EnableStatusLine,
+    /// Sends `/rename <title>` into a `/rename`-capable agent Session to sync its conversation name (`#521`).
+    SendRenameSlashCommand {
+        /// Target Session receiving the `/rename` command.
+        session_id: SessionId,
+        /// Sanitized session title to send after `/rename `.
+        title: String,
+    },
 }
 
 impl ToastAction {
@@ -157,6 +164,7 @@ impl ToastAction {
             Self::OpenSettings => "open_settings",
             Self::ApproveLidSleepOverride => "approve_lid_sleep_override",
             Self::EnableStatusLine => "enable_status_line",
+            Self::SendRenameSlashCommand { .. } => "send_rename_slash_command",
         }
     }
 }
@@ -320,6 +328,13 @@ pub enum ToastClickOutcome {
     ApproveLidSleepOverride,
     /// Write the harness `statusLine` into the agent's user settings the user just approved.
     EnableStatusLine,
+    /// Send `/rename <title>` into a `/rename`-capable agent Session.
+    SendRenameSlashCommand {
+        /// Target Session receiving the `/rename` command.
+        session_id: SessionId,
+        /// Sanitized session title to send after `/rename `.
+        title: String,
+    },
 }
 
 /// Testable seam for playing a non-blocking system alert chime (`PROG-038`).
@@ -554,6 +569,9 @@ impl ToastCenter {
             ToastAction::OpenSettings => ToastClickOutcome::OpenSettings,
             ToastAction::ApproveLidSleepOverride => ToastClickOutcome::ApproveLidSleepOverride,
             ToastAction::EnableStatusLine => ToastClickOutcome::EnableStatusLine,
+            ToastAction::SendRenameSlashCommand { session_id, title } => {
+                ToastClickOutcome::SendRenameSlashCommand { session_id, title }
+            }
         })
     }
 

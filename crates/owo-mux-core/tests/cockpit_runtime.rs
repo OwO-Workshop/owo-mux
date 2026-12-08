@@ -2999,3 +2999,117 @@ fn backend_error_retains_session_error_message_in_ctl_state_and_clears_on_recove
     );
     Ok(())
 }
+
+#[test]
+fn parse_rename_slash_command_handles_valid_whitespace_quotes_control_chars_and_clamping() {
+    use owo_mux_core::parse_rename_slash_command;
+
+    assert_eq!(
+        parse_rename_slash_command("/rename Fix auth flow"),
+        Some("Fix auth flow".to_string())
+    );
+    assert_eq!(
+        parse_rename_slash_command("  /RENAME   Fix auth flow  "),
+        Some("Fix auth flow".to_string())
+    );
+    assert_eq!(
+        parse_rename_slash_command("/rename \"Quoted Title\""),
+        Some("Quoted Title".to_string())
+    );
+    assert_eq!(
+        parse_rename_slash_command("/rename 'Single Quoted'"),
+        Some("Single Quoted".to_string())
+    );
+    assert_eq!(
+        parse_rename_slash_command("/rename Fix\x07\x00auth\tflow"),
+        Some("Fixauth flow".to_string())
+    );
+
+    let overlong = format!("/rename {}", "a".repeat(MAX_SESSION_TITLE_CHARS + 12));
+    assert_eq!(
+        parse_rename_slash_command(&overlong).map(|s| s.chars().count()),
+        Some(MAX_SESSION_TITLE_CHARS)
+    );
+
+    for ignored in [
+        "",
+        "/rename",
+        "/rename   ",
+        "/rename \"   \"",
+        "/rename \x07\x1b",
+        "/rename-tab foo",
+        "/renamed foo",
+        "echo /rename foo",
+        "/clear",
+    ] {
+        assert_eq!(
+            parse_rename_slash_command(ignored),
+            None,
+            "expected {ignored:?} to be ignored"
+        );
+    }
+}
+
+#[test]
+fn runtime_terminal_rename_slash_command_renames_capable_agent_session_and_ignores_plain_shell()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let agent_session = runtime.spawn_local_session("claude".into(), None)?;
+    runtime
+        .session_backend_mut()
+        .set_foreground_command(agent_session, Some("claude".into()))?;
+    runtime.pump_events_detailed_at(500)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(agent_session)
+            .map(|s| s.detected_agent),
+        Some(DetectedAgentKind::ClaudeCode)
+    );
+
+    // Type `/rename Fix authx` + Backspace + ` flow` + Enter across multiple chunks.
+    runtime.send_raw_input(agent_session, b"/rename Fix authx")?;
+    runtime.send_raw_input(agent_session, &[0x7f])?;
+    runtime.send_raw_input(agent_session, b" flow\r")?;
+
+    assert_eq!(
+        session_title(&runtime, agent_session).as_deref(),
+        Some("Fix auth flow")
+    );
+    assert_eq!(session_user_named(&runtime, agent_session), Some(true));
+
+    // Bracketed-paste `/rename` + Enter also works and pins against later OSC titles.
+    runtime.send_raw_input(
+        agent_session,
+        b"\x1b[200~/rename Pasted Name\x1b[201~\r",
+    )?;
+    assert_eq!(
+        session_title(&runtime, agent_session).as_deref(),
+        Some("Pasted Name")
+    );
+    runtime
+        .session_backend_mut()
+        .push_output(agent_session, b"\x1b]2;Transient Agent Title\x07".to_vec())?;
+    runtime.pump_events_detailed_at(1_000)?;
+    assert_eq!(
+        session_title(&runtime, agent_session).as_deref(),
+        Some("Pasted Name")
+    );
+
+    // Plain shell session ignores `/rename` so shell input never mutates the sidebar name.
+    let shell_session = runtime.spawn_local_session("zsh".into(), None)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(shell_session)
+            .map(|s| s.detected_agent),
+        Some(DetectedAgentKind::Shell)
+    );
+    runtime.send_raw_input(shell_session, b"/rename Should Ignore\r")?;
+    assert_eq!(
+        session_title(&runtime, shell_session).as_deref(),
+        Some("zsh")
+    );
+    assert_eq!(session_user_named(&runtime, shell_session), Some(false));
+    Ok(())
+}

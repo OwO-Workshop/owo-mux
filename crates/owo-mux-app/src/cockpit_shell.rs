@@ -10590,6 +10590,21 @@ impl CockpitShell {
             }
             ToastClickOutcome::ApproveLidSleepOverride => self.approve_lid_sleep_override(cx),
             ToastClickOutcome::EnableStatusLine => self.enable_status_line(cx),
+            ToastClickOutcome::SendRenameSlashCommand { session_id, title } => {
+                let command = format!("/rename {title}\r");
+                self.runtime.set_timestamp_ms(self.elapsed_ms());
+                match self.runtime.send_raw_input(session_id, command.as_bytes()) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.snapshot_dirty = true;
+                        self.focus_session_by_id(session_id, window, cx);
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -10897,6 +10912,7 @@ impl CockpitShell {
                     Ok(()) => {
                         self.last_error = None;
                         self.persist_sessions_now();
+                        self.maybe_offer_agent_rename_sync_toast(session_id, cx);
                     }
                     Err(CoreError::EmptySessionTitle) => {}
                     Err(err) => {
@@ -10921,6 +10937,45 @@ impl CockpitShell {
             }
         }
         cx.notify();
+    }
+
+    /// Offers a 1-click toast to send `/rename <title>` into a running `/rename`-capable agent Session after an inline sidebar rename (`#521`).
+    fn maybe_offer_agent_rename_sync_toast(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.runtime.controller().session(session_id) else {
+            return;
+        };
+        if !session.user_named
+            || session.is_webview()
+            || session.is_external_app()
+            || !matches!(
+                session.status,
+                SessionStatus::Running | SessionStatus::NeedsAttention
+            )
+            || !session
+                .detected_agent
+                .harness_profile()
+                .supports_rename_slash_command
+        {
+            return;
+        }
+        let new_title = session.title.clone();
+        let agent_label = session.detected_agent.label();
+        let request = ToastRequest::new(ToastKind::Info, format!("Sync {agent_label} name?"))
+            .with_body(format!("/rename {new_title}"))
+            .with_session_id(session_id)
+            .with_dedupe_key(format!("rename-sync:{}", session_id.raw()))
+            .with_action(ToastActionButton::new(
+                "Send /rename",
+                ToastAction::SendRenameSlashCommand {
+                    session_id,
+                    title: new_title,
+                },
+            ));
+        self.push_toast(request, cx);
     }
 
     /// Cycles focus to the next Session with unread `NeedsAttention` status and syncs its repository.
@@ -17426,8 +17481,24 @@ impl CockpitShell {
             prediction = None;
             snapshot_error = self.last_error.take();
         }
+        let title_before = self
+            .runtime
+            .controller()
+            .active_session_id()
+            .and_then(|id| self.runtime.controller().session(id))
+            .map(|session| session.title.clone());
         match self.runtime.send_key_to_active(input) {
             Ok(true) => {
+                let title_changed = self
+                    .runtime
+                    .controller()
+                    .active_session_id()
+                    .and_then(|id| self.runtime.controller().session(id))
+                    .map(|session| session.title.as_str())
+                    != title_before.as_deref();
+                if title_changed {
+                    self.persist_sessions_now();
+                }
                 let prediction_changed = match (prediction, self.cached_snapshot.as_deref()) {
                     (Some((session_id, gate)), Some(snapshot)) => self
                         .predictive_echo
@@ -17450,7 +17521,7 @@ impl CockpitShell {
                 self.sync_terminal_bridge(now_ms);
                 self.reschedule_deadline_timer_if_sooner(cx);
                 cx.stop_propagation();
-                if cleared_error || cleared_selection {
+                if cleared_error || cleared_selection || title_changed {
                     cx.notify();
                 } else if blink_changed || cursor_hidden_changed || prediction_changed {
                     self.notify_panels(PanelDirtyMask::TERMINAL, cx);
@@ -20565,8 +20636,24 @@ impl CockpitShell {
             }
             return;
         }
+        let title_before = self
+            .runtime
+            .controller()
+            .active_session_id()
+            .and_then(|id| self.runtime.controller().session(id))
+            .map(|session| session.title.clone());
         match self.runtime.send_paste_to_active(text) {
             Ok(_) => {
+                if self
+                    .runtime
+                    .controller()
+                    .active_session_id()
+                    .and_then(|id| self.runtime.controller().session(id))
+                    .map(|session| session.title.as_str())
+                    != title_before.as_deref()
+                {
+                    self.persist_sessions_now();
+                }
                 self.last_error = None;
                 self.snapshot_dirty = true;
                 self.terminal_selection.clear();

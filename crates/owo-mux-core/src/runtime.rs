@@ -54,6 +54,8 @@ const ASCII_NUL: u8 = 0x00;
 const ASCII_BEL: u8 = 0x07;
 /// Maximum character count accepted for a Session title so Sidebar rows stay bounded (`PROG-051`).
 pub const MAX_SESSION_TITLE_CHARS: usize = 128;
+/// Maximum byte length retained per-Session while tracking typed input lines for `/rename` sync.
+const MAX_INPUT_LINE_BUFFER_BYTES: usize = 1024;
 /// Transient braille spinner frames and Claude Code's idle `✳` prefix stripped from the start of live terminal titles (`PROG-051`).
 const TRANSIENT_TITLE_BRAILLE_SPINNERS: [char; 11] =
     ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '✳'];
@@ -124,6 +126,7 @@ where
     last_backend_pane_titles: HashMap<SessionId, String>,
     last_synced_pane_titles: HashMap<SessionId, String>,
     last_terminal_normalized_title: HashMap<SessionId, String>,
+    input_line_buffers: HashMap<SessionId, String>,
     agent_enter_grace_until_ms: HashMap<SessionId, u64>,
     osc_telemetry: HashMap<SessionId, SessionTelemetry>,
     footer_telemetry: HashMap<SessionId, SessionTelemetry>,
@@ -178,6 +181,7 @@ where
             last_backend_pane_titles: HashMap::new(),
             last_synced_pane_titles: HashMap::new(),
             last_terminal_normalized_title: HashMap::new(),
+            input_line_buffers: HashMap::new(),
             agent_enter_grace_until_ms: HashMap::new(),
             osc_telemetry: HashMap::new(),
             footer_telemetry: HashMap::new(),
@@ -582,6 +586,7 @@ where
         self.last_backend_pane_titles.remove(&session_id);
         self.last_synced_pane_titles.remove(&session_id);
         self.last_terminal_normalized_title.remove(&session_id);
+        self.input_line_buffers.remove(&session_id);
         self.agent_enter_grace_until_ms.remove(&session_id);
         self.osc_telemetry.remove(&session_id);
         self.footer_telemetry.remove(&session_id);
@@ -2910,6 +2915,20 @@ where
     fn write_user_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
         self.cancel_pending_prompt_edits();
         self.session_backend.write_input(session_id, bytes)?;
+        let submitted_rename = {
+            let line_buffer = self.input_line_buffers.entry(session_id).or_default();
+            feed_input_line_buffer(line_buffer, bytes)
+        };
+        if let Some(new_title) = submitted_rename
+            && self.controller.session(session_id).is_some_and(|session| {
+                session
+                    .detected_agent
+                    .harness_profile()
+                    .supports_rename_slash_command
+            })
+        {
+            self.rename_session(session_id, new_title)?;
+        }
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             self.idle_shell_sessions.remove(&session_id);
             self.agent_enter_grace_until_ms.insert(
@@ -3236,4 +3255,120 @@ fn is_valid_bare_hostname_syntax(candidate: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
+}
+
+/// Parses a terminal `/rename <new name>` slash command into a sanitized, bounded Session title.
+///
+/// Matches case-insensitive `/rename` followed by whitespace and a non-empty title, strips
+/// control characters and matching outer quotes, trims whitespace, and clamps to
+/// `MAX_SESSION_TITLE_CHARS`. Returns `None` for non-`/rename` lines or blank titles.
+pub fn parse_rename_slash_command(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("/rename"))
+        .and_then(|_| trimmed.get(7..))?;
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let cleaned: String = rest
+        .chars()
+        .filter_map(|ch| match ch {
+            '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    let trimmed_arg = cleaned.trim();
+    let unquoted = trimmed_arg
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed_arg
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed_arg)
+        .trim();
+    let clamped: String = unquoted.chars().take(MAX_SESSION_TITLE_CHARS).collect();
+    let final_title = clamped.trim();
+    if final_title.is_empty() {
+        None
+    } else {
+        Some(final_title.to_string())
+    }
+}
+
+/// Feeds raw PTY input bytes into a per-Session line buffer, returning the last parsed `/rename`
+/// title when Enter (`\r` or `\n`) is submitted.
+fn feed_input_line_buffer(buffer: &mut String, bytes: &[u8]) -> Option<String> {
+    let mut last_rename = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x1b => {
+                // Skip ESC / CSI sequences (arrow keys, bracketed-paste markers, etc.).
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'[' {
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                } else if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'\r' | b'\n' => {
+                let submitted = std::mem::take(buffer);
+                if let Some(title) = parse_rename_slash_command(&submitted) {
+                    last_rename = Some(title);
+                }
+                i += 1;
+            }
+            0x7f | 0x08 => {
+                buffer.pop();
+                i += 1;
+            }
+            0x03 | 0x04 | 0x15 => {
+                buffer.clear();
+                i += 1;
+            }
+            b if b < 0x20 && b != b'\t' => {
+                i += 1;
+            }
+            _ => match std::str::from_utf8(&bytes[i..]) {
+                Ok(valid) => {
+                    if let Some(ch) = valid.chars().next() {
+                        let ch_len = ch.len_utf8();
+                        if buffer.len().saturating_add(ch_len) <= MAX_INPUT_LINE_BUFFER_BYTES {
+                            buffer.push(ch);
+                        }
+                        i += ch_len;
+                    } else {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&bytes[i..i + valid_up_to])
+                            && let Some(ch) = valid.chars().next()
+                        {
+                            let ch_len = ch.len_utf8();
+                            if buffer.len().saturating_add(ch_len) <= MAX_INPUT_LINE_BUFFER_BYTES {
+                                buffer.push(ch);
+                            }
+                            i += ch_len;
+                            continue;
+                        }
+                    }
+                    i += err.error_len().unwrap_or(1);
+                }
+            },
+        }
+    }
+    last_rename
 }

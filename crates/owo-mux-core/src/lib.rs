@@ -351,6 +351,7 @@ pub use prompt_edit::{
 pub use runtime::{
     CockpitRuntime, MAX_SESSION_TITLE_CHARS, PumpOutcome, TerminalFactory,
     WORKING_DIRECTORY_POLL_INTERVAL_MS, normalize_terminal_session_title,
+    parse_rename_slash_command,
 };
 pub use selection::{
     AnchoredSelection, SmartCopyTarget, TerminalCellPoint, TerminalGridGeometry,
