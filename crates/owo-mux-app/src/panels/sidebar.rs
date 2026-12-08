@@ -85,10 +85,8 @@ const CONDENSED_MENU_BUTTON_SIZE_PX: f32 = 30.0;
 const GROUP_INTO_FOLDER_BADGE_LABEL: &str = "Group into folder";
 /// Compact overlay badge copy shown on an Expanded Folder header while hovering it as an `IntoFolder` drop target.
 const MOVE_INTO_FOLDER_BADGE_LABEL: &str = "Move into folder";
-/// Distinct purple accent color identifying the `+ helper` launch pill and active OwO Helper sessions.
-const HELPER_ACCENT_PURPLE: u32 = 0x009B_6BFF;
-/// Hover purple accent color for the `+ helper` launch button.
-const HELPER_ACCENT_PURPLE_HOVER: u32 = 0x00B0_88FF;
+/// Distinct purple accent color identifying active OwO Helper chrome.
+pub(crate) const HELPER_ACCENT_PURPLE: u32 = 0x009B_6BFF;
 /// Soft purple glow alpha byte (~40%) applied around OwO Helper session rows and condensed tiles.
 const HELPER_GLOW_ALPHA: u8 = 0x66;
 /// Blur radius in logical pixels of the purple halo glow on OwO Helper session chrome.
@@ -97,8 +95,6 @@ const HELPER_GLOW_BLUR_PX: f32 = 8.0;
 const HELPER_BG_TINT_ALPHA: f32 = 0.14;
 /// Stronger background tint factor blended with `HELPER_ACCENT_PURPLE` for the active OwO Helper row.
 const HELPER_ACTIVE_BG_TINT_ALPHA: f32 = 0.24;
-/// Button label for the persistent OwO Helper quick-launch / focus pill in the Expanded Sidebar.
-const HELPER_LAUNCH_LABEL: &str = "+ helper";
 /// Compact pill label shown on the OwO Helper session row in the Expanded Sidebar.
 const HELPER_BADGE_LABEL: &str = "HELPER";
 
@@ -1355,15 +1351,6 @@ fn helper_session_glow_shadow() -> Vec<BoxShadow> {
     }]
 }
 
-/// Formats the hover tooltip for the `+ helper` button depending on whether a helper session is already running.
-const fn helper_launch_tooltip(has_running_helper: bool) -> &'static str {
-    if has_running_helper {
-        "Focus OwO Helper session"
-    } else {
-        "Launch OwO Helper session (/owo + OwO MCPs)"
-    }
-}
-
 /// Formats the compact right-hand Sidebar active-subagent text (`"⚡ <N>"`), returning `None` when no subagents are active (`RULE-027`).
 fn format_sidebar_subagent_badge(active_subagents: Option<u16>) -> Option<String> {
     active_subagents
@@ -2575,42 +2562,6 @@ fn render_condensed_sidebar_panel(
                             }),
                         )
                         .child("+"),
-                )
-                .child(
-                    div()
-                        .id("condensed-helper-session-button")
-                        .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(rgb(HELPER_ACCENT_PURPLE))
-                        .border_1()
-                        .border_color(rgb(HELPER_ACCENT_PURPLE))
-                        .hover(|style| {
-                            style
-                                .bg(rgb(HELPER_ACCENT_PURPLE_HOVER))
-                                .border_color(rgb(HELPER_ACCENT_PURPLE_HOVER))
-                        })
-                        .tooltip(simple_tooltip_builder(
-                            helper_launch_tooltip(controller.helper_session_id().is_some()),
-                            colors,
-                        ))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::contrasting_foreground_for_bg(
-                            HELPER_ACCENT_PURPLE,
-                        )))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
-                                cx.stop_propagation();
-                                shell.focus_or_spawn_helper_session(window, cx);
-                            }),
-                        )
-                        .child("\u{2726}"),
                 ),
         )
         .child(session_list)
@@ -3460,41 +3411,6 @@ pub(crate) fn render_sidebar_panel(
                     }),
                 )
                 .child("+"),
-        )
-        .child(
-            div()
-                .id("new-helper-session-button")
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .bg(rgb(HELPER_ACCENT_PURPLE))
-                .border_1()
-                .border_color(rgb(HELPER_ACCENT_PURPLE))
-                .hover(|style| {
-                    style
-                        .bg(rgb(HELPER_ACCENT_PURPLE_HOVER))
-                        .border_color(rgb(HELPER_ACCENT_PURPLE_HOVER))
-                })
-                .tooltip(simple_tooltip_builder(
-                    helper_launch_tooltip(controller.helper_session_id().is_some()),
-                    colors,
-                ))
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::contrasting_foreground_for_bg(
-                    HELPER_ACCENT_PURPLE,
-                )))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.focus_or_spawn_helper_session(window, cx);
-                    }),
-                )
-                .child(HELPER_LAUNCH_LABEL),
         )
         .child(host_carousel_row);
 
@@ -5352,16 +5268,7 @@ mod tests {
             "error status border must stay highest priority on helper sessions"
         );
 
-        assert_eq!(super::HELPER_LAUNCH_LABEL, "+ helper");
         assert_eq!(super::HELPER_BADGE_LABEL, "HELPER");
-        assert_eq!(
-            super::helper_launch_tooltip(false),
-            "Launch OwO Helper session (/owo + OwO MCPs)"
-        );
-        assert_eq!(
-            super::helper_launch_tooltip(true),
-            "Focus OwO Helper session"
-        );
         assert_eq!(super::helper_session_glow_shadow().len(), 1);
     }
 }
