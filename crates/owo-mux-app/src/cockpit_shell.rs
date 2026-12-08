@@ -1136,12 +1136,12 @@ pub struct CockpitShell {
     command_palette: Option<CommandPaletteState>,
     /// Canonical Ticket ID selected inside the built-in `owo-mux://kanban` WebView Session, if any.
     selected_kanban_ticket_id: Option<TicketId>,
-    /// Active press-and-hold state on a Sidebar Session `×` button (`#457`), present only while held.
+    /// Active press-and-hold state on a Sidebar Session or Folder `×` button (`#457`, `#529`), present only while held.
     close_button_hold: Option<CloseButtonHoldState>,
     /// Monotonic generation counter invalidating stale `on_next_frame` callbacks for `close_button_hold`.
     close_button_hold_generation: u64,
-    /// Last short-click on a Sidebar Session `×` button, used to detect double-clicks and show the "Hold to close" toast.
-    last_close_button_short_click: Option<(SessionId, Instant)>,
+    /// Last short-click on a Sidebar `×` button, used to detect double-clicks and show the "Hold to close" toast.
+    last_close_button_short_click: Option<(CloseHoldTarget, Instant)>,
     /// `true` while the multi-line paste prompt is open; the macOS sheet opens a tick later, so without it a quick double Cmd+V pastes twice.
     paste_confirm_pending: bool,
     /// Live per-Host telemetry state for the built-in `owo-mux://system-monitor` WebView Session.
@@ -7279,28 +7279,89 @@ impl CockpitShell {
         }
     }
 
-    /// Handles `MouseDown(Left)` on a Sidebar Session `×` button (`#457`).
+    /// Closes every Session assigned to `folder_id` and removes the folder cleanly, persisting `sessions.json`.
+    pub(crate) fn close_folder_by_id(
+        &mut self,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime.controller().folder(folder_id).is_none() {
+            return;
+        }
+        self.close_button_hold = None;
+        let member_ids: Vec<SessionId> = self
+            .runtime
+            .controller()
+            .sessions()
+            .iter()
+            .filter(|session| session.folder_id.as_deref() == Some(folder_id))
+            .map(|session| session.id)
+            .collect();
+        for session_id in member_ids {
+            let _ = self.close_session_inner(session_id, Some(window), true, cx);
+        }
+        if self.runtime.controller().folder(folder_id).is_some() {
+            let _ = self.runtime.delete_folder(folder_id);
+            self.persist_sessions_now();
+        }
+        cx.notify();
+    }
+
+    fn close_hold_target_exists(&self, target: &CloseHoldTarget) -> bool {
+        match target {
+            CloseHoldTarget::Session(id) => self.runtime.controller().session(*id).is_some(),
+            CloseHoldTarget::Folder(id) => self.runtime.controller().folder(id).is_some(),
+        }
+    }
+
+    fn complete_close_hold_target(
+        &mut self,
+        target: CloseHoldTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            CloseHoldTarget::Session(session_id) => {
+                if self.runtime.controller().session(session_id).is_some() {
+                    let _ = self.close_session_inner(session_id, Some(window), true, cx);
+                    cx.notify();
+                } else {
+                    self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                }
+            }
+            CloseHoldTarget::Folder(folder_id) => {
+                if self.runtime.controller().folder(&folder_id).is_some() {
+                    self.close_folder_by_id(&folder_id, window, cx);
+                } else {
+                    self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                }
+            }
+        }
+    }
+
+    /// Handles `MouseDown(Left)` on a Sidebar Session or Folder `×` button (`#457`, `#529`).
     ///
     /// Closes immediately when `confirm_close_session` is disabled; otherwise starts a 400 ms hold
-    /// that fills the button and closes immediately upon completion without opening the modal.
-    pub(crate) fn begin_close_session_button_press(
+    /// that fills the button and closes immediately upon completion without opening a modal.
+    pub(crate) fn begin_close_button_press(
         &mut self,
-        session_id: SessionId,
+        target: CloseHoldTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.app_settings.confirm_close_session {
             self.close_button_hold = None;
-            self.close_session_by_id(session_id, window, cx);
+            self.complete_close_hold_target(target, window, cx);
             return;
         }
-        if self.runtime.controller().session(session_id).is_none() {
+        if !self.close_hold_target_exists(&target) {
             return;
         }
         self.close_button_hold_generation = self.close_button_hold_generation.wrapping_add(1);
         let generation = self.close_button_hold_generation;
         self.close_button_hold = Some(CloseButtonHoldState::new(
-            session_id,
+            target,
             Instant::now(),
             generation,
         ));
@@ -7308,53 +7369,49 @@ impl CockpitShell {
         arm_close_button_hold_frame(window, cx.entity().downgrade(), generation);
     }
 
-    /// Handles `MouseUp(Left)` on a Sidebar Session `×` button (`#457`).
+    /// Handles `MouseUp(Left)` on a Sidebar Session or Folder `×` button (`#457`, `#529`).
     ///
-    /// Returns `true` when an active hold for `session_id` was consumed so the caller only stops
+    /// Returns `true` when an active hold for `target` was consumed so the caller only stops
     /// propagation for real close-button interactions (leaving unrelated terminal drags intact).
-    pub(crate) fn finish_close_session_button_release(
+    pub(crate) fn finish_close_button_release(
         &mut self,
-        session_id: SessionId,
+        target: &CloseHoldTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        match release_close_button_hold(&mut self.close_button_hold, session_id, Instant::now()) {
+        match release_close_button_hold(&mut self.close_button_hold, target, Instant::now()) {
             CloseButtonHoldRelease::Ignored => false,
-            CloseButtonHoldRelease::ShortClick(target_id) => {
+            CloseButtonHoldRelease::ShortClick(released_target) => {
                 let now = Instant::now();
+                let toast_message = match &released_target {
+                    CloseHoldTarget::Session(_) => "Hold × to close session",
+                    CloseHoldTarget::Folder(_) => "Hold × to close folder",
+                };
                 if record_close_button_short_click(
                     &mut self.last_close_button_short_click,
-                    target_id,
+                    released_target,
                     now,
                 ) {
-                    self.push_toast(
-                        ToastRequest::new(ToastKind::Info, "Hold × to close session"),
-                        cx,
-                    );
+                    self.push_toast(ToastRequest::new(ToastKind::Info, toast_message), cx);
                 }
                 self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
                 true
             }
-            CloseButtonHoldRelease::Completed(target_id) => {
+            CloseButtonHoldRelease::Completed(completed_target) => {
                 self.last_close_button_short_click = None;
-                if self.runtime.controller().session(target_id).is_some() {
-                    let _ = self.close_session_inner(target_id, Some(window), true, cx);
-                    cx.notify();
-                } else {
-                    self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
-                }
+                self.complete_close_hold_target(completed_target, window, cx);
                 true
             }
         }
     }
 
-    /// Cancels an active Sidebar `×` hold without closing or opening the confirmation modal (`#457`).
-    pub(crate) fn cancel_close_session_button_hold(
+    /// Cancels an active Sidebar `×` hold without closing or opening a confirmation modal (`#457`, `#529`).
+    pub(crate) fn cancel_close_button_hold(
         &mut self,
-        session_id: Option<SessionId>,
+        target: Option<&CloseHoldTarget>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if cancel_close_button_hold(&mut self.close_button_hold, session_id) {
+        if cancel_close_button_hold(&mut self.close_button_hold, target) {
             self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
             true
         } else {
@@ -7371,11 +7428,15 @@ impl CockpitShell {
     ) -> bool {
         let can_continue =
             self.window_is_active && window.is_window_active() && !self.has_open_modal_overlay();
+        let controller = self.runtime.controller();
         match tick_close_button_hold(
             &mut self.close_button_hold,
             generation,
             can_continue,
-            |id| self.runtime.controller().session(id).is_some(),
+            |target| match target {
+                CloseHoldTarget::Session(id) => controller.session(*id).is_some(),
+                CloseHoldTarget::Folder(id) => controller.folder(id).is_some(),
+            },
             Instant::now(),
         ) {
             CloseButtonHoldTick::Idle => false,
@@ -7383,9 +7444,9 @@ impl CockpitShell {
                 self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
                 true
             }
-            CloseButtonHoldTick::Complete(session_id) => {
-                let _ = self.close_session_inner(session_id, Some(window), true, cx);
-                cx.notify();
+            CloseButtonHoldTick::Complete(target) => {
+                self.last_close_button_short_click = None;
+                self.complete_close_hold_target(target, window, cx);
                 false
             }
             CloseButtonHoldTick::Cancelled => {
@@ -16894,7 +16955,7 @@ impl CockpitShell {
             cx.notify();
             return;
         }
-        if event.button == MouseButton::Left && self.cancel_close_session_button_hold(None, cx) {
+        if event.button == MouseButton::Left && self.cancel_close_button_hold(None, cx) {
             return;
         }
         if self.handle_sidebar_drag_mouse_up(event, window, cx) {
@@ -21113,8 +21174,12 @@ impl CockpitShell {
             .filter(|drag| is_sidebar_drag_valid(controller, drag));
         let active_close_hold = self
             .close_button_hold
-            .filter(|hold| controller.session(hold.session_id).is_some())
-            .map(|hold| (hold.session_id, hold.progress_at(Instant::now())));
+            .as_ref()
+            .filter(|hold| match &hold.target {
+                CloseHoldTarget::Session(id) => controller.session(*id).is_some(),
+                CloseHoldTarget::Folder(id) => controller.folder(id).is_some(),
+            })
+            .map(|hold| (hold.target.clone(), hold.progress_at(Instant::now())));
         let menu_items = build_sidebar_menu_items(
             self.center_webview.open_tabs(),
             self.center_webview.active_view(),
@@ -23192,6 +23257,32 @@ fn restore_startup_sessions(
         }
     }
 
+    if pending_remote_sessions.is_empty() {
+        runtime.prune_empty_folders();
+    } else {
+        let pending_folder_ids: HashSet<&str> = pending_remote_sessions
+            .iter()
+            .filter_map(|(_, entry)| entry.folder_id.as_deref())
+            .collect();
+        let stale_folder_ids: Vec<String> = runtime
+            .controller()
+            .folders()
+            .iter()
+            .filter(|folder| {
+                !pending_folder_ids.contains(folder.id.as_str())
+                    && !runtime
+                        .controller()
+                        .sessions()
+                        .iter()
+                        .any(|session| session.folder_id.as_deref() == Some(folder.id.as_str()))
+            })
+            .map(|folder| folder.id.clone())
+            .collect();
+        for folder_id in stale_folder_ids {
+            let _ = runtime.delete_folder(&folder_id);
+        }
+    }
+
     let should_spawn_default_local = !uses_local_tmux
         && restored_local_count == 0
         && pending_remote_sessions.is_empty()
@@ -24234,18 +24325,25 @@ fn drag_autoscroll_tick(lines: isize, since_last: Option<Duration>) -> DragAutos
 /// Hold duration required on a Sidebar Session `×` button to bypass close confirmation (`#457`).
 const CLOSE_BUTTON_HOLD_DURATION: Duration = Duration::from_millis(400);
 
-/// Active press-and-hold state on a Sidebar Session `×` button (`#457`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Target of a Sidebar `×` hold-to-close gesture (`#457`, `#529`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CloseHoldTarget {
+    Session(SessionId),
+    Folder(String),
+}
+
+/// Active press-and-hold state on a Sidebar Session or Folder `×` button (`#457`, `#529`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CloseButtonHoldState {
-    session_id: SessionId,
+    target: CloseHoldTarget,
     started_at: Instant,
     generation: u64,
 }
 
 impl CloseButtonHoldState {
-    fn new(session_id: SessionId, started_at: Instant, generation: u64) -> Self {
+    fn new(target: CloseHoldTarget, started_at: Instant, generation: u64) -> Self {
         Self {
-            session_id,
+            target,
             started_at,
             generation,
         }
@@ -24267,92 +24365,96 @@ const CLOSE_BUTTON_HOLD_INITIAL_FILL: f32 = 0.5;
 /// Double-click window for short clicks on the Sidebar `×` button to trigger the "Hold to close" toast.
 const CLOSE_BUTTON_DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(600);
 
-/// Records a short click on `session_id`'s Sidebar `×` button and returns `true` when it completes
+/// Records a short click on a Sidebar `×` button and returns `true` when it completes
 /// a double-click within `CLOSE_BUTTON_DOUBLE_CLICK_WINDOW` (resetting the tracker so triple-clicks don't spam).
 fn record_close_button_short_click(
-    last_short_click: &mut Option<(SessionId, Instant)>,
-    session_id: SessionId,
+    last_short_click: &mut Option<(CloseHoldTarget, Instant)>,
+    target: CloseHoldTarget,
     now: Instant,
 ) -> bool {
-    let is_double_click = last_short_click.is_some_and(|(prev_id, prev_at)| {
-        prev_id == session_id
-            && now.saturating_duration_since(prev_at) <= CLOSE_BUTTON_DOUBLE_CLICK_WINDOW
+    let is_double_click = last_short_click.as_ref().is_some_and(|(prev_target, prev_at)| {
+        *prev_target == target
+            && now.saturating_duration_since(*prev_at) <= CLOSE_BUTTON_DOUBLE_CLICK_WINDOW
     });
     if is_double_click {
         *last_short_click = None;
         true
     } else {
-        *last_short_click = Some((session_id, now));
+        *last_short_click = Some((target, now));
         false
     }
 }
 
-/// Frame-tick outcome for an active Sidebar `×` press-and-hold gesture (`#457`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Frame-tick outcome for an active Sidebar `×` press-and-hold gesture (`#457`, `#529`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CloseButtonHoldTick {
     Idle,
     Holding,
-    Complete(SessionId),
+    Complete(CloseHoldTarget),
     Cancelled,
 }
 
-/// Release outcome for `MouseUp(Left)` on a Sidebar Session `×` button (`#457`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Release outcome for `MouseUp(Left)` on a Sidebar `×` button (`#457`, `#529`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CloseButtonHoldRelease {
     Ignored,
-    ShortClick(SessionId),
-    Completed(SessionId),
+    ShortClick(CloseHoldTarget),
+    Completed(CloseHoldTarget),
 }
 
 fn tick_close_button_hold(
     hold: &mut Option<CloseButtonHoldState>,
     generation: u64,
     can_continue: bool,
-    session_exists: impl FnOnce(SessionId) -> bool,
+    target_exists: impl FnOnce(&CloseHoldTarget) -> bool,
     now: Instant,
 ) -> CloseButtonHoldTick {
-    let Some(active) = *hold else {
+    let Some(active) = hold.as_ref() else {
         return CloseButtonHoldTick::Idle;
     };
     if active.generation != generation {
         return CloseButtonHoldTick::Idle;
     }
-    if !can_continue || !session_exists(active.session_id) {
+    if !can_continue || !target_exists(&active.target) {
         *hold = None;
         return CloseButtonHoldTick::Cancelled;
     }
     if active.is_complete_at(now) {
-        *hold = None;
-        return CloseButtonHoldTick::Complete(active.session_id);
+        let Some(completed) = hold.take() else {
+            return CloseButtonHoldTick::Idle;
+        };
+        return CloseButtonHoldTick::Complete(completed.target);
     }
     CloseButtonHoldTick::Holding
 }
 
 fn release_close_button_hold(
     hold: &mut Option<CloseButtonHoldState>,
-    session_id: SessionId,
+    target: &CloseHoldTarget,
     now: Instant,
 ) -> CloseButtonHoldRelease {
-    let Some(active) = *hold else {
+    let Some(active) = hold.as_ref() else {
         return CloseButtonHoldRelease::Ignored;
     };
-    if active.session_id != session_id {
+    if active.target != *target {
         return CloseButtonHoldRelease::Ignored;
     }
-    *hold = None;
-    if active.is_complete_at(now) {
-        CloseButtonHoldRelease::Completed(session_id)
+    let Some(released) = hold.take() else {
+        return CloseButtonHoldRelease::Ignored;
+    };
+    if released.is_complete_at(now) {
+        CloseButtonHoldRelease::Completed(released.target)
     } else {
-        CloseButtonHoldRelease::ShortClick(session_id)
+        CloseButtonHoldRelease::ShortClick(released.target)
     }
 }
 
 fn cancel_close_button_hold(
     hold: &mut Option<CloseButtonHoldState>,
-    session_id: Option<SessionId>,
+    target: Option<&CloseHoldTarget>,
 ) -> bool {
-    match (*hold, session_id) {
-        (Some(active), Some(target)) if active.session_id == target => {
+    match (hold.as_ref(), target) {
+        (Some(active), Some(expected)) if active.target == *expected => {
             *hold = None;
             true
         }
@@ -28637,9 +28739,9 @@ command = "true"
         );
 
         assert_eq!(last_error, None);
-        assert_eq!(runtime.controller().folders().len(), 2);
-        assert_eq!(runtime.controller().folders()[1].name, "Empty Folder");
-        assert!(runtime.controller().folders()[1].collapsed);
+        assert_eq!(runtime.controller().folders().len(), 1);
+        assert_eq!(runtime.controller().folders()[0].id, "folder-1");
+        assert_eq!(runtime.controller().folders()[0].name, "Agents");
         let sessions = runtime.controller().sessions();
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].title, "echo_agent #1");
@@ -29029,10 +29131,10 @@ command = "true"
 
     #[test]
     fn close_button_hold_progress_tick_release_and_cancel_transitions() {
-        let target_id = SessionId::new(7);
-        let other_id = SessionId::new(8);
+        let target_id = CloseHoldTarget::Session(SessionId::new(7));
+        let other_id = CloseHoldTarget::Session(SessionId::new(8));
         let start = Instant::now();
-        let hold = CloseButtonHoldState::new(target_id, start, 1);
+        let hold = CloseButtonHoldState::new(target_id.clone(), start, 1);
 
         assert_eq!(CLOSE_BUTTON_HOLD_DURATION, Duration::from_millis(400));
         assert!((hold.progress_at(start) - 0.5).abs() < f32::EPSILON);
@@ -29044,36 +29146,40 @@ command = "true"
 
         // Double-click detection on short clicks triggers "Hold to close" toast once and resets.
         let mut last_short = None;
-        assert!(!record_close_button_short_click(&mut last_short, target_id, start));
+        assert!(!record_close_button_short_click(
+            &mut last_short,
+            target_id.clone(),
+            start
+        ));
         assert!(record_close_button_short_click(
             &mut last_short,
-            target_id,
+            target_id.clone(),
             start + Duration::from_millis(300)
         ));
         assert!(!record_close_button_short_click(
             &mut last_short,
-            target_id,
+            target_id.clone(),
             start + Duration::from_millis(400)
         ));
         assert!(!record_close_button_short_click(
             &mut last_short,
-            other_id,
+            other_id.clone(),
             start + Duration::from_millis(500)
         ));
         assert!(!record_close_button_short_click(
             &mut last_short,
-            other_id,
+            other_id.clone(),
             start + Duration::from_millis(1200)
         ));
 
-        // Tick transitions: idle, stale generation, holding, blocked (blur/modal), missing session, completion.
+        // Tick transitions: idle, stale generation, holding, blocked (blur/modal), missing target, completion.
         let mut active: Option<CloseButtonHoldState> = None;
         assert_eq!(
             tick_close_button_hold(&mut active, 1, true, |_| true, start),
             CloseButtonHoldTick::Idle
         );
 
-        active = Some(hold);
+        active = Some(hold.clone());
         assert_eq!(
             tick_close_button_hold(
                 &mut active,
@@ -29084,33 +29190,33 @@ command = "true"
             ),
             CloseButtonHoldTick::Idle
         );
-        assert_eq!(active, Some(hold));
+        assert_eq!(active, Some(hold.clone()));
 
         assert_eq!(
             tick_close_button_hold(
                 &mut active,
                 1,
                 true,
-                |id| id == target_id,
+                |target| *target == target_id,
                 start + Duration::from_millis(150)
             ),
             CloseButtonHoldTick::Holding
         );
-        assert_eq!(active, Some(hold));
+        assert_eq!(active, Some(hold.clone()));
 
         assert_eq!(
             tick_close_button_hold(
                 &mut active,
                 1,
                 false,
-                |id| id == target_id,
+                |target| *target == target_id,
                 start + Duration::from_millis(450)
             ),
             CloseButtonHoldTick::Cancelled
         );
         assert!(active.is_none());
 
-        active = Some(hold);
+        active = Some(hold.clone());
         assert_eq!(
             tick_close_button_hold(
                 &mut active,
@@ -29123,54 +29229,132 @@ command = "true"
         );
         assert!(active.is_none());
 
-        active = Some(hold);
+        active = Some(hold.clone());
         assert_eq!(
             tick_close_button_hold(
                 &mut active,
                 1,
                 true,
-                |id| id == target_id,
+                |target| *target == target_id,
                 start + Duration::from_millis(400)
             ),
-            CloseButtonHoldTick::Complete(target_id)
+            CloseButtonHoldTick::Complete(target_id.clone())
         );
         assert!(active.is_none());
 
         // Release transitions: ignored when empty/mismatched, short click < 400ms, completed >= 400ms.
         assert_eq!(
-            release_close_button_hold(&mut active, target_id, start),
+            release_close_button_hold(&mut active, &target_id, start),
             CloseButtonHoldRelease::Ignored
         );
 
-        active = Some(hold);
+        active = Some(hold.clone());
         assert_eq!(
-            release_close_button_hold(&mut active, other_id, start + Duration::from_millis(100)),
+            release_close_button_hold(&mut active, &other_id, start + Duration::from_millis(100)),
             CloseButtonHoldRelease::Ignored
         );
-        assert_eq!(active, Some(hold));
+        assert_eq!(active, Some(hold.clone()));
 
         assert_eq!(
-            release_close_button_hold(&mut active, target_id, start + Duration::from_millis(120)),
-            CloseButtonHoldRelease::ShortClick(target_id)
+            release_close_button_hold(&mut active, &target_id, start + Duration::from_millis(120)),
+            CloseButtonHoldRelease::ShortClick(target_id.clone())
         );
         assert!(active.is_none());
 
-        active = Some(hold);
+        active = Some(hold.clone());
         assert_eq!(
-            release_close_button_hold(&mut active, target_id, start + Duration::from_millis(400)),
-            CloseButtonHoldRelease::Completed(target_id)
+            release_close_button_hold(&mut active, &target_id, start + Duration::from_millis(400)),
+            CloseButtonHoldRelease::Completed(target_id.clone())
         );
         assert!(active.is_none());
 
         // Cancel transitions: empty, targeted mismatch, targeted match, unconditional.
         assert!(!cancel_close_button_hold(&mut active, None));
-        active = Some(hold);
-        assert!(!cancel_close_button_hold(&mut active, Some(other_id)));
-        assert_eq!(active, Some(hold));
-        assert!(cancel_close_button_hold(&mut active, Some(target_id)));
+        active = Some(hold.clone());
+        assert!(!cancel_close_button_hold(&mut active, Some(&other_id)));
+        assert_eq!(active, Some(hold.clone()));
+        assert!(cancel_close_button_hold(&mut active, Some(&target_id)));
         assert!(active.is_none());
         active = Some(hold);
         assert!(cancel_close_button_hold(&mut active, None));
+        assert!(active.is_none());
+    }
+
+    #[test]
+    fn close_button_hold_folder_target_transitions_and_double_click() {
+        let folder_a = CloseHoldTarget::Folder("folder-1".into());
+        let folder_b = CloseHoldTarget::Folder("folder-2".into());
+        let session_target = CloseHoldTarget::Session(SessionId::new(1));
+        let start = Instant::now();
+        let hold = CloseButtonHoldState::new(folder_a.clone(), start, 3);
+
+        // Folder double-click detection is isolated from other folders and session targets.
+        let mut last_short = None;
+        assert!(!record_close_button_short_click(
+            &mut last_short,
+            folder_a.clone(),
+            start
+        ));
+        assert!(!record_close_button_short_click(
+            &mut last_short,
+            session_target.clone(),
+            start + Duration::from_millis(100)
+        ));
+        assert!(!record_close_button_short_click(
+            &mut last_short,
+            folder_a.clone(),
+            start + Duration::from_millis(200)
+        ));
+        assert!(record_close_button_short_click(
+            &mut last_short,
+            folder_a.clone(),
+            start + Duration::from_millis(450)
+        ));
+        // Resets after double-click so a third quick click does not spam.
+        assert!(!record_close_button_short_click(
+            &mut last_short,
+            folder_a.clone(),
+            start + Duration::from_millis(550)
+        ));
+
+        // Tick & release transitions for folder target.
+        let mut active = Some(hold.clone());
+        assert_eq!(
+            tick_close_button_hold(
+                &mut active,
+                3,
+                true,
+                |target| *target == folder_a,
+                start + Duration::from_millis(200)
+            ),
+            CloseButtonHoldTick::Holding
+        );
+        assert_eq!(
+            release_close_button_hold(&mut active, &folder_b, start + Duration::from_millis(250)),
+            CloseButtonHoldRelease::Ignored
+        );
+        assert_eq!(
+            release_close_button_hold(&mut active, &folder_a, start + Duration::from_millis(250)),
+            CloseButtonHoldRelease::ShortClick(folder_a.clone())
+        );
+        assert!(active.is_none());
+
+        active = Some(hold.clone());
+        assert_eq!(
+            tick_close_button_hold(
+                &mut active,
+                3,
+                true,
+                |target| *target == folder_a,
+                start + Duration::from_millis(400)
+            ),
+            CloseButtonHoldTick::Complete(folder_a.clone())
+        );
+        assert!(active.is_none());
+
+        active = Some(hold);
+        assert!(!cancel_close_button_hold(&mut active, Some(&folder_b)));
+        assert!(cancel_close_button_hold(&mut active, Some(&folder_a)));
         assert!(active.is_none());
     }
 

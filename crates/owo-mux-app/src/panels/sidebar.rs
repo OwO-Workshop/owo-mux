@@ -13,7 +13,7 @@ use owo_mux_core::{
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
-use crate::cockpit_shell::CockpitShell;
+use crate::cockpit_shell::{CloseHoldTarget, CockpitShell};
 use crate::panels::buddies_sliver::{
     render_condensed_sidebar_footer_controls, resolve_buddy_sprite_source,
 };
@@ -2611,7 +2611,7 @@ pub(crate) fn render_sidebar_panel(
     active_rename: Option<&InlineSidebarRename>,
     active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
-    active_close_hold: Option<(SessionId, f32)>,
+    active_close_hold: Option<(CloseHoldTarget, f32)>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
     right_drawer_hidden: bool,
     now_ms: u64,
@@ -2819,8 +2819,9 @@ pub(crate) fn render_sidebar_panel(
 
         let is_dragged_item =
             active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
-        let close_hold_progress = active_close_hold
-            .and_then(|(held_id, progress)| (held_id == session_id).then_some(progress));
+        let close_hold_progress = active_close_hold.as_ref().and_then(|(target, progress)| {
+            (*target == CloseHoldTarget::Session(session_id)).then_some(*progress)
+        });
         let close_glyph_color = match close_hold_progress {
             Some(progress) if progress >= 0.5 => {
                 theme::contrasting_foreground_for_bg(colors.status_error)
@@ -2969,15 +2970,21 @@ pub(crate) fn render_sidebar_panel(
                                 MouseButton::Left,
                                 cx.listener(move |shell, _, window, cx| {
                                     cx.stop_propagation();
-                                    shell.begin_close_session_button_press(session_id, window, cx);
+                                    shell.begin_close_button_press(
+                                        CloseHoldTarget::Session(session_id),
+                                        window,
+                                        cx,
+                                    );
                                 }),
                             )
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |shell, _, window, cx| {
-                                    if shell
-                                        .finish_close_session_button_release(session_id, window, cx)
-                                    {
+                                    if shell.finish_close_button_release(
+                                        &CloseHoldTarget::Session(session_id),
+                                        window,
+                                        cx,
+                                    ) {
                                         cx.stop_propagation();
                                     }
                                 }),
@@ -2985,12 +2992,18 @@ pub(crate) fn render_sidebar_panel(
                             .on_mouse_up_out(
                                 MouseButton::Left,
                                 cx.listener(move |shell, _, _window, cx| {
-                                    shell.cancel_close_session_button_hold(Some(session_id), cx);
+                                    shell.cancel_close_button_hold(
+                                        Some(&CloseHoldTarget::Session(session_id)),
+                                        cx,
+                                    );
                                 }),
                             )
                             .on_hover(cx.listener(move |shell, hovered: &bool, _window, cx| {
                                 if !hovered {
-                                    shell.cancel_close_session_button_hold(Some(session_id), cx);
+                                    shell.cancel_close_button_hold(
+                                        Some(&CloseHoldTarget::Session(session_id)),
+                                        cx,
+                                    );
                                 }
                             }))
                             .when_some(close_hold_progress, |el, progress| {
@@ -3071,7 +3084,22 @@ pub(crate) fn render_sidebar_panel(
                 };
                 let click_folder_id = folder_id.clone();
                 let menu_folder_id = folder_id.clone();
-                let delete_folder_id = folder_id.clone();
+                let close_down_folder_id = folder_id.clone();
+                let close_up_folder_id = folder_id.clone();
+                let close_out_folder_id = folder_id.clone();
+                let close_hover_folder_id = folder_id.clone();
+                let folder_close_hold_progress =
+                    active_close_hold.as_ref().and_then(|(target, progress)| {
+                        matches!(target, CloseHoldTarget::Folder(held_id) if held_id == folder_id)
+                            .then_some(*progress)
+                    });
+                let folder_close_glyph_color = match folder_close_hold_progress {
+                    Some(progress) if progress >= 0.5 => {
+                        theme::contrasting_foreground_for_bg(colors.status_error)
+                    }
+                    Some(_) => colors.text_primary,
+                    None => colors.text_muted,
+                };
 
                 let name_element: AnyElement = if let Some(rename_state) = folder_rename {
                     render_inline_rename_input(
@@ -3199,28 +3227,86 @@ pub(crate) fn render_sidebar_panel(
                             )
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("delete-folder-{folder_id}")))
+                                    .id(SharedString::from(format!("close-folder-{folder_id}")))
+                                    .relative()
+                                    .overflow_hidden()
                                     .px_1()
-                                    .rounded_sm()
+                                    .rounded_md()
                                     .text_xs()
-                                    .text_color(rgb(colors.text_muted))
-                                    .hover(|style| {
-                                        style
-                                            .bg(rgb(colors.bg_window))
-                                            .text_color(rgb(colors.text_primary))
+                                    .text_color(rgb(folder_close_glyph_color))
+                                    .when(folder_close_hold_progress.is_some(), |el| {
+                                        el.bg(rgb(colors.bg_window))
                                     })
-                                    .tooltip(simple_tooltip_builder(
-                                        "Delete folder (keeps sessions)",
-                                        colors,
-                                    ))
+                                    .when(folder_close_hold_progress.is_none(), |el| {
+                                        el.hover(|style| {
+                                            style
+                                                .bg(rgb(colors.bg_window))
+                                                .text_color(rgb(colors.text_primary))
+                                        })
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |shell, _, _window, cx| {
+                                        cx.listener(move |shell, _, window, cx| {
                                             cx.stop_propagation();
-                                            shell.ungroup_folder(&delete_folder_id, cx);
+                                            shell.begin_close_button_press(
+                                                CloseHoldTarget::Folder(
+                                                    close_down_folder_id.clone(),
+                                                ),
+                                                window,
+                                                cx,
+                                            );
                                         }),
                                     )
-                                    .child("×"),
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, window, cx| {
+                                            if shell.finish_close_button_release(
+                                                &CloseHoldTarget::Folder(
+                                                    close_up_folder_id.clone(),
+                                                ),
+                                                window,
+                                                cx,
+                                            ) {
+                                                cx.stop_propagation();
+                                            }
+                                        }),
+                                    )
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, _window, cx| {
+                                            shell.cancel_close_button_hold(
+                                                Some(&CloseHoldTarget::Folder(
+                                                    close_out_folder_id.clone(),
+                                                )),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .on_hover(cx.listener(
+                                        move |shell, hovered: &bool, _window, cx| {
+                                            if !hovered {
+                                                shell.cancel_close_button_hold(
+                                                    Some(&CloseHoldTarget::Folder(
+                                                        close_hover_folder_id.clone(),
+                                                    )),
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ))
+                                    .when_some(folder_close_hold_progress, |el, progress| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .bottom_0()
+                                                .h(relative(progress))
+                                                .rounded_md()
+                                                .bg(rgb(colors.status_error)),
+                                        )
+                                    })
+                                    .child(div().relative().child("×")),
                             ),
                     )
                     .when(is_drop_into_folder, |el| {
@@ -4931,7 +5017,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_folder_stays_as_collapsible_line_and_folder_header_has_explicit_delete_button()
+    fn empty_folder_auto_prunes_when_last_session_leaves_and_folder_header_has_hold_to_close_button()
     -> Result<(), owo_mux_core::CoreError> {
         let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
         let local_id = HostId::new("local");
@@ -4940,6 +5026,14 @@ mod tests {
         controller.set_session_folder(s1, Some(&folder.id))?;
         controller.set_session_folder(s1, None)?;
 
+        let pruned_items = build_sidebar_display_items(&controller);
+        assert_eq!(pruned_items.len(), 1);
+        assert!(matches!(
+            &pruned_items[0],
+            SidebarDisplayItem::SessionRow { session_id, folder_id: None, .. } if *session_id == s1
+        ));
+
+        let fresh_folder = controller.create_folder("Fresh")?;
         let expanded_items = build_sidebar_display_items(&controller);
         assert_eq!(expanded_items.len(), 2);
         assert!(matches!(
@@ -4951,37 +5045,24 @@ mod tests {
                 child_count: 0,
                 aggregate_status: None,
                 has_unread_attention: false,
-            } if folder_id == &folder.id && name == "Scratch"
-        ));
-        assert!(matches!(
-            &expanded_items[1],
-            SidebarDisplayItem::SessionRow { session_id, folder_id: None, .. } if *session_id == s1
-        ));
-
-        controller.set_folder_collapsed(&folder.id, true)?;
-        let collapsed_items = build_sidebar_display_items(&controller);
-        assert_eq!(collapsed_items.len(), 2);
-        assert!(matches!(
-            &collapsed_items[0],
-            SidebarDisplayItem::FolderHeader {
-                folder_id,
-                collapsed: true,
-                child_count: 0,
-                ..
-            } if folder_id == &folder.id
+            } if folder_id == &fresh_folder.id && name == "Fresh"
         ));
 
         let sidebar_prod = include_str!("sidebar.rs")
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
-        let delete_idx = sidebar_prod.find("delete-folder-").ok_or_else(|| {
-            owo_mux_core::CoreError::backend("test", "missing explicit folder delete button")
+        let close_idx = sidebar_prod.find("close-folder-").ok_or_else(|| {
+            owo_mux_core::CoreError::backend("test", "missing folder hold-to-close button")
         })?;
-        let delete_window: String = sidebar_prod[delete_idx..].chars().take(1600).collect();
-        assert!(delete_window.contains("cx.stop_propagation()"));
-        assert!(delete_window.contains("shell.ungroup_folder"));
-        assert!(delete_window.contains(".child(\"×\")"));
+        let close_window: String = sidebar_prod[close_idx..].chars().take(6000).collect();
+        assert!(close_window.contains(".rounded_md()"));
+        assert!(close_window.contains("cx.stop_propagation()"));
+        assert!(close_window.contains("shell.begin_close_button_press"));
+        assert!(close_window.contains("CloseHoldTarget::Folder("));
+        assert!(close_window.contains("shell.finish_close_button_release"));
+        assert!(close_window.contains("shell.cancel_close_button_hold"));
+        assert!(close_window.contains(".child(\"×\")"));
         Ok(())
     }
 
