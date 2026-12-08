@@ -75,6 +75,8 @@ pub type TerminalFactory<T> = fn(TerminalSize) -> Result<T, CoreError>;
 pub struct PumpOutcome {
     /// `true` when the active Session's terminal viewport received output bytes or exited/errored.
     pub active_terminal_dirty: bool,
+    /// `true` when the persistent OwO Helper Session received output bytes or exited/errored.
+    pub helper_terminal_dirty: bool,
     /// `true` when any Session's sidebar/chrome state (status, title, CWD, telemetry, attention, exit) changed.
     pub chrome_dirty: bool,
     /// `true` when any non-active background Session received output bytes during this pump.
@@ -93,7 +95,10 @@ impl PumpOutcome {
 
     /// Returns `true` when any event was processed or state changed (preserves legacy `pump_events_at` semantics).
     pub const fn any_event_or_change(self) -> bool {
-        self.active_terminal_dirty || self.chrome_dirty || self.background_output
+        self.active_terminal_dirty
+            || self.helper_terminal_dirty
+            || self.chrome_dirty
+            || self.background_output
     }
 }
 
@@ -926,12 +931,21 @@ where
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(());
         };
-        if let Some(terminal) = self.terminals.get_mut(&active_id) {
+        self.scroll_session_viewport(active_id, scroll)
+    }
+
+    /// Scrolls `session_id`'s terminal viewport.
+    pub fn scroll_session_viewport(
+        &mut self,
+        session_id: SessionId,
+        scroll: TerminalScroll,
+    ) -> Result<(), CoreError> {
+        if let Some(terminal) = self.terminals.get_mut(&session_id) {
             terminal.scroll_viewport(scroll)?;
             let scrolled_toward_bottom = matches!(scroll, TerminalScroll::Bottom)
                 || matches!(scroll, TerminalScroll::Delta(delta) if delta > 0);
             if scrolled_toward_bottom {
-                self.telemetry_dirty_sessions.insert(active_id);
+                self.telemetry_dirty_sessions.insert(session_id);
             }
         }
         Ok(())
@@ -1217,35 +1231,21 @@ where
         }
         self.cancel_pending_prompt_edits();
 
+        let active_session_id = self.controller.active_session_id();
         let session_ids: Vec<SessionId> = self
             .controller
             .sessions()
             .iter()
+            .filter(|session| !session.is_helper || active_session_id == Some(session.id))
             .map(|session| session.id)
             .collect();
 
         let mut first_error: Option<CoreError> = None;
         for session_id in session_ids {
-            if let Some(terminal) = self.terminals.get_mut(&session_id)
-                && let Err(err) = terminal.resize(new_size)
+            if let Err(err) = self.resize_session(session_id, new_size)
                 && first_error.is_none()
             {
                 first_error = Some(err);
-            }
-            let is_exited = self
-                .detectors
-                .get(&session_id)
-                .is_some_and(SessionStateDetector::is_exited);
-            if !is_exited {
-                if let Some(detector) = self.detectors.get_mut(&session_id) {
-                    detector.on_terminal_redraw(self.last_timestamp_ms);
-                }
-                if let Err(err) = self.session_backend.resize_session(session_id, new_size)
-                    && !matches!(err, CoreError::UnknownSession(_))
-                    && first_error.is_none()
-                {
-                    first_error = Some(err);
-                }
             }
         }
 
@@ -1255,6 +1255,40 @@ where
                 self.viewport_size = new_size;
                 Ok(())
             }
+        }
+    }
+
+    /// Resizes a single Session's terminal engine and live PTY backend to `new_size`.
+    pub fn resize_session(
+        &mut self,
+        session_id: SessionId,
+        new_size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        let mut first_error: Option<CoreError> = None;
+        if let Some(terminal) = self.terminals.get_mut(&session_id)
+            && let Err(err) = terminal.resize(new_size)
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+        let is_exited = self
+            .detectors
+            .get(&session_id)
+            .is_some_and(SessionStateDetector::is_exited);
+        if !is_exited {
+            if let Some(detector) = self.detectors.get_mut(&session_id) {
+                detector.on_terminal_redraw(self.last_timestamp_ms);
+            }
+            if let Err(err) = self.session_backend.resize_session(session_id, new_size)
+                && !matches!(err, CoreError::UnknownSession(_))
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
@@ -1329,6 +1363,7 @@ where
 
         let mut first_error: Option<CoreError> = self.deferred_errors.drain(..).next();
         let active_session_id = self.controller.active_session_id();
+        let helper_session_id = self.controller.helper_session_id();
         let events = self
             .session_backend
             .poll_events_prioritized(active_session_id);
@@ -1344,6 +1379,9 @@ where
                             outcome.active_terminal_dirty = true;
                         } else {
                             outcome.background_output = true;
+                        }
+                        if helper_session_id == Some(session_id) {
+                            outcome.helper_terminal_dirty = true;
                         }
                     }
                     match &mut pending_output {
@@ -1379,6 +1417,9 @@ where
                     );
                     if active_session_id == Some(session_id) {
                         outcome.active_terminal_dirty = true;
+                    }
+                    if helper_session_id == Some(session_id) {
+                        outcome.helper_terminal_dirty = true;
                     }
                     if self.flush_session_artifact_scanner(session_id) {
                         outcome.chrome_dirty = true;
@@ -1425,6 +1466,9 @@ where
                     );
                     if active_session_id == Some(session_id) {
                         outcome.active_terminal_dirty = true;
+                    }
+                    if helper_session_id == Some(session_id) {
+                        outcome.helper_terminal_dirty = true;
                     }
                     outcome.chrome_dirty = true;
                     let _ = self.flush_session_artifact_scanner(session_id);
@@ -1752,6 +1796,17 @@ where
     /// Captures a shared immutable `Arc<TerminalSnapshot>` for the currently focused Session, if any.
     pub fn active_snapshot_shared(&mut self) -> Result<Option<Arc<TerminalSnapshot>>, CoreError> {
         match self.active_terminal_mut() {
+            Some(terminal) => terminal.snapshot_shared().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Captures a shared `Arc<TerminalSnapshot>` for `session_id`, if its terminal backend exists.
+    pub fn snapshot_session_shared(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<Option<Arc<TerminalSnapshot>>, CoreError> {
+        match self.terminals.get_mut(&session_id) {
             Some(terminal) => terminal.snapshot_shared().map(Some),
             None => Ok(None),
         }

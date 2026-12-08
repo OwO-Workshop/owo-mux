@@ -1187,6 +1187,8 @@ pub struct TicketsConfig {
     pub helper_agent: Option<String>,
     /// Optional `[dispatch].helper_model` overriding the `--model` passed when OwO Helper launches.
     pub helper_model: Option<String>,
+    /// Optional `[dispatch].helper_effort` overriding the `--effort` passed when OwO Helper launches.
+    pub helper_effort: Option<String>,
     /// Mapping of normalized `RepoSlug` to checkout root path from `[repos]`.
     pub repo_paths: BTreeMap<RepoSlug, String>,
     /// Declarative built-in and user-configured `[agents.*]` dispatch profiles.
@@ -1221,6 +1223,7 @@ impl Default for TicketsConfig {
             default_agent: DEFAULT_DISPATCH_AGENT.to_string(),
             helper_agent: None,
             helper_model: None,
+            helper_effort: None,
             repo_paths: BTreeMap::new(),
             agents: AgentRegistry::builtin(),
             default_agent_configured: false,
@@ -1423,6 +1426,22 @@ fn apply_config_entry(
                 });
             }
             config.helper_model = Some(trimmed.to_string());
+        }
+        ("" | "dispatch", "helper_effort") => {
+            let effort = parse_toml_string(raw_value, &qualified_key, line_number)?;
+            let trimmed = effort.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || trimmed.chars().any(|ch| ch.is_whitespace() || ch == '\0')
+            {
+                return Err(CoreError::InvalidConfig {
+                    key: qualified_key,
+                    message: format!(
+                        "helper_effort `{trimmed}` must be a non-empty effort level without whitespace or leading `-` (line {line_number})"
+                    ),
+                });
+            }
+            config.helper_effort = Some(trimmed.to_string());
         }
         ("repos", repo_key) => {
             let slug = RepoSlug::parse(repo_key).map_err(|_| CoreError::InvalidConfig {

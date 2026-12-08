@@ -59,9 +59,9 @@ use crate::notifications::{
 };
 #[cfg(any(test, feature = "sim"))]
 use crate::notifications::{SimBellPlayer, ToastCenter, ToastRequest};
-use crate::owo_ui::{
-    CenterStageView, MuxBuiltInSurface, OwOUiSurface, OwOUiWebViewTarget, center_view_for_session,
-};
+#[cfg(any(test, feature = "sim"))]
+use crate::owo_ui::center_view_for_session;
+use crate::owo_ui::{CenterStageView, MuxBuiltInSurface, OwOUiSurface, OwOUiWebViewTarget};
 use crate::power::KeepAliveSummary;
 #[cfg(any(test, feature = "sim"))]
 use crate::power::{KeepAliveController, PowerEnvironment, SimPowerAssertion};

@@ -5,6 +5,7 @@ mod buddies_sliver;
 mod center_webview;
 mod command_palette;
 mod debug_hud;
+mod helper;
 mod sidebar;
 mod status_bar;
 mod system_monitor;
@@ -21,9 +22,9 @@ use gpui::{
 };
 use owo_mux_core::{
     CockpitController, ContextDrawerTileInputs, ContextDrawerWasmPluginSummary, ContextPluginId,
-    ContextPluginStatusDot, ContextPluginTile, ContextUsageLevel, DiscoveredArtifact, OwOAddonId,
-    Session, SessionId, SessionStatus, ThemeColors, build_context_plugin_tiles,
-    context_tile_grid_columns, context_tile_row_ranges,
+    ContextPluginStatusDot, ContextPluginTile, ContextUsageLevel, OwOAddonId, Session, SessionId,
+    SessionStatus, ThemeColors, build_context_plugin_tiles, context_tile_grid_columns,
+    context_tile_row_ranges,
 };
 
 use crate::buddy_sprites::{SpriteError, build_render_image_from_rgba, decode_rgba_png};
@@ -31,9 +32,9 @@ use crate::cockpit_shell::CockpitShell;
 use crate::theme;
 
 pub(crate) use addons::{
-    AddonLifecycleState, render_control_context_panel, render_speak_install_card,
-    sanitize_lifecycle_error_output,
+    AddonLifecycleState, render_speak_install_card, sanitize_lifecycle_error_output,
 };
+pub(crate) use helper::{HelperPanelProps, render_helper_context_panel};
 
 pub(crate) use ambient_sliver::{AmbientSliverHost, render_ambient_sliver};
 #[cfg(any(test, feature = "sim-harness"))]
@@ -211,12 +212,12 @@ pub(crate) const fn context_usage_color(level: ContextUsageLevel, colors: ThemeC
 
 /// Bundled state passed into `render_right_drawer` for the collapsible Context Drawer.
 pub(crate) struct RightDrawerProps<'a> {
-    /// Currently active Context Drawer plugin (`Tickets`, `Artifacts`, `Dictation`, `Control`, or `Wasm`).
+    /// Currently active Context Drawer plugin (`Tickets`, `Artifacts`, `Dictation`, `Helper`, or `Wasm`).
     pub(crate) active_plugin: ContextPluginId,
     /// True unless the `Dictation` tile was explicitly disabled (`SpeakTabMode::Hidden`).
     pub(crate) dictation_visible: bool,
-    /// True unless the `OwO Control` tile was explicitly disabled (`control_tile_hidden`).
-    pub(crate) control_visible: bool,
+    /// Docked OwO Helper panel focus and terminal styling props.
+    pub(crate) helper_panel: HelperPanelProps,
     /// Cached per-addon local installation flags, background lifecycle progress, errors, and `Learn more` state.
     pub(crate) addons: &'a AddonLifecycleState,
     /// Clamped logical drawer width.
@@ -385,11 +386,6 @@ pub(super) fn render_session_section_header(
         )
 }
 
-/// Counts non-degenerate artifacts across open Sessions so drawer header badges and list rendering stay in lockstep (`RULE-027`).
-pub(crate) fn valid_artifact_count(items: &[DiscoveredArtifact]) -> usize {
-    filter_valid_artifacts(items).len()
-}
-
 /// Maps a `ContextPluginStatusDot` to its corresponding theme RGB color.
 const fn plugin_status_dot_color(dot: ContextPluginStatusDot, colors: ThemeColors) -> u32 {
     match dot {
@@ -423,7 +419,12 @@ pub(crate) fn render_right_drawer(
     let dictation_connected = props.transcripts.status.is_some();
     let dictation_has_error = props.transcripts.security_error.is_some();
     let dictation_installed = props.addons.is_installed(OwOAddonId::Speak);
-    let control_installed = props.addons.is_installed(OwOAddonId::Control);
+    let helper_session = controller
+        .helper_session_id()
+        .and_then(|id| controller.session(id));
+    let helper_running = helper_session.is_some();
+    let helper_has_error =
+        helper_session.is_some_and(|session| session.status == SessionStatus::Error);
 
     let tiles = build_context_plugin_tiles(&ContextDrawerTileInputs {
         active_plugin: &props.active_plugin,
@@ -440,9 +441,8 @@ pub(crate) fn render_right_drawer(
         dictation_loading: transcripts_loading,
         dictation_has_error,
         dictation_busy_label: props.addons.busy_label(OwOAddonId::Speak),
-        control_visible: props.control_visible,
-        control_installed,
-        control_busy_label: props.addons.busy_label(OwOAddonId::Control),
+        helper_running,
+        helper_has_error,
         wasm_plugins: props.wasm_plugins,
     });
 
@@ -490,8 +490,9 @@ pub(crate) fn render_right_drawer(
             render_transcripts_tab_content(props.transcripts, props.addons, colors, cx)
                 .into_any_element()
         }
-        ContextPluginId::Control => {
-            render_control_context_panel(props.addons, colors, cx).into_any_element()
+        ContextPluginId::Helper => {
+            render_helper_context_panel(controller, props.helper_panel, colors, cx)
+                .into_any_element()
         }
         ContextPluginId::Wasm(panel_id) => {
             render_wasm_plugin_context_panel(panel_id, props.wasm_plugins, colors)
@@ -574,7 +575,7 @@ fn context_plugin_tile_element_id(id: &ContextPluginId) -> SharedString {
         ContextPluginId::Tickets => SharedString::from("right-drawer-tab-tickets"),
         ContextPluginId::Artifacts => SharedString::from("right-drawer-tab-artifacts"),
         ContextPluginId::Dictation => SharedString::from("right-drawer-tab-transcripts"),
-        ContextPluginId::Control => SharedString::from("right-drawer-tab-control"),
+        ContextPluginId::Helper => SharedString::from("right-drawer-tab-helper"),
         ContextPluginId::Wasm(slug) => {
             SharedString::from(format!("right-drawer-plugin-wasm-{slug}"))
         }
@@ -590,7 +591,9 @@ enum ContextTileIconKind {
     DocumentPage,
     /// 4-bar audio waveform icon (`Dictation`).
     Waveform,
-    /// 2×2 module grid icon (`Control` and custom Rust -> WASM plugins).
+    /// 4-point spark icon (`Helper`).
+    HelperSpark,
+    /// 2×2 module grid icon (custom Rust -> WASM plugins).
     ModuleGrid,
 }
 
@@ -600,7 +603,8 @@ const fn context_tile_icon_kind(id: &ContextPluginId) -> ContextTileIconKind {
         ContextPluginId::Tickets => ContextTileIconKind::Checklist,
         ContextPluginId::Artifacts => ContextTileIconKind::DocumentPage,
         ContextPluginId::Dictation => ContextTileIconKind::Waveform,
-        ContextPluginId::Control | ContextPluginId::Wasm(_) => ContextTileIconKind::ModuleGrid,
+        ContextPluginId::Helper => ContextTileIconKind::HelperSpark,
+        ContextPluginId::Wasm(_) => ContextTileIconKind::ModuleGrid,
     }
 }
 
@@ -741,12 +745,40 @@ pub(super) fn render_module_grid_icon(color: u32) -> gpui::Div {
     grid
 }
 
+/// Renders the 14×14 px geometric 4-point spark icon (`Helper`).
+fn render_helper_spark_icon(color: u32) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .size(px(CONTEXT_TILE_ICON_SIZE_PX))
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().w(px(2.0)).h(px(12.0)).rounded(px(1.0)).bg(rgb(color)))
+        .child(
+            div()
+                .absolute()
+                .w(px(12.0))
+                .h(px(2.0))
+                .rounded(px(1.0))
+                .bg(rgb(color)),
+        )
+        .child(
+            div()
+                .absolute()
+                .size(px(6.0))
+                .rounded(px(1.5))
+                .bg(rgb(color)),
+        )
+}
+
 /// Renders a crisp 14×14 px pixel-aligned pure-GPUI geometric icon for a Context Drawer plugin tile.
 fn render_context_plugin_icon(kind: ContextTileIconKind, color: u32) -> impl IntoElement {
     match kind {
         ContextTileIconKind::Checklist => render_checklist_icon(color),
         ContextTileIconKind::DocumentPage => render_document_page_icon(color),
         ContextTileIconKind::Waveform => render_waveform_icon(color),
+        ContextTileIconKind::HelperSpark => render_helper_spark_icon(color),
         ContextTileIconKind::ModuleGrid => render_module_grid_icon(color),
     }
 }
@@ -944,18 +976,14 @@ fn render_wasm_plugin_context_panel(
 
 #[cfg(test)]
 mod tests {
-    use owo_mux_core::{
-        ContextPluginId, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
-        DiscoveredArtifactTarget, HostId, SessionId, ThemeColors, ThemePreset,
-    };
+    use owo_mux_core::{ContextPluginId, HostId, ThemeColors, ThemePreset};
 
     use super::{
         CONTEXT_TILE_HEIGHT_PX, CONTEXT_TILE_ICON_SIZE_PX, ContextTileIconKind,
         DICTATION_WAVEFORM_BAR_HEIGHTS_PX, DOCUMENT_ICON_FOLD_SIZE_PX, DOCUMENT_ICON_HEIGHT_PX,
         DOCUMENT_ICON_LINE_WIDTHS_PX, DOCUMENT_ICON_WIDTH_PX, PRODUCT_LOGO_SIZE_PX, SimpleTooltip,
         TICKETS_ICON_BAR_WIDTHS_PX, cached_product_logo_render_image, context_plugin_tile_colors,
-        context_plugin_tile_element_id, context_tile_icon_kind, filter_valid_artifacts,
-        valid_artifact_count,
+        context_plugin_tile_element_id, context_tile_icon_kind,
     };
     use crate::theme;
 
@@ -985,51 +1013,12 @@ mod tests {
             "right-drawer-tab-transcripts"
         );
         assert_eq!(
-            context_plugin_tile_element_id(&ContextPluginId::Control).as_ref(),
-            "right-drawer-tab-control"
+            context_plugin_tile_element_id(&ContextPluginId::Helper).as_ref(),
+            "right-drawer-tab-helper"
         );
         assert_eq!(
             context_plugin_tile_element_id(&ContextPluginId::Wasm("perf-hud".into())).as_ref(),
             "right-drawer-plugin-wasm-perf-hud"
-        );
-    }
-
-    #[test]
-    fn valid_artifact_count_filters_degenerate_entries_and_matches_zero_empty_state() {
-        let make_artifact = |title: &str, seq: u64| DiscoveredArtifact {
-            dedup_key: format!("file:/workspace/report-{seq}.html"),
-            session_id: SessionId::new(1),
-            host_id: HostId::new("local"),
-            is_remote_file: false,
-            kind: DiscoveredArtifactKind::Html,
-            source: DiscoveredArtifactSource::Text,
-            title: title.to_string(),
-            target: DiscoveredArtifactTarget::FilePath(format!("/workspace/report-{seq}.html")),
-            last_seen_seq: seq,
-        };
-
-        assert_eq!(valid_artifact_count(&[]), 0);
-
-        let degenerate_only = vec![
-            make_artifact("", 1),
-            make_artifact("   ", 2),
-            make_artifact("...", 3),
-        ];
-        assert_eq!(valid_artifact_count(&degenerate_only), 0);
-        assert_eq!(
-            valid_artifact_count(&degenerate_only),
-            filter_valid_artifacts(&degenerate_only).len()
-        );
-
-        let mixed = vec![
-            make_artifact("   ", 4),
-            make_artifact("Latency Audit", 5),
-            make_artifact("..", 6),
-        ];
-        assert_eq!(valid_artifact_count(&mixed), 1);
-        assert_eq!(
-            valid_artifact_count(&mixed),
-            filter_valid_artifacts(&mixed).len()
         );
     }
 
@@ -1090,8 +1079,8 @@ mod tests {
             ContextTileIconKind::Waveform
         );
         assert_eq!(
-            context_tile_icon_kind(&ContextPluginId::Control),
-            ContextTileIconKind::ModuleGrid
+            context_tile_icon_kind(&ContextPluginId::Helper),
+            ContextTileIconKind::HelperSpark
         );
         assert_eq!(
             context_tile_icon_kind(&ContextPluginId::Wasm("perf-hud".into())),

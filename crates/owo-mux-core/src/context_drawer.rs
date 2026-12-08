@@ -20,8 +20,8 @@ pub enum ContextPluginId {
     Artifacts,
     /// Direct `OwO Speak` sibling-app Dictation tile.
     Dictation,
-    /// Direct `OwO Control` sibling-app settings hub tile.
-    Control,
+    /// Built-in docked always-on `OwO Helper` PTY panel tile.
+    Helper,
     /// Registered custom Rust -> WASM visualization plugin keyed by its validated panel id.
     Wasm(String),
 }
@@ -42,7 +42,7 @@ impl ContextPluginId {
             Self::Tickets => Some(RightDrawerTab::Tickets),
             Self::Artifacts => Some(RightDrawerTab::Artifact),
             Self::Dictation => Some(RightDrawerTab::Transcripts),
-            Self::Control | Self::Wasm(_) => None,
+            Self::Helper | Self::Wasm(_) => None,
         }
     }
 
@@ -52,7 +52,7 @@ impl ContextPluginId {
             Self::Tickets => "tickets",
             Self::Artifacts => "artifacts",
             Self::Dictation => "dictation",
-            Self::Control => "control",
+            Self::Helper => "helper",
             Self::Wasm(id) => id.as_str(),
         }
     }
@@ -149,27 +149,24 @@ pub struct ContextDrawerTileInputs<'a> {
     pub dictation_has_error: bool,
     /// Optional inline busy label (`"Installing…"` / `"Uninstalling…"`) while an `OwO Speak` action is running.
     pub dictation_busy_label: Option<&'a str>,
-    /// True unless the user explicitly disabled the `OwO Control` tile (`control_tile_hidden`).
-    pub control_visible: bool,
-    /// True when `OwO Control` (trusted `owo` CLI) is locally installed.
-    pub control_installed: bool,
-    /// Optional inline busy label (`"Installing…"` / `"Uninstalling…"`) while an `OwO Control` action is running.
-    pub control_busy_label: Option<&'a str>,
+    /// True when the persistent `OwO Helper` PTY session is currently running.
+    pub helper_running: bool,
+    /// True when the persistent `OwO Helper` PTY session is in an error state.
+    pub helper_has_error: bool,
     /// Registered custom Rust -> WASM plugin summaries in deterministic order.
     pub wasm_plugins: &'a [ContextDrawerWasmPluginSummary],
 }
 
-/// Resolves the effective active `ContextPluginId` from `active_tab` and an optional override (`Control` or `Wasm`),
+/// Resolves the effective active `ContextPluginId` from `active_tab` and an optional override (`Helper` or `Wasm`),
 /// falling back cleanly when a tile is hidden or a WASM plugin is no longer registered.
 pub fn resolve_active_context_plugin(
     active_tab: RightDrawerTab,
     active_override: Option<&ContextPluginId>,
     dictation_visible: bool,
-    control_visible: bool,
     wasm_plugins: &[ContextDrawerWasmPluginSummary],
 ) -> ContextPluginId {
     match active_override {
-        Some(ContextPluginId::Control) if control_visible => return ContextPluginId::Control,
+        Some(ContextPluginId::Helper) => return ContextPluginId::Helper,
         Some(ContextPluginId::Wasm(id)) if wasm_plugins.iter().any(|plugin| plugin.id == *id) => {
             return ContextPluginId::Wasm(id.clone());
         }
@@ -214,12 +211,8 @@ fn format_plugin_tile_tooltip(
 
 /// Projects the deterministic ordered list of Context Drawer plugin tiles from pure drawer state.
 pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<ContextPluginTile> {
-    let show_control = inputs.control_visible && inputs.control_installed;
-    let mut tiles = Vec::with_capacity(
-        2 + usize::from(inputs.dictation_visible)
-            + usize::from(show_control)
-            + inputs.wasm_plugins.len(),
-    );
+    let mut tiles =
+        Vec::with_capacity(3 + usize::from(inputs.dictation_visible) + inputs.wasm_plugins.len());
 
     let tickets_subtitle = format_tickets_subtitle(inputs.tickets_subtitle);
     let tickets_selected = *inputs.active_plugin == ContextPluginId::Tickets;
@@ -334,36 +327,26 @@ pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<C
         });
     }
 
-    if show_control {
-        let control_selected = *inputs.active_plugin == ContextPluginId::Control;
-        let busy = inputs
-            .control_busy_label
-            .map(str::trim)
-            .filter(|label| !label.is_empty());
-        let (control_subtitle, control_status_dot) = if let Some(busy_label) = busy {
-            (
-                busy_label.to_string(),
-                Some(ContextPluginStatusDot::Syncing),
-            )
-        } else {
-            (
-                "Settings Hub".to_string(),
-                Some(ContextPluginStatusDot::Active),
-            )
-        };
-        tiles.push(ContextPluginTile {
-            id: ContextPluginId::Control,
-            title: "OwO Control".to_string(),
-            tooltip: format_plugin_tile_tooltip("OwO Control", &control_subtitle, None, None),
-            subtitle: control_subtitle,
-            glyph: "◈",
-            kind: ContextPluginKind::SiblingApp,
-            shortcut_hint: None,
-            count: None,
-            status_dot: control_status_dot,
-            selected: control_selected,
-        });
-    }
+    let helper_selected = *inputs.active_plugin == ContextPluginId::Helper;
+    let (helper_subtitle, helper_status_dot) = if inputs.helper_has_error {
+        ("Error".to_string(), Some(ContextPluginStatusDot::Error))
+    } else if inputs.helper_running {
+        ("Live".to_string(), Some(ContextPluginStatusDot::Active))
+    } else {
+        ("OwO Helper".to_string(), None)
+    };
+    tiles.push(ContextPluginTile {
+        id: ContextPluginId::Helper,
+        title: "Helper".to_string(),
+        tooltip: format_plugin_tile_tooltip("Helper", &helper_subtitle, None, None),
+        subtitle: helper_subtitle,
+        glyph: "\u{2726}",
+        kind: ContextPluginKind::BuiltIn,
+        shortcut_hint: None,
+        count: None,
+        status_dot: helper_status_dot,
+        selected: helper_selected,
+    });
 
     for plugin in inputs.wasm_plugins {
         let title = match plugin.title.trim() {

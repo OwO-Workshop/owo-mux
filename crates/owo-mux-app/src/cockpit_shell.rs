@@ -15,7 +15,7 @@ use gpui::{
     ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptLevel, ScrollDelta,
     ScrollWheelEvent, Size, StyleRefinement, Subscription, Task, WeakEntity, Window, canvas, div,
-    prelude::*, px, rgb, rgba,
+    prelude::*, px, rgb,
 };
 use owo_mux_core::{
     AMBIENT_TARGET_FPS, ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction,
@@ -150,7 +150,8 @@ use crate::panels::{
     AddonLifecycleState, AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps,
     ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState,
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CenterStageWebViewHost,
-    CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome, PREVIEW_HOVER_DEBOUNCE_MS,
+    CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HelperPanelProps, HoverLeaveOutcome,
+    PREVIEW_HOVER_DEBOUNCE_MS,
     PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX,
     SessionDragReorderState, SessionSectionCollapseState, SidebarContextMenuTarget,
     SidebarDragSource, SidebarDropTarget, SidebarItemSpan, SpeakFilterTab, SystemMonitorState,
@@ -249,14 +250,6 @@ const TERMINAL_LINK_PREVIEW_MAX_WIDTH_PX: f32 = 520.0;
 const MAX_MOUSE_WHEEL_STEPS_PER_EVENT: usize = 20;
 /// Starting counter for numbered Session labels spawned after the initial Session.
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
-/// Semi-transparent dark scrim behind the centered Session close confirmation modal (`~47%` alpha black, matching the Command Palette backdrop).
-const CLOSE_CONFIRM_BACKDROP_RGBA: u32 = 0x0000_0078;
-/// Maximum logical width in pixels of the centered Session close confirmation card (400 px comfortably fits a Session title, Host badge, and two action buttons on one row).
-const CLOSE_CONFIRM_MAX_WIDTH_PX: f32 = 400.0;
-/// Minimum horizontal viewport margin in logical pixels preserved on each side of the close confirmation card (24 px matches standard modal edge breathing room).
-const CLOSE_CONFIRM_EDGE_MARGIN_PX: f32 = 24.0;
-/// Floor width in logical pixels for the close confirmation card on narrow windows (240 px keeps the headline and wrapped footer controls readable without clipping).
-const CLOSE_CONFIRM_MIN_WIDTH_PX: f32 = 240.0;
 /// Starting monotonic sequence counter used to generate collision-free remote file-drop directory IDs.
 const INITIAL_FILE_DROP_SEQUENCE: u64 = 1;
 /// Background polling interval for checking local HTML / Rust → WASM hot-reload changes off the UI thread.
@@ -605,6 +598,8 @@ struct FrameDirtyInputs {
     status_bar_changed: bool,
     /// Local Artifact hot-reload revision or error updated.
     artifact_reload_changed: bool,
+    /// Visible docked OwO Helper PTY received output or exited/errored.
+    helper_terminal_dirty: bool,
 }
 
 /// Pure dirty-routing matrix mapping hot-path change flags to the minimal `PanelDirtyMask` (`RULE-024`, `RULE-027`).
@@ -660,7 +655,7 @@ const fn route_panel_dirty_mask(inputs: FrameDirtyInputs) -> PanelDirtyMask {
     if inputs.status_bar_changed {
         mask = mask.union(PanelDirtyMask::STATUS_BAR);
     }
-    if inputs.artifact_reload_changed {
+    if inputs.artifact_reload_changed || inputs.helper_terminal_dirty {
         mask = mask.union(PanelDirtyMask::RIGHT_DRAWER);
     }
     mask
@@ -711,7 +706,7 @@ impl Render for TerminalPanelView {
             return div().into_any_element();
         };
         shell.update(cx, |shell, shell_cx| {
-            let is_focused = shell.focus_handle.is_focused(window);
+            let is_focused = shell.focus_handle.is_focused(window) && !shell.is_docked_helper_focused();
             shell
                 .render_terminal_panel(is_focused, shell_cx)
                 .into_any_element()
@@ -890,7 +885,7 @@ pub struct CockpitShell {
     /// Dimmed typed characters awaiting a slow remote echo (`terminal.predictive_echo`).
     predictive_echo: PredictiveEcho,
     /// Bounded per-`RowId` GPUI `ShapedLine` cache shared with the terminal canvas paint closure.
-    shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
+    pub(crate) shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
     /// Cached terminal geometry, drag/click selection state, and right-click context menu anchor.
     terminal_selection: TerminalSelectionState,
     /// Latest window-coordinate pointer position recorded while hovering inside the terminal surface.
@@ -1050,8 +1045,16 @@ pub struct CockpitShell {
     registered_wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
     /// Identifier of the registered WASM Panel currently loaded in the Artifact Panel, if any.
     active_wasm_panel_id: Option<String>,
-    /// Selected non-tab Context Drawer tile (`Control` or `Wasm`), or `None` when a `RightDrawerTab` is active.
+    /// Selected non-tab Context Drawer tile (`Helper` or `Wasm`), or `None` when a `RightDrawerTab` is active.
     active_context_override: Option<ContextPluginId>,
+    /// True while keyboard input is routed to the docked Right Panel `OwO Helper` PTY instead of center stage.
+    helper_pane_focused: bool,
+    /// Cached shared `Arc<TerminalSnapshot>` for the docked `OwO Helper` PTY.
+    helper_cached_snapshot: Option<Arc<TerminalSnapshot>>,
+    /// True when the docked `OwO Helper` PTY snapshot must be refreshed on the next paint.
+    helper_snapshot_dirty: bool,
+    /// Last applied terminal grid size for the docked `OwO Helper` PTY so resizing only runs when dimensions change.
+    helper_viewport_size: Option<TerminalSize>,
     /// Tickets currently undergoing background worktree creation to block duplicate concurrent dispatches.
     in_flight_dispatches: HashSet<TicketId>,
     /// Active Sessions with a coordinated Ticket dispatch paste awaiting its delayed `\r` submit.
@@ -1128,8 +1131,6 @@ pub struct CockpitShell {
     command_palette: Option<CommandPaletteState>,
     /// Canonical Ticket ID selected inside the built-in `owo-mux://kanban` WebView Session, if any.
     selected_kanban_ticket_id: Option<TicketId>,
-    /// Pending interactive Session close confirmation dialog, present only while awaiting user Cancel/Confirm.
-    close_confirm_modal: Option<CloseSessionConfirmModal>,
     /// Active press-and-hold state on a Sidebar Session `×` button (`#457`), present only while held.
     close_button_hold: Option<CloseButtonHoldState>,
     /// Monotonic generation counter invalidating stale `on_next_frame` callbacks for `close_button_hold`.
@@ -1935,6 +1936,10 @@ impl CockpitShell {
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             active_context_override: None,
+            helper_pane_focused: false,
+            helper_cached_snapshot: None,
+            helper_snapshot_dirty: true,
+            helper_viewport_size: None,
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
             in_flight_audit_nudges: HashSet::new(),
@@ -1971,7 +1976,6 @@ impl CockpitShell {
             hot_reload_task: None,
             command_palette: None,
             selected_kanban_ticket_id: None,
-            close_confirm_modal: None,
             close_button_hold: None,
             close_button_hold_generation: 0,
             last_close_button_short_click: None,
@@ -2430,6 +2434,10 @@ impl CockpitShell {
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             active_context_override: None,
+            helper_pane_focused: false,
+            helper_cached_snapshot: None,
+            helper_snapshot_dirty: true,
+            helper_viewport_size: None,
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
             in_flight_audit_nudges: HashSet::new(),
@@ -2468,7 +2476,6 @@ impl CockpitShell {
             hot_reload_task: None,
             command_palette: None,
             selected_kanban_ticket_id: None,
-            close_confirm_modal: None,
             close_button_hold: None,
             close_button_hold_generation: 0,
             last_close_button_short_click: None,
@@ -2860,6 +2867,12 @@ impl CockpitShell {
                 if outcome.active_terminal_dirty {
                     self.snapshot_dirty = true;
                     inputs.active_terminal_dirty = true;
+                }
+                if outcome.helper_terminal_dirty {
+                    self.helper_snapshot_dirty = true;
+                    if self.is_docked_helper_visible() {
+                        inputs.helper_terminal_dirty = true;
+                    }
                 }
                 if outcome.chrome_dirty {
                     inputs.chrome_dirty = true;
@@ -6654,17 +6667,9 @@ impl CockpitShell {
         self.finish_session_spawn(result, window, cx);
     }
 
-    /// Focuses the active OwO Helper session if one is already running, or spawns a persistent local
-    /// `"OwO Helper"` session launching the resolved default agent with `/owo` (or a local login shell fallback).
-    pub(crate) fn focus_or_spawn_helper_session(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(helper_id) = self.runtime.controller().helper_session_id() {
-            self.focus_session_by_id(helper_id, window, cx);
-            return;
-        }
+    /// Spawns a fresh persistent `"OwO Helper"` session on the local host without stealing center-stage focus,
+    /// returning the new `SessionId` on success.
+    fn spawn_docked_helper_session_inner(&mut self) -> Result<SessionId, CoreError> {
         let local_host_id = self.runtime.local_host_id().clone();
         let Some(local_host) = self
             .runtime
@@ -6674,9 +6679,10 @@ impl CockpitShell {
             .find(|host| host.id == local_host_id)
             .cloned()
         else {
-            self.last_error = Some(format!("unknown local host `{local_host_id}`"));
-            cx.notify();
-            return;
+            return Err(CoreError::InvalidConfig {
+                key: "local_host".to_string(),
+                message: format!("unknown local host `{local_host_id}`"),
+            });
         };
         let helper_agent = self
             .tickets
@@ -6685,54 +6691,279 @@ impl CockpitShell {
             .clone()
             .unwrap_or_else(|| self.tickets.resolved_default_agent());
         let login_shell = LocalPtySessionBackend::default_login_shell();
+        let owo_cli_binary = resolve_owo_cli_binary();
         let (profile_id, spawn_command) = resolve_helper_session_spawn_command(
             &self.tickets.config.agents,
             &helper_agent,
             self.tickets.config.helper_model.as_deref(),
+            self.tickets.config.helper_effort.as_deref(),
+            owo_cli_binary.as_deref(),
             self.app_settings.dangerously_skip_permissions,
             &local_host,
             &login_shell,
         );
-        let result = self.runtime.spawn_session(
+        let previous_active = self.runtime.controller().active_session_id();
+        let session_id = self.runtime.spawn_session(
             &local_host_id,
             "OwO Helper".to_string(),
             spawn_command.program,
             spawn_command.args,
             spawn_command.working_directory,
-        );
-        if let Ok(session_id) = result {
-            let stale_helper_ids: Vec<SessionId> = self
+        )?;
+        let stale_helper_ids: Vec<SessionId> = self
+            .runtime
+            .controller()
+            .sessions()
+            .iter()
+            .filter(|s| s.is_helper && s.id != session_id && s.status == SessionStatus::Stopped)
+            .map(|s| s.id)
+            .collect();
+        for stale_id in stale_helper_ids {
+            if let Err(err) = self.runtime.set_session_helper(stale_id, false) {
+                eprintln!("owo-mux failed to clear stopped OwO Helper flag: {err}");
+            }
+        }
+        if let Err(err) = self.runtime.set_session_helper(session_id, true) {
+            eprintln!("owo-mux failed to mark OwO Helper session: {err}");
+        }
+        if let Err(err) = self
+            .runtime
+            .rename_session(session_id, "OwO Helper".to_string())
+        {
+            eprintln!("owo-mux failed to lock OwO Helper session title: {err}");
+        }
+        if let Some(canonical_profile_id) = profile_id
+            && let Err(err) = self
                 .runtime
-                .controller()
-                .sessions()
-                .iter()
-                .filter(|s| s.is_helper && s.id != session_id && s.status == SessionStatus::Stopped)
-                .map(|s| s.id)
-                .collect();
-            for stale_id in stale_helper_ids {
-                if let Err(err) = self.runtime.set_session_helper(stale_id, false) {
-                    eprintln!("owo-mux failed to clear stopped OwO Helper flag: {err}");
+                .set_session_agent_profile(session_id, Some(canonical_profile_id))
+        {
+            eprintln!("owo-mux failed to record agent profile for OwO Helper session: {err}");
+        }
+        if let Some(prev_id) = previous_active
+            && prev_id != session_id
+            && self.runtime.controller().session(prev_id).is_some()
+            && let Err(err) = self.runtime.focus_session(prev_id)
+        {
+            eprintln!("owo-mux failed to preserve center-stage session after Helper spawn: {err}");
+        }
+        self.sync_helper_session_ids();
+        self.helper_cached_snapshot = None;
+        self.helper_snapshot_dirty = true;
+        self.helper_viewport_size = None;
+        self.persist_sessions_now();
+        Ok(session_id)
+    }
+
+    /// Ensures a persistent `"OwO Helper"` session is running for the docked Right Panel without changing
+    /// the center-stage active session, returning its `SessionId`.
+    pub(crate) fn ensure_docked_helper_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<SessionId> {
+        let helper_id = if let Some(existing_id) = self.runtime.controller().helper_session_id() {
+            existing_id
+        } else {
+            match self.spawn_docked_helper_session_inner() {
+                Ok(session_id) => {
+                    self.last_error = None;
+                    session_id
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                    return None;
                 }
             }
-            if let Err(err) = self.runtime.set_session_helper(session_id, true) {
-                eprintln!("owo-mux failed to mark OwO Helper session: {err}");
+        };
+        self.helper_pane_focused = true;
+        self.focus_handle.focus(window);
+        self.notify_panels(
+            PanelDirtyMask::RIGHT_DRAWER
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SIDEBAR),
+            cx,
+        );
+        Some(helper_id)
+    }
+
+    /// Starts a fresh `"OwO Helper"` session inside the docked Right Panel, closing any existing Helper session first.
+    pub(crate) fn restart_helper_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing_helpers: Vec<SessionId> = self
+            .runtime
+            .controller()
+            .sessions()
+            .iter()
+            .filter(|session| session.is_helper)
+            .map(|session| session.id)
+            .collect();
+        for helper_id in existing_helpers {
+            if let Err(err) = self.close_session_inner(helper_id, None, false, cx) {
+                eprintln!("owo-mux failed to close previous OwO Helper session: {err}");
             }
-            if let Err(err) = self
-                .runtime
-                .rename_session(session_id, "OwO Helper".to_string())
-            {
-                eprintln!("owo-mux failed to lock OwO Helper session title: {err}");
-            }
-            if let Some(canonical_profile_id) = profile_id
-                && let Err(err) = self
-                    .runtime
-                    .set_session_agent_profile(session_id, Some(canonical_profile_id))
-            {
-                eprintln!("owo-mux failed to record agent profile for OwO Helper session: {err}");
-            }
-            self.sync_helper_session_ids();
         }
-        self.finish_session_spawn(result, window, cx);
+        self.helper_cached_snapshot = None;
+        self.helper_snapshot_dirty = true;
+        self.helper_viewport_size = None;
+        let _ = self.ensure_docked_helper_session(window, cx);
+    }
+
+    /// Sends a quick-action prompt chip into the docked OwO Helper PTY (spawning Helper first if needed).
+    pub(crate) fn send_helper_prompt_chip(
+        &mut self,
+        prompt: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(helper_id) = self.ensure_docked_helper_session(window, cx) else {
+            return;
+        };
+        let now_ms = self.elapsed_ms();
+        self.runtime.set_timestamp_ms(now_ms);
+        if let Err(err) = self.runtime.send_paste_to_session(helper_id, prompt) {
+            self.last_error = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        if let Err(err) = self.runtime.send_raw_input(helper_id, b"\r") {
+            self.last_error = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        self.last_error = None;
+        self.helper_snapshot_dirty = true;
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+    }
+
+    /// Routes keyboard focus into the docked Right Panel OwO Helper PTY without stealing center-stage selection.
+    pub(crate) fn focus_docked_helper_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = !self.helper_pane_focused;
+        self.helper_pane_focused = true;
+        self.focus_handle.focus(window);
+        if changed {
+            self.notify_panels(
+                PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::TERMINAL),
+                cx,
+            );
+        }
+    }
+
+    /// Returns `true` when the Right Drawer is open and showing the docked `Helper` tile.
+    fn is_docked_helper_visible(&self) -> bool {
+        self.runtime
+            .controller()
+            .active_right_drawer_tab()
+            .is_some()
+            && self.active_context_override == Some(ContextPluginId::Helper)
+    }
+
+    /// Returns `true` when keyboard input should route to the docked Right Panel Helper PTY.
+    pub(crate) fn is_docked_helper_focused(&self) -> bool {
+        self.helper_pane_focused
+            && self.is_docked_helper_visible()
+            && self.runtime.controller().helper_session_id().is_some()
+    }
+
+    /// Resizes the docked Helper PTY to `bounds` when dimensions changed and returns its cached snapshot.
+    pub(crate) fn resize_and_snapshot_helper(
+        &mut self,
+        bounds: Bounds<gpui::Pixels>,
+        cell_width_px: f32,
+        _cx: &mut Context<Self>,
+    ) -> (Option<SessionId>, Option<Arc<TerminalSnapshot>>) {
+        let Some(helper_id) = self.runtime.controller().helper_session_id() else {
+            self.helper_cached_snapshot = None;
+            self.helper_snapshot_dirty = false;
+            return (None, None);
+        };
+        let line_height_px = self.active_terminal_line_height_px();
+        let padding_x_px = f32::from(clamp_terminal_padding_px(
+            self.app_settings.terminal.padding_x_px,
+        ));
+        let padding_y_px = f32::from(clamp_terminal_padding_px(
+            self.app_settings.terminal.padding_y_px,
+        ));
+        let width_px = f32::from(bounds.size.width);
+        let height_px = f32::from(bounds.size.height);
+        let min_usable_width = padding_x_px * 2.0 + 1.0;
+        let min_usable_height = padding_y_px * 2.0 + 1.0;
+        if width_px >= min_usable_width && height_px >= min_usable_height {
+            let target_size = compute_terminal_size_from_pixels_with_padding(
+                width_px,
+                height_px,
+                cell_width_px,
+                line_height_px,
+                padding_x_px,
+                padding_y_px,
+            );
+            if self.helper_viewport_size != Some(target_size) {
+                self.runtime.set_timestamp_ms(self.elapsed_ms());
+                match self.runtime.resize_session(helper_id, target_size) {
+                    Ok(()) => {
+                        self.helper_viewport_size = Some(target_size);
+                        self.helper_snapshot_dirty = true;
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        if self.helper_snapshot_dirty || self.helper_cached_snapshot.is_none() {
+            match self.runtime.snapshot_session_shared(helper_id) {
+                Ok(snapshot) => {
+                    self.helper_cached_snapshot = snapshot;
+                    self.helper_snapshot_dirty = false;
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    self.helper_cached_snapshot = None;
+                }
+            }
+        }
+        (Some(helper_id), self.helper_cached_snapshot.clone())
+    }
+
+    /// Handles trackpad/mouse wheel scrolling inside the docked Right Panel Helper PTY.
+    pub(crate) fn handle_helper_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(helper_id) = self.runtime.controller().helper_session_id() else {
+            return;
+        };
+        let line_height_px = self.active_terminal_line_height_px();
+        let scroll_multiplier = f32::from(clamp_mouse_scroll_multiplier(
+            self.app_settings.terminal.mouse_scroll_multiplier,
+        ));
+        let (delta_lines, _) = wheel_scroll_lines(
+            event,
+            0.0,
+            false,
+            false,
+            scroll_multiplier,
+            line_height_px,
+        );
+        if delta_lines == 0 {
+            return;
+        }
+        let Some(inverted_delta) = delta_lines.checked_neg() else {
+            return;
+        };
+        match self
+            .runtime
+            .scroll_session_viewport(helper_id, TerminalScroll::Delta(inverted_delta))
+        {
+            Ok(()) => {
+                self.helper_snapshot_dirty = true;
+                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
     }
 
     /// Synchronizes the shared `helper_session_ids` set read by `control.sock` `LOCAL_PEERPID` peer classification.
@@ -6846,8 +7077,6 @@ impl CockpitShell {
         self.sidebar_drag = None;
         self.close_button_hold = None;
         self.dismiss_artifact_hover_preview_internal();
-        let cleared_confirm =
-            clear_close_confirm_for_session(&mut self.close_confirm_modal, session_id);
         let was_active = self.runtime.controller().active_session_id() == Some(session_id);
         let was_kanban = self
             .runtime
@@ -6959,10 +7188,6 @@ impl CockpitShell {
                     self.activate_external_app_for_session(active_id);
                 }
             }
-        }
-        if cleared_confirm {
-            self.sync_modal_webview_occlusion();
-            self.reschedule_deadline_timer(cx);
         }
         match close_result {
             Ok(()) => {
@@ -7122,35 +7347,6 @@ impl CockpitShell {
         }
     }
 
-    /// Dismisses the active Session close confirmation modal without closing the target Session.
-    fn cancel_close_session_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_confirm_modal.take().is_some() {
-            self.sync_modal_webview_occlusion();
-            self.reschedule_deadline_timer(cx);
-            self.focus_handle.focus(window);
-            cx.notify();
-        }
-    }
-
-    /// Confirms the active Session close modal, closing the target Session and restoring modal occlusion and focus.
-    fn confirm_close_session_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(modal) = self.close_confirm_modal.take() else {
-            return;
-        };
-        self.sync_modal_webview_occlusion();
-        self.reschedule_deadline_timer(cx);
-        self.focus_handle.focus(window);
-        if self
-            .runtime
-            .controller()
-            .session(modal.session_id)
-            .is_some()
-        {
-            let _ = self.close_session_inner(modal.session_id, Some(window), true, cx);
-        }
-        cx.notify();
-    }
-
     /// Runs shared UI bookkeeping after focusing a Session, syncing stage rect, activating external apps when requested, dismissing transient overlays, and persisting only when active focus changed.
     fn finish_session_focus_change(
         &mut self,
@@ -7159,6 +7355,7 @@ impl CockpitShell {
         activate_external_app: bool,
         cx: &mut Context<Self>,
     ) {
+        self.helper_pane_focused = false;
         self.last_error = None;
         self.last_toasted_error = None;
         let artifact_closed = self.center_webview.active_view().artifact_path().is_some()
@@ -8630,12 +8827,11 @@ impl CockpitShell {
         }
     }
 
-    /// Immediately closes any open full-window modal overlays (`command_palette`, `close_confirm_modal`)
+    /// Immediately closes any open full-window modal overlays (`command_palette`)
     /// and restores native `WKWebView`/ambient occlusion state (`RULE-027`).
     fn close_full_window_modals_immediately(&mut self, cx: &mut Context<Self>) {
         let had_modal = self.has_open_modal_overlay();
         self.command_palette = None;
-        self.close_confirm_modal = None;
         self.tickets.dismiss_runbook_popover();
         self.sync_modal_webview_occlusion();
         if had_modal {
@@ -8649,7 +8845,7 @@ impl CockpitShell {
     }
 
     /// Builds the live per-frame `TerminalRenderConfig` reflecting `app_settings.terminal` and blink phase.
-    fn active_terminal_render_config(&self) -> TerminalRenderConfig {
+    pub(crate) fn active_terminal_render_config(&self) -> TerminalRenderConfig {
         TerminalRenderConfig::from_terminal_settings(
             &self.app_settings.terminal,
             self.cursor_blink_visible,
@@ -9580,7 +9776,7 @@ impl CockpitShell {
         let right_drawer_plugin = match controller.active_right_drawer_tab() {
             None => "Hidden".into(),
             Some(tab) => match self.active_context_override.as_ref() {
-                Some(ContextPluginId::Control) => "Control".into(),
+                Some(ContextPluginId::Helper) => "Helper".into(),
                 Some(ContextPluginId::Wasm(id)) => format!("WASM ({id})"),
                 _ => match tab {
                     RightDrawerTab::Tickets => "Tickets".into(),
@@ -10858,9 +11054,6 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.close_confirm_modal.is_some() {
-            return;
-        }
         let currently_open = self
             .runtime
             .controller()
@@ -10932,6 +11125,9 @@ impl CockpitShell {
         }
         match self.runtime.toggle_right_drawer() {
             Ok(active_tab) => {
+                if active_tab.is_none() {
+                    self.helper_pane_focused = false;
+                }
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
                 if active_tab == Some(RightDrawerTab::Transcripts)
@@ -11074,9 +11270,6 @@ impl CockpitShell {
                 self.owo_cli_installed = control_now;
                 self.addons_state
                     .set_installed(OwOAddonId::Control, control_now);
-                if !control_now && self.active_context_override == Some(ContextPluginId::Control) {
-                    self.active_context_override = None;
-                }
                 self.notify_panels(
                     PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SIDEBAR),
                     cx,
@@ -11125,13 +11318,6 @@ impl CockpitShell {
             self.effective_speak_transcripts_enabled(),
             self.speak_installed,
         )
-    }
-
-    /// Returns `true` when the `OwO Control` Context Tile is visible in the flush top tile grid
-    /// (only when the trusted `owo` CLI is locally installed and not hidden).
-    const fn effective_control_tile_visible(&self) -> bool {
-        !self.app_settings.control_tile_hidden
-            && self.addons_state.is_installed(OwOAddonId::Control)
     }
 
     /// Sets the persisted `OwO Speak` `Dictation` tile visibility mode (`Auto`, `Always`, or `Hidden`).
@@ -11199,17 +11385,6 @@ impl CockpitShell {
             }
             OwOAddonId::Control => {
                 self.app_settings.control_tile_hidden = true;
-                if self.active_context_override == Some(ContextPluginId::Control) {
-                    self.active_context_override = None;
-                    if let Err(err) = self
-                        .runtime
-                        .select_right_drawer_tab(RightDrawerTab::Tickets)
-                    {
-                        self.last_error = Some(err.to_string());
-                    } else {
-                        self.sync_right_drawer_side_effects(cx);
-                    }
-                }
                 if let Some(main_window) = window {
                     self.focus_handle.focus(main_window);
                 }
@@ -11674,11 +11849,8 @@ impl CockpitShell {
             ContextPluginId::Dictation => {
                 self.select_right_drawer_tab(RightDrawerTab::Transcripts, window, cx);
             }
-            ContextPluginId::Control => {
-                if !self.effective_control_tile_visible() {
-                    return;
-                }
-                self.active_context_override = Some(ContextPluginId::Control);
+            ContextPluginId::Helper => {
+                self.active_context_override = Some(ContextPluginId::Helper);
                 if self
                     .runtime
                     .controller()
@@ -11695,17 +11867,13 @@ impl CockpitShell {
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
                 self.sync_modal_webview_occlusion();
-                if self.addons_state.is_installed(OwOAddonId::Control) {
-                    self.open_owo_control_webview(Some(window), cx);
-                } else {
-                    self.focus_handle.focus(window);
-                    cx.notify();
-                }
+                let _ = self.ensure_docked_helper_session(window, cx);
             }
             ContextPluginId::Wasm(panel_id) => {
                 if !self.registered_wasm_panels.contains_key(&panel_id) {
                     return;
                 }
+                self.helper_pane_focused = false;
                 self.active_context_override = Some(ContextPluginId::Wasm(panel_id));
                 if self
                     .runtime
@@ -11737,6 +11905,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.active_context_override = None;
+        self.helper_pane_focused = false;
         let effective_tab =
             if tab == RightDrawerTab::Transcripts && !self.effective_speak_transcripts_enabled() {
                 RightDrawerTab::Tickets
@@ -15343,7 +15512,6 @@ impl CockpitShell {
         self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
         self.command_palette = None;
-        self.close_confirm_modal = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
@@ -15381,9 +15549,6 @@ impl CockpitShell {
 
     /// Toggles the built-in `owo-mux://ambient` WebView Session open/focused or closed.
     pub(crate) fn toggle_ambient_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_confirm_modal.is_some() {
-            return;
-        }
         if is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient) {
             if let Err(err) = self.close_ambient_picker_inner(cx) {
                 self.last_error = Some(err.to_string());
@@ -15435,7 +15600,7 @@ impl CockpitShell {
     }
 
     /// Returns the cached monospace cell advance width, re-measuring via CoreText only on scale-factor, font-size, or font-family changes.
-    fn cached_or_measure_cell_width(&mut self, window: &mut Window) -> Pixels {
+    pub(crate) fn cached_or_measure_cell_width(&mut self, window: &mut Window) -> Pixels {
         let scale_bits = window.scale_factor().to_bits();
         let render_config = self.active_terminal_render_config();
         let font_bits = render_config.sanitized_font_size_px().to_bits();
@@ -16965,7 +17130,7 @@ impl CockpitShell {
         }
     }
 
-    /// Dispatches keyboard events to the Session close confirmation dialog, open Command Palette modal, inline Session rename, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
+    /// Dispatches keyboard events to the open Command Palette modal, inline Session rename, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -16973,10 +17138,6 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.runtime.cancel_pending_prompt_edits();
-        if self.close_confirm_modal.is_some() {
-            self.handle_close_session_confirm_key_down(event, window, cx);
-            return;
-        }
         if self.command_palette.is_some() {
             self.handle_command_palette_key_down(event, window, cx);
             return;
@@ -17226,10 +17387,35 @@ impl CockpitShell {
         self.send_terminal_key_input(&input, cx);
     }
 
-    /// Writes a validated terminal keyboard input to the active Session, clearing selection and refreshing timers (`RULE-027`).
+    /// Writes a validated terminal keyboard input to the active target (docked Helper PTY or center-stage Session), clearing selection and refreshing timers (`RULE-027`).
     fn send_terminal_key_input(&mut self, input: &TerminalKeyInput, cx: &mut Context<Self>) {
         let now_ms = self.elapsed_ms();
         self.runtime.set_timestamp_ms(now_ms);
+        let active_id = self.runtime.controller().active_session_id();
+        let helper_id = self.runtime.controller().helper_session_id();
+        if let Some(target_id) = resolve_terminal_input_target(
+            active_id,
+            helper_id,
+            self.is_docked_helper_visible(),
+            self.helper_pane_focused,
+        ) && helper_id == Some(target_id)
+            && active_id != Some(target_id)
+        {
+            match self.runtime.send_key_to_session(target_id, input) {
+                Ok(written) if written > 0 => {
+                    self.last_error = None;
+                    self.helper_snapshot_dirty = true;
+                    cx.stop_propagation();
+                    self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let mut prediction = self.predictive_echo_gate();
         // A failed pre-key snapshot skips the prediction; its error outlives the clear below.
         let mut snapshot_error = None;
@@ -17843,6 +18029,7 @@ impl CockpitShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
+                    shell.helper_pane_focused = false;
                     shell.focus_handle.focus(window);
                     shell.terminal_selection.dismiss_context_menu();
                     shell.sidebar_rename = None;
@@ -18492,44 +18679,9 @@ impl CockpitShell {
         menu
     }
 
-    /// Routes keyboard input while the Session close confirmation dialog is open, blocking leaks to the terminal behind it.
-    fn handle_close_session_confirm_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(modal) = self.close_confirm_modal.as_ref()
-            && self
-                .runtime
-                .controller()
-                .session(modal.session_id)
-                .is_none()
-        {
-            self.cancel_close_session_confirm(window, cx);
-            return;
-        }
-        let modifiers = to_key_modifiers(event.keystroke.modifiers);
-        let action = resolve_close_session_confirm_key(event.keystroke.key.as_str(), modifiers);
-        match action {
-            CloseSessionConfirmKeyAction::PassThrough => {}
-            CloseSessionConfirmKeyAction::Consume => {
-                cx.stop_propagation();
-            }
-            CloseSessionConfirmKeyAction::Cancel => {
-                cx.stop_propagation();
-                self.cancel_close_session_confirm(window, cx);
-            }
-            CloseSessionConfirmKeyAction::Confirm => {
-                cx.stop_propagation();
-                self.confirm_close_session_modal(window, cx);
-            }
-        }
-    }
-
     /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
     pub(crate) fn has_open_modal_overlay(&self) -> bool {
-        self.command_palette.is_some() || self.close_confirm_modal.is_some()
+        self.command_palette.is_some()
     }
 
     /// Pauses the native ambient bar and hides/restores the docked Artifact `WKWebView`
@@ -18590,9 +18742,6 @@ impl CockpitShell {
 
     /// Toggles the built-in `owo-mux://system-monitor` WebView Session open/focused or closed (`Cmd+S`).
     pub(crate) fn toggle_system_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_confirm_modal.is_some() {
-            return;
-        }
         if is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::SystemMonitor) {
             self.close_system_monitor(window, cx);
         } else {
@@ -18851,9 +19000,6 @@ impl CockpitShell {
 
     /// Toggles the built-in `owo-mux://kanban` WebView Session open/focused or closed.
     pub(crate) fn toggle_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_confirm_modal.is_some() {
-            return;
-        }
         if is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban) {
             self.close_tickets_kanban(window, cx);
         } else {
@@ -18869,7 +19015,6 @@ impl CockpitShell {
     ) -> Result<(), CoreError> {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
-        self.close_confirm_modal = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
@@ -18975,9 +19120,6 @@ impl CockpitShell {
 
     /// Opens the Cmd+K Command Palette if closed, or dismisses it cleanly and restores terminal focus if open.
     pub(crate) fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_confirm_modal.is_some() {
-            return;
-        }
         if self.command_palette.is_some() {
             self.close_command_palette(window, cx);
         } else {
@@ -18989,7 +19131,6 @@ impl CockpitShell {
     /// before opening `Cmd+K` or `Cmd+Shift+S` (`RULE-027`).
     fn prepare_for_full_window_modal(&mut self) {
         self.runtime.cancel_pending_prompt_edits();
-        self.close_confirm_modal = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
@@ -20055,7 +20196,6 @@ impl CockpitShell {
         self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
         self.command_palette = None;
-        self.close_confirm_modal = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
@@ -20083,9 +20223,6 @@ impl CockpitShell {
 
     /// Toggles the built-in `owo-mux://session-tracker` WebView Session open/focused or closed.
     pub(crate) fn toggle_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_confirm_modal.is_some() {
-            return;
-        }
         if is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::SessionTracker)
         {
             if let Err(err) = self.close_session_tracker_inner(cx) {
@@ -20353,10 +20490,33 @@ impl CockpitShell {
         self.finish_session_spawn_with_optional_window(result, window, cx);
     }
 
-    /// Pastes `text` into the active Session PTY via bracketed paste, updating snapshot dirtiness and surfacing errors cleanly.
+    /// Pastes `text` into the focused terminal target (docked Helper PTY or active center-stage Session) via bracketed paste.
     fn paste_text_to_active(&mut self, text: &str, cx: &mut Context<Self>) {
         self.predictive_echo.rollback();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
+        let active_id = self.runtime.controller().active_session_id();
+        let helper_id = self.runtime.controller().helper_session_id();
+        if let Some(target_id) = resolve_terminal_input_target(
+            active_id,
+            helper_id,
+            self.is_docked_helper_visible(),
+            self.helper_pane_focused,
+        ) && helper_id == Some(target_id)
+            && active_id != Some(target_id)
+        {
+            match self.runtime.send_paste_to_session(target_id, text) {
+                Ok(_) => {
+                    self.last_error = None;
+                    self.helper_snapshot_dirty = true;
+                    self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                }
+            }
+            return;
+        }
         match self.runtime.send_paste_to_active(text) {
             Ok(_) => {
                 self.last_error = None;
@@ -20588,12 +20748,10 @@ impl CockpitShell {
         };
         let wasm_plugins = self.context_drawer_wasm_plugin_summaries();
         let dictation_visible = self.effective_speak_transcripts_enabled();
-        let control_visible = self.effective_control_tile_visible();
         let active_plugin = resolve_active_context_plugin(
             active_tab,
             self.active_context_override.as_ref(),
             dictation_visible,
-            control_visible,
             &wasm_plugins,
         );
         let viewport_height_px = f32::from(window.viewport_size().height);
@@ -20639,12 +20797,22 @@ impl CockpitShell {
         self.artifact_section_collapse
             .prune_closed(self.runtime.controller().sessions());
         let controller = self.runtime.controller();
+        let helper_terminal_bg = self
+            .app_settings
+            .terminal
+            .to_vt_config(&self.theme_colors)
+            .default_bg;
+        let helper_is_focused =
+            self.focus_handle.is_focused(window) && self.is_docked_helper_focused();
         render_right_drawer(
             controller,
             RightDrawerProps {
                 active_plugin,
                 dictation_visible,
-                control_visible,
+                helper_panel: HelperPanelProps {
+                    is_focused: helper_is_focused,
+                    terminal_bg: helper_terminal_bg,
+                },
                 addons: &self.addons_state,
                 width_px: drawer_width_px,
                 is_resizing: self.right_drawer_resize.is_dragging(),
@@ -21184,22 +21352,8 @@ impl Render for CockpitShell {
         if self.sync_last_error_toast(now_ms) {
             self.reschedule_deadline_timer_if_sooner(cx);
         }
-        let mut modal_finished_closing = false;
-        if let Some(modal) = self.close_confirm_modal.as_ref()
-            && self
-                .runtime
-                .controller()
-                .session(modal.session_id)
-                .is_none()
-        {
-            self.close_confirm_modal = None;
-            modal_finished_closing = true;
-        }
         self.sync_center_stage_to_active_session();
         self.sync_modal_webview_occlusion();
-        if modal_finished_closing {
-            self.reschedule_deadline_timer(cx);
-        }
         let ambient_visible = self.ambient_sliver.is_visible();
         if !ambient_visible {
             for retired in self.ambient_sliver.drain_droppable_frames() {
@@ -21577,14 +21731,6 @@ impl Render for CockpitShell {
                     palette,
                     viewport_width_px,
                     f32::from(viewport_size.height),
-                    colors,
-                    cx,
-                ))
-            })
-            .when_some(self.close_confirm_modal.as_ref(), |el, modal| {
-                el.child(render_close_session_confirm_modal(
-                    modal,
-                    viewport_width_px,
                     colors,
                     cx,
                 ))
@@ -22243,17 +22389,55 @@ fn resolve_agent_profile_spawn_command(
 
 /// Initial slash-command prompt sent to OwO Helper (uses the native `owo-harness` plugin prefix).
 const HELPER_INITIAL_PROMPT: &str = "/owo-harness:owo";
-/// Default model passed when OwO Helper launches Antigravity (`agy`) and `[dispatch].helper_model` is unset.
-const DEFAULT_AGY_HELPER_MODEL: &str = "gemini-4-neon-medium";
+/// Default fast model passed when OwO Helper launches Antigravity (`agy`) and `[dispatch].helper_model` is unset.
+const DEFAULT_AGY_HELPER_MODEL: &str = "gemini-4-neon-low";
+/// Default reasoning effort passed when OwO Helper launches Antigravity (`agy`) and `[dispatch].helper_effort` is unset.
+const DEFAULT_AGY_HELPER_EFFORT: &str = "low";
+
+/// Resolves which terminal Session receives keyboard/paste input: the docked Right Panel Helper PTY when
+/// visible and focused, or the active center-stage Session otherwise.
+const fn resolve_terminal_input_target(
+    active_session_id: Option<SessionId>,
+    helper_session_id: Option<SessionId>,
+    helper_drawer_visible: bool,
+    helper_pane_focused: bool,
+) -> Option<SessionId> {
+    if helper_drawer_visible
+        && helper_pane_focused
+        && let Some(helper_id) = helper_session_id
+    {
+        return Some(helper_id);
+    }
+    active_session_id
+}
+
+/// Builds inline `--mcp-config` JSON wiring `owo mcp` for CLIs that accept inline MCP config flags (`claude`).
+fn build_helper_owo_mcp_config_json(owo_cli_binary: &Path) -> Option<String> {
+    let command = owo_cli_binary.to_str().filter(|s| !s.is_empty())?;
+    let mut owo_server = BTreeMap::new();
+    owo_server.insert("command".to_string(), JsonValue::String(command.to_string()));
+    owo_server.insert(
+        "args".to_string(),
+        JsonValue::Array(vec![JsonValue::String("mcp".to_string())]),
+    );
+    let mut servers = BTreeMap::new();
+    servers.insert("owo".to_string(), JsonValue::Object(owo_server));
+    let mut root = BTreeMap::new();
+    root.insert("mcpServers".to_string(), JsonValue::Object(servers));
+    Some(JsonValue::Object(root).to_json_string())
+}
 
 /// Resolves the local spawn command for the dedicated OwO Helper session, launching the configured
-/// `[dispatch].helper_agent` (or default coding agent profile) with `/owo-harness:owo` pre-loaded
-/// and `--model` (defaulting to Neon on `agy`), or falling back to an interactive local login shell
-/// when only `zsh` / no prompt-capable coding agent is available.
+/// `[dispatch].helper_agent` (or default coding agent profile) with `/owo-harness:owo` pre-loaded,
+/// `--model` / `--effort` (defaulting to fast Neon at low effort on `agy`), and pre-wired `owo mcp`
+/// where supported, or falling back to an interactive local login shell when only `zsh` is available.
+#[allow(clippy::too_many_arguments)]
 fn resolve_helper_session_spawn_command(
     agents: &AgentRegistry,
     profile_id: &str,
     helper_model: Option<&str>,
+    helper_effort: Option<&str>,
+    owo_cli_binary: Option<&Path>,
     dangerously_skip_permissions: bool,
     host: &Host,
     login_shell: &str,
@@ -22284,10 +22468,29 @@ fn resolve_helper_session_spawn_command(
             .eq_ignore_ascii_case("agy")
             .then_some(DEFAULT_AGY_HELPER_MODEL)
     });
+    let resolved_effort = helper_effort.or_else(|| {
+        profile
+            .id
+            .eq_ignore_ascii_case("agy")
+            .then_some(DEFAULT_AGY_HELPER_EFFORT)
+    });
     let mut prompt_args: Vec<String> = Vec::new();
     if let Some(model) = resolved_model {
         prompt_args.push("--model".to_string());
         prompt_args.push(model.to_string());
+    }
+    if let Some(effort) = resolved_effort
+        && (profile.id.eq_ignore_ascii_case("agy") || profile.id.eq_ignore_ascii_case("claude"))
+    {
+        prompt_args.push("--effort".to_string());
+        prompt_args.push(effort.to_string());
+    }
+    if profile.id.eq_ignore_ascii_case("claude")
+        && let Some(owo_bin) = owo_cli_binary
+        && let Some(mcp_json) = build_helper_owo_mcp_config_json(owo_bin)
+    {
+        prompt_args.push("--mcp-config".to_string());
+        prompt_args.push(mcp_json);
     }
     prompt_args.extend(
         profile
@@ -22443,10 +22646,13 @@ fn restore_startup_sessions(
                 .unwrap_or_else(|| Host::local(local_host_id.clone(), local_host_id.as_str()));
             let spawn_result = match entry.agent_profile.as_deref().and_then(|profile_id| {
                 if entry.is_helper {
+                    let owo_cli_binary = resolve_owo_cli_binary();
                     let (resolved_id, spawn_cmd) = resolve_helper_session_spawn_command(
                         agents,
                         profile_id,
                         None,
+                        None,
+                        owo_cli_binary.as_deref(),
                         dangerously_skip_permissions,
                         &local_host,
                         &login_shell,
@@ -23001,60 +23207,6 @@ fn is_selection_delete_key(input: &TerminalKeyInput) -> bool {
         && matches!(input.key.as_str(), "backspace" | "delete")
 }
 
-/// Returns `true` when a `Cmd`-modified keystroke should pass through to global macOS GPUI bindings while the Kanban modal is open (plain `Cmd+Q`).
-fn should_pass_through_kanban_platform_key(key: &str, modifiers: KeyModifiers) -> bool {
-    modifiers.platform
-        && !modifiers.control
-        && !modifiers.alt
-        && !modifiers.shift
-        && key.eq_ignore_ascii_case("q")
-}
-
-/// Pure-Rust state for the centered confirmation dialog shown before closing a Session interactively.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CloseSessionConfirmModal {
-    /// Target Session queued for close upon user confirmation.
-    session_id: SessionId,
-    /// Snapshot of the target Session title displayed in the confirmation prompt.
-    session_title: String,
-    /// Snapshot of the target Session's Host identifier displayed in parentheses.
-    host_id: String,
-}
-
-impl CloseSessionConfirmModal {
-    /// Constructs a new confirmation modal state for `session_id`, `session_title`, and `host_id`.
-    fn new(
-        session_id: SessionId,
-        session_title: impl Into<String>,
-        host_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            session_id,
-            session_title: session_title.into(),
-            host_id: host_id.into(),
-        }
-    }
-
-    /// Formats the modal headline (`Close Session "<title>" (<host>)?`).
-    fn prompt_title(&self) -> String {
-        format!(
-            r#"Close Session "{}" ({})?"#,
-            self.session_title, self.host_id
-        )
-    }
-}
-
-/// Outcome of an interactive UI close request (`×` button, `⌘W`, or Sidebar context menu `Close`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum InteractiveCloseDecision {
-    /// Open the centered confirmation modal for the target Session.
-    Prompt(CloseSessionConfirmModal),
-    /// Close the target Session immediately without prompting.
-    CloseImmediately(SessionId),
-    /// Target Session no longer exists; ignore cleanly.
-    IgnoreMissing,
-}
-
 /// OS-level window activation outcome after focusing a Session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusActivationAction {
@@ -23124,218 +23276,6 @@ fn resolve_close_fallback_activation_action(
         FocusActivationAction::ActivateExternalApp(id) => Some(id),
         FocusActivationAction::None | FocusActivationAction::ActivateOwOMuxWindow => None,
     }
-}
-
-/// Decides whether an interactive close request opens a confirmation dialog or closes immediately (`RULE-027`).
-fn resolve_interactive_close_decision(
-    confirm_close_session: bool,
-    session_id: SessionId,
-    session_info: Option<(&str, &str)>,
-) -> InteractiveCloseDecision {
-    let Some((title, host_id)) = session_info else {
-        return InteractiveCloseDecision::IgnoreMissing;
-    };
-    if confirm_close_session {
-        InteractiveCloseDecision::Prompt(CloseSessionConfirmModal::new(session_id, title, host_id))
-    } else {
-        InteractiveCloseDecision::CloseImmediately(session_id)
-    }
-}
-
-/// Keyboard routing outcome while the Session close confirmation modal owns focus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CloseSessionConfirmKeyAction {
-    /// Confirm and close the target Session (plain `Enter`).
-    Confirm,
-    /// Dismiss the confirmation modal without closing (plain `Esc`).
-    Cancel,
-    /// Absorb the keystroke so nothing leaks to the terminal or background shortcuts.
-    Consume,
-    /// Allow global macOS app quit (`Cmd+Q`) to pass through.
-    PassThrough,
-}
-
-/// Resolves keyboard input while the Session close confirmation modal is open (`RULE-027`).
-fn resolve_close_session_confirm_key(
-    key: &str,
-    modifiers: KeyModifiers,
-) -> CloseSessionConfirmKeyAction {
-    if should_pass_through_kanban_platform_key(key, modifiers) {
-        return CloseSessionConfirmKeyAction::PassThrough;
-    }
-    let unmodified =
-        !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift;
-    if unmodified {
-        match key {
-            "escape" => return CloseSessionConfirmKeyAction::Cancel,
-            "enter" => return CloseSessionConfirmKeyAction::Confirm,
-            _ => {}
-        }
-    }
-    CloseSessionConfirmKeyAction::Consume
-}
-
-/// Clears `pending` if it targets `closed_session_id`, returning `true` when a modal was dismissed.
-fn clear_close_confirm_for_session(
-    pending: &mut Option<CloseSessionConfirmModal>,
-    closed_session_id: SessionId,
-) -> bool {
-    if pending
-        .as_ref()
-        .is_some_and(|modal| modal.session_id == closed_session_id)
-    {
-        *pending = None;
-        true
-    } else {
-        false
-    }
-}
-
-/// Renders the centered Session close confirmation modal card above a click-to-cancel backdrop.
-fn render_close_session_confirm_modal(
-    modal: &CloseSessionConfirmModal,
-    viewport_width_px: f32,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let card_width_px = (viewport_width_px - 2.0 * CLOSE_CONFIRM_EDGE_MARGIN_PX)
-        .clamp(CLOSE_CONFIRM_MIN_WIDTH_PX, CLOSE_CONFIRM_MAX_WIDTH_PX);
-    let modal_card = div()
-        .id("close-session-confirm-card")
-        .w(px(card_width_px))
-        .max_w_full()
-        .rounded_lg()
-        .bg(rgb(colors.bg_panel))
-        .border_1()
-        .border_color(rgb(colors.border_subtle))
-        .p_4()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.text_primary))
-                        .child(modal.prompt_title()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .child("This ends the Session process and removes it from the Sidebar."),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .pt_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .child("Esc to cancel · Enter to close"),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("close-session-confirm-cancel")
-                                .flex_shrink_0()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(colors.text_secondary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, window, cx| {
-                                        cx.stop_propagation();
-                                        shell.cancel_close_session_confirm(window, cx);
-                                    }),
-                                )
-                                .child("Cancel"),
-                        )
-                        .child(
-                            div()
-                                .id("close-session-confirm-submit")
-                                .flex_shrink_0()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(rgb(colors.bg_window))
-                                .border_1()
-                                .border_color(rgb(colors.status_error))
-                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.status_error))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, window, cx| {
-                                        cx.stop_propagation();
-                                        shell.confirm_close_session_modal(window, cx);
-                                    }),
-                                )
-                                .child("Close Session"),
-                        ),
-                ),
-        );
-
-    div()
-        .id("close-session-confirm-backdrop")
-        .occlude()
-        .absolute()
-        .inset_0()
-        .bg(rgba(CLOSE_CONFIRM_BACKDROP_RGBA))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|shell, _, window, cx| {
-                cx.stop_propagation();
-                shell.cancel_close_session_confirm(window, cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|shell, _, window, cx| {
-                cx.stop_propagation();
-                shell.cancel_close_session_confirm(window, cx);
-            }),
-        )
-        .child(modal_card)
 }
 
 /// Terminal font-size zoom actions matched from macOS `Cmd` keyboard shortcuts.
@@ -27095,27 +27035,6 @@ mod tests {
     }
 
     #[test]
-    fn kanban_platform_key_passes_through_plain_cmd_q_only() {
-        let cmd_only = key_modifiers(true, false, false, false);
-        assert!(should_pass_through_kanban_platform_key("q", cmd_only));
-        assert!(should_pass_through_kanban_platform_key("Q", cmd_only));
-
-        assert!(!should_pass_through_kanban_platform_key(
-            "q",
-            key_modifiers(true, false, false, true)
-        ));
-        assert!(!should_pass_through_kanban_platform_key(
-            "q",
-            key_modifiers(true, true, false, false)
-        ));
-        assert!(!should_pass_through_kanban_platform_key(
-            "q",
-            key_modifiers(false, false, false, false)
-        ));
-        assert!(!should_pass_through_kanban_platform_key("w", cmd_only));
-    }
-
-    #[test]
     fn command_palette_session_meta_omits_needs_input_text_and_keeps_other_statuses() {
         let (attn_sub, attn_kw) = format_command_palette_session_meta(
             "devbox",
@@ -28544,81 +28463,43 @@ command = "true"
     }
 
     #[test]
-    fn close_session_confirm_modal_transitions_key_routing_and_prompt_formatting() {
-        let target_id = SessionId::new(42);
-        let modal = CloseSessionConfirmModal::new(target_id, "OwO Mux", "devbox");
-        assert_eq!(modal.prompt_title(), r#"Close Session "OwO Mux" (devbox)?"#);
+    fn docked_helper_focus_routing_and_zero_hz_dirty_mask() {
+        let center_id = SessionId::new(1);
+        let helper_id = SessionId::new(2);
 
+        // When docked Helper is visible AND focused, keyboard input routes to Helper PTY.
         assert_eq!(
-            resolve_interactive_close_decision(true, target_id, Some(("OwO Mux", "devbox"))),
-            InteractiveCloseDecision::Prompt(modal.clone())
+            resolve_terminal_input_target(Some(center_id), Some(helper_id), true, true),
+            Some(helper_id)
         );
+        // Clicking back to center stage restores center-stage focus cleanly.
         assert_eq!(
-            resolve_interactive_close_decision(false, target_id, Some(("OwO Mux", "devbox"))),
-            InteractiveCloseDecision::CloseImmediately(target_id)
+            resolve_terminal_input_target(Some(center_id), Some(helper_id), true, false),
+            Some(center_id)
         );
+        // Hiding the Right Drawer or switching tabs routes input back to center stage.
         assert_eq!(
-            resolve_interactive_close_decision(true, target_id, None),
-            InteractiveCloseDecision::IgnoreMissing
+            resolve_terminal_input_target(Some(center_id), Some(helper_id), false, true),
+            Some(center_id)
         );
+        // When no Helper session exists yet, falls back to center stage.
         assert_eq!(
-            resolve_interactive_close_decision(false, target_id, None),
-            InteractiveCloseDecision::IgnoreMissing
+            resolve_terminal_input_target(Some(center_id), None, true, true),
+            Some(center_id)
         );
 
-        let plain = key_modifiers(false, false, false, false);
-        let cmd_only = key_modifiers(true, false, false, false);
-        let shift_only = key_modifiers(false, false, false, true);
-        let ctrl_only = key_modifiers(false, true, false, false);
-        let alt_only = key_modifiers(false, false, true, false);
-
+        // 0 Hz idle: idle inputs produce NONE; dirty visible Helper repaints RIGHT_DRAWER only.
         assert_eq!(
-            resolve_close_session_confirm_key("escape", plain),
-            CloseSessionConfirmKeyAction::Cancel
+            route_panel_dirty_mask(FrameDirtyInputs::default()),
+            PanelDirtyMask::NONE
         );
         assert_eq!(
-            resolve_close_session_confirm_key("enter", plain),
-            CloseSessionConfirmKeyAction::Confirm
+            route_panel_dirty_mask(FrameDirtyInputs {
+                helper_terminal_dirty: true,
+                ..Default::default()
+            }),
+            PanelDirtyMask::RIGHT_DRAWER
         );
-        assert_eq!(
-            resolve_close_session_confirm_key("q", cmd_only),
-            CloseSessionConfirmKeyAction::PassThrough
-        );
-        assert_eq!(
-            resolve_close_session_confirm_key("Q", cmd_only),
-            CloseSessionConfirmKeyAction::PassThrough
-        );
-        for (key, mods) in [
-            ("w", cmd_only),
-            ("k", cmd_only),
-            ("enter", shift_only),
-            ("enter", cmd_only),
-            ("escape", shift_only),
-            ("escape", ctrl_only),
-            ("escape", alt_only),
-            ("space", plain),
-            ("y", plain),
-            ("a", plain),
-            ("backspace", plain),
-        ] {
-            assert_eq!(
-                resolve_close_session_confirm_key(key, mods),
-                CloseSessionConfirmKeyAction::Consume,
-                "expected confirm modal to capture {key} {mods:?}"
-            );
-        }
-
-        let mut stale_pending = Some(modal);
-        assert!(!clear_close_confirm_for_session(
-            &mut stale_pending,
-            SessionId::new(99)
-        ));
-        assert!(stale_pending.is_some());
-        assert!(clear_close_confirm_for_session(
-            &mut stale_pending,
-            target_id
-        ));
-        assert!(stale_pending.is_none());
     }
 
     #[test]
@@ -29660,11 +29541,14 @@ command = "true"
     fn resolve_helper_session_spawn_command_loads_owo_skill_or_falls_back_to_shell() {
         let agents = AgentRegistry::builtin();
         let local_host = Host::local(HostId::new("local"), "Local");
+        let owo_bin = Path::new("/opt/homebrew/bin/owo");
 
         let (claude_id, claude_spawn) = resolve_helper_session_spawn_command(
             &agents,
             "claude",
             None,
+            Some("low"),
+            Some(owo_bin),
             false,
             &local_host,
             "/bin/zsh",
@@ -29679,12 +29563,30 @@ command = "true"
             "claude helper spawn must pass /owo-harness:owo prompt: {:?}",
             claude_spawn.args
         );
+        assert!(
+            claude_spawn
+                .args
+                .iter()
+                .any(|arg| arg.contains("--effort") && arg.contains("low")),
+            "claude helper spawn must pass explicit helper_effort: {:?}",
+            claude_spawn.args
+        );
+        assert!(
+            claude_spawn
+                .args
+                .iter()
+                .any(|arg| arg.contains("--mcp-config") && arg.contains("/opt/homebrew/bin/owo")),
+            "claude helper spawn must pre-wire owo mcp via --mcp-config: {:?}",
+            claude_spawn.args
+        );
 
-        // Default agy helper passes Gemini 4 Neon model and /owo-harness:owo.
+        // Default agy helper passes fast Gemini 4 Neon low model, --effort low, and /owo-harness:owo.
         let (agy_id, agy_spawn) = resolve_helper_session_spawn_command(
             &agents,
             "agy",
             None,
+            None,
+            Some(owo_bin),
             false,
             &local_host,
             "/bin/zsh",
@@ -29702,16 +29604,26 @@ command = "true"
             agy_spawn
                 .args
                 .iter()
-                .any(|arg| arg.contains("gemini-4-neon-medium")),
-            "agy helper spawn must default to Neon model: {:?}",
+                .any(|arg| arg.contains("gemini-4-neon-low")),
+            "agy helper spawn must default to fast Neon low model: {:?}",
+            agy_spawn.args
+        );
+        assert!(
+            agy_spawn
+                .args
+                .iter()
+                .any(|arg| arg.contains("--effort") && arg.contains("low")),
+            "agy helper spawn must default to --effort low: {:?}",
             agy_spawn.args
         );
 
-        // Explicit helper_model overrides the default model.
+        // Explicit helper_model and helper_effort override defaults.
         let (_, custom_spawn) = resolve_helper_session_spawn_command(
             &agents,
             "agy",
             Some("gemini-4-neon-high"),
+            Some("high"),
+            None,
             false,
             &local_host,
             "/bin/zsh",
@@ -29724,11 +29636,21 @@ command = "true"
             "explicit helper_model must override default: {:?}",
             custom_spawn.args
         );
+        assert!(
+            custom_spawn
+                .args
+                .iter()
+                .any(|arg| arg.contains("--effort") && arg.contains("high")),
+            "explicit helper_effort must override default: {:?}",
+            custom_spawn.args
+        );
 
         let (zsh_id, zsh_spawn) = resolve_helper_session_spawn_command(
             &agents,
             "zsh",
             None,
+            None,
+            Some(owo_bin),
             false,
             &local_host,
             "/bin/zsh",

@@ -2265,3 +2265,23 @@ ssh_alias = "devbox"
 
     Ok(())
 }
+
+#[test]
+fn parse_tickets_config_parses_and_validates_dispatch_helper_effort()
+-> Result<(), Box<dyn std::error::Error>> {
+    let valid = r#"
+[dispatch]
+helper_agent = "agy"
+helper_model = "gemini-4-neon-low"
+helper_effort = "low"
+"#;
+    let parsed = parse_tickets_config(valid)?;
+    assert_eq!(parsed.helper_agent.as_deref(), Some("agy"));
+    assert_eq!(parsed.helper_model.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(parsed.helper_effort.as_deref(), Some("low"));
+
+    assert!(parse_tickets_config("[dispatch]\nhelper_effort = \"\"\n").is_err());
+    assert!(parse_tickets_config("[dispatch]\nhelper_effort = \"--low\"\n").is_err());
+    assert!(parse_tickets_config("[dispatch]\nhelper_effort = \"very low\"\n").is_err());
+    Ok(())
+}
