@@ -12098,6 +12098,7 @@ impl CockpitShell {
         self.reschedule_deadline_timer_if_sooner(cx);
         cx.notify();
 
+        let fallback_remote_hosts = self.configured_remote_ssh_hosts();
         let task = cx.spawn(async move |this, cx| {
             let discovery_result = if discovery_targets.is_empty() {
                 (BTreeMap::new(), BTreeSet::new(), Vec::new())
@@ -12116,7 +12117,7 @@ impl CockpitShell {
                         {
                             continue;
                         }
-                        match probe_repo_for_target(&target, &repo_paths) {
+                        match probe_repo_for_target(&target, &repo_paths, &fallback_remote_hosts) {
                             Ok(Some((slug, maybe_local_root))) => {
                                 if let Some(root) = maybe_local_root {
                                     newly_discovered_local_paths
@@ -12380,6 +12381,22 @@ impl CockpitShell {
         self.tickets.dispatch_task = Some(task);
     }
 
+    /// Collects configured remote SSH hosts `(ssh_alias, remote_config)` for fallback repo discovery
+    /// when a local session's OSC 7 cwd points at a remote path (e.g. manual `ssh mini` inside a local PTY).
+    fn configured_remote_ssh_hosts(&self) -> Vec<(String, Option<RemoteHostConfig>)> {
+        self.runtime
+            .controller()
+            .hosts()
+            .iter()
+            .filter_map(|host| match &host.kind {
+                HostKind::RemoteSsh { alias } => {
+                    Some((alias.clone(), self.remote_host_configs.get(&host.id).cloned()))
+                }
+                HostKind::Local => None,
+            })
+            .collect()
+    }
+
     /// Collects deduplicated `(HostId, normalized_dir)` targets from the local process cwd and all open Sessions for background repo discovery.
     fn collect_discovery_targets(&self) -> Vec<RepoDiscoveryTarget> {
         let controller = self.runtime.controller();
@@ -12616,10 +12633,11 @@ impl CockpitShell {
             normalized_dir,
         };
         let repo_paths = self.tickets.config.repo_paths.clone();
+        let fallback_remote_hosts = self.configured_remote_ssh_hosts();
 
         cx.spawn(async move |this, cx| {
             let lookup_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                probe_repo_for_target(&target, &repo_paths)
+                probe_repo_for_target(&target, &repo_paths, &fallback_remote_hosts)
             })
             .await;
 
@@ -22632,9 +22650,13 @@ struct RepoDiscoveryTarget {
 }
 
 /// Resolves a single local or remote directory target consistently (`[repos]` config before git/SSH) on a `Utility` queue.
+///
+/// When a local session reports an OSC 7 path that does not exist locally (such as manual `ssh mini`
+/// inside a local PTY), falls back to probing configured remote SSH hosts.
 fn probe_repo_for_target(
     target: &RepoDiscoveryTarget,
     repo_paths: &BTreeMap<RepoSlug, String>,
+    fallback_remote_hosts: &[(String, Option<RemoteHostConfig>)],
 ) -> Result<Option<(RepoSlug, Option<String>)>, CoreError> {
     if let Some(configured) = match_configured_repo_for_dir(&target.normalized_dir, repo_paths) {
         let local_root = match target.host_kind {
@@ -22647,8 +22669,20 @@ fn probe_repo_for_target(
     }
 
     match &target.host_kind {
-        HostKind::Local => Ok(discover_git_repo_from_dir(&target.normalized_dir)
-            .map(|(slug, root)| (slug, Some(root)))),
+        HostKind::Local => {
+            if let Some((slug, root)) = discover_git_repo_from_dir(&target.normalized_dir) {
+                return Ok(Some((slug, Some(root))));
+            }
+            if !Path::new(&target.normalized_dir).exists() && !fallback_remote_hosts.is_empty() {
+                return probe_fallback_remote_hosts(
+                    &target.normalized_dir,
+                    fallback_remote_hosts,
+                    discover_remote_git_repo_from_dir,
+                )
+                .map(|opt_slug| opt_slug.map(|slug| (slug, None)));
+            }
+            Ok(None)
+        }
         HostKind::RemoteSsh { alias } => discover_remote_git_repo_from_dir(
             alias,
             target.remote_config.as_ref(),
@@ -22656,6 +22690,33 @@ fn probe_repo_for_target(
         )
         .map(|opt_slug| opt_slug.map(|slug| (slug, None))),
     }
+}
+
+/// Probes configured remote SSH hosts in order until one resolves `normalized_dir` to a GitHub repo slug.
+/// Returns `Err` only if every host failed with a transport error (preventing negative-cache poisoning).
+fn probe_fallback_remote_hosts<F>(
+    normalized_dir: &str,
+    fallback_remote_hosts: &[(String, Option<RemoteHostConfig>)],
+    mut probe_remote: F,
+) -> Result<Option<RepoSlug>, CoreError>
+where
+    F: FnMut(&str, Option<&RemoteHostConfig>, &str) -> Result<Option<RepoSlug>, CoreError>,
+{
+    let mut last_err = None;
+    let mut any_succeeded = false;
+    for (alias, remote_config) in fallback_remote_hosts {
+        match probe_remote(alias, remote_config.as_ref(), normalized_dir) {
+            Ok(Some(slug)) => return Ok(Some(slug)),
+            Ok(None) => any_succeeded = true,
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if !any_succeeded
+        && let Some(err) = last_err
+    {
+        return Err(err);
+    }
+    Ok(None)
 }
 
 /// Cycles the Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / collapsed sliver)
@@ -29651,6 +29712,50 @@ command = "true"
         assert!(!status_bar_ctx.contains_key(&session_id));
 
         let _ = std::fs::remove_dir_all(&home);
+        Ok(())
+    }
+
+    #[test]
+    fn probe_fallback_remote_hosts_resolves_remote_repo_and_surfaces_all_error_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hosts = vec![
+            ("offline".to_string(), None),
+            ("mini".to_string(), None),
+        ];
+        let expected = RepoSlug::parse("OwO-Workshop/owo-spec")?;
+
+        // Skips an unreachable host and returns the first matching remote repo slug.
+        let resolved = probe_fallback_remote_hosts(
+            "/Volumes/Tabletop/Office/OwO/owo-spec",
+            &hosts,
+            |alias, _, dir| match alias {
+                "offline" => Err(CoreError::backend("ssh offline", "connection refused")),
+                "mini" if dir == "/Volumes/Tabletop/Office/OwO/owo-spec" => {
+                    Ok(Some(expected.clone()))
+                }
+                _ => Ok(None),
+            },
+        )?;
+        assert_eq!(resolved, Some(expected));
+
+        // Returns Err when every host fails with a transport error so negative cache isn't poisoned.
+        let all_err = probe_fallback_remote_hosts(
+            "/Volumes/Tabletop/Office/OwO/owo-spec",
+            &hosts,
+            |alias, _, _| Err(CoreError::backend(format!("ssh {alias}"), "timeout")),
+        );
+        assert!(all_err.is_err());
+
+        // Returns Ok(None) when at least one host succeeded cleanly with no repo match.
+        let clean_none = probe_fallback_remote_hosts(
+            "/Volumes/Tabletop/not-a-repo",
+            &hosts,
+            |alias, _, _| match alias {
+                "offline" => Err(CoreError::backend("ssh offline", "timeout")),
+                _ => Ok(None),
+            },
+        )?;
+        assert_eq!(clean_none, None);
         Ok(())
     }
 }
