@@ -12,6 +12,7 @@ mod tickets;
 mod toast_overlay;
 mod transcripts;
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
@@ -21,8 +22,8 @@ use gpui::{
 use owo_mux_core::{
     CockpitController, ContextDrawerTileInputs, ContextDrawerWasmPluginSummary, ContextPluginId,
     ContextPluginStatusDot, ContextPluginTile, ContextUsageLevel, DiscoveredArtifact, OwOAddonId,
-    SessionStatus, ThemeColors, build_context_plugin_tiles, context_tile_grid_columns,
-    context_tile_row_ranges,
+    Session, SessionId, SessionStatus, ThemeColors, build_context_plugin_tiles,
+    context_tile_grid_columns, context_tile_row_ranges,
 };
 
 use crate::buddy_sprites::{SpriteError, build_render_image_from_rgba, decode_rgba_png};
@@ -236,7 +237,155 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) wasm_plugins: &'a [ContextDrawerWasmPluginSummary],
 }
 
-/// Counts non-degenerate artifacts for the active Session so drawer header badges and list rendering stay in lockstep (`RULE-027`).
+/// Tracks per-Session expand/collapse overrides for Global Context Right Panel sections (`#513`).
+///
+/// The active Session starts expanded and other open Sessions start collapsed until toggled;
+/// clicking any header flips its effective expanded state with 0 Hz idle preserved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionSectionCollapseState {
+    /// Explicit user expand (`true`) or collapse (`false`) overrides keyed by open `SessionId`.
+    overrides: HashMap<SessionId, bool>,
+}
+
+impl SessionSectionCollapseState {
+    /// Returns whether `session_id`'s section should render expanded (`is_active` by default unless toggled).
+    pub(crate) fn is_expanded(&self, session_id: SessionId, is_active: bool) -> bool {
+        self.overrides
+            .get(&session_id)
+            .copied()
+            .unwrap_or(is_active)
+    }
+
+    /// Toggles `session_id`'s section from its current effective state and returns the new expanded state.
+    pub(crate) fn toggle(&mut self, session_id: SessionId, is_active: bool) -> bool {
+        let next = !self.is_expanded(session_id, is_active);
+        self.overrides.insert(session_id, next);
+        next
+    }
+
+    /// Drops stale overrides for Sessions that are no longer present in `open_sessions`.
+    pub(crate) fn prune_closed(&mut self, open_sessions: &[Session]) {
+        self.overrides
+            .retain(|id, _| open_sessions.iter().any(|session| session.id == *id));
+    }
+}
+
+/// Renders one clickable collapsible Session section header shared by Global Context Tickets and Artifacts (`#513`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_session_section_header(
+    element_id: SharedString,
+    session_title: &str,
+    secondary_label: Option<&str>,
+    count: usize,
+    is_active: bool,
+    is_expanded: bool,
+    colors: ThemeColors,
+    on_toggle: impl Fn(&mut CockpitShell, &mut Context<CockpitShell>) + 'static,
+    cx: &mut Context<CockpitShell>,
+) -> Stateful<Div> {
+    let chevron = if is_expanded { "▾" } else { "▸" };
+    let display_title = if session_title.trim().is_empty() {
+        "Session"
+    } else {
+        session_title
+    };
+
+    div()
+        .id(element_id)
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(rgb(if is_active {
+            colors.bg_surface_active
+        } else {
+            colors.bg_surface
+        }))
+        .border_1()
+        .border_color(rgb(if is_active {
+            colors.border_accent
+        } else {
+            colors.border_subtle
+        }))
+        .hover(move |style| style.bg(rgb(colors.bg_surface_hover)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _, _window, cx| {
+                cx.stop_propagation();
+                on_toggle(shell, cx);
+            }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(if is_active {
+                            colors.accent_primary
+                        } else {
+                            colors.text_muted
+                        }))
+                        .child(chevron),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .child(display_title.to_string()),
+                )
+                .when_some(secondary_label, |row, label| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(colors.text_muted))
+                            .child("·"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(rgb(colors.text_secondary))
+                            .child(label.to_string()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if is_active {
+                    colors.text_primary
+                } else {
+                    colors.text_muted
+                }))
+                .child(format!("{count}")),
+        )
+}
+
+/// Counts non-degenerate artifacts across open Sessions so drawer header badges and list rendering stay in lockstep (`RULE-027`).
 pub(crate) fn valid_artifact_count(items: &[DiscoveredArtifact]) -> usize {
     filter_valid_artifacts(items).len()
 }
@@ -259,8 +408,12 @@ pub(crate) fn render_right_drawer(
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let tickets_count = props.tickets.cached_grouped.total_count();
-    let active_discovered_count = valid_artifact_count(props.artifact_list.items);
+    let tickets_count = props.tickets.global_context_ticket_count();
+    let global_discovered_count: usize =
+        artifact_webview::group_artifacts_by_session(controller, props.artifact_list.items)
+            .iter()
+            .map(|group| group.items.len())
+            .sum();
     let transcripts_count = props.transcripts.transcripts.len();
     let tickets_syncing = props.tickets.is_syncing();
     let tickets_has_error =
@@ -278,7 +431,7 @@ pub(crate) fn render_right_drawer(
         tickets_syncing,
         tickets_has_error,
         tickets_subtitle: props.tickets_subtitle,
-        artifacts_count: active_discovered_count,
+        artifacts_count: global_discovered_count,
         artifacts_loading,
         dictation_visible: props.dictation_visible,
         dictation_installed,
@@ -330,7 +483,8 @@ pub(crate) fn render_right_drawer(
                 .into_any_element()
         }
         ContextPluginId::Artifacts => {
-            render_artifact_tab_content(props.artifact_list, colors, cx).into_any_element()
+            render_artifact_tab_content(controller, props.artifact_list, colors, cx)
+                .into_any_element()
         }
         ContextPluginId::Dictation => {
             render_transcripts_tab_content(props.transcripts, props.addons, colors, cx)
@@ -997,6 +1151,37 @@ mod tests {
         const {
             assert!(PRODUCT_LOGO_SIZE_PX <= theme::PANEL_HEADER_HEIGHT_PX);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn session_section_collapse_state_defaults_active_expanded_toggles_cleanly_and_prunes_closed()
+    -> Result<(), owo_mux_core::CoreError> {
+        use owo_mux_core::{CockpitController, Host};
+
+        let host_id = HostId::new("local");
+        let mut controller = CockpitController::new(Host::local(host_id.clone(), "Local"));
+        let s1 = controller.create_session(&host_id, "alpha".into(), None)?;
+        let s2 = controller.create_session(&host_id, "beta".into(), None)?;
+        let mut collapse = super::SessionSectionCollapseState::default();
+
+        assert!(collapse.is_expanded(s1, true));
+        assert!(!collapse.is_expanded(s2, false));
+
+        assert!(!collapse.toggle(s1, true));
+        assert!(!collapse.is_expanded(s1, true));
+        assert!(collapse.toggle(s1, true));
+        assert!(collapse.is_expanded(s1, true));
+
+        assert!(collapse.toggle(s2, false));
+        assert!(collapse.is_expanded(s2, false));
+        assert!(!collapse.toggle(s2, false));
+        assert!(!collapse.is_expanded(s2, false));
+
+        controller.close_session(s2)?;
+        collapse.prune_closed(controller.sessions());
+        assert!(collapse.is_expanded(s1, true));
+        assert!(!collapse.is_expanded(s2, false));
         Ok(())
     }
 }

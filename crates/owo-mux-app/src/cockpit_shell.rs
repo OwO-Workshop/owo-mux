@@ -152,16 +152,17 @@ use crate::panels::{
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CenterStageWebViewHost,
     CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome, PREVIEW_HOVER_DEBOUNCE_MS,
     PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX,
-    SessionDragReorderState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
-    SidebarItemSpan, SpeakFilterTab, SystemMonitorState, TicketsPanelState, TranscriptsPanelState,
-    active_builtin_icon_for_session, apply_buddy_picker_sprite, artifact_row_subtitle,
-    compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
-    drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
-    project_panel_tickets_status_bar, render_ambient_sliver, render_buddy_character_picker,
-    render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
-    render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
-    render_sidebar_panel, render_status_bar, render_toast_overlay, sanitize_lifecycle_error_output,
-    select_buddy_picker_custom_tab, select_buddy_picker_local_pack, select_buddy_picker_pack,
+    SessionDragReorderState, SessionSectionCollapseState, SidebarContextMenuTarget,
+    SidebarDragSource, SidebarDropTarget, SidebarItemSpan, SpeakFilterTab, SystemMonitorState,
+    TicketsPanelState, TranscriptsPanelState, active_builtin_icon_for_session,
+    apply_buddy_picker_sprite, artifact_row_subtitle, compute_artifact_preview_layout,
+    detect_completed_tickets, detect_installed_agents, drop_slot_to_target_index,
+    error_should_offer_configure_hosts, filter_valid_artifacts, project_panel_tickets_status_bar,
+    render_ambient_sliver, render_buddy_character_picker, render_center_stage_webview_panel,
+    render_command_palette, render_debug_hud_left_overlay, render_debug_hud_right_overlay,
+    render_right_drawer, render_runbook_step_popover, render_sidebar_panel, render_status_bar,
+    render_toast_overlay, sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
+    select_buddy_picker_local_pack, select_buddy_picker_pack,
     toggle_buddy_character_picker_with_local_pack, uses_link_card_preview,
 };
 use crate::persistence_worker::PersistenceWorker;
@@ -981,6 +982,8 @@ pub struct CockpitShell {
     artifact_snapshot_cache: ArtifactSnapshotCache,
     /// Debounced hover-preview state machine tracking hovered row, grace timers, and async preview loads (`#236`, `#252`).
     artifact_hover_preview: ArtifactHoverPreviewState,
+    /// Per-Session collapsible section state for Global Context Artifacts (`#513`).
+    artifact_section_collapse: SessionSectionCollapseState,
     /// Active GPUI timer task driving hover preview debounce (`160 ms`) or leave grace (`120 ms`), cancelled on drop (`#236`).
     artifact_preview_timer_task: Option<Task<()>>,
     /// Active GPUI async wakeup task awaiting completion of the current offscreen `WKWebView` snapshot, cancelled on drop (`#252`).
@@ -1897,6 +1900,7 @@ impl CockpitShell {
             artifact_snapshotter: OffscreenArtifactSnapshotter::new(),
             artifact_snapshot_cache: ArtifactSnapshotCache::default(),
             artifact_hover_preview: ArtifactHoverPreviewState::new(),
+            artifact_section_collapse: SessionSectionCollapseState::default(),
             artifact_preview_timer_task: None,
             artifact_preview_snapshot_task: None,
             ambient_sliver,
@@ -2391,6 +2395,7 @@ impl CockpitShell {
             artifact_snapshotter: OffscreenArtifactSnapshotter::new(),
             artifact_snapshot_cache: ArtifactSnapshotCache::default(),
             artifact_hover_preview: ArtifactHoverPreviewState::new(),
+            artifact_section_collapse: SessionSectionCollapseState::default(),
             artifact_preview_timer_task: None,
             artifact_preview_snapshot_task: None,
             ambient_sliver,
@@ -12638,9 +12643,18 @@ impl CockpitShell {
                                 .or_insert(root);
                         }
                         shell.tickets.discovered_repos.insert(slug.clone());
-                        shell.tickets.dir_repo_cache.insert(cache_key, Some(slug));
+                        shell.tickets.dir_repo_cache.insert(cache_key, Some(slug.clone()));
                         if still_active {
                             shell.sync_active_session_repo(cx);
+                        } else {
+                            shell.tickets.rebuild_grouped(shell.runtime.controller());
+                            let in_flight = shell.tickets.in_flight_repo_fetches.contains(&slug)
+                                || (shell.tickets.refresh_in_flight
+                                    && shell.tickets.refreshing_repos.contains(&slug));
+                            if !in_flight && !shell.tickets.fetched_repos.contains(&slug) {
+                                shell.fetch_tickets_for_repo(slug, cx);
+                            }
+                            shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                         }
                     }
                     Ok(None) => {
@@ -20595,14 +20609,18 @@ impl CockpitShell {
                 .max(0.0);
         let preview_layout =
             compute_artifact_preview_layout(drawer_body_width_px, drawer_body_height_px);
-        let active_session_id = self.runtime.controller().active_session_id();
-        let preview_matches_session = self
+        let preview_matches_open_session = self
             .artifact_hover_preview
             .active_preview()
-            .is_none_or(|active| active_session_id == Some(active.key.session_id));
+            .is_none_or(|active| {
+                self.runtime
+                    .controller()
+                    .session(active.key.session_id)
+                    .is_some()
+            });
         if active_plugin != ContextPluginId::Artifacts
             || !self.can_show_artifact_hover_preview()
-            || !preview_matches_session
+            || !preview_matches_open_session
         {
             self.dismiss_artifact_hover_preview_internal();
         }
@@ -20617,6 +20635,9 @@ impl CockpitShell {
         });
         let now_ms = self.elapsed_ms();
         let tickets_subtitle = self.tickets.current_repo.as_ref().map(RepoSlug::name);
+        let all_artifacts = self.runtime.all_discovered_artifacts();
+        self.artifact_section_collapse
+            .prune_closed(self.runtime.controller().sessions());
         let controller = self.runtime.controller();
         render_right_drawer(
             controller,
@@ -20631,7 +20652,8 @@ impl CockpitShell {
                 tickets_subtitle,
                 now_ms,
                 artifact_list: ArtifactListProps {
-                    items: self.runtime.active_session_artifacts(),
+                    items: &all_artifacts,
+                    section_collapse: &self.artifact_section_collapse,
                     local_host_id: self.runtime.local_host_id(),
                     loading_status: self.remote_artifact_fetch.in_flight_label(),
                     error_message: self.artifact_panel.error_message(),
@@ -20646,6 +20668,36 @@ impl CockpitShell {
             cx,
         )
         .into_any_element()
+    }
+
+    /// Toggles the collapsible Global Context Tickets section for `session_id` with 0 Hz idle preserved (`#513`).
+    pub(crate) fn toggle_ticket_session_section(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active = self.runtime.controller().active_session_id() == Some(session_id);
+        self.tickets.section_collapse.toggle(session_id, is_active);
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+    }
+
+    /// Toggles the collapsible Global Context Artifacts section for `session_id` with 0 Hz idle preserved (`#513`).
+    pub(crate) fn toggle_artifact_session_section(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active = self.runtime.controller().active_session_id() == Some(session_id);
+        let expanded = self.artifact_section_collapse.toggle(session_id, is_active);
+        if !expanded
+            && self
+                .artifact_hover_preview
+                .active_preview()
+                .is_some_and(|active| active.key.session_id == session_id)
+        {
+            self.dismiss_artifact_hover_preview_internal();
+        }
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
     }
 
     /// Projects the Bottom Status Bar view model when visible and non-empty (`RULE-027`).

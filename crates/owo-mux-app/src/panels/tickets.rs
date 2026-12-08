@@ -11,17 +11,21 @@ use owo_mux_core::{
     AgentRegistry, BUILTIN_AGENT_IDS, CockpitController, DispatchPlan, DispatchRequest,
     GroupedTicket, GroupedTickets, HostId, HostKind, KanbanBoardColumns, NEEDS_INFO_LABEL,
     NEEDS_TRIAGE_LABEL, READY_FOR_HUMAN_LABEL, RelativeSyncAgeBucket, RepoSlug, RunbookPopoverStep,
-    RunbookProgressPopoverView, RunbookStepProgress, RunbookStepStatus, SessionId, SessionStatus,
-    TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter, TicketId, TicketRecord,
-    TicketSource, TicketSyncPhase, TicketsConfig, TicketsStatusBarInput, TicketsStatusBarView,
-    TicketsStatusTone, group_tickets, merge_watched_repos, parse_runbook_step_label,
+    RunbookProgressPopoverView, RunbookStepProgress, RunbookStepStatus, Session, SessionId,
+    SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter, TicketId,
+    TicketRecord, TicketSource, TicketSyncPhase, TicketsConfig, TicketsStatusBarInput,
+    TicketsStatusBarView, TicketsStatusTone, decode_working_directory_path, group_tickets,
+    match_configured_repo_for_dir, merge_watched_repos, parse_runbook_step_label,
     plan_worktree_dispatch_with_registry, project_kanban_columns, project_runbook_progress_popover,
     project_tickets_status_bar, relative_sync_age_bucket, resolve_default_agent,
 };
 
 use crate::cockpit_shell::CockpitShell;
 use crate::gh_tickets::GhTicketSource;
-use crate::panels::{STATUS_BAR_HEIGHT_PX, simple_tooltip_builder, status_color};
+use crate::panels::{
+    STATUS_BAR_HEIGHT_PX, SessionSectionCollapseState, render_session_section_header,
+    simple_tooltip_builder, status_color,
+};
 use crate::theme;
 
 /// One dynamically populated agent selector pill displayed in the Dispatch launcher.
@@ -386,6 +390,101 @@ struct KanbanCacheKey {
     linked_session_states: Vec<(TicketId, SessionId, SessionStatus)>,
 }
 
+/// One open Session's grouped open Tickets rendered under a collapsible header in Global Context (`#513`).
+#[derive(Debug, Clone)]
+pub(crate) struct SessionTicketGroup {
+    /// Owning open Session identifier.
+    pub(crate) session_id: SessionId,
+    /// User-visible Session title displayed in the collapsible header.
+    pub(crate) session_title: String,
+    /// Resolved GitHub repository slug associated with this Session.
+    pub(crate) repo: RepoSlug,
+    /// `true` when this Session is the currently active Session (pinned first and expanded by default).
+    pub(crate) is_active: bool,
+    /// Grouped Frontier / Active / Blocked open Tickets for `repo` (respecting any bucket filter).
+    pub(crate) grouped: GroupedTickets,
+}
+
+/// Synchronously resolves an open Session's GitHub repository from its linked Ticket, `dir_repo_cache`, or `[repos]` config.
+fn resolve_session_repo(
+    session: &Session,
+    repo_paths: &BTreeMap<RepoSlug, String>,
+    dir_repo_cache: &HashMap<(HostId, String), Option<RepoSlug>>,
+) -> Option<RepoSlug> {
+    if let Some(linked_repo) = session
+        .linked_ticket_id
+        .as_ref()
+        .and_then(RepoSlug::from_ticket_id)
+    {
+        return Some(linked_repo);
+    }
+    let raw_dir = session.working_directory.as_deref()?;
+    let normalized_dir = decode_working_directory_path(raw_dir)?;
+    if let Some(cached) = dir_repo_cache.get(&(session.host_id.clone(), normalized_dir.clone())) {
+        return cached.clone();
+    }
+    match_configured_repo_for_dir(&normalized_dir, repo_paths)
+}
+
+/// Restricts a per-repo `GroupedTickets` projection to a single bucket when `filter` is `Frontier`, `Active`, or `Blocked`.
+fn filter_grouped_for_bucket(mut grouped: GroupedTickets, filter: TicketFilter) -> GroupedTickets {
+    match filter {
+        TicketFilter::CurrentRepo | TicketFilter::AllWatchedRepos => grouped,
+        TicketFilter::Frontier => {
+            grouped.active.clear();
+            grouped.blocked.clear();
+            grouped
+        }
+        TicketFilter::Active => {
+            grouped.frontier.clear();
+            grouped.blocked.clear();
+            grouped
+        }
+        TicketFilter::Blocked => {
+            grouped.frontier.clear();
+            grouped.active.clear();
+            grouped
+        }
+    }
+}
+
+/// Builds collapsible per-Session Ticket groups across all open Sessions with resolved repos,
+/// pinning the active Session first and preserving `controller.sessions()` order for remaining Sessions (`#513`).
+pub(crate) fn build_session_ticket_groups(
+    controller: &CockpitController,
+    records: &[TicketRecord],
+    linked: &HashMap<TicketId, SessionId>,
+    filter: TicketFilter,
+    repo_paths: &BTreeMap<RepoSlug, String>,
+    dir_repo_cache: &HashMap<(HostId, String), Option<RepoSlug>>,
+) -> Vec<SessionTicketGroup> {
+    let active_id = controller.active_session_id();
+    let mut groups: Vec<SessionTicketGroup> = Vec::new();
+    for session in controller.sessions() {
+        let Some(repo) = resolve_session_repo(session, repo_paths, dir_repo_cache) else {
+            continue;
+        };
+        let grouped = filter_grouped_for_bucket(
+            group_tickets(records, linked, TicketFilter::CurrentRepo, Some(&repo)),
+            filter,
+        );
+        let is_active = active_id == Some(session.id);
+        let group = SessionTicketGroup {
+            session_id: session.id,
+            session_title: session.title.clone(),
+            repo,
+            is_active,
+            grouped,
+        };
+        if is_active {
+            groups.insert(0, group);
+        } else {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
 /// UI and background-sync state for the collapsible right-hand Tickets Panel.
 pub(crate) struct TicketsPanelState {
     /// Ticket tracker adapter (`GhTicketSource` in production) used for background issue fetches and claims.
@@ -420,6 +519,10 @@ pub(crate) struct TicketsPanelState {
     pub records: Vec<TicketRecord>,
     /// Cached grouped view rebuilt only when tickets, filter, `current_repo`, or Session links change.
     pub cached_grouped: GroupedTickets,
+    /// Cached Global Context per-Session Ticket groups (active Session first) rebuilt alongside `cached_grouped` (`#513`).
+    pub cached_session_groups: Vec<SessionTicketGroup>,
+    /// Per-Session collapsible section state for Global Context Tickets (`#513`).
+    pub section_collapse: SessionSectionCollapseState,
     /// Cached parsed `RunbookStepProgress` per Ticket id rebuilt alongside `cached_grouped` so 120 Hz renders never re-scan markdown bodies.
     cached_runbook_steps: HashMap<TicketId, RunbookStepProgress>,
     /// Wrapping monotonic generation bumped on `rebuild_grouped` to invalidate `cached_kanban`.
@@ -482,6 +585,8 @@ impl TicketsPanelState {
             filter: TicketFilter::CurrentRepo,
             records: Vec::new(),
             cached_grouped: GroupedTickets::default(),
+            cached_session_groups: Vec::new(),
+            section_collapse: SessionSectionCollapseState::default(),
             cached_runbook_steps: HashMap::new(),
             records_generation: 0,
             cached_kanban: KanbanBoardColumns::default(),
@@ -735,8 +840,28 @@ impl TicketsPanelState {
         }
     }
 
-    /// Rebuilds the cached Frontier / Active / Blocked sections, per-Ticket runbook step cache,
-    /// and live runbook popover state so 120 Hz renders stay allocation-free.
+    /// Returns the total unique open Ticket count displayed in the Global Context Tickets drawer (`#513`).
+    pub(crate) fn global_context_ticket_count(&self) -> usize {
+        if self.cached_session_groups.is_empty() {
+            return self.cached_grouped.total_count();
+        }
+        let mut unique_ids = HashSet::new();
+        for group in &self.cached_session_groups {
+            for ticket in group
+                .grouped
+                .frontier
+                .iter()
+                .chain(group.grouped.active.iter())
+                .chain(group.grouped.blocked.iter())
+            {
+                unique_ids.insert(&ticket.record.id);
+            }
+        }
+        unique_ids.len()
+    }
+
+    /// Rebuilds the cached Frontier / Active / Blocked sections, Global Context per-Session groups,
+    /// per-Ticket runbook step cache, and live runbook popover state so 120 Hz renders stay allocation-free.
     pub(crate) fn rebuild_grouped(&mut self, controller: &CockpitController) {
         let linked = controller.linked_sessions_by_ticket();
         let effective_filter = self.effective_filter();
@@ -746,6 +871,15 @@ impl TicketsPanelState {
             effective_filter,
             self.current_repo.as_ref(),
         );
+        self.cached_session_groups = build_session_ticket_groups(
+            controller,
+            &self.records,
+            &linked,
+            effective_filter,
+            &self.config.repo_paths,
+            &self.dir_repo_cache,
+        );
+        self.section_collapse.prune_closed(controller.sessions());
         self.cached_runbook_steps.clear();
         for record in &self.records {
             if let Some(progress) = record.runbook_step_progress() {
@@ -947,7 +1081,13 @@ pub(crate) fn render_tickets_tab_content(
     let watched_repos = state.watched_repos();
     let effective_filter = state.effective_filter();
     let show_repo_badge = effective_filter != TicketFilter::CurrentRepo && watched_repos.len() > 1;
-    let header_title = tickets_header_title(effective_filter, state.current_repo.as_ref());
+    let header_title = if state.cached_session_groups.len() > 1
+        || (!state.cached_session_groups.is_empty() && state.current_repo.is_none())
+    {
+        "Tickets".to_string()
+    } else {
+        tickets_header_title(effective_filter, state.current_repo.as_ref())
+    };
 
     let mut content = div()
         .id("tickets-panel-scroll")
@@ -981,7 +1121,103 @@ pub(crate) fn render_tickets_tab_content(
         content = content.child(render_error_banner(status_err, colors));
     }
 
-    if let Some(empty_state) = tickets_empty_state_copy(
+    if !state.cached_session_groups.is_empty() {
+        for group in &state.cached_session_groups {
+            let session_id = group.session_id;
+            let is_expanded = state
+                .section_collapse
+                .is_expanded(session_id, group.is_active);
+            let secondary_label = (!group
+                .session_title
+                .trim()
+                .eq_ignore_ascii_case(group.repo.name()))
+            .then_some(group.repo.name());
+            let header = render_session_section_header(
+                SharedString::from(format!("tickets-session-header-{}", session_id.raw())),
+                &group.session_title,
+                secondary_label,
+                group.grouped.total_count(),
+                group.is_active,
+                is_expanded,
+                colors,
+                move |shell, cx| shell.toggle_ticket_session_section(session_id, cx),
+                cx,
+            );
+            let mut session_section = div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(header);
+            if is_expanded {
+                if group.grouped.total_count() == 0 {
+                    session_section = session_section.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(rgb(colors.text_muted))
+                            .child(format!(
+                                "Clean slate — no open GitHub Issues in {}.",
+                                group.repo.name()
+                            )),
+                    );
+                } else {
+                    if !group.grouped.frontier.is_empty() {
+                        session_section = session_section.child(render_section(
+                            SectionDisplay {
+                                title: "FRONTIER",
+                                accent_color: colors.status_running,
+                                show_repo_badge: false,
+                                kind: SectionKind::Frontier,
+                                scope_session_id: Some(session_id),
+                                cached_runbook_steps: &state.cached_runbook_steps,
+                                colors,
+                            },
+                            &group.grouped.frontier,
+                            controller,
+                            cx,
+                        ));
+                    }
+                    if !group.grouped.active.is_empty() {
+                        session_section = session_section.child(render_section(
+                            SectionDisplay {
+                                title: "ACTIVE",
+                                accent_color: colors.border_accent,
+                                show_repo_badge: false,
+                                kind: SectionKind::Active,
+                                scope_session_id: Some(session_id),
+                                cached_runbook_steps: &state.cached_runbook_steps,
+                                colors,
+                            },
+                            &group.grouped.active,
+                            controller,
+                            cx,
+                        ));
+                    }
+                    if !group.grouped.blocked.is_empty() {
+                        session_section = session_section.child(render_section(
+                            SectionDisplay {
+                                title: "BLOCKED",
+                                accent_color: colors.status_attention,
+                                show_repo_badge: false,
+                                kind: SectionKind::Blocked,
+                                scope_session_id: Some(session_id),
+                                cached_runbook_steps: &state.cached_runbook_steps,
+                                colors,
+                            },
+                            &group.grouped.blocked,
+                            controller,
+                            cx,
+                        ));
+                    }
+                }
+            }
+            content = content.child(session_section);
+        }
+    } else if let Some(empty_state) = tickets_empty_state_copy(
         effective_filter,
         state.current_repo.as_ref(),
         !watched_repos.is_empty(),
@@ -1025,6 +1261,7 @@ pub(crate) fn render_tickets_tab_content(
                     accent_color: colors.status_running,
                     show_repo_badge,
                     kind: SectionKind::Frontier,
+                    scope_session_id: None,
                     cached_runbook_steps: &state.cached_runbook_steps,
                     colors,
                 },
@@ -1038,6 +1275,7 @@ pub(crate) fn render_tickets_tab_content(
                     accent_color: colors.border_accent,
                     show_repo_badge,
                     kind: SectionKind::Active,
+                    scope_session_id: None,
                     cached_runbook_steps: &state.cached_runbook_steps,
                     colors,
                 },
@@ -1051,6 +1289,7 @@ pub(crate) fn render_tickets_tab_content(
                     accent_color: colors.status_attention,
                     show_repo_badge,
                     kind: SectionKind::Blocked,
+                    scope_session_id: None,
                     cached_runbook_steps: &state.cached_runbook_steps,
                     colors,
                 },
@@ -1415,6 +1654,8 @@ struct SectionDisplay<'a> {
     show_repo_badge: bool,
     /// Grouping bucket controlling row border accent and section-specific badges.
     kind: SectionKind,
+    /// Optional owning Session id used to disambiguate GPUI row IDs when multiple Sessions share a repository.
+    scope_session_id: Option<SessionId>,
     /// Pre-parsed `RunbookStepProgress` cache keyed by `TicketId`.
     cached_runbook_steps: &'a HashMap<TicketId, RunbookStepProgress>,
     /// Active theme palette for borders, surfaces, and text.
@@ -1753,6 +1994,7 @@ fn render_section(
         accent_color,
         show_repo_badge,
         kind,
+        scope_session_id,
         cached_runbook_steps,
         colors,
     } = display;
@@ -1812,6 +2054,7 @@ fn render_section(
             controller,
             show_repo_badge,
             kind,
+            scope_session_id,
             cached_runbook_steps.get(&ticket.record.id),
             colors,
             cx,
@@ -1822,11 +2065,13 @@ fn render_section(
 }
 
 /// Renders one Ticket row with unboxed inline metadata, title, clickable runbook/deploy/status subtext opening Ticket Detail, and linked-Session `Focus` button.
+#[allow(clippy::too_many_arguments)]
 fn render_ticket_row(
     ticket: &GroupedTicket,
     controller: &CockpitController,
     show_repo_badge: bool,
     kind: SectionKind,
+    scope_session_id: Option<SessionId>,
     runbook_step: Option<&RunbookStepProgress>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
@@ -1855,11 +2100,12 @@ fn render_ticket_row(
 
     let detail_record = record.clone();
     let click_target = ticket_card_click_target(TicketUiSurface::DrawerRow);
+    let row_element_id = match scope_session_id {
+        Some(session_id) => format!("ticket-row-s{}-{}", session_id.raw(), ticket_id.as_str()),
+        None => format!("ticket-row-{}", ticket_id.as_str()),
+    };
     let mut row = div()
-        .id(SharedString::from(format!(
-            "ticket-row-{}",
-            ticket_id.as_str()
-        )))
+        .id(SharedString::from(row_element_id))
         .w_full()
         .min_w_0()
         .flex_shrink_0()
@@ -1919,10 +2165,14 @@ fn render_ticket_row(
                 .justify_between()
                 .child(
                     div()
-                        .id(SharedString::from(format!(
-                            "drawer-focus-ticket-{}",
-                            ticket_id.as_str()
-                        )))
+                        .id(SharedString::from(match scope_session_id {
+                            Some(session_id) => format!(
+                                "drawer-focus-ticket-s{}-{}",
+                                session_id.raw(),
+                                ticket_id.as_str()
+                            ),
+                            None => format!("drawer-focus-ticket-{}", ticket_id.as_str()),
+                        }))
                         .max_w_full()
                         .overflow_hidden()
                         .px_1p5()
@@ -3572,6 +3822,114 @@ prompt_args = ["--work", "{prompt}"]
         let all_status = super::project_panel_tickets_status_bar(&state, 2, 25_000);
         assert_eq!(all_status.tone, owo_mux_core::TicketsStatusTone::Healthy);
         assert!(all_status.label.contains("2 repos"));
+        Ok(())
+    }
+
+    #[test]
+    fn global_context_session_ticket_groups_pin_active_first_preserve_on_helper_and_toggle()
+    -> Result<(), CoreError> {
+        use owo_mux_core::{CockpitController, Host, TicketRecord};
+
+        let host_id = HostId::new("local");
+        let mut controller = CockpitController::new(Host::local(host_id.clone(), "Local"));
+        let s_alpha = controller.create_session(
+            &host_id,
+            "alpha-work".into(),
+            Some("/repos/alpha".to_string()),
+        )?;
+        let s_beta = controller.create_session(
+            &host_id,
+            "beta-work".into(),
+            Some("/repos/beta".to_string()),
+        )?;
+        let s_alpha_2 = controller.create_session(
+            &host_id,
+            "alpha-review".into(),
+            Some("/repos/alpha".to_string()),
+        )?;
+        let s_helper = controller.create_session(&host_id, "OwO Helper".into(), None)?;
+
+        let repo_alpha = RepoSlug::parse("owo-workshop/alpha")?;
+        let repo_beta = RepoSlug::parse("owo-workshop/beta")?;
+        let mut config = TicketsConfig::default();
+        config
+            .repo_paths
+            .insert(repo_alpha.clone(), "/repos/alpha".into());
+        config
+            .repo_paths
+            .insert(repo_beta.clone(), "/repos/beta".into());
+
+        let make_record = |repo: &RepoSlug, number: u64, title: &str, blocked: u32| TicketRecord {
+            id: repo.ticket_id(number),
+            repository: repo.clone(),
+            number,
+            title: title.into(),
+            url: format!("https://github.com/{repo}/issues/{number}"),
+            body: String::new(),
+            labels: vec!["ready-for-agent".into()],
+            assignees: Vec::new(),
+            is_open: true,
+            parent_number: None,
+            sub_issue_total: 0,
+            sub_issue_completed: 0,
+            open_blocker_count: blocked,
+            blocked_by_numbers: Vec::new(),
+            updated_at: None,
+            author: None,
+            comment_count: 0,
+        };
+
+        let mut state = TicketsPanelState::new(config, None);
+        state.records = vec![
+            make_record(&repo_alpha, 1, "Alpha frontier", 0),
+            make_record(&repo_alpha, 2, "Alpha blocked", 1),
+            make_record(&repo_beta, 10, "Beta frontier", 0),
+        ];
+
+        // Active session is beta -> beta pinned first and expanded by default; alpha sessions follow collapsed.
+        controller.focus_session(s_beta)?;
+        state.current_repo = Some(repo_beta.clone());
+        state.rebuild_grouped(&controller);
+
+        assert_eq!(state.cached_session_groups.len(), 3);
+        assert_eq!(state.cached_session_groups[0].session_id, s_beta);
+        assert!(state.cached_session_groups[0].is_active);
+        assert_eq!(state.cached_session_groups[0].grouped.total_count(), 1);
+        assert_eq!(state.cached_session_groups[1].session_id, s_alpha);
+        assert!(!state.cached_session_groups[1].is_active);
+        assert_eq!(state.cached_session_groups[1].grouped.total_count(), 2);
+        assert_eq!(state.cached_session_groups[2].session_id, s_alpha_2);
+        assert!(!state.cached_session_groups[2].is_active);
+        assert_eq!(state.cached_session_groups[2].grouped.total_count(), 2);
+        // Unique ticket count deduplicates shared repo across s_alpha and s_alpha_2 (2 alpha + 1 beta = 3).
+        assert_eq!(state.global_context_ticket_count(), 3);
+
+        // Collapse/expand defaults and toggling.
+        assert!(state.section_collapse.is_expanded(s_beta, true));
+        assert!(!state.section_collapse.is_expanded(s_alpha, false));
+        assert!(!state.section_collapse.toggle(s_beta, true));
+        assert!(state.section_collapse.toggle(s_alpha, false));
+        assert!(!state.section_collapse.is_expanded(s_beta, true));
+        assert!(state.section_collapse.is_expanded(s_alpha, false));
+
+        // Switching to helper/non-repo session never blanks out other open sessions' tickets.
+        controller.focus_session(s_helper)?;
+        state.current_repo = None;
+        state.rebuild_grouped(&controller);
+        assert_eq!(state.cached_session_groups.len(), 3);
+        assert!(state.cached_session_groups.iter().all(|g| !g.is_active));
+        assert_eq!(state.cached_session_groups[0].session_id, s_alpha);
+        assert_eq!(state.cached_session_groups[1].session_id, s_beta);
+        assert_eq!(state.cached_session_groups[2].session_id, s_alpha_2);
+        assert_eq!(state.global_context_ticket_count(), 3);
+
+        // Bucket filter (Blocked) applies cleanly inside per-session groups.
+        state.filter = TicketFilter::Blocked;
+        state.rebuild_grouped(&controller);
+        assert_eq!(state.cached_session_groups[0].grouped.total_count(), 1);
+        assert_eq!(state.cached_session_groups[0].grouped.blocked.len(), 1);
+        assert_eq!(state.cached_session_groups[1].grouped.total_count(), 0);
+        assert_eq!(state.global_context_ticket_count(), 1);
         Ok(())
     }
 }
