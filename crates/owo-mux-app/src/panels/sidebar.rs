@@ -2945,7 +2945,7 @@ pub(crate) fn render_sidebar_panel(
                             .relative()
                             .overflow_hidden()
                             .px_1()
-                            .rounded_sm()
+                            .rounded_md()
                             .text_xs()
                             .text_color(rgb(close_glyph_color))
                             .when(close_hold_progress.is_some(), |el| {
@@ -2994,6 +2994,7 @@ pub(crate) fn render_sidebar_panel(
                                         .right_0()
                                         .bottom_0()
                                         .h(relative(progress))
+                                        .rounded_md()
                                         .bg(rgb(colors.status_error)),
                                 )
                             })
