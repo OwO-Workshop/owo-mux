@@ -2228,3 +2228,40 @@ fn drawer_and_kanban_classify_active_runbook_steps_respect_blockers_and_sort_lin
 
     Ok(())
 }
+
+#[test]
+fn parse_tickets_config_accepts_root_schema_version_1() -> Result<(), Box<dyn std::error::Error>> {
+    let toml = r#"schema_version = 1
+
+[tickets]
+watched_repos = ["OwO-Workshop/owo-mux"]
+
+[dispatch]
+default_host = "local"
+default_agent = "claude"
+
+[repos]
+"OwO-Workshop/owo-mux" = "/Volumes/Tabletop/Office/OwO/owo-mux"
+
+[hosts.devbox]
+label = "Dev Box"
+ssh_alias = "devbox"
+"#;
+
+    let parsed = parse_tickets_config(toml)?;
+    assert_eq!(
+        parsed.watched_repos,
+        vec![RepoSlug::parse("OwO-Workshop/owo-mux")?]
+    );
+    assert_eq!(parsed.default_host, HostId::new("local"));
+    assert_eq!(parsed.default_agent, "claude");
+    assert_eq!(
+        parsed
+            .repo_paths
+            .get(&RepoSlug::parse("OwO-Workshop/owo-mux")?)
+            .map(String::as_str),
+        Some("/Volumes/Tabletop/Office/OwO/owo-mux")
+    );
+
+    Ok(())
+}
