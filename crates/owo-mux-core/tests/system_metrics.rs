@@ -3573,7 +3573,8 @@ fn claude_hook_telemetry_tracks_status_line_lifecycle_subagents_and_session_swit
     remove_claude_hook_telemetry_from_home(&home, 77);
     let _ = fs::remove_dir_all(&home);
 
-    // `/clear` switches session_id and clears stale context & subagents.
+    // `/clear` switches session_id and clears stale context & subagents, advancing `context_reset_seq`.
+    assert_eq!(state.context_reset_seq, 0);
     assert!(state.apply_claude_lifecycle_hook_json(
         "SessionStart",
         &format!(r#"{{"session_id":"{sid_2}","transcript_path":"/tmp/{sid_2}.jsonl","source":"clear"}}"#),
@@ -3582,8 +3583,33 @@ fn claude_hook_telemetry_tracks_status_line_lifecycle_subagents_and_session_swit
     assert_eq!(state.claude_session_id.as_deref(), Some(sid_2));
     assert_eq!(state.active_subagents, 0);
     assert!(state.context.is_none());
+    assert_eq!(state.context_reset_seq, 1);
+
+    // `SessionStart` with `source="resume"` also advances `context_reset_seq`.
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "SessionStart",
+        &format!(r#"{{"session_id":"{sid_2}","source":"resume"}}"#),
+        1_525,
+    ));
+    assert_eq!(state.context_reset_seq, 2);
+
+    // Switching `claude_session_id` via `statusLine` advances `context_reset_seq` even without `SessionStart`.
+    assert!(state.apply_claude_status_line_json(
+        &format!(r#"{{"session_id":"{sid_1}"}}"#),
+        1_550,
+    ));
+    assert_eq!(state.claude_session_id.as_deref(), Some(sid_1));
+    assert_eq!(state.context_reset_seq, 3);
+
+    // Legacy JSON without `context_reset_seq` defaults cleanly to `0`.
+    let legacy = ClaudeHookTelemetryState::from_json_str(
+        r#"{"seq":5,"lifecycle_seq":2,"updated_at_ms":1000,"active_subagents":0}"#,
+    )
+    .ok_or("expected legacy claude hook telemetry json to parse")?;
+    assert_eq!(legacy.context_reset_seq, 0);
 
     assert!(state.apply_claude_lifecycle_hook_json("Stop", "{}", 1_600));
+    assert_eq!(state.context_reset_seq, 3);
     assert_eq!(
         state.lifecycle_program_status_state(),
         Some(ProgramStatusState::Done)

@@ -4804,6 +4804,10 @@ pub struct ClaudeHookTelemetryState {
     /// Monotonic sequence incremented strictly on lifecycle hook transitions (never on `statusLine` ticks),
     /// preventing periodic `statusLine` refreshes from replaying stale `lifecycle_state`.
     pub lifecycle_seq: u64,
+    /// Monotonic sequence incremented only when conversation context is explicitly reset
+    /// (`SessionStart` with source `"clear"`/`"resume"` or a `claude_session_id` change),
+    /// so lifecycle hooks with `context == None` never wipe existing Layer 1/2/3 context telemetry.
+    pub context_reset_seq: u64,
     /// Wall-clock epoch milliseconds when this state was last updated.
     pub updated_at_ms: u64,
     /// Wall-clock epoch milliseconds when `rate_limits` were last updated by `statusLine`.
@@ -4945,7 +4949,9 @@ impl ClaudeHookTelemetryState {
         if root.as_object().is_none() {
             return false;
         }
-        self.apply_session_identity(&root);
+        if self.apply_session_identity(&root) {
+            self.context_reset_seq = self.context_reset_seq.saturating_add(1);
+        }
 
         let raw_model_id = root
             .get("model")
@@ -5080,8 +5086,9 @@ impl ClaudeHookTelemetryState {
         now_ms: u64,
     ) -> bool {
         let parsed = parse_json(raw_json.trim()).ok();
+        let mut context_reset = false;
         if let Some(root) = parsed.as_ref() {
-            self.apply_session_identity(root);
+            context_reset |= self.apply_session_identity(root);
         }
         let agent_id = parsed
             .as_ref()
@@ -5101,6 +5108,7 @@ impl ClaudeHookTelemetryState {
                     self.active_subagents = 0;
                     self.active_subagent_ids.clear();
                     self.context = None;
+                    context_reset = true;
                 }
                 self.lifecycle_state = Some("idle".to_string());
             }
@@ -5164,6 +5172,9 @@ impl ClaudeHookTelemetryState {
             _ => return false,
         }
 
+        if context_reset {
+            self.context_reset_seq = self.context_reset_seq.saturating_add(1);
+        }
         self.seq = self.seq.saturating_add(1);
         self.lifecycle_seq = self.lifecycle_seq.saturating_add(1);
         self.updated_at_ms = now_ms;
@@ -5172,7 +5183,9 @@ impl ClaudeHookTelemetryState {
 
     /// Updates `claude_session_id` and `transcript_path` from a hook or statusLine JSON object,
     /// resetting stale context/subagents whenever Claude switches to a new conversation UUID (`/clear`, `/resume`).
-    fn apply_session_identity(&mut self, root: &JsonValue) {
+    /// Returns `true` when an existing conversation UUID was replaced and context was reset.
+    fn apply_session_identity(&mut self, root: &JsonValue) -> bool {
+        let mut context_reset = false;
         if let Some(sid) = root
             .get("session_id")
             .and_then(JsonValue::as_str)
@@ -5184,6 +5197,7 @@ impl ClaudeHookTelemetryState {
                 self.active_subagents = 0;
                 self.active_subagent_ids.clear();
                 self.context = None;
+                context_reset = true;
             }
             self.claude_session_id = Some(sid.to_string());
         }
@@ -5194,6 +5208,7 @@ impl ClaudeHookTelemetryState {
         {
             self.transcript_path = Some(path);
         }
+        context_reset
     }
 
     /// Serializes this state as a compact JSON string for atomic per-session storage.
@@ -5203,6 +5218,10 @@ impl ClaudeHookTelemetryState {
         map.insert(
             "lifecycle_seq".to_string(),
             JsonValue::Integer(self.lifecycle_seq as i64),
+        );
+        map.insert(
+            "context_reset_seq".to_string(),
+            JsonValue::Integer(self.context_reset_seq as i64),
         );
         map.insert(
             "updated_at_ms".to_string(),
@@ -5358,6 +5377,10 @@ impl ClaudeHookTelemetryState {
             seq: root.get("seq").and_then(JsonValue::as_u64).unwrap_or(0),
             lifecycle_seq: root
                 .get("lifecycle_seq")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            context_reset_seq: root
+                .get("context_reset_seq")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
             updated_at_ms: root
