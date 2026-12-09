@@ -83,6 +83,22 @@ const SIDEBAR_MENU_ICON_SIZE_PX: f32 = 14.0;
 const CONDENSED_MENU_DIVIDER_WIDTH_PX: f32 = 22.0;
 /// Logical width and height in pixels of each framed menu/app icon button inside the Condensed rail list.
 const CONDENSED_MENU_BUTTON_SIZE_PX: f32 = 30.0;
+/// Logical width and height in pixels of the Treatment 07 corner kind micro-badge in Expanded Sidebar rows.
+const SESSION_CORNER_MICRO_BADGE_EXPANDED_PX: f32 = 13.0;
+/// Logical width and height in pixels of the Treatment 07 corner kind micro-badge in Condensed Sidebar tiles.
+const SESSION_CORNER_MICRO_BADGE_CONDENSED_PX: f32 = 14.0;
+/// Corner radius in logical pixels of the Treatment 07 kind micro-badge container.
+const SESSION_CORNER_MICRO_BADGE_RADIUS_PX: f32 = 4.0;
+/// Top-right inset in logical pixels for the Treatment 07 kind micro-badge inside a 44×44 Condensed Sidebar tile.
+const SESSION_CORNER_MICRO_BADGE_CONDENSED_INSET_PX: f32 = 2.0;
+/// OwO Brass gold fill for OwO Control (`owo-ui://`) corner micro-badges (Treatment 07).
+const MICRO_BADGE_CONTROL_HEX: u32 = 0x00C8_A86B;
+/// Cyan fill for Kanban / built-in (`owo-mux://`) corner micro-badges (Treatment 07).
+const MICRO_BADGE_KANBAN_HEX: u32 = 0x0039_C5CF;
+/// Rose pink fill for Artifact (`HTML`/doc preview) corner micro-badges (Treatment 07).
+const MICRO_BADGE_ARTIFACT_HEX: u32 = 0x00E8_79A9;
+/// Warm amber fill for External App (e.g. OSRS) corner micro-badges (Treatment 07).
+const MICRO_BADGE_EXTERNAL_APP_HEX: u32 = 0x00E0_8B55;
 /// Compact overlay badge copy shown on a root Session row while hovering its center drop zone to create a folder.
 const GROUP_INTO_FOLDER_BADGE_LABEL: &str = "Group into folder";
 /// Compact overlay badge copy shown on an Expanded Folder header while hovering it as an `IntoFolder` drop target.
@@ -1497,12 +1513,250 @@ fn render_buddy_status_dot(
     )
 }
 
+/// Non-terminal Sidebar Session kind rendered as a Treatment 07 top-right corner glyph micro-badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionCornerMicroBadgeKind {
+    /// OwO Control (`owo-ui://`) webview Session.
+    Control,
+    /// Built-in `owo-mux://` surface Session (Kanban, System Monitor, Session Tracker, Ambient).
+    Kanban,
+    /// Active HTML / Markdown / document Artifact preview.
+    Artifact,
+    /// External desktop app Session or launcher (e.g. OSRS / RuneLite).
+    ExternalApp,
+}
+
+/// Visual specification for one Treatment 07 corner glyph micro-badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionCornerMicroBadgeSpec {
+    /// Non-terminal Session kind selecting the geometric micro-glyph.
+    kind: SessionCornerMicroBadgeKind,
+    /// Accent background RGB hex fill for the rounded micro-badge container.
+    bg_hex: u32,
+    /// High-contrast foreground RGB hex for the geometric micro-glyph.
+    glyph_ink_hex: u32,
+}
+
+impl SessionCornerMicroBadgeSpec {
+    /// Builds the canonical Treatment 07 color and ink specification for `kind`.
+    fn for_kind(kind: SessionCornerMicroBadgeKind) -> Self {
+        let bg_hex = match kind {
+            SessionCornerMicroBadgeKind::Control => MICRO_BADGE_CONTROL_HEX,
+            SessionCornerMicroBadgeKind::Kanban => MICRO_BADGE_KANBAN_HEX,
+            SessionCornerMicroBadgeKind::Artifact => MICRO_BADGE_ARTIFACT_HEX,
+            SessionCornerMicroBadgeKind::ExternalApp => MICRO_BADGE_EXTERNAL_APP_HEX,
+        };
+        Self {
+            kind,
+            bg_hex,
+            glyph_ink_hex: theme::contrasting_foreground_for_bg(bg_hex),
+        }
+    }
+}
+
+/// Maps a `Session` to its Treatment 07 corner micro-badge specification, returning `None` for Terminal / Coding Agent Sessions.
+fn session_corner_micro_badge(session: &Session) -> Option<SessionCornerMicroBadgeSpec> {
+    if session.webview.is_some()
+        || session
+            .external_app
+            .as_ref()
+            .is_some_and(|target| target.surface.is_some())
+    {
+        Some(SessionCornerMicroBadgeSpec::for_kind(
+            SessionCornerMicroBadgeKind::Control,
+        ))
+    } else if session.built_in_webview.is_some() {
+        Some(SessionCornerMicroBadgeSpec::for_kind(
+            SessionCornerMicroBadgeKind::Kanban,
+        ))
+    } else if session.external_app.is_some() {
+        Some(SessionCornerMicroBadgeSpec::for_kind(
+            SessionCornerMicroBadgeKind::ExternalApp,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Maps a `SidebarMenuTarget` (active Artifact or configured External App) to its Treatment 07 corner micro-badge specification.
+fn sidebar_menu_corner_micro_badge(target: &SidebarMenuTarget) -> SessionCornerMicroBadgeSpec {
+    let kind = match target {
+        SidebarMenuTarget::ActiveArtifact { .. } => SessionCornerMicroBadgeKind::Artifact,
+        SidebarMenuTarget::ConfiguredApp { .. } => SessionCornerMicroBadgeKind::ExternalApp,
+    };
+    SessionCornerMicroBadgeSpec::for_kind(kind)
+}
+
+/// Renders one crisp 8×8 px pure-GPUI geometric micro-glyph inside a Treatment 07 corner micro-badge.
+fn render_corner_micro_glyph(kind: SessionCornerMicroBadgeKind, ink_hex: u32) -> AnyElement {
+    match kind {
+        SessionCornerMicroBadgeKind::Control => div()
+            .size(px(8.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .relative()
+                    .w(px(7.0))
+                    .h(px(2.0))
+                    .flex()
+                    .items_center()
+                    .child(div().w_full().h(px(1.0)).bg(rgb(ink_hex)))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(1.5))
+                            .size(px(2.0))
+                            .rounded(px(0.5))
+                            .bg(rgb(ink_hex)),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(7.0))
+                    .h(px(2.0))
+                    .flex()
+                    .items_center()
+                    .child(div().w_full().h(px(1.0)).bg(rgb(ink_hex)))
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(1.5))
+                            .size(px(2.0))
+                            .rounded(px(0.5))
+                            .bg(rgb(ink_hex)),
+                    ),
+            )
+            .into_any_element(),
+        SessionCornerMicroBadgeKind::Kanban => div()
+            .size(px(8.0))
+            .flex()
+            .flex_row()
+            .items_start()
+            .justify_center()
+            .pt(px(1.0))
+            .gap(px(1.0))
+            .child(
+                div()
+                    .w(px(1.5))
+                    .h(px(6.0))
+                    .rounded(px(0.5))
+                    .bg(rgb(ink_hex)),
+            )
+            .child(
+                div()
+                    .w(px(1.5))
+                    .h(px(4.0))
+                    .rounded(px(0.5))
+                    .bg(rgb(ink_hex)),
+            )
+            .child(
+                div()
+                    .w(px(1.5))
+                    .h(px(5.0))
+                    .rounded(px(0.5))
+                    .bg(rgb(ink_hex)),
+            )
+            .into_any_element(),
+        SessionCornerMicroBadgeKind::Artifact => div()
+            .size(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .relative()
+                    .w(px(6.0))
+                    .h(px(7.0))
+                    .rounded(px(1.0))
+                    .border_1()
+                    .border_color(rgb(ink_hex))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .size(px(2.5))
+                            .border_l_1()
+                            .border_b_1()
+                            .border_color(rgb(ink_hex)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(1.0))
+                            .left(px(1.0))
+                            .w(px(3.0))
+                            .h(px(1.0))
+                            .bg(rgb(ink_hex)),
+                    ),
+            )
+            .into_any_element(),
+        SessionCornerMicroBadgeKind::ExternalApp => div()
+            .size(px(8.0))
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.5))
+                    .left(px(0.5))
+                    .size(px(5.5))
+                    .rounded(px(1.0))
+                    .border_1()
+                    .border_color(rgb(ink_hex)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.5))
+                    .right(px(0.5))
+                    .size(px(3.5))
+                    .border_t_1()
+                    .border_r_1()
+                    .border_color(rgb(ink_hex)),
+            )
+            .into_any_element(),
+    }
+}
+
+/// Renders one Treatment 07 top-right corner glyph micro-badge pinned opposite the bottom-right status dot.
+fn render_session_corner_micro_badge(
+    spec: SessionCornerMicroBadgeSpec,
+    row_bg_hex: u32,
+    size_px: f32,
+    inset_px: f32,
+) -> AnyElement {
+    div()
+        .absolute()
+        .top(px(inset_px))
+        .right(px(inset_px))
+        .size(px(size_px))
+        .rounded(px(SESSION_CORNER_MICRO_BADGE_RADIUS_PX))
+        .bg(rgb(spec.bg_hex))
+        .border_1()
+        .border_color(rgb(row_bg_hex))
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .child(render_corner_micro_glyph(spec.kind, spec.glyph_ink_hex))
+        .into_any_element()
+}
+
 /// Renders an animated OwO Buddy sprite at exact 1:1 Retina pixel scale with a corner status dot,
-/// a distinct accent hover affordance + `"Click to change icon"` tooltip, and click handler opening or toggling the floating Buddy character picker.
+/// optional Treatment 07 top-right kind micro-badge, a distinct accent hover affordance + `"Click to change icon"` tooltip,
+/// and click handler opening or toggling the floating Buddy character picker.
+#[allow(clippy::too_many_arguments)]
 fn render_inline_buddy_sprite(
     session_id: SessionId,
     status: SessionStatus,
     sprite_source: Option<ImageSource>,
+    micro_badge: Option<SessionCornerMicroBadgeSpec>,
     row_bg_hex: u32,
     is_picker_target: bool,
     colors: ThemeColors,
@@ -1554,6 +1808,14 @@ fn render_inline_buddy_sprite(
             }),
         )
         .child(sprite_element)
+        .when_some(micro_badge, |el, spec| {
+            el.child(render_session_corner_micro_badge(
+                spec,
+                row_bg_hex,
+                SESSION_CORNER_MICRO_BADGE_EXPANDED_PX,
+                0.0,
+            ))
+        })
         .child(render_buddy_status_dot(
             session_id, status, row_bg_hex, colors,
         ))
@@ -1880,8 +2142,9 @@ fn render_expanded_sidebar_menu_card(
                 .overflow_hidden()
                 .child(
                     div()
+                        .relative()
                         .flex_shrink_0()
-                        .w(px(SIDEBAR_BUDDY_BUTTON_SIZE_PX))
+                        .size(px(SIDEBAR_BUDDY_BUTTON_SIZE_PX))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1905,7 +2168,17 @@ fn render_expanded_sidebar_menu_card(
                                 .items_center()
                                 .justify_center()
                                 .child(render_sidebar_menu_icon(&item.target, icon_color)),
-                        ),
+                        )
+                        .child(render_session_corner_micro_badge(
+                            sidebar_menu_corner_micro_badge(&item.target),
+                            if active {
+                                colors.bg_surface_active
+                            } else {
+                                colors.bg_panel
+                            },
+                            SESSION_CORNER_MICRO_BADGE_EXPANDED_PX,
+                            0.0,
+                        )),
                 )
                 .child(
                     div()
@@ -1965,8 +2238,15 @@ fn render_condensed_sidebar_menu_button(
         colors.text_secondary
     };
 
+    let button_bg_hex = if active {
+        colors.bg_surface_active
+    } else {
+        colors.bg_surface
+    };
+
     div()
         .id(SharedString::from(format!("condensed-{}", item.id)))
+        .relative()
         .flex_shrink_0()
         .size(px(CONDENSED_MENU_BUTTON_SIZE_PX))
         .rounded_md()
@@ -1977,11 +2257,7 @@ fn render_condensed_sidebar_menu_button(
         } else {
             rgb(colors.border_subtle)
         })
-        .bg(if active {
-            rgb(colors.bg_surface_active)
-        } else {
-            rgb(colors.bg_surface)
-        })
+        .bg(rgb(button_bg_hex))
         .hover(|style| {
             style
                 .bg(rgb(colors.bg_surface_hover))
@@ -1999,6 +2275,12 @@ fn render_condensed_sidebar_menu_button(
             }),
         )
         .child(render_sidebar_menu_icon(&item.target, icon_color))
+        .child(render_session_corner_micro_badge(
+            sidebar_menu_corner_micro_badge(&item.target),
+            button_bg_hex,
+            SESSION_CORNER_MICRO_BADGE_EXPANDED_PX,
+            0.0,
+        ))
         .into_any_element()
 }
 
@@ -2154,6 +2436,8 @@ fn render_condensed_sidebar_panel(
             colors,
         );
 
+        let micro_badge = session_corner_micro_badge(session);
+
         let mut tile = div()
             .id(SharedString::from(format!(
                 "sidebar-session-{}",
@@ -2213,6 +2497,14 @@ fn render_condensed_sidebar_panel(
                 Rc::clone(item_spans),
             ))
             .child(tile_content)
+            .when_some(micro_badge, |el, spec| {
+                el.child(render_session_corner_micro_badge(
+                    spec,
+                    effective_bg,
+                    SESSION_CORNER_MICRO_BADGE_CONDENSED_PX,
+                    SESSION_CORNER_MICRO_BADGE_CONDENSED_INSET_PX,
+                ))
+            })
             .when(show_drop_before, |el| {
                 el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
             })
@@ -2737,17 +3029,35 @@ pub(crate) fn render_sidebar_panel(
             .get(session_index)
             .filter(|buddy| buddy.session_id == session_id);
 
+        let micro_badge = session_corner_micro_badge(session);
         let leading_indicator = if let Some(buddy) = matching_buddy {
             let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
             render_inline_buddy_sprite(
                 session_id,
                 session.status,
                 sprite_source,
+                micro_badge,
                 row_bg_hex,
                 active_picker_session_id == Some(session_id),
                 colors,
                 cx,
             )
+        } else if let Some(spec) = micro_badge {
+            div()
+                .relative()
+                .flex_shrink_0()
+                .size(px(SIDEBAR_BUDDY_BUTTON_SIZE_PX))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(render_status_ring(session_id, session.status, colors))
+                .child(render_session_corner_micro_badge(
+                    spec,
+                    row_bg_hex,
+                    SESSION_CORNER_MICRO_BADGE_EXPANDED_PX,
+                    0.0,
+                ))
+                .into_any_element()
         } else {
             render_status_ring(session_id, session.status, colors)
         };
@@ -5408,6 +5718,193 @@ mod tests {
         assert!(
             !close_btn_section.contains(".h(relative(progress))"),
             "close-session-{{}} must not render the old bottom-to-top .h(relative(progress)) fill"
+        );
+        Ok(())
+    }
+
+    fn make_test_session(id: u64) -> owo_mux_core::Session {
+        owo_mux_core::Session {
+            id: SessionId::new(id),
+            title: format!("session-{id}"),
+            host_id: HostId::new("local"),
+            working_directory: None,
+            status: SessionStatus::Running,
+            error_message: None,
+            buddy_id: owo_mux_core::BuddyId::new(id),
+            linked_ticket_id: None,
+            unread_attention: false,
+            telemetry: owo_mux_core::SessionTelemetry::default(),
+            detected_agent: owo_mux_core::DetectedAgentKind::default(),
+            agent_session_id: None,
+            agent_profile: None,
+            folder_id: None,
+            external_app: None,
+            adopted_prior_title: None,
+            user_named: false,
+            webview: None,
+            built_in_webview: None,
+            is_helper: false,
+        }
+    }
+
+    #[test]
+    fn session_corner_micro_badge_maps_kinds_and_keeps_terminal_clean()
+    -> Result<(), owo_mux_core::CoreError> {
+        use std::collections::HashSet;
+        use owo_mux_core::{
+            ExternalAppTarget, MuxBuiltInSurface, OwOUiSurface, OwOUiWebViewTarget,
+            SidebarMenuTarget,
+        };
+
+        let terminal = make_test_session(1);
+        assert_eq!(super::session_corner_micro_badge(&terminal), None);
+
+        let mut helper_terminal = make_test_session(2);
+        helper_terminal.is_helper = true;
+        assert_eq!(super::session_corner_micro_badge(&helper_terminal), None);
+
+        let mut control = make_test_session(3);
+        control.webview = Some(OwOUiWebViewTarget::new(OwOUiSurface::Config, None)?);
+        let control_spec = super::session_corner_micro_badge(&control).ok_or_else(|| {
+            owo_mux_core::CoreError::backend("test", "control session must map to a micro-badge")
+        })?;
+        assert_eq!(control_spec.kind, super::SessionCornerMicroBadgeKind::Control);
+
+        let mut kanban = make_test_session(4);
+        kanban.built_in_webview = Some(MuxBuiltInSurface::Kanban);
+        let kanban_spec = super::session_corner_micro_badge(&kanban).ok_or_else(|| {
+            owo_mux_core::CoreError::backend("test", "kanban session must map to a micro-badge")
+        })?;
+        assert_eq!(kanban_spec.kind, super::SessionCornerMicroBadgeKind::Kanban);
+
+        let mut external = make_test_session(5);
+        external.external_app = Some(ExternalAppTarget {
+            bundle_id: Some("com.runelite.client".into()),
+            app_name: Some("RuneLite".into()),
+            pid: None,
+            surface: None,
+            subtitle: Some("external · app".into()),
+        });
+        let external_spec = super::session_corner_micro_badge(&external).ok_or_else(|| {
+            owo_mux_core::CoreError::backend("test", "external app session must map to micro-badge")
+        })?;
+        assert_eq!(
+            external_spec.kind,
+            super::SessionCornerMicroBadgeKind::ExternalApp
+        );
+
+        let mut external_surface = make_test_session(6);
+        external_surface.external_app = Some(ExternalAppTarget {
+            bundle_id: None,
+            app_name: None,
+            pid: None,
+            surface: Some(OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?),
+            subtitle: None,
+        });
+        assert_eq!(
+            super::session_corner_micro_badge(&external_surface).map(|spec| spec.kind),
+            Some(super::SessionCornerMicroBadgeKind::Control)
+        );
+
+        let artifact_spec = super::sidebar_menu_corner_micro_badge(
+            &SidebarMenuTarget::ActiveArtifact {
+                path: "/tmp/arch.html".into(),
+                title: "Architecture.html".into(),
+            },
+        );
+        assert_eq!(
+            artifact_spec.kind,
+            super::SessionCornerMicroBadgeKind::Artifact
+        );
+
+        let configured_app_spec = super::sidebar_menu_corner_micro_badge(
+            &SidebarMenuTarget::ConfiguredApp {
+                app_id: "osrs".into(),
+            },
+        );
+        assert_eq!(
+            configured_app_spec.kind,
+            super::SessionCornerMicroBadgeKind::ExternalApp
+        );
+
+        let all_specs = [control_spec, kanban_spec, artifact_spec, external_spec];
+        let unique_bgs: HashSet<u32> = all_specs.iter().map(|spec| spec.bg_hex).collect();
+        assert_eq!(
+            unique_bgs.len(),
+            4,
+            "all four non-terminal kinds must have distinct Treatment 07 accent fills"
+        );
+        for spec in all_specs {
+            assert_ne!(
+                spec.glyph_ink_hex, spec.bg_hex,
+                "micro-badge glyph ink must contrast with its accent fill"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn session_corner_micro_badge_renders_in_expanded_and_condensed_without_status_dot_collision()
+    -> Result<(), owo_mux_core::CoreError> {
+        let sidebar_prod = include_str!("sidebar.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
+
+        let badge_fn_idx = sidebar_prod
+            .find("fn render_session_corner_micro_badge(")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend(
+                    "test",
+                    "missing render_session_corner_micro_badge",
+                )
+            })?;
+        let badge_fn = &sidebar_prod[badge_fn_idx..(badge_fn_idx + 700).min(sidebar_prod.len())];
+        assert!(
+            badge_fn.contains(".top(px(") && badge_fn.contains(".right(px("),
+            "Treatment 07 corner micro-badge must anchor at top-right so bottom-right status dot stays unobstructed"
+        );
+
+        let expanded_idx = sidebar_prod
+            .find("fn render_inline_buddy_sprite(")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing render_inline_buddy_sprite")
+            })?;
+        let expanded_end = sidebar_prod[expanded_idx..]
+            .find("fn render_sidebar_row_subtitle(")
+            .map(|offset| expanded_idx + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing render_sidebar_row_subtitle")
+            })?;
+        assert!(
+            sidebar_prod[expanded_idx..expanded_end].contains("render_session_corner_micro_badge"),
+            "Expanded sidebar inline buddy slot must render the Treatment 07 corner micro-badge"
+        );
+
+        let condensed_idx = sidebar_prod
+            .find("let build_condensed_session_tile =")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing build_condensed_session_tile")
+            })?;
+        let condensed_end = sidebar_prod[condensed_idx..]
+            .find("let tooltip = format_condensed_session_tooltip(")
+            .map(|offset| condensed_idx + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing condensed tooltip builder")
+            })?;
+        let condensed_tile_end = sidebar_prod[condensed_end..]
+            .find("tile = match effective_border")
+            .map(|offset| condensed_end + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend(
+                    "test",
+                    "missing condensed tile border match",
+                )
+            })?;
+        assert!(
+            sidebar_prod[condensed_idx..condensed_tile_end]
+                .contains("render_session_corner_micro_badge"),
+            "Condensed sidebar session tile must render the Treatment 07 corner micro-badge"
         );
         Ok(())
     }
