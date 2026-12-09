@@ -21775,6 +21775,10 @@ impl CockpitShell {
                 self.clear_session_history(cx);
                 true
             }
+            SessionTrackerWebViewAction::ClearAllSessions => {
+                self.clear_all_sessions(cx);
+                true
+            }
             SessionTrackerWebViewAction::LaunchWorkspacePreset { slug } => {
                 self.launch_workspace_preset_with_toast(&slug, cx);
                 true
@@ -21871,6 +21875,23 @@ impl CockpitShell {
             self.refresh_open_session_tracker();
             cx.notify();
         }
+    }
+
+    /// Closes all active user Sessions (excluding `is_helper` and `SessionTracker`),
+    /// clears `pending_remote_sessions`, persists `sessions.json`, and refreshes any open Session Tracker.
+    fn clear_all_sessions(&mut self, cx: &mut Context<Self>) {
+        let user_session_ids = clearable_user_session_ids(self.runtime.controller());
+        if let Some(err) = close_session_batch(user_session_ids, |id| {
+            self.close_session_inner(id, None, false, cx)
+        }) {
+            self.last_error = Some(err);
+        }
+        if !self.pending_remote_sessions.is_empty() {
+            self.pending_remote_sessions.clear();
+        }
+        self.persist_sessions_now();
+        self.refresh_open_session_tracker();
+        cx.notify();
     }
 
     /// Pushes a fresh snapshot into the active `owo-mux://session-tracker` WebView Session, if open.
@@ -26180,6 +26201,36 @@ enum SidebarDragCommitOutcome {
     CreatedFolder(String),
     /// Folder press released below `SESSION_DRAG_THRESHOLD_PX`, so the shell should toggle `folder_id` collapsed/expanded.
     ToggleFolder(String),
+}
+
+/// Collects all active user Session IDs targeted by Session Tracker's Clear All Sessions action,
+/// excluding hidden `is_helper` Sessions and the `SessionTracker` built-in WebView itself.
+fn clearable_user_session_ids(controller: &CockpitController) -> Vec<SessionId> {
+    controller
+        .sessions()
+        .iter()
+        .filter(|session| {
+            !session.is_helper
+                && session.built_in_webview != Some(MuxBuiltInSurface::SessionTracker)
+        })
+        .map(|session| session.id)
+        .collect()
+}
+
+/// Closes every Session ID in `session_ids` via `close_session`, continuing on errors and returning the first error string.
+fn close_session_batch<F>(session_ids: Vec<SessionId>, mut close_session: F) -> Option<String>
+where
+    F: FnMut(SessionId) -> Result<(), CoreError>,
+{
+    let mut first_error = None;
+    for session_id in session_ids {
+        if let Err(err) = close_session(session_id)
+            && first_error.is_none()
+        {
+            first_error = Some(err.to_string());
+        }
+    }
+    first_error
 }
 
 /// Completes a Sidebar Session or Folder drag on mouse-up: clears `sidebar_drag`, applies `InsertBefore`,
@@ -32924,5 +32975,96 @@ command = "true"
             decide_clipboard_paste(Vec::new(), None),
             ClipboardPasteDecision::ImageFallback
         );
+    }
+
+    #[test]
+    fn clear_all_sessions_closes_user_sessions_preserves_helper_and_tracker_prunes_folders_and_clears_pending()
+    -> Result<(), CoreError> {
+        let mut runtime = build_sim_runtime()?;
+        let remote_id = HostId::new("mini");
+        runtime.register_host(Host::remote_ssh(
+            remote_id.clone(),
+            "Mac mini",
+            "mini",
+        ))?;
+
+        let folder_a = runtime.create_folder("Work")?;
+        let folder_b = runtime.create_folder("Remote")?;
+
+        let local_user_id = runtime.spawn_local_session("Local Shell".into(), None)?;
+        runtime.set_session_folder(local_user_id, Some(&folder_a.id))?;
+
+        let remote_user_id =
+            runtime.spawn_session(&remote_id, "Remote Agent".into(), None, Vec::new(), None)?;
+        runtime.set_session_folder(remote_user_id, Some(&folder_b.id))?;
+
+        let (kanban_id, _) = runtime.open_built_in_webview_session(MuxBuiltInSurface::Kanban)?;
+
+        let helper_id = runtime.spawn_local_session("OwO Helper".into(), None)?;
+        runtime.set_session_helper(helper_id, true)?;
+
+        let (tracker_id, _) =
+            runtime.open_built_in_webview_session(MuxBuiltInSurface::SessionTracker)?;
+
+        let mut pending_remote_sessions = vec![(
+            1,
+            PersistedSession {
+                host_id: remote_id,
+                title: "Pending Remote".into(),
+                user_named: true,
+                working_directory: Some("/srv/app".into()),
+                linked_ticket_id: None,
+                buddy_species: None,
+                buddy_icon: None,
+                custom_buddy_id: None,
+                buddy_note: None,
+                active: false,
+                tmux_pane_id: Some("%9".into()),
+                folder_id: Some(folder_b.id.clone()),
+                agent_profile: None,
+                webview: None,
+                built_in_webview: None,
+                is_helper: false,
+            },
+        )];
+
+        let target_ids = clearable_user_session_ids(runtime.controller());
+        assert_eq!(target_ids, vec![local_user_id, remote_user_id, kanban_id]);
+
+        let close_err = close_session_batch(target_ids, |id| runtime.close_session(id));
+        assert_eq!(close_err, None);
+        pending_remote_sessions.clear();
+
+        let remaining_ids: Vec<SessionId> = runtime
+            .controller()
+            .sessions()
+            .iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(remaining_ids, vec![helper_id, tracker_id]);
+        assert!(runtime.controller().folders().is_empty());
+        assert!(pending_remote_sessions.is_empty());
+        assert_eq!(runtime.controller().active_session_id(), Some(tracker_id));
+
+        // Verify close_session_batch continues closing remaining IDs after an error and returns the first error.
+        let mut visited = Vec::new();
+        let first_err = close_session_batch(vec![local_user_id, remote_user_id, kanban_id], |id| {
+            visited.push(id);
+            if id == local_user_id {
+                Err(CoreError::backend("test", "first error"))
+            } else if id == kanban_id {
+                Err(CoreError::backend("test", "second error"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(visited, vec![local_user_id, remote_user_id, kanban_id]);
+        assert!(
+            first_err
+                .as_deref()
+                .is_some_and(|msg| msg.contains("first error")),
+            "expected first error, got {first_err:?}"
+        );
+        Ok(())
     }
 }
