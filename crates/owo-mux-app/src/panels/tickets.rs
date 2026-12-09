@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    Context, Div, FontWeight, MouseButton, SharedString, Task, div, prelude::*, px, relative, rgb,
+    Context, Div, FontWeight, MouseButton, SharedString, Stateful, Task, div, prelude::*, px,
+    relative, rgb, rgba,
 };
 use owo_mux_core::{
     AgentRegistry, BUILTIN_AGENT_IDS, CockpitController, DispatchPlan, DispatchRequest,
@@ -23,8 +24,7 @@ use owo_mux_core::{
 use crate::cockpit_shell::CockpitShell;
 use crate::gh_tickets::GhTicketSource;
 use crate::panels::{
-    STATUS_BAR_HEIGHT_PX, SessionSectionCollapseState, render_session_section_header,
-    simple_tooltip_builder, status_color,
+    STATUS_BAR_HEIGHT_PX, SessionSectionCollapseState, simple_tooltip_builder, status_color,
 };
 use crate::theme;
 
@@ -388,6 +388,195 @@ struct KanbanCacheKey {
     current_repo: Option<RepoSlug>,
     /// Sorted snapshot of linked `(TicketId, SessionId, SessionStatus)` pairs so live status transitions re-route Tickets immediately.
     linked_session_states: Vec<(TicketId, SessionId, SessionStatus)>,
+}
+
+/// Deterministic 6-hue accent palette distinguishing non-active Session Ticket groups across dark and light themes (`#549`).
+const SESSION_GROUP_ACCENT_PALETTE: [u32; 6] = [
+    0x39C5CF, // cyan
+    0x7C5CFF, // violet
+    0x56D364, // emerald
+    0xE3B341, // amber
+    0xF472B6, // rose
+    0x60A5FA, // sky
+];
+
+/// Border alpha for the active Session's Ticket group container (`#549`).
+const SESSION_GROUP_ACTIVE_BORDER_ALPHA: u8 = 0xB8;
+/// Border alpha for non-active Sessions' Ticket group containers (`#549`).
+const SESSION_GROUP_INACTIVE_BORDER_ALPHA: u8 = 0x78;
+/// Subtle fill alpha for the active Session's expanded Ticket group container (`#549`).
+const SESSION_GROUP_ACTIVE_EXPANDED_BG_ALPHA: u8 = 0x16;
+/// Subtle fill alpha for the active Session's collapsed Ticket group header (`#549`).
+const SESSION_GROUP_ACTIVE_COLLAPSED_BG_ALPHA: u8 = 0x12;
+/// Subtle fill alpha for a non-active Session's expanded Ticket group container (`#549`).
+const SESSION_GROUP_INACTIVE_EXPANDED_BG_ALPHA: u8 = 0x0E;
+/// Subtle fill alpha for a non-active Session's collapsed Ticket group header (`#549`).
+const SESSION_GROUP_INACTIVE_COLLAPSED_BG_ALPHA: u8 = 0x08;
+/// Subtle header/body divider alpha inside expanded Session Ticket group containers (`#549`).
+const SESSION_GROUP_DIVIDER_ALPHA: u8 = 0x44;
+
+/// Combines a 24-bit `0xRRGGBB` color with an 8-bit alpha channel into a GPUI `0xRRGGBBAA` color.
+const fn rgb_with_alpha(rgb_hex: u32, alpha: u8) -> u32 {
+    ((rgb_hex & 0x00FF_FFFF) << 8) | (alpha as u32)
+}
+
+/// Visual containment colors for one per-Session Ticket group in Global Context (`#549`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionGroupStyle {
+    /// Solid 24-bit RGB hue used for the Session's dot and chevron indicator.
+    accent_rgb: u32,
+    /// `0xRRGGBBAA` border color framing the rounded Session group container.
+    border_rgba: u32,
+    /// `0xRRGGBBAA` subtle background tint differentiating the Session group from neighboring groups.
+    background_rgba: u32,
+    /// `0xRRGGBBAA` hairline separating the Session header from its inset Ticket list when expanded.
+    header_divider_rgba: u32,
+}
+
+/// Resolves deterministic per-Session container colors for Global Context Ticket groups (`#549`).
+///
+/// The active Session uses `colors.accent_primary` with stronger framing; other Sessions cycle
+/// deterministically through `SESSION_GROUP_ACCENT_PALETTE` keyed by `session_id.raw()`.
+const fn resolve_session_group_style(
+    session_id: SessionId,
+    is_active: bool,
+    is_expanded: bool,
+    colors: ThemeColors,
+) -> SessionGroupStyle {
+    let accent_rgb = if is_active {
+        colors.accent_primary & 0x00FF_FFFF
+    } else {
+        SESSION_GROUP_ACCENT_PALETTE[(session_id.raw() as usize) % SESSION_GROUP_ACCENT_PALETTE.len()]
+    };
+    let border_alpha = if is_active {
+        SESSION_GROUP_ACTIVE_BORDER_ALPHA
+    } else {
+        SESSION_GROUP_INACTIVE_BORDER_ALPHA
+    };
+    let bg_alpha = match (is_active, is_expanded) {
+        (true, true) => SESSION_GROUP_ACTIVE_EXPANDED_BG_ALPHA,
+        (true, false) => SESSION_GROUP_ACTIVE_COLLAPSED_BG_ALPHA,
+        (false, true) => SESSION_GROUP_INACTIVE_EXPANDED_BG_ALPHA,
+        (false, false) => SESSION_GROUP_INACTIVE_COLLAPSED_BG_ALPHA,
+    };
+    SessionGroupStyle {
+        accent_rgb,
+        border_rgba: rgb_with_alpha(accent_rgb, border_alpha),
+        background_rgba: rgb_with_alpha(accent_rgb, bg_alpha),
+        header_divider_rgba: rgb_with_alpha(accent_rgb, SESSION_GROUP_DIVIDER_ALPHA),
+    }
+}
+
+/// Renders one clickable Session header inside its colored Ticket group container (`#549`).
+#[allow(clippy::too_many_arguments)]
+fn render_session_ticket_group_header(
+    element_id: SharedString,
+    session_title: &str,
+    secondary_label: Option<&str>,
+    count: usize,
+    is_active: bool,
+    is_expanded: bool,
+    style: SessionGroupStyle,
+    colors: ThemeColors,
+    on_toggle: impl Fn(&mut CockpitShell, &mut Context<CockpitShell>) + 'static,
+    cx: &mut Context<CockpitShell>,
+) -> Stateful<Div> {
+    let chevron = if is_expanded { "▾" } else { "▸" };
+    let display_title = if session_title.trim().is_empty() {
+        "Session"
+    } else {
+        session_title
+    };
+
+    div()
+        .id(element_id)
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .px_2()
+        .py_1p5()
+        .cursor_pointer()
+        .when(is_expanded, |header| {
+            header
+                .border_b_1()
+                .border_color(rgba(style.header_divider_rgba))
+        })
+        .hover(move |hover| hover.bg(rgb(colors.bg_surface_hover)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _, _window, cx| {
+                cx.stop_propagation();
+                on_toggle(shell, cx);
+            }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(style.accent_rgb))
+                        .child(chevron),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(TICKET_STATUS_DOT_PX))
+                        .rounded_full()
+                        .bg(rgb(style.accent_rgb)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .child(display_title.to_string()),
+                )
+                .when_some(secondary_label, |row, label| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(colors.text_muted))
+                            .child("·"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(rgb(colors.text_secondary))
+                            .child(label.to_string()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if is_active {
+                    colors.text_primary
+                } else {
+                    colors.text_muted
+                }))
+                .child(format!("{count}")),
+        )
 }
 
 /// One open Session's grouped open Tickets rendered under a collapsible header in Global Context (`#513`).
@@ -1127,36 +1316,57 @@ pub(crate) fn render_tickets_tab_content(
             let is_expanded = state
                 .section_collapse
                 .is_expanded(session_id, group.is_active);
+            let group_style =
+                resolve_session_group_style(session_id, group.is_active, is_expanded, colors);
             let secondary_label = (!group
                 .session_title
                 .trim()
                 .eq_ignore_ascii_case(group.repo.name()))
             .then_some(group.repo.name());
-            let header = render_session_section_header(
+            let header = render_session_ticket_group_header(
                 SharedString::from(format!("tickets-session-header-{}", session_id.raw())),
                 &group.session_title,
                 secondary_label,
                 group.grouped.total_count(),
                 group.is_active,
                 is_expanded,
+                group_style,
                 colors,
                 move |shell, cx| shell.toggle_ticket_session_section(session_id, cx),
                 cx,
             );
             let mut session_section = div()
+                .id(SharedString::from(format!(
+                    "tickets-session-group-{}",
+                    session_id.raw()
+                )))
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
+                .rounded_md()
+                .overflow_hidden()
+                .bg(rgba(group_style.background_rgba))
+                .border_1()
+                .border_l_2()
+                .border_color(rgba(group_style.border_rgba))
                 .flex()
                 .flex_col()
-                .gap_2()
                 .child(header);
             if is_expanded {
+                let mut inset_body = div()
+                    .w_full()
+                    .min_w_0()
+                    .pl_3()
+                    .pr_2()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_2();
                 if group.grouped.total_count() == 0 {
-                    session_section = session_section.child(
+                    inset_body = inset_body.child(
                         div()
-                            .px_2()
-                            .py_1()
+                            .px_1()
+                            .py_0p5()
                             .text_xs()
                             .text_color(rgb(colors.text_muted))
                             .child(format!(
@@ -1166,7 +1376,7 @@ pub(crate) fn render_tickets_tab_content(
                     );
                 } else {
                     if !group.grouped.frontier.is_empty() {
-                        session_section = session_section.child(render_section(
+                        inset_body = inset_body.child(render_section(
                             SectionDisplay {
                                 title: "FRONTIER",
                                 accent_color: colors.status_running,
@@ -1182,7 +1392,7 @@ pub(crate) fn render_tickets_tab_content(
                         ));
                     }
                     if !group.grouped.active.is_empty() {
-                        session_section = session_section.child(render_section(
+                        inset_body = inset_body.child(render_section(
                             SectionDisplay {
                                 title: "ACTIVE",
                                 accent_color: colors.border_accent,
@@ -1198,7 +1408,7 @@ pub(crate) fn render_tickets_tab_content(
                         ));
                     }
                     if !group.grouped.blocked.is_empty() {
-                        session_section = session_section.child(render_section(
+                        inset_body = inset_body.child(render_section(
                             SectionDisplay {
                                 title: "BLOCKED",
                                 accent_color: colors.status_attention,
@@ -1214,6 +1424,7 @@ pub(crate) fn render_tickets_tab_content(
                         ));
                     }
                 }
+                session_section = session_section.child(inset_body);
             }
             content = content.child(session_section);
         }
@@ -3267,8 +3478,8 @@ prompt_args = ["--work", "{prompt}"]
         assert_eq!(
             pill_ids,
             vec![
-                "agy", "claude", "codex", "grok", "opencode", "goose", "crush", "aider", "zsh",
-                "mybot"
+                "agy", "claude", "codex", "grok", "kimi", "opencode", "goose", "crush", "aider",
+                "zsh", "mybot"
             ]
         );
         let mybot_pill = pills
@@ -3994,5 +4205,56 @@ prompt_args = ["--work", "{prompt}"]
         assert_eq!(state.cached_session_groups[1].grouped.total_count(), 0);
         assert_eq!(state.global_context_ticket_count(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn session_group_style_distinguishes_active_and_assigns_deterministic_session_accents() {
+        use owo_mux_core::{SessionId, ThemeColors, ThemePreset};
+
+        let dark = ThemeColors::from_preset(ThemePreset::OwoBrass);
+        let light = ThemeColors::from_preset(ThemePreset::SlateLight);
+
+        let active_expanded =
+            super::resolve_session_group_style(SessionId::new(1), true, true, dark);
+        let active_collapsed =
+            super::resolve_session_group_style(SessionId::new(1), true, false, dark);
+        assert_eq!(active_expanded.accent_rgb, dark.accent_primary);
+        assert_eq!(active_collapsed.accent_rgb, dark.accent_primary);
+        assert_eq!(active_expanded.border_rgba, active_collapsed.border_rgba);
+        assert_ne!(
+            active_expanded.background_rgba,
+            active_collapsed.background_rgba
+        );
+        assert_eq!(
+            active_expanded.border_rgba & 0xFF,
+            u32::from(super::SESSION_GROUP_ACTIVE_BORDER_ALPHA)
+        );
+
+        let inactive_1_expanded =
+            super::resolve_session_group_style(SessionId::new(1), false, true, dark);
+        let inactive_1_collapsed =
+            super::resolve_session_group_style(SessionId::new(1), false, false, dark);
+        let inactive_2 = super::resolve_session_group_style(SessionId::new(2), false, true, dark);
+        assert_eq!(
+            inactive_1_expanded.accent_rgb,
+            inactive_1_collapsed.accent_rgb
+        );
+        assert_ne!(inactive_1_expanded.accent_rgb, inactive_2.accent_rgb);
+        assert!(
+            (inactive_1_expanded.border_rgba & 0xFF) < (active_expanded.border_rgba & 0xFF),
+            "active session border alpha should be stronger than inactive session border alpha"
+        );
+        assert_ne!(
+            inactive_1_expanded.background_rgba,
+            inactive_1_collapsed.background_rgba
+        );
+
+        let light_active = super::resolve_session_group_style(SessionId::new(3), true, true, light);
+        assert_eq!(light_active.accent_rgb, light.accent_primary);
+        assert_eq!(
+            super::rgb_with_alpha(0xFF12_3456, 0xAB),
+            0x1234_56AB,
+            "upper 8 bits should be masked when packing 0xRRGGBBAA"
+        );
     }
 }
