@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui::{Context, ExternalPaths, FontWeight, MouseButton, canvas, div, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, MouseButton, canvas, div, prelude::*, px, rgb};
 use owo_mux_core::{CockpitController, SessionStatus, ThemeColors};
 
 use crate::cockpit_shell::CockpitShell;
@@ -14,8 +14,6 @@ pub(crate) struct HelperPanelProps {
     pub(crate) is_focused: bool,
     /// True while a native AppKit drag is hovering over the docked Helper terminal pane.
     pub(crate) drag_hover_active: bool,
-    /// True when no modal/overlay is blocking file drops onto the docked Helper terminal.
-    pub(crate) can_accept_drop: bool,
     /// Active terminal background color from user terminal settings.
     pub(crate) terminal_bg: u32,
 }
@@ -211,7 +209,6 @@ pub(crate) fn render_helper_context_panel(
         )
         .size_full();
 
-        let can_accept_drop = props.can_accept_drop;
         div()
             .id("right-drawer-helper-terminal")
             .flex_1()
@@ -228,16 +225,6 @@ pub(crate) fn render_helper_context_panel(
             } else {
                 props.terminal_bg
             }))
-            .can_drop(move |dragged, _window, _cx| {
-                can_accept_drop
-                    && dragged
-                        .downcast_ref::<ExternalPaths>()
-                        .is_some_and(|paths| !paths.paths().is_empty())
-            })
-            .drag_over::<ExternalPaths>(move |style, _paths, _window, _cx| {
-                style.border_color(rgb(colors.border_accent))
-            })
-            .on_drop(cx.listener(CockpitShell::handle_helper_file_drop))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {

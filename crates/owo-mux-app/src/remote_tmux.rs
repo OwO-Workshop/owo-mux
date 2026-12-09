@@ -919,6 +919,8 @@ enum PendingCommand {
     /// `display-message` reply (`1`/`0`) restoring `session_id`'s bracketed paste mode after a `capture-pane` replay.
     /// An empty or error reply (tmux without `bracket_paste_flag`) leaves the replayed state alone.
     BracketPasteMode { session_id: SessionId },
+    /// `send-keys -H` input chunk targeting `session_id`; `%error` logs and emits `SessionOutputEvent::Error`.
+    SendKeys { session_id: SessionId },
     /// `new-window` response binding the returned pane id to `session_id`, then replaying its deferred commands.
     SpawnWindow {
         session_id: SessionId,
@@ -1026,11 +1028,15 @@ impl ActiveConnection {
         Ok(())
     }
 
-    /// Writes multiple fire-and-forget commands in a single `write_all`/`flush`, queuing one `PendingCommand::Ignore` per command.
-    fn write_ignored_commands(&mut self, commands: &[String]) -> Result<(), CoreError> {
+    /// Writes one or more `send-keys -H` commands in a single `write_all`/`flush`, queuing one `PendingCommand::SendKeys` per command.
+    fn write_send_keys_commands(
+        &mut self,
+        session_id: SessionId,
+        commands: &[String],
+    ) -> Result<(), CoreError> {
         match commands {
             [] => Ok(()),
-            [single] => self.write_command(single, PendingCommand::Ignore),
+            [single] => self.write_command(single, PendingCommand::SendKeys { session_id }),
             many => {
                 let total_len = many
                     .iter()
@@ -1041,8 +1047,10 @@ impl ActiveConnection {
                     combined.push_str(cmd);
                 }
                 self.write_raw(&combined)?;
-                self.pending_commands
-                    .extend(std::iter::repeat_with(|| PendingCommand::Ignore).take(many.len()));
+                self.pending_commands.extend(
+                    std::iter::repeat_with(|| PendingCommand::SendKeys { session_id })
+                        .take(many.len()),
+                );
                 Ok(())
             }
         }
@@ -2880,14 +2888,59 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 let Some(bound) = self.sessions_by_id.get(&session_id) else {
                     return;
                 };
-                let Ok(commands) = encode_send_keys_hex(&bound.pane_id, &bytes) else {
+                let commands = match encode_send_keys_hex(&bound.pane_id, &bytes) {
+                    Ok(commands) => commands,
+                    Err(err) => {
+                        let message = format!("failed to encode tmux send-keys: {err}");
+                        owo_mux_core::log_session_error(
+                            "remote_tmux::write_input",
+                            Some(session_id),
+                            Some(self.host_config.id.as_str()),
+                            &message,
+                        );
+                        self.emit_lifecycle(SessionOutputEvent::Error {
+                            session_id,
+                            message,
+                        });
+                        return;
+                    }
+                };
+                let Some(conn) = self.connection.as_mut() else {
+                    let reason = self
+                        .pending_reconnect_reason
+                        .as_deref()
+                        .unwrap_or("remote tmux transport is disconnected");
+                    let message = format!(
+                        "cannot send input to remote host {}: {reason}",
+                        self.host_config.id
+                    );
+                    owo_mux_core::log_session_error(
+                        "remote_tmux::write_input",
+                        Some(session_id),
+                        Some(self.host_config.id.as_str()),
+                        &message,
+                    );
+                    self.emit_lifecycle(SessionOutputEvent::Error {
+                        session_id,
+                        message,
+                    });
                     return;
                 };
-                let write_err = self
-                    .connection
-                    .as_mut()
-                    .and_then(|conn| conn.write_ignored_commands(&commands).err());
-                if let Some(err) = write_err {
+                if let Err(err) = conn.write_send_keys_commands(session_id, &commands) {
+                    let message = format!(
+                        "failed to send input to remote host {}: {err}",
+                        self.host_config.id
+                    );
+                    owo_mux_core::log_session_error(
+                        "remote_tmux::write_input",
+                        Some(session_id),
+                        Some(self.host_config.id.as_str()),
+                        &message,
+                    );
+                    self.emit_lifecycle(SessionOutputEvent::Error {
+                        session_id,
+                        message,
+                    });
                     self.mark_disconnected(err.to_string());
                 }
             }
@@ -3387,6 +3440,26 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     _ => return,
                 };
                 self.emit_output(session_id, mode.to_vec());
+            }
+            Some(PendingCommand::SendKeys { session_id }) => {
+                if block.is_error {
+                    let detail = block.lines.join(" ");
+                    let message = if detail.is_empty() {
+                        "tmux send-keys failed".to_string()
+                    } else {
+                        format!("tmux send-keys failed: {detail}")
+                    };
+                    owo_mux_core::log_session_error(
+                        "remote_tmux::send_keys",
+                        Some(session_id),
+                        Some(self.host_config.id.as_str()),
+                        &message,
+                    );
+                    self.emit_lifecycle(SessionOutputEvent::Error {
+                        session_id,
+                        message,
+                    });
+                }
             }
             Some(PendingCommand::Ignore) | None => {}
         }

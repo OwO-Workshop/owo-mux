@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, AnyView, AnyWindowHandle, App, Bounds, Context, CursorStyle, DispatchPhase, Entity,
-    ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    FocusHandle, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptLevel, ScrollDelta,
     ScrollWheelEvent, Size, StyleRefinement, Subscription, Task, WeakEntity, Window, canvas, div,
     prelude::*, px, rgb,
@@ -10982,27 +10982,10 @@ impl CockpitShell {
 
     /// Surfaces any newly recorded `last_error` as a deduplicated bottom-right Error toast (attaching `"Configure"` on Host errors).
     fn sync_last_error_toast(&mut self, now_ms: u64) -> bool {
-        if self.last_error == self.last_toasted_error {
-            return false;
-        }
-        self.last_toasted_error = self.last_error.clone();
-        let Some(message) = self.last_error.clone() else {
-            return false;
-        };
-        let mut request = ToastRequest::new(ToastKind::Error, "Error")
-            .with_body(message.clone())
-            .with_dedupe_key(format!("error:{message}"));
-        if error_should_offer_configure_hosts(&message) {
-            request = request.with_action(ToastActionButton::configure_settings());
-        }
-        self.toasts
-            .push(
-                request,
-                &self.app_settings.notifications,
-                now_ms,
-                &mut self.bell_player,
-            )
-            .shown
+        sync_last_error_toast_into(
+            &self.last_error, &mut self.last_toasted_error, &mut self.toasts,
+            &self.app_settings.notifications, now_ms, &mut self.bell_player,
+        )
     }
 
     /// Emits deduplicated `Success` toasts + Bell for Tickets that disappeared from `repo`'s open list after a prior sync.
@@ -18121,39 +18104,6 @@ impl CockpitShell {
         }
     }
 
-    /// Handles macOS Finder file/folder drops onto the center Terminal Panel, pasting local paths
-    /// immediately or staging asynchronously over warm OpenSSH `ControlPersist` for remote Sessions.
-    fn handle_terminal_file_drop(
-        &mut self,
-        external_paths: &ExternalPaths,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.focus_handle.focus(window);
-        self.handle_terminal_file_drop_paths(
-            macos_window::TerminalDropTarget::CenterTerminal,
-            external_paths.paths().to_vec(),
-            false,
-            cx,
-        );
-    }
-
-    /// Handles macOS Finder file/folder drops onto the docked Right Panel Helper Terminal.
-    pub(crate) fn handle_helper_file_drop(
-        &mut self,
-        external_paths: &ExternalPaths,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.focus_handle.focus(window);
-        self.handle_terminal_file_drop_paths(
-            macos_window::TerminalDropTarget::HelperTerminal,
-            external_paths.paths().to_vec(),
-            false,
-            cx,
-        );
-    }
-
     /// Drains modern macOS AppKit drag-hover transitions, materialized file drops, and errors from `terminal_drop_bridge`.
     fn drain_native_file_drops(&mut self, cx: &mut Context<Self>) {
         let (hover_target, dropped_batches, errors) = self.terminal_drop_bridge.drain_events();
@@ -18176,17 +18126,9 @@ impl CockpitShell {
             }
         }
         for err in errors {
-            owo_mux_core::log_session_error(
-                "dnd.native_drop",
-                self.runtime.controller().active_session_id(),
-                None,
-                &err,
-            );
-            self.last_error = Some(err);
-            self.notify_panels(
-                PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME),
-                cx,
-            );
+            let sid = self.runtime.controller().active_session_id();
+            record_drop_error(&mut self.last_error, &mut self.last_toasted_error, "dnd.native_drop", sid, None, err);
+            self.notify_panels(PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME), cx);
         }
         if !dropped_batches.is_empty() {
             cx.spawn(async move |_this, cx| {
@@ -18199,9 +18141,8 @@ impl CockpitShell {
         }
     }
 
-    /// Shared local/remote file-drop delivery used by both GPUI `ExternalPaths` (`NSFilenamesPboardType`),
-    /// the native AppKit bridge (`public.file-url`, `NSFilePromiseReceiver`, clipboard/dragged images),
-    /// and `Cmd+V` clipboard image/file paste.
+    /// Shared local/remote file-drop delivery used by the native AppKit `TerminalDropBridge`
+    /// (`public.file-url`, `NSFilePromiseReceiver`, dragged images) and `Cmd+V` clipboard paste.
     fn handle_terminal_file_drop_paths(
         &mut self,
         target: macos_window::TerminalDropTarget,
@@ -18298,6 +18239,8 @@ impl CockpitShell {
             self.pending_terminal_focus = true;
             panel_mask = panel_mask.union(PanelDirtyMask::SHELL_CHROME);
         }
+        self.last_error = None;
+        self.last_toasted_error = None;
 
         match host_snapshot.kind {
             HostKind::Local => match format_dropped_paths(&dropped_paths) {
@@ -18306,28 +18249,14 @@ impl CockpitShell {
                     self.notify_panels(panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
                 }
                 Err(err) => {
-                    let message = err.to_string();
-                    owo_mux_core::log_session_error(
-                        "dnd.local_format",
-                        Some(target_session_id),
-                        Some(host_snapshot.id.as_str()),
-                        &message,
-                    );
-                    self.last_error = Some(message);
+                    record_drop_error(&mut self.last_error, &mut self.last_toasted_error, "dnd.local_format", Some(target_session_id), Some(host_snapshot.id.as_str()), err.to_string());
                     self.notify_panels(panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
                 }
             },
             HostKind::RemoteSsh { alias } => {
                 let drop_seq = self.next_file_drop_sequence;
                 let Some(next_seq) = self.next_file_drop_sequence.checked_add(1) else {
-                    let message = CoreError::ArithmeticOverflow.to_string();
-                    owo_mux_core::log_session_error(
-                        "dnd.remote_stage",
-                        Some(target_session_id),
-                        Some(host_snapshot.id.as_str()),
-                        &message,
-                    );
-                    self.last_error = Some(message);
+                    record_drop_error(&mut self.last_error, &mut self.last_toasted_error, "dnd.remote_stage", Some(target_session_id), Some(host_snapshot.id.as_str()), CoreError::ArithmeticOverflow.to_string());
                     self.notify_panels(panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
                     return;
                 };
@@ -18369,32 +18298,13 @@ impl CockpitShell {
                         };
                         match staging_result {
                             Ok(staged) => {
-                                let previous_error = shell.last_error.clone();
-                                shell.deliver_dropped_paste_to_session(
-                                    target_session_id,
-                                    &staged.formatted_paste,
-                                    false,
-                                );
-                                let mask = if shell.last_error != previous_error {
-                                    target_panel_mask.union(PanelDirtyMask::SHELL_CHROME)
-                                } else {
-                                    target_panel_mask
-                                };
+                                let ok = shell.deliver_dropped_paste_to_session(target_session_id, &staged.formatted_paste, false);
+                                let mask = if ok { target_panel_mask } else { target_panel_mask.union(PanelDirtyMask::SHELL_CHROME) };
                                 shell.notify_panels(mask, cx);
                             }
                             Err(err) => {
-                                let message = err.to_string();
-                                owo_mux_core::log_session_error(
-                                    "dnd.remote_stage",
-                                    Some(target_session_id),
-                                    Some(&host_label_for_log),
-                                    &message,
-                                );
-                                shell.last_error = Some(message);
-                                shell.notify_panels(
-                                    target_panel_mask.union(PanelDirtyMask::SHELL_CHROME),
-                                    cx,
-                                );
+                                record_drop_error(&mut shell.last_error, &mut shell.last_toasted_error, "dnd.remote_stage", Some(target_session_id), Some(&host_label_for_log), err.to_string());
+                                shell.notify_panels(target_panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
                             }
                         }
                     });
@@ -18404,44 +18314,22 @@ impl CockpitShell {
         }
     }
 
-    /// Pastes formatted dropped paths into `target_session_id`, ignoring closed Sessions safely and
-    /// preserving text selections in other Sessions.
-    fn deliver_dropped_paste_to_session(
-        &mut self,
-        target_session_id: SessionId,
-        formatted_paths: &str,
-        clear_error_on_success: bool,
-    ) {
+    /// Pastes formatted dropped paths into `target_session_id`, surfacing all delivery errors
+    /// (including `UnknownSession`) via `last_error` and preserving text selections in other Sessions.
+    fn deliver_dropped_paste_to_session(&mut self, target_session_id: SessionId, formatted_paths: &str, clear_error_on_success: bool) -> bool {
         self.predictive_echo.rollback();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
-        match self
-            .runtime
-            .send_paste_to_session(target_session_id, formatted_paths)
-        {
-            Ok(_) => {
-                if clear_error_on_success {
-                    self.last_error = None;
-                }
-                if self.runtime.controller().active_session_id() == Some(target_session_id) {
-                    self.snapshot_dirty = true;
-                    self.terminal_selection.clear();
-                }
-                if self.runtime.controller().helper_session_id() == Some(target_session_id) {
-                    self.helper_snapshot_dirty = true;
-                }
+        let ok = deliver_dropped_paste_in_runtime(&mut self.runtime, target_session_id, formatted_paths, clear_error_on_success, &mut self.last_error, &mut self.last_toasted_error);
+        if ok {
+            if self.runtime.controller().active_session_id() == Some(target_session_id) {
+                self.snapshot_dirty = true;
+                self.terminal_selection.clear();
             }
-            Err(CoreError::UnknownSession(_)) => {}
-            Err(err) => {
-                let message = err.to_string();
-                owo_mux_core::log_session_error(
-                    "dnd.deliver_paste",
-                    Some(target_session_id),
-                    None,
-                    &message,
-                );
-                self.last_error = Some(message);
+            if self.runtime.controller().helper_session_id() == Some(target_session_id) {
+                self.helper_snapshot_dirty = true;
             }
         }
+        ok
     }
 
     /// Dispatches keyboard events to the open Command Palette modal, inline Session rename, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
@@ -19405,17 +19293,6 @@ impl CockpitShell {
                 effective_terminal_bg
             }))
             .overflow_hidden()
-            .can_drop(move |dragged, _window, _cx| {
-                has_active_terminal_session
-                    && !has_open_overlay
-                    && dragged
-                        .downcast_ref::<ExternalPaths>()
-                        .is_some_and(|paths| !paths.paths().is_empty())
-            })
-            .drag_over::<ExternalPaths>(move |style, _paths, _window, _cx| {
-                style.border_color(rgb(colors.border_accent))
-            })
-            .on_drop(cx.listener(Self::handle_terminal_file_drop))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
@@ -22484,7 +22361,6 @@ impl CockpitShell {
                     is_focused: helper_is_focused,
                     drag_hover_active: self.native_drag_hover_target
                         == Some(macos_window::TerminalDropTarget::HelperTerminal),
-                    can_accept_drop: !self.has_open_overlay(controller.active_session_id()),
                     terminal_bg: helper_terminal_bg,
                 },
                 addons: &self.addons_state,
@@ -24214,6 +24090,36 @@ fn sync_drop_bridge_acceptance(
         docked_helper_visible && controller.helper_session_id().is_some() && !has_open_overlay;
     bridge.set_can_accept_terminal_drop(can_accept_terminal_drop);
     bridge.set_can_accept_helper_drop(can_accept_helper_drop);
+}
+
+fn sync_last_error_toast_into<B: owo_mux_core::BellPlayer>(
+    last_error: &Option<String>, last_toasted_error: &mut Option<String>, toasts: &mut ToastCenter,
+    notifications: &owo_mux_core::NotificationSettings, now_ms: u64, bell: &mut B,
+) -> bool {
+    if last_error == last_toasted_error { return false; }
+    *last_toasted_error = last_error.clone();
+    let Some(message) = last_error.clone() else { return false; };
+    let mut request = ToastRequest::new(ToastKind::Error, "Error").with_body(message.clone()).with_dedupe_key(format!("error:{message}"));
+    if error_should_offer_configure_hosts(&message) {
+        request = request.with_action(ToastActionButton::configure_settings());
+    }
+    toasts.push(request, notifications, now_ms, bell).shown
+}
+
+fn record_drop_error(last_error: &mut Option<String>, last_toasted_error: &mut Option<String>, source: &str, session_id: Option<SessionId>, host_id: Option<&str>, message: String) {
+    owo_mux_core::log_session_error(source, session_id, host_id, &message);
+    *last_error = Some(message);
+    *last_toasted_error = None;
+}
+
+fn deliver_dropped_paste_in_runtime<S: owo_mux_core::SessionBackend, T: owo_mux_core::TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>, target_session_id: SessionId,
+    formatted_paths: &str, clear_error_on_success: bool, last_error: &mut Option<String>, last_toasted_error: &mut Option<String>,
+) -> bool {
+    match runtime.send_paste_to_session(target_session_id, formatted_paths) {
+        Ok(_) => { if clear_error_on_success { *last_error = None; } true }
+        Err(err) => { record_drop_error(last_error, last_toasted_error, "dnd.deliver_paste", Some(target_session_id), None, err.to_string()); false }
+    }
 }
 
 /// Resolved clipboard paste priority: copied file URLs beat plain text (such as bare Finder/Photos
@@ -33408,6 +33314,22 @@ command = "true"
             .ok_or_else(|| CoreError::backend("test", "missing reattached %3"))?;
         assert_eq!(reattached.title, "owo-mux:worker");
         assert!(reattached.user_named);
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_paste_surfaces_unknown_session_and_re_toasts_on_retry() -> Result<(), CoreError> {
+        let mut runtime = build_sim_runtime()?;
+        let missing = SessionId::new(99_999);
+        let (mut last_error, mut last_toasted) = (None, None);
+        let (mut toasts, mut bell) = (ToastCenter::new(), owo_mux_core::SimBellPlayer::new());
+        let settings = owo_mux_core::NotificationSettings::default();
+        assert!(!deliver_dropped_paste_in_runtime(&mut runtime, missing, "'/tmp/a.png'", false, &mut last_error, &mut last_toasted));
+        assert!(last_error.as_deref().is_some_and(|m| m.contains("99999")));
+        assert!(sync_last_error_toast_into(&last_error, &mut last_toasted, &mut toasts, &settings, 1_000, &mut bell));
+        assert!(!deliver_dropped_paste_in_runtime(&mut runtime, missing, "'/tmp/a.png'", false, &mut last_error, &mut last_toasted));
+        assert!(last_toasted.is_none());
+        assert!(sync_last_error_toast_into(&last_error, &mut last_toasted, &mut toasts, &settings, 2_000, &mut bell));
         Ok(())
     }
 }
