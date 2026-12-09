@@ -61,7 +61,7 @@ pub enum ArtifactError {
     InvalidUrl { reason: String },
     /// Referenced local file or directory does not exist on disk.
     PathNotFound { path: PathBuf },
-    /// Referenced local file is not a supported renderable artifact document (`.html`, `.htm`, `.svg`, image, or `.pdf`).
+    /// Referenced local file is not a supported renderable artifact document (`.html`, `.htm`, `.svg`, image, `.pdf`, or `.md`).
     UnsupportedFileType { path: PathBuf },
     /// Local directory did not contain its required entry HTML document (`index.html`).
     MissingEntryPoint {
@@ -95,7 +95,7 @@ impl fmt::Display for ArtifactError {
             Self::UnsupportedFileType { path } => {
                 write!(
                     f,
-                    "unsupported artifact file type (expected .html, .htm, .svg, .png, .jpg, .jpeg, .webp, .gif, or .pdf): {}",
+                    "unsupported artifact file type (expected .html, .htm, .svg, .png, .jpg, .jpeg, .webp, .gif, .pdf, or .md): {}",
                     path.display()
                 )
             }
@@ -134,7 +134,7 @@ impl std::error::Error for ArtifactError {}
 pub enum ResolvedArtifact {
     /// Live remote or localhost `http://` / `https://` URL loaded directly in `WKWebView`.
     Url { url: String },
-    /// Single local renderable file (`.html`, `.htm`, `.svg`, image, or `.pdf`); serves and hot-reloads only that single file.
+    /// Single local renderable file (`.html`, `.htm`, `.svg`, image, `.pdf`, or `.md`); serves and hot-reloads only that single file.
     LocalFile {
         root_dir: PathBuf,
         entry_relative_path: String,
@@ -162,7 +162,7 @@ impl ResolvedArtifact {
         }
     }
 
-    /// Returns a concise type badge label reflecting the resolved file format (`URL`, `HTML`, `SVG`, `IMG`, `PDF`, `HTML Dir`, or `WASM`).
+    /// Returns a concise type badge label reflecting the resolved file format (`URL`, `HTML`, `SVG`, `IMG`, `PDF`, `MD`, `HTML Dir`, or `WASM`).
     pub fn badge_label(&self) -> &'static str {
         match self {
             Self::Url { .. } => "URL",

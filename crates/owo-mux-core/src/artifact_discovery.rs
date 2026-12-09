@@ -1014,15 +1014,8 @@ pub fn normalize_renderable_artifact_path(raw_path: &str) -> Option<String> {
 
 /// Normalizes an HTML-only auto-discovered artifact file path, rejecting non-HTML extensions, host/port prefixes, `git diff` `a/`/`b/` pseudo-paths, and bogus single-segment root fragments (`RULE-027`).
 pub fn normalize_html_artifact_path(raw_path: &str) -> Option<String> {
-    let normalized = normalize_renderable_artifact_path(raw_path)?;
-    if !is_html_artifact_file(Path::new(&normalized))
-        || has_host_or_scheme_colon_prefix(&normalized)
-        || is_git_diff_pseudo_path(&normalized)
-        || is_single_segment_root_path(&normalized)
-    {
-        return None;
-    }
-    Some(normalized)
+    normalize_auto_discovered_artifact_path(raw_path)
+        .and_then(|(path, kind)| (kind == DiscoveredArtifactKind::Html).then_some(path))
 }
 
 /// Converts a `file://` URL into a local filesystem path when it targets a renderable artifact extension (`RULE-027`).
@@ -1043,7 +1036,7 @@ pub fn file_url_to_renderable_path(uri: &str) -> Option<String> {
 }
 
 /// Returns `true` when `path` is a `.md` file under an Antigravity brain directory (`/.gemini/antigravity-cli/brain/`) without `..` traversal segments (`RULE-027`).
-pub fn is_brain_markdown_artifact_path(path: &str) -> bool {
+fn is_brain_markdown_artifact_path(path: &str) -> bool {
     let is_md = Path::new(path)
         .extension()
         .and_then(|val| val.to_str())
@@ -1052,7 +1045,7 @@ pub fn is_brain_markdown_artifact_path(path: &str) -> bool {
         });
     is_md
         && contains_ascii_ignore_case(path.as_bytes(), b"/.gemini/antigravity-cli/brain/")
-        && !path.split('/').any(|segment| segment == "..")
+        && !path.split(['/', '\\']).any(|segment| segment == "..")
 }
 
 /// Classifies a normalized path eligible for automatic discovery (`Html` or Antigravity brain `Markdown`).
@@ -1095,11 +1088,8 @@ fn file_url_to_auto_discovered_artifact_path(
 
 /// Converts a `file://` URL into a local filesystem path when it targets an HTML artifact file (`RULE-027`).
 pub fn file_url_to_html_path(uri: &str) -> Option<String> {
-    let path = file_url_to_renderable_path(uri)?;
-    if !is_html_artifact_file(Path::new(&path)) || is_single_segment_root_path(&path) {
-        return None;
-    }
-    Some(path)
+    file_url_to_auto_discovered_artifact_path(uri)
+        .and_then(|(path, kind)| (kind == DiscoveredArtifactKind::Html).then_some(path))
 }
 
 /// Resolves a relative artifact path against `working_directory` without disk I/O, preserving absolute, `~/`, and `$HOME/`/`${HOME}/` paths.

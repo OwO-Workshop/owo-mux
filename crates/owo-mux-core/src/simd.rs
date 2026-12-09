@@ -531,7 +531,7 @@ mod neon {
             vorrq_u8(t_hit, dot_md_hit)
         }
 
-        /// Evaluates 16 consecutive dual-trigram starts using adjacent vectors via `vextq_u8`.
+        /// Evaluates 16 consecutive tri-trigram starts using adjacent vectors via `vextq_u8`.
         #[inline]
         #[target_feature(enable = "neon")]
         fn hit_ext(self, raw0: uint8x16_t, lower0: uint8x16_t, lower1: uint8x16_t) -> uint8x16_t {
@@ -540,7 +540,7 @@ mod neon {
             self.eval(raw0, lower0, l1, l2)
         }
 
-        /// Evaluates 16 consecutive dual-trigram starts at `offset` using three overlapping 16 B loads.
+        /// Evaluates 16 consecutive tri-trigram starts at `offset` using three overlapping 16 B loads.
         #[inline]
         #[target_feature(enable = "neon")]
         fn hit_window(self, haystack: &[u8], offset: usize) -> bool {
