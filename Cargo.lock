@@ -3650,6 +3650,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-ctl"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "owo-mux-app"
 version = "0.1.0"
 dependencies = [
@@ -3663,10 +3672,12 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation",
  "objc2-web-kit",
+ "owo-ctl",
  "owo-mux-core",
  "png 0.18.1",
  "portable-pty",
  "raw-window-handle",
+ "serde_json",
  "wry",
 ]
 

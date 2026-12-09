@@ -22,6 +22,7 @@ mod macos_power;
 pub mod macos_qos;
 pub mod macos_window;
 mod mouse_coalesce;
+pub mod owod_client;
 mod panels;
 mod persistence_worker;
 mod predictive_echo;

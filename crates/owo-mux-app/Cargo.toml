@@ -71,6 +71,8 @@ sim-harness = ["owo-mux-core/sim"]
 
 [dependencies]
 owo-mux-core = { path = "../owo-mux-core" }
+owo-ctl = { path = "../../.owo-spec/crates/owo-ctl" }
+serde_json = "=1.0.157"
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit"] }
 ghostty-vt = "=0.9.0"
 image = { version = "=0.25.10", default-features = false }
