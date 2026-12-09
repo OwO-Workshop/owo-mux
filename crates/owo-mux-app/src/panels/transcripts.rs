@@ -284,6 +284,43 @@ pub(crate) fn render_transcripts_tab_content(
                             .text_xs()
                             .text_color(rgb(colors.text_muted))
                             .child("In OwO Speak, turn on \"Allow OwO Mux Local Query Socket (control.sock)\" (or set mux_control_socket_enabled = true in ~/.config/owo/speak.toml). OwO Mux connects automatically (or press ⌘R)."),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("speak-launch-app-btn")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .bg(rgb(colors.bg_surface_active))
+                                    .border_1()
+                                    .border_color(rgb(colors.accent_primary))
+                                    .text_color(rgb(colors.text_primary))
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgb(colors.bg_surface_hover))
+                                            .border_color(rgb(colors.accent_primary_hover))
+                                    })
+                                    .tooltip(simple_tooltip_builder(
+                                        "Launch OwO Speak in the background and reconnect control.sock",
+                                        colors,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|shell, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            shell.launch_owo_speak_and_repoll(cx);
+                                        }),
+                                    )
+                                    .child("Launch OwO Speak"),
+                            ),
                     ),
             )
             .into_any_element()
