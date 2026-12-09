@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "service_id": "mux",
+  "display_name": "OwO Mux",
+  "binary_path": "Contents/MacOS/owo-mux",
+  "direct_socket": "~/Library/Application Support/owo/mux/control.sock",
+  "config_file": "mux.toml",
+  "config_schema_path": "mux.schema.json",
+  "ui_surface": {
+    "surface": "mux",
+    "title": "OwO Mux",
+    "description": "Parallel terminal and AI coding agent multiplexer across local and remote SSH hosts.",
+    "bundle_dir": "builtin",
+    "icon": "owo-mux"
+  },
+  "default_policy_tier": "off",
+  "purge_metadata": {
+    "runtime_dir": "mux",
+    "bundle_id": "dev.constdecimalserrno.owo-mux",
+    "keychain_service": "dev.constdecimalserrno.owo-mux",
+    "tcc_reset": true
+  },
+  "cold_start": {
+    "kind": "app_bundle",
+    "label": "dev.constdecimalserrno.owo-mux"
+  }
+}

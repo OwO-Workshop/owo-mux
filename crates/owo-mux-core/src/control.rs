@@ -13637,3 +13637,67 @@ fn sim_decode_png_placeholder(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Strin
         .ok_or_else(|| "PNG dimension overflow".to_string())?;
     Ok((width, height, vec![255u8; len]))
 }
+
+#[cfg(test)]
+mod component_manifest_tests {
+    use super::{CANONICAL_DIRECT_SOCKET_DISPLAY, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH};
+    use crate::json::parse_json;
+
+    #[test]
+    fn packaging_component_manifest_matches_canonical_socket_and_schema() -> Result<(), String> {
+        let raw = include_str!("../../../packaging/owo-component.json");
+        let parsed = parse_json(raw).map_err(|err| format!("invalid manifest JSON: {err}"))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| "manifest root must be a JSON object".to_string())?;
+
+        assert_eq!(obj.get("schema_version").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(obj.get("service_id").and_then(|v| v.as_str()), Some("mux"));
+        assert_eq!(
+            obj.get("binary_path").and_then(|v| v.as_str()),
+            Some("Contents/MacOS/owo-mux")
+        );
+
+        let expected_socket = format!("~/{DEFAULT_CONTROL_SOCKET_RELATIVE_PATH}");
+        assert_eq!(expected_socket, CANONICAL_DIRECT_SOCKET_DISPLAY);
+        assert_eq!(
+            obj.get("direct_socket").and_then(|v| v.as_str()),
+            Some(expected_socket.as_str())
+        );
+        assert_eq!(
+            obj.get("config_file").and_then(|v| v.as_str()),
+            Some("mux.toml")
+        );
+        assert_eq!(
+            obj.get("config_schema_path").and_then(|v| v.as_str()),
+            Some("mux.schema.json")
+        );
+        assert_eq!(
+            obj.get("default_policy_tier").and_then(|v| v.as_str()),
+            Some("off")
+        );
+
+        let ui_surface = obj
+            .get("ui_surface")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "ui_surface must be an object".to_string())?;
+        assert_eq!(
+            ui_surface.get("surface").and_then(|v| v.as_str()),
+            Some("mux")
+        );
+
+        let purge = obj
+            .get("purge_metadata")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "purge_metadata must be an object".to_string())?;
+        assert_eq!(
+            purge.get("runtime_dir").and_then(|v| v.as_str()),
+            Some("mux")
+        );
+        assert_eq!(
+            purge.get("bundle_id").and_then(|v| v.as_str()),
+            Some("dev.constdecimalserrno.owo-mux")
+        );
+        Ok(())
+    }
+}

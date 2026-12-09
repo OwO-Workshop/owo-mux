@@ -9,6 +9,7 @@ pub mod artifact_snapshot;
 pub mod buddy_sprites;
 mod clipboard_writer;
 mod cockpit_shell;
+pub mod config_watcher;
 pub mod control_socket;
 pub mod file_drop;
 pub mod file_index;
