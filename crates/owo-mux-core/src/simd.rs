@@ -117,7 +117,7 @@ pub fn find_outside_csi_params(haystack: &[u8]) -> Option<usize> {
     }
 }
 
-/// Single-pass dual-trigram filter returning `true` when `haystack` contains ASCII case-insensitive `"art"` or `".ht"`.
+/// Single-pass tri-trigram filter returning `true` when `haystack` contains ASCII case-insensitive `"art"`, `".ht"`, or `".md"`.
 #[inline]
 pub fn contains_artifact_hint(haystack: &[u8]) -> bool {
     #[cfg(all(
@@ -219,11 +219,14 @@ fn find_outside_csi_params_scalar(haystack: &[u8]) -> Option<usize> {
 #[inline]
 fn contains_artifact_hint_scalar(haystack: &[u8]) -> bool {
     haystack.windows(3).any(|window| {
-        if (window[2] | ASCII_LOWER_BIT) != b't' {
-            return false;
-        }
         let mid = window[1] | ASCII_LOWER_BIT;
-        ((window[0] | ASCII_LOWER_BIT) == b'a' && mid == b'r') || (window[0] == b'.' && mid == b'h')
+        let last = window[2] | ASCII_LOWER_BIT;
+        if last == b't' {
+            ((window[0] | ASCII_LOWER_BIT) == b'a' && mid == b'r')
+                || (window[0] == b'.' && mid == b'h')
+        } else {
+            window[0] == b'.' && mid == b'm' && last == b'd'
+        }
     })
 }
 
@@ -471,7 +474,7 @@ mod neon {
         .map(|offset| NEON_LANE_BYTES + offset)
     }
 
-    /// Pre-splatted NEON constant vectors shared by the `"art"` || `".ht"` dual-trigram matcher.
+    /// Pre-splatted NEON constant vectors shared by the `"art"` || `".ht"` || `".md"` tri-trigram matcher.
     #[derive(Clone, Copy)]
     struct ArtifactHintVectors {
         /// Bit 5 ASCII lowercase fold mask (`0x20`).
@@ -486,10 +489,14 @@ mod neon {
         v_dot: uint8x16_t,
         /// Splatted lowercase `'h'`.
         v_h: uint8x16_t,
+        /// Splatted lowercase `'m'`.
+        v_m: uint8x16_t,
+        /// Splatted lowercase `'d'`.
+        v_d: uint8x16_t,
     }
 
     impl ArtifactHintVectors {
-        /// Broadcasts all six constant byte lanes into NEON registers once per scan.
+        /// Broadcasts all eight constant byte lanes into NEON registers once per scan.
         #[inline]
         #[target_feature(enable = "neon")]
         fn new() -> Self {
@@ -500,10 +507,12 @@ mod neon {
                 v_t: vdupq_n_u8(b't'),
                 v_dot: vdupq_n_u8(b'.'),
                 v_h: vdupq_n_u8(b'h'),
+                v_m: vdupq_n_u8(b'm'),
+                v_d: vdupq_n_u8(b'd'),
             }
         }
 
-        /// Computes the 16-lane match mask for `"art"` || `".ht"` given raw lane 0 and lowercased lanes 0..=2.
+        /// Computes the 16-lane match mask for `"art"` || `".ht"` || `".md"` given raw lane 0 and lowercased lanes 0..=2.
         #[inline]
         #[target_feature(enable = "neon")]
         fn eval(
@@ -513,9 +522,13 @@ mod neon {
             l1: uint8x16_t,
             l2: uint8x16_t,
         ) -> uint8x16_t {
+            let is_dot = vceqq_u8(raw0, self.v_dot);
             let art_prefix = vandq_u8(vceqq_u8(l0, self.v_a), vceqq_u8(l1, self.v_r));
-            let dot_h_prefix = vandq_u8(vceqq_u8(raw0, self.v_dot), vceqq_u8(l1, self.v_h));
-            vandq_u8(vorrq_u8(art_prefix, dot_h_prefix), vceqq_u8(l2, self.v_t))
+            let dot_h_prefix = vandq_u8(is_dot, vceqq_u8(l1, self.v_h));
+            let t_hit = vandq_u8(vorrq_u8(art_prefix, dot_h_prefix), vceqq_u8(l2, self.v_t));
+            let dot_md_hit =
+                vandq_u8(vandq_u8(is_dot, vceqq_u8(l1, self.v_m)), vceqq_u8(l2, self.v_d));
+            vorrq_u8(t_hit, dot_md_hit)
         }
 
         /// Evaluates 16 consecutive dual-trigram starts using adjacent vectors via `vextq_u8`.
@@ -541,7 +554,7 @@ mod neon {
         }
     }
 
-    /// Single-pass 64 B/iter ARM64 NEON dual-trigram matcher for ASCII case-insensitive `"art"` or `".ht"`.
+    /// Single-pass 64 B/iter ARM64 NEON tri-trigram matcher for ASCII case-insensitive `"art"`, `".ht"`, or `".md"`.
     #[inline]
     #[target_feature(enable = "neon")]
     pub(super) fn contains_artifact_hint_neon(haystack: &[u8]) -> bool {
@@ -956,9 +969,9 @@ mod tests {
             }
         }
 
-        let trigrams: [&[u8; 3]; 12] = [
+        let trigrams: [&[u8; 3]; 16] = [
             b"art", b"Art", b"ART", b"aRt", b"arT", b"ArT", b"aRT", b"ARt", b".ht", b".HT", b".Ht",
-            b".hT",
+            b".hT", b".md", b".MD", b".Md", b".mD",
         ];
 
         for align in [0, 1, 7, 15, 16, 17, 31, 63, 64, 127, 128] {
@@ -983,12 +996,16 @@ mod tests {
             }
         }
 
-        let false_triggers: [&[u8]; 8] = [
+        let false_triggers: [&[u8]; 12] = [
             b"\x0eht",
             b"xxxxxxxxxxxxxxxx\x0ehtxxxxxxxxxxxxxxxx",
             b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\x0eht",
+            b"\x0emd",
+            b"xxxxxxxxxxxxxxxx\x0emdxxxxxxxxxxxxxxxx",
+            b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\x0emd",
             b"ar",
             b".h",
+            b".m",
             b"a.t",
             b"compiling crates/owo-mux-core/src/lib.rs in 1.2s",
             b"xxxxxxxxxxxxxxxx!rtxxxxxxxxxxxxxxxx",

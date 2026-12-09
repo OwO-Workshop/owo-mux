@@ -965,6 +965,8 @@ pub enum RenderableFileCategory {
     Image,
     /// Portable Document Format (`.pdf`).
     Pdf,
+    /// Markdown document (`.md`).
+    Markdown,
 }
 
 impl RenderableFileCategory {
@@ -975,6 +977,7 @@ impl RenderableFileCategory {
             Self::Svg => "SVG",
             Self::Image => "IMG",
             Self::Pdf => "PDF",
+            Self::Markdown => "MD",
         }
     }
 }
@@ -990,6 +993,7 @@ pub const RENDERABLE_FILE_EXTENSIONS: &[(&str, RenderableFileCategory)] = &[
     ("webp", RenderableFileCategory::Image),
     ("gif", RenderableFileCategory::Image),
     ("pdf", RenderableFileCategory::Pdf),
+    ("md", RenderableFileCategory::Markdown),
 ];
 
 /// Expands a leading `~/` (or bare `~`) path against `$HOME`, rejecting `~otheruser/` and `~//` paths (`RULE-027`).
