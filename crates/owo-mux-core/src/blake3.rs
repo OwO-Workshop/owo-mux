@@ -233,7 +233,7 @@ fn parent_output(left_child_cv: [u32; 8], right_child_cv: [u32; 8]) -> Output {
 
 /// Computes the standard 32-byte BLAKE3-256 digest of `input`.
 #[must_use]
-pub fn blake3_hash(mut input: &[u8]) -> [u8; OUT_LEN] {
+fn blake3_hash(mut input: &[u8]) -> [u8; OUT_LEN] {
     let mut chunk_state = ChunkState::new(0);
     let mut cv_stack = [[0u32; 8]; 54];
     let mut cv_stack_len: usize = 0;

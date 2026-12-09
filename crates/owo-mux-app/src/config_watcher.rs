@@ -4,6 +4,7 @@
 //! vnodes (for in-place writes), blocking with zero wakeups while idle (0% idle CPU) and waking
 //! immediately via `EVFILT_USER` on `Drop`. Deduplicates against `owod` via `(file, blake3)`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,18 +34,17 @@ pub type ConfigReloadCallback = Arc<dyn Fn(ConfigReloadEvent) + Send + Sync>;
 pub struct ConfigDirWatcher {
     stop: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
-    kq_fd: Option<Arc<std::os::fd::OwnedFd>>,
+    kq_fd: Arc<std::os::fd::OwnedFd>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ConfigDirWatcher {
-    /// Seeds `echo_suppressor` with current on-disk hashes and spawns the `kqueue` watcher thread.
+    /// Registers `kqueue` watchers, seeds `echo_suppressor`, and spawns the watcher thread.
     pub fn spawn(
         config_dir: PathBuf,
         echo_suppressor: Arc<Mutex<EchoSuppressor>>,
         on_reload: ConfigReloadCallback,
     ) -> Result<Self, String> {
-        seed_initial_hashes(&config_dir, &echo_suppressor);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
 
@@ -54,6 +54,7 @@ impl ConfigDirWatcher {
             macos_kq::register_stop_event(&kq)?;
             let mut watched = macos_kq::WatchedDescriptors::new();
             watched.refresh(&kq, &config_dir);
+            seed_initial_hashes(&config_dir, &echo_suppressor);
             let thread_kq = Arc::clone(&kq);
             let thread = thread::Builder::new()
                 .name("owo-mux-config-kqueue".into())
@@ -71,13 +72,14 @@ impl ConfigDirWatcher {
                 .map_err(|err| format!("failed to spawn config kqueue watcher thread: {err}"))?;
             Ok(Self {
                 stop,
-                kq_fd: Some(kq),
+                kq_fd: kq,
                 thread: Some(thread),
             })
         }
 
         #[cfg(not(target_os = "macos"))]
         {
+            seed_initial_hashes(&config_dir, &echo_suppressor);
             let thread = thread::Builder::new()
                 .name("owo-mux-config-watch".into())
                 .spawn(move || {
@@ -102,19 +104,24 @@ impl Drop for ConfigDirWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         #[cfg(target_os = "macos")]
-        if let Some(ref kq) = self.kq_fd {
-            macos_kq::trigger_stop_event(kq);
-        }
+        macos_kq::trigger_stop_event(&self.kq_fd);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
     }
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
 fn seed_initial_hashes(config_dir: &Path, echo_suppressor: &Arc<Mutex<EchoSuppressor>>) {
+    if !is_real_dir(config_dir) {
+        return;
+    }
     for file_name in WATCHED_CONFIG_FILES {
         let path = config_dir.join(file_name);
-        if let Ok(Some((_, digest))) = read_config_file_blake3_bounded(&path)
+        if let Ok(Some(digest)) = read_config_file_blake3_bounded(&path)
             && let Ok(mut sup) = echo_suppressor.lock()
         {
             sup.record_local_hash(file_name, &digest);
@@ -127,10 +134,13 @@ fn scan_config_dir(
     echo_suppressor: &Arc<Mutex<EchoSuppressor>>,
     on_reload: &ConfigReloadCallback,
 ) {
+    if !is_real_dir(config_dir) {
+        return;
+    }
     for file_name in WATCHED_CONFIG_FILES {
         let path = config_dir.join(file_name);
         match read_config_file_blake3_bounded(&path) {
-            Ok(Some((_, digest))) => {
+            Ok(Some(digest)) => {
                 let should_reload = echo_suppressor
                     .lock()
                     .map(|mut sup| sup.should_apply(file_name, &digest))
@@ -153,7 +163,7 @@ fn scan_config_dir(
 fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
     let mut current = Some(path);
     while let Some(dir) = current {
-        if dir.is_dir() {
+        if is_real_dir(dir) {
             return Some(dir.to_path_buf());
         }
         current = dir.parent();
@@ -164,14 +174,17 @@ fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
 #[cfg(target_os = "macos")]
 mod macos_kq {
     use std::ffi::{CString, c_char, c_int, c_void};
+    use std::fs;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::{
-        ConfigReloadCallback, WATCHED_CONFIG_FILES, nearest_existing_dir, scan_config_dir,
+        ConfigReloadCallback, WATCHED_CONFIG_FILES, is_real_dir, nearest_existing_dir,
+        scan_config_dir,
     };
     use crate::owod_client::EchoSuppressor;
 
@@ -190,6 +203,7 @@ mod macos_kq {
 
     const STOP_USER_IDENT: usize = 1;
     const DEBOUNCE_NS: i64 = 2_000_000;
+    const MAX_DEBOUNCE_PASSES: usize = 16;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -330,6 +344,7 @@ mod macos_kq {
 
     pub(super) struct WatchedDescriptors {
         dir_path: Option<PathBuf>,
+        dir_identity: Option<(u64, u64)>,
         dir_fd: Option<OwnedFd>,
         file_fds: Vec<OwnedFd>,
     }
@@ -338,6 +353,7 @@ mod macos_kq {
         pub(super) fn new() -> Self {
             Self {
                 dir_path: None,
+                dir_identity: None,
                 dir_fd: None,
                 file_fds: Vec::new(),
             }
@@ -345,21 +361,28 @@ mod macos_kq {
 
         pub(super) fn refresh(&mut self, kq: &OwnedFd, config_dir: &Path) {
             self.file_fds.clear();
-            let target_dir = if config_dir.is_dir() {
-                Some(config_dir.to_path_buf())
-            } else {
-                nearest_existing_dir(config_dir)
-            };
-            if target_dir != self.dir_path || self.dir_fd.is_none() {
+            let target_dir = nearest_existing_dir(config_dir);
+            let target_identity = target_dir.as_deref().and_then(|dir| {
+                fs::symlink_metadata(dir)
+                    .ok()
+                    .filter(|meta| meta.file_type().is_dir())
+                    .map(|meta| (meta.dev(), meta.ino()))
+            });
+            if target_dir != self.dir_path
+                || target_identity != self.dir_identity
+                || self.dir_fd.is_none()
+            {
                 self.dir_fd = target_dir
                     .as_deref()
                     .and_then(|dir| open_evtonly(dir, true))
                     .filter(|fd| register_vnode(kq, fd));
-                self.dir_path = if self.dir_fd.is_some() {
-                    target_dir
+                if self.dir_fd.is_some() {
+                    self.dir_path = target_dir;
+                    self.dir_identity = target_identity;
                 } else {
-                    None
-                };
+                    self.dir_path = None;
+                    self.dir_identity = None;
+                }
             }
             if self.dir_path.as_deref() == Some(config_dir) {
                 for file_name in WATCHED_CONFIG_FILES {
@@ -419,7 +442,7 @@ mod macos_kq {
                 break;
             }
 
-            loop {
+            for _ in 0..MAX_DEBOUNCE_PASSES {
                 let more = unsafe {
                     kevent(
                         kq.as_raw_fd(),
@@ -442,10 +465,13 @@ mod macos_kq {
                 }
             }
 
-            if config_dir.is_dir() {
-                scan_config_dir(config_dir, echo_suppressor, on_reload);
+            if stop.load(Ordering::Acquire) {
+                break;
             }
             watched.refresh(kq, config_dir);
+            if is_real_dir(config_dir) {
+                scan_config_dir(config_dir, echo_suppressor, on_reload);
+            }
         }
     }
 }
@@ -460,7 +486,7 @@ mod fallback {
 
     use owo_ctl::DirWatcher;
 
-    use super::{ConfigReloadCallback, nearest_existing_dir, scan_config_dir};
+    use super::{ConfigReloadCallback, is_real_dir, nearest_existing_dir, scan_config_dir};
     use crate::owod_client::EchoSuppressor;
 
     const FALLBACK_WAIT_SLICE: Duration = Duration::from_millis(250);
@@ -474,11 +500,7 @@ mod fallback {
         let mut watched_path: Option<PathBuf> = None;
         let mut watcher: Option<DirWatcher> = None;
         while !stop.load(Ordering::SeqCst) {
-            let target_dir = if config_dir.is_dir() {
-                Some(config_dir.to_path_buf())
-            } else {
-                nearest_existing_dir(config_dir)
-            };
+            let target_dir = nearest_existing_dir(config_dir);
             if target_dir != watched_path {
                 watcher = target_dir
                     .as_deref()
@@ -487,7 +509,7 @@ mod fallback {
             }
             if let Some(ref mut dir_watcher) = watcher {
                 if matches!(dir_watcher.wait_change(FALLBACK_WAIT_SLICE), Ok(true))
-                    && config_dir.is_dir()
+                    && is_real_dir(config_dir)
                 {
                     scan_config_dir(config_dir, echo_suppressor, on_reload);
                 }
@@ -505,7 +527,7 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use owo_mux_core::{
-        HostId, RemoteHostConfig, add_remote_host_to_config_path_with_hash, blake3_hex,
+        HostId, RemoteHostConfig, add_remote_host_to_config_path_with_hook, blake3_hex,
     };
 
     use super::*;
@@ -572,11 +594,13 @@ mod tests {
         let host = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")
             .map_err(|err| err.to_string())?;
         let mux_path = dir.join("mux.toml");
-        let digest = add_remote_host_to_config_path_with_hash(&mux_path, &host)
-            .map_err(|err| err.to_string())?;
-        if let Ok(mut guard) = sup.lock() {
-            guard.record_local_hash("mux.toml", &digest);
-        }
+        let sup_for_hook = Arc::clone(&sup);
+        let _digest = add_remote_host_to_config_path_with_hook(&mux_path, &host, |digest| {
+            if let Ok(mut guard) = sup_for_hook.lock() {
+                guard.record_local_hash("mux.toml", digest);
+            }
+        })
+        .map_err(|err| err.to_string())?;
 
         assert!(rx.recv_timeout(Duration::from_millis(350)).is_err());
 

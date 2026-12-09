@@ -110,7 +110,7 @@ pub use assets::{
     slice_strip_pose_frames, validate_asset_id, validate_buddy_selection_id,
     validate_custom_ambient_id, validate_custom_palette_id,
 };
-pub use blake3::{blake3_hash, blake3_hex};
+pub use blake3::blake3_hex;
 #[cfg(any(test, feature = "sim"))]
 pub use bridges::SimSpeakBridge;
 pub use bridges::{
@@ -243,7 +243,8 @@ pub use host_config::{
     DEFAULT_TMUX_SESSION_NAME, HostConfigError, LocalHostConfig, MAX_CONTROL_PATH_BYTES,
     MAX_OWO_SHARED_CONFIG_BYTES, MUX_CONFIG_FILE_NAME, OWO_SHARED_CONFIG_FILE_NAME, OwoMuxConfig,
     REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, add_remote_host_to_config_path,
-    add_remote_host_to_config_path_with_hash, add_remote_host_to_config_path_with_legacy,
+    add_remote_host_to_config_path_with_hash, add_remote_host_to_config_path_with_hook,
+    add_remote_host_to_config_path_with_legacy,
     add_remote_host_to_toml, build_remote_tmux_command, build_ssh_control_args,
     build_ssh_multiplexed_command_args, command_control_socket_path_checked,
     default_control_socket_path, default_control_socket_path_checked, default_owo_config_dir,
@@ -251,7 +252,8 @@ pub use host_config::{
     load_shared_theme_preset_from_path, load_theme_preset_from_config_dir,
     mux_config_path_for_home, parse_shared_theme_preset_toml, prepare_ssh_control_socket_dir,
     read_config_file_blake3_bounded, read_default_config_file, remove_remote_host_from_config_path,
-    remove_remote_host_from_config_path_with_hash, remove_remote_host_from_config_path_with_legacy,
+    remove_remote_host_from_config_path_with_hash, remove_remote_host_from_config_path_with_hook,
+    remove_remote_host_from_config_path_with_legacy,
     remove_remote_host_from_toml, resolve_control_socket_path, resolve_owo_config_dir_from_env,
     resolve_owo_shared_config_path_from_env,
 };

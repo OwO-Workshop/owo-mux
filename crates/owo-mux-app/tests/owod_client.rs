@@ -1069,7 +1069,7 @@ fn mux_session_attention_event_enforces_4kib_limit_rejects_secrets_and_emits_ove
 fn owod_config_changed_and_kqueue_watcher_deduplicate_with_real_blake3() -> TestResult {
     use owo_mux_app::config_watcher::{ConfigDirWatcher, ConfigReloadEvent};
     use owo_mux_core::{
-        HostId, RemoteHostConfig, add_remote_host_to_config_path_with_hash, blake3_hex,
+        HostId, RemoteHostConfig, add_remote_host_to_config_path_with_hook, blake3_hex,
     };
     use std::sync::mpsc;
 
@@ -1113,10 +1113,12 @@ fn owod_config_changed_and_kqueue_watcher_deduplicate_with_real_blake3() -> Test
 
     let host = RemoteHostConfig::new(HostId::new("box1"), "Box 1", "box1")?;
     let mux_path = cfg_dir.join("mux.toml");
-    let local_hash = add_remote_host_to_config_path_with_hash(&mux_path, &host)?;
-    if let Ok(mut sup) = echo_sup.lock() {
-        sup.record_local_hash("mux.toml", &local_hash);
-    }
+    let echo_for_hook = Arc::clone(&echo_sup);
+    let local_hash = add_remote_host_to_config_path_with_hook(&mux_path, &host, |digest| {
+        if let Ok(mut sup) = echo_for_hook.lock() {
+            sup.record_local_hash("mux.toml", digest);
+        }
+    })?;
 
     let local_cfg_params = ConfigChangedParams {
         file: "mux.toml".into(),

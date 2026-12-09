@@ -692,15 +692,12 @@ pub fn parse_shared_theme_preset_toml(
     Ok(resolved)
 }
 
-/// Reads `path` with non-symlink `O_NOFOLLOW` and `MAX_OWO_SHARED_CONFIG_BYTES` bounds, returning `(content, blake3_hex)`.
-pub fn read_config_file_blake3_bounded(
-    path: &Path,
-) -> Result<Option<(String, String)>, HostConfigError> {
+/// Reads `path` with non-symlink `O_NOFOLLOW` and `MAX_OWO_SHARED_CONFIG_BYTES` bounds, returning its lowercase hex BLAKE3 digest.
+pub fn read_config_file_blake3_bounded(path: &Path) -> Result<Option<String>, HostConfigError> {
     let Some(content) = read_regular_config_file_bounded(path, MAX_OWO_SHARED_CONFIG_BYTES)? else {
         return Ok(None);
     };
-    let digest = crate::blake3::blake3_hex(content.as_bytes());
-    Ok(Some((content, digest)))
+    Ok(Some(crate::blake3::blake3_hex(content.as_bytes())))
 }
 
 /// Reads and parses `[theme].preset` from `path` with non-symlink `O_NOFOLLOW` and `MAX_OWO_SHARED_CONFIG_BYTES` bounds.
@@ -2364,8 +2361,12 @@ fn trailing_section_header_comments<'a, 'b>(lines: &'b [&'a str]) -> &'b [&'a st
 
 /// Atomically writes `mux.toml` with root `schema_version = 1`, `0o700` parent directory permissions,
 /// and `0o600` file permissions (safely tightening any legacy `0o644` file owned by the current UID),
-/// returning the written file's lowercase hex BLAKE3 digest for echo suppression.
-fn write_mux_config_atomic(primary: &Path, content: &str) -> Result<String, HostConfigError> {
+/// invoking `before_write(&digest)` before the atomic rename and returning the lowercase hex BLAKE3 digest.
+fn write_mux_config_atomic_with_hook(
+    primary: &Path,
+    content: &str,
+    before_write: impl FnOnce(&str),
+) -> Result<String, HostConfigError> {
     let normalized = ensure_mux_toml_schema_version(content);
     let digest = crate::blake3::blake3_hex(normalized.as_bytes());
     if let Some(parent) = primary.parent().filter(|dir| !dir.as_os_str().is_empty()) {
@@ -2375,6 +2376,7 @@ fn write_mux_config_atomic(primary: &Path, content: &str) -> Result<String, Host
         })?;
     }
     tighten_owned_config_file_permissions(primary);
+    before_write(&digest);
     write_text_file_atomic(primary, &normalized).map_err(|(context, err)| HostConfigError::Io {
         path: primary.display().to_string(),
         message: format!("{context}: {err}"),
@@ -2382,11 +2384,12 @@ fn write_mux_config_atomic(primary: &Path, content: &str) -> Result<String, Host
     Ok(digest)
 }
 
-/// Reads `path` (creating it if absent), appends a validated `[hosts.<id>]` entry, writes atomically
-/// (`0o600`, `sync_all`, `rename`), and returns the written file's lowercase hex BLAKE3 digest.
-pub fn add_remote_host_to_config_path_with_hash(
+/// Reads `path` (creating it if absent), appends a validated `[hosts.<id>]` entry, invokes
+/// `before_write(&blake3_hex)` before atomic rename (`0o600`, `sync_all`, `rename`), and returns the digest.
+pub fn add_remote_host_to_config_path_with_hook(
     path: &Path,
     host: &RemoteHostConfig,
+    before_write: impl FnOnce(&str),
 ) -> Result<String, HostConfigError> {
     host.validate()?;
     let existing = match read_default_config_file(path) {
@@ -2400,7 +2403,16 @@ pub fn add_remote_host_to_config_path_with_hash(
         }
     };
     let updated = add_remote_host_to_toml(&existing, host)?;
-    write_mux_config_atomic(path, &updated)
+    write_mux_config_atomic_with_hook(path, &updated, before_write)
+}
+
+/// Reads `path` (creating it if absent), appends a validated `[hosts.<id>]` entry, writes atomically
+/// (`0o600`, `sync_all`, `rename`), and returns the written file's lowercase hex BLAKE3 digest.
+pub fn add_remote_host_to_config_path_with_hash(
+    path: &Path,
+    host: &RemoteHostConfig,
+) -> Result<String, HostConfigError> {
+    add_remote_host_to_config_path_with_hook(path, host, |_| {})
 }
 
 /// Reads `path` (creating it if absent), appends a validated `[hosts.<id>]` entry, and writes atomically (`0o600`, `sync_all`, `rename`).
@@ -2421,10 +2433,11 @@ pub fn add_remote_host_to_config_path_with_legacy(
 }
 
 /// Reads `path`, removes the remote Host matching `host_id` while preserving all other sections,
-/// and writes atomically if changed (`PROG-074`), returning `Some(blake3_hex)` when written.
-pub fn remove_remote_host_from_config_path_with_hash(
+/// invokes `before_write(&blake3_hex)` before atomic rename if changed (`PROG-074`), and returns `Some(digest)`.
+pub fn remove_remote_host_from_config_path_with_hook(
     path: &Path,
     host_id: &HostId,
+    before_write: impl FnOnce(&str),
 ) -> Result<Option<String>, HostConfigError> {
     let existing = match read_default_config_file(path) {
         Ok(Some(content)) => content,
@@ -2438,10 +2451,19 @@ pub fn remove_remote_host_from_config_path_with_hash(
     };
     let (updated, removed) = remove_remote_host_from_toml(&existing, host_id)?;
     if removed {
-        let digest = write_mux_config_atomic(path, &updated)?;
+        let digest = write_mux_config_atomic_with_hook(path, &updated, before_write)?;
         return Ok(Some(digest));
     }
     Ok(None)
+}
+
+/// Reads `path`, removes the remote Host matching `host_id` while preserving all other sections,
+/// and writes atomically if changed (`PROG-074`), returning `Some(blake3_hex)` when written.
+pub fn remove_remote_host_from_config_path_with_hash(
+    path: &Path,
+    host_id: &HostId,
+) -> Result<Option<String>, HostConfigError> {
+    remove_remote_host_from_config_path_with_hook(path, host_id, |_| {})
 }
 
 /// Reads `path`, removes the remote Host matching `host_id` while preserving all other sections, and writes atomically if changed (`PROG-074`).

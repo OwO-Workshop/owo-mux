@@ -56,7 +56,7 @@ use owo_mux_core::{
     TicketsStateSnapshot, TmuxPaneInfo, ToastAction, ToastActionButton, ToastCenter,
     ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
     UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UnixSpeakBridgeClient,
-    UsageCacheState, WebViewBounds, WindowsStateSnapshot, add_remote_host_to_config_path_with_hash,
+    UsageCacheState, WebViewBounds, WindowsStateSnapshot, add_remote_host_to_config_path_with_hook,
     apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
     apply_restored_session_metadata, artifact_kind_wire_name, build_ambient_webview_snapshot,
     build_attach_pane_palette_item, build_daily_audit_nudge_prompt,
@@ -82,7 +82,7 @@ use owo_mux_core::{
     plan_worktree_dispatch_with_registry, probe_speak_store_fingerprint,
     project_status_bar_audit_pill, project_status_bar_folder_name, project_status_bar_for_agent,
     quota_provider_for_agent, record_dismissed_remote_pane,
-    remove_remote_host_from_config_path_with_hash, resolve_active_context_plugin,
+    remove_remote_host_from_config_path_with_hook, resolve_active_context_plugin,
     resolve_active_session_repo, resolve_addon_lifecycle_command, resolve_and_parse_ghostty_import,
     resolve_cmd_hover_link, resolve_launch_invocation, resolve_owo_cli_binary,
     resolve_relative_artifact_path, resolve_restored_working_directory,
@@ -10875,11 +10875,13 @@ impl CockpitShell {
             return Err("Unable to resolve ~/.config/owo/mux.toml ($HOME unset).".into());
         };
 
-        let digest = add_remote_host_to_config_path_with_hash(&config_path, &config)
-            .map_err(|err| err.to_string())?;
-        if let Ok(mut sup) = self.echo_suppressor.lock() {
-            sup.record_local_hash(MUX_CONFIG_FILE_NAME, &digest);
-        }
+        let echo_for_write = Arc::clone(&self.echo_suppressor);
+        add_remote_host_to_config_path_with_hook(&config_path, &config, |digest| {
+            if let Ok(mut sup) = echo_for_write.lock() {
+                sup.record_local_hash(MUX_CONFIG_FILE_NAME, digest);
+            }
+        })
+        .map_err(|err| err.to_string())?;
 
         let remote_backend = match RemoteTmuxSessionBackend::new_with_wakeup(
             config.clone(),
@@ -10887,20 +10889,7 @@ impl CockpitShell {
         ) {
             Ok(backend) => backend,
             Err(err) => {
-                match remove_remote_host_from_config_path_with_hash(&config_path, &config.id) {
-                    Ok(Some(rollback_digest)) => {
-                        if let Ok(mut sup) = self.echo_suppressor.lock() {
-                            sup.record_local_hash(MUX_CONFIG_FILE_NAME, &rollback_digest);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(rollback_err) => {
-                        eprintln!(
-                            "owo-mux failed to roll back mux.toml for host `{}`: {rollback_err}",
-                            config.id
-                        );
-                    }
-                }
+                self.rollback_remote_host_config(&config_path, &config.id);
                 return Err(err.to_string());
             }
         };
@@ -10913,19 +10902,7 @@ impl CockpitShell {
                 backend.finish_shutdown();
             })
             .detach();
-            match remove_remote_host_from_config_path_with_hash(&config_path, &host_id) {
-                Ok(Some(rollback_digest)) => {
-                    if let Ok(mut sup) = self.echo_suppressor.lock() {
-                        sup.record_local_hash(MUX_CONFIG_FILE_NAME, &rollback_digest);
-                    }
-                }
-                Ok(None) => {}
-                Err(rollback_err) => {
-                    eprintln!(
-                        "owo-mux failed to roll back mux.toml for host `{host_id}`: {rollback_err}"
-                    );
-                }
-            }
+            self.rollback_remote_host_config(&config_path, &host_id);
             return Err(err.to_string());
         }
 
@@ -10969,18 +10946,50 @@ impl CockpitShell {
             return Err("Unable to resolve ~/.config/owo/mux.toml ($HOME unset).".into());
         };
 
-        if let Some(digest) = remove_remote_host_from_config_path_with_hash(&config_path, host_id)
-            .map_err(|err| err.to_string())?
-            && let Ok(mut sup) = self.echo_suppressor.lock()
-        {
-            sup.record_local_hash(MUX_CONFIG_FILE_NAME, &digest);
-        }
+        let echo_for_remove = Arc::clone(&self.echo_suppressor);
+        remove_remote_host_from_config_path_with_hook(&config_path, host_id, |digest| {
+            if let Ok(mut sup) = echo_for_remove.lock() {
+                sup.record_local_hash(MUX_CONFIG_FILE_NAME, digest);
+            }
+        })
+        .map_err(|err| err.to_string())?;
 
         let detached_session_ids = self
             .runtime
             .unregister_remote_host(host_id)
             .map_err(|err| err.to_string())?;
 
+        self.detach_remote_host_runtime(host_id, &detached_session_ids, cx);
+        self.last_error = None;
+        self.sync_active_session_repo(cx);
+        self.sync_tickets_to_controller();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Rolls back a failed remote-host `mux.toml` write while recording the restored digest in `echo_suppressor`.
+    fn rollback_remote_host_config(&self, config_path: &Path, host_id: &HostId) {
+        let echo_for_rollback = Arc::clone(&self.echo_suppressor);
+        if let Err(rollback_err) =
+            remove_remote_host_from_config_path_with_hook(config_path, host_id, |digest| {
+                if let Ok(mut sup) = echo_for_rollback.lock() {
+                    sup.record_local_hash(MUX_CONFIG_FILE_NAME, digest);
+                }
+            })
+        {
+            eprintln!("owo-mux failed to roll back mux.toml for host `{host_id}`: {rollback_err}");
+        }
+    }
+
+    /// Cleans up all in-memory UI, buddy, monitor, and backend state for an unregistered remote Host.
+    fn detach_remote_host_runtime(
+        &mut self,
+        host_id: &HostId,
+        detached_session_ids: &[SessionId],
+        cx: &mut Context<Self>,
+    ) {
         self.remote_host_configs.remove(host_id);
         self.status_bar_usage_by_host
             .retain(|(cached_host, _), _| cached_host != host_id);
@@ -11009,7 +11018,7 @@ impl CockpitShell {
             .detach();
         }
 
-        for session_id in &detached_session_ids {
+        for session_id in detached_session_ids {
             self.live_saved_session_slots.remove(session_id);
         }
         self.buddies
@@ -11062,13 +11071,6 @@ impl CockpitShell {
 
         self.cached_snapshot = None;
         self.snapshot_dirty = true;
-        self.last_error = None;
-        self.sync_active_session_repo(cx);
-        self.sync_tickets_to_controller();
-        self.persist_sessions_now();
-        self.reschedule_deadline_timer(cx);
-        cx.notify();
-        Ok(())
     }
 
     /// Synchronizes live preferences and enqueues `self.app_settings` for atomic persistence to `settings.json` (`0o600`) on the coalescing E-core writer.
@@ -14888,17 +14890,26 @@ impl CockpitShell {
         }
         if event.file == MUX_CONFIG_FILE_NAME {
             self.reload_configured_apps(cx);
-            if let Ok(bridge_cfg) = TerminalBridgeConfig::load_default()
-                && bridge_cfg.enabled != self.terminal_bridge.is_some()
-            {
-                self.terminal_bridge = TerminalBridgeController::start_if_enabled(bridge_cfg);
-                self.sync_terminal_bridge(self.elapsed_ms());
-                changed = true;
+            match TerminalBridgeConfig::load_default() {
+                Ok(bridge_cfg) if bridge_cfg.enabled != self.terminal_bridge.is_some() => {
+                    self.terminal_bridge = TerminalBridgeController::start_if_enabled(bridge_cfg);
+                    self.sync_terminal_bridge(self.elapsed_ms());
+                    changed = true;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("owo-mux: config hot-reload terminal_bridge warning: {err}");
+                }
             }
-            if let Some(config_path) = self.host_config_path.clone()
-                && let Ok(parsed) = OwoMuxConfig::load_from_path(&config_path)
-            {
-                changed |= self.reconcile_remote_hosts_from_config(parsed.hosts, cx);
+            if let Some(config_path) = self.host_config_path.clone() {
+                match OwoMuxConfig::load_from_path(&config_path) {
+                    Ok(parsed) => {
+                        changed |= self.reconcile_remote_hosts_from_config(parsed.hosts, cx);
+                    }
+                    Err(err) => {
+                        eprintln!("owo-mux: config hot-reload hosts warning: {err}");
+                    }
+                }
             }
         }
         changed
@@ -14911,26 +14922,24 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> bool {
         let mut changed = false;
+        let mut detached_any = false;
         let desired_ids: HashSet<HostId> = desired_remotes.iter().map(|r| r.id.clone()).collect();
         let existing_ids: Vec<HostId> = self.remote_host_configs.keys().cloned().collect();
 
         for old_id in existing_ids {
-            if !desired_ids.contains(&old_id)
-                && self.runtime.unregister_remote_host(&old_id).is_ok()
-            {
-                self.remote_host_configs.remove(&old_id);
-                if let Some(mut remote) = self
-                    .runtime
-                    .session_backend_mut()
-                    .remove_remote_host(&old_id)
-                {
-                    remote.begin_shutdown();
-                    spawn_on_qos_queue(ThreadQosClass::Background, move || {
-                        remote.finish_shutdown();
-                    })
-                    .detach();
+            if !desired_ids.contains(&old_id) {
+                match self.runtime.unregister_remote_host(&old_id) {
+                    Ok(detached_session_ids) => {
+                        detached_any |= !detached_session_ids.is_empty();
+                        self.detach_remote_host_runtime(&old_id, &detached_session_ids, cx);
+                        changed = true;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "owo-mux: config hot-reload failed to unregister host `{old_id}`: {err}"
+                        );
+                    }
                 }
-                changed = true;
             }
         }
 
@@ -14940,22 +14949,53 @@ impl CockpitShell {
             {
                 continue;
             }
-            if let Ok(backend) = RemoteTmuxSessionBackend::new_with_wakeup(
+            match RemoteTmuxSessionBackend::new_with_wakeup(
                 remote.clone(),
                 self.pty_wakeup_signal.clone(),
-            ) && self.runtime.register_host(remote.to_host()).is_ok()
-            {
-                let host_id = remote.id.clone();
-                self.remote_host_configs.insert(host_id.clone(), remote);
-                self.runtime
-                    .session_backend_mut()
-                    .add_remote_host(host_id, backend);
-                changed = true;
+            ) {
+                Ok(mut backend) => {
+                    if let Err(err) = self.runtime.register_host(remote.to_host()) {
+                        eprintln!(
+                            "owo-mux: config hot-reload failed to register host `{}`: {err}",
+                            remote.id
+                        );
+                        backend.begin_shutdown();
+                        spawn_on_qos_queue(ThreadQosClass::Background, move || {
+                            backend.finish_shutdown();
+                        })
+                        .detach();
+                        continue;
+                    }
+                    let host_id = remote.id.clone();
+                    self.remote_host_configs.insert(host_id.clone(), remote);
+                    self.runtime
+                        .session_backend_mut()
+                        .add_remote_host(host_id, backend);
+                    changed = true;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "owo-mux: config hot-reload failed to start backend for host `{}`: {err}",
+                        remote.id
+                    );
+                }
             }
         }
 
         if changed {
-            self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+            self.sync_active_session_repo(cx);
+            self.sync_tickets_to_controller();
+            self.persist_sessions_now();
+            let mask = if detached_any {
+                PanelDirtyMask::SIDEBAR
+                    .union(PanelDirtyMask::TERMINAL)
+                    .union(PanelDirtyMask::AMBIENT)
+                    .union(PanelDirtyMask::STATUS_BAR)
+            } else {
+                PanelDirtyMask::SIDEBAR
+            };
+            self.notify_panels(mask, cx);
+            self.reschedule_deadline_timer(cx);
             cx.notify();
         }
         changed
