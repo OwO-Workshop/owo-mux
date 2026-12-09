@@ -1,15 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_mux_app::file_drop::{
-    FileDropError, MAX_REMOTE_DROP_TRANSFER_BYTES, build_local_tar_args,
-    build_remote_staging_script, build_remote_staging_ssh_args, build_remote_subdir_extract_script,
-    build_staged_remote_paths, cleanup_materialized_drop_paths, create_per_drop_cache_subdir,
-    ensure_drop_cache_dir, format_staging_status_banner, materialize_dropped_image_png,
-    next_drop_id, parse_remote_staging_dir, plan_drop_entries, prune_stale_drop_cache_entries,
-    stage_dropped_paths_with_executor, validate_local_drop_total_bytes,
+    DEFAULT_REMOTE_DROP_TRANSFER_TIMEOUT, FileDropError, MAX_REMOTE_DROP_TRANSFER_BYTES,
+    build_local_tar_args, build_remote_staging_script, build_remote_staging_ssh_args,
+    build_remote_subdir_extract_script, build_staged_remote_paths,
+    cleanup_materialized_drop_paths, create_per_drop_cache_subdir, ensure_drop_cache_dir,
+    format_staging_status_banner, materialize_dropped_image_png, next_drop_id,
+    parse_remote_staging_dir, plan_drop_entries, prune_stale_drop_cache_entries,
+    stage_dropped_paths_with_executor, stage_dropped_paths_with_executor_timeout,
+    validate_local_drop_total_bytes,
 };
 use owo_mux_core::{
     DEFAULT_SSH_CONNECT_TIMEOUT_SECS, HostId, RemoteHostConfig, command_control_socket_path_checked,
@@ -447,5 +449,50 @@ fn remote_transfer_size_guard_enforces_limit_across_files_and_nested_directories
             max_bytes: 64
         })
     ));
+    Ok(())
+}
+
+#[test]
+fn remote_transfer_wall_clock_timeout_kills_wedged_receiver_and_returns_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert!(DEFAULT_REMOTE_DROP_TRANSFER_TIMEOUT >= Duration::from_secs(30));
+
+    let temp = TempTestDir::create("transfer-timeout")?;
+    let file = temp.path().join("payload.txt");
+    fs::write(&file, b"stuck-transfer-payload")?;
+    let staging_root = temp.path().join("staging");
+    fs::create_dir_all(&staging_root)?;
+    let staging_root_str = staging_root
+        .to_str()
+        .ok_or("test staging path must be UTF-8")?;
+
+    let started = Instant::now();
+    let result = stage_dropped_paths_with_executor_timeout(
+        &[file],
+        "wedged-host",
+        "drop-timeout-1",
+        Some(staging_root_str),
+        Duration::from_millis(150),
+        |_remote_script| {
+            let mut cmd = Command::new("/bin/sh");
+            // Trailing `; true` forces a forked grandchild (`sleep`) holding stdout/stderr open.
+            cmd.arg("-c").arg("sleep 30; true");
+            cmd
+        },
+    );
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "wedged transfer should fail promptly after timeout, took {elapsed:?}"
+    );
+    assert!(
+        matches!(
+            result,
+            Err(FileDropError::TransferFailed { ref host, ref message })
+                if host == "wedged-host" && message.contains("timed out")
+        ),
+        "expected TransferFailed timeout error, got {result:?}"
+    );
     Ok(())
 }
