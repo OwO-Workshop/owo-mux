@@ -235,17 +235,12 @@ pub(crate) fn render_helper_context_panel(
             .child(terminal_surface)
             .into_any_element()
     } else {
-        let exited_with_error = controller
+        let exited_helper = controller
             .sessions()
             .iter()
             .rev()
-            .find(|session| session.is_helper && session.pty_exited)
-            .is_some_and(|session| session.status == SessionStatus::Error);
-        let status_copy = if exited_with_error {
-            "OwO Helper exited with an error."
-        } else {
-            "Start OwO Helper to chat with your configured agent."
-        };
+            .find(|session| session.is_helper && session.pty_exited);
+        let status_copy = format_helper_empty_state_copy(exited_helper);
         super::render_empty_state_panel(
             super::EmptyStatePanelSpec {
                 id: "right-drawer-helper-empty",
@@ -276,4 +271,58 @@ pub(crate) fn render_helper_context_panel(
         .flex_col()
         .child(header)
         .child(body)
+}
+
+/// Formats the Helper panel empty-state body copy, including `error_message` when the exited Helper errored.
+pub(crate) fn format_helper_empty_state_copy(exited_helper: Option<&owo_mux_core::Session>) -> String {
+    match exited_helper {
+        Some(session) if session.status == SessionStatus::Error => {
+            match session
+                .error_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|msg| !msg.is_empty())
+            {
+                Some(message) => format!("OwO Helper exited with an error:\n{message}"),
+                None => "OwO Helper exited with an error.".to_string(),
+            }
+        }
+        _ => "Start OwO Helper to chat with your configured agent.".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_helper_empty_state_copy;
+    use owo_mux_core::{CockpitController, Host, HostId, SessionStatus};
+
+    #[test]
+    fn helper_empty_state_copy_surfaces_error_message_or_fallback() -> Result<(), owo_mux_core::CoreError> {
+        assert_eq!(
+            format_helper_empty_state_copy(None),
+            "Start OwO Helper to chat with your configured agent."
+        );
+
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let id = controller.create_session(&HostId::new("local"), "OwO Helper".into(), None)?;
+        controller.mark_session_pty_exited(id)?;
+        controller.set_session_status(id, SessionStatus::Error)?;
+        let session = controller
+            .session(id)
+            .ok_or(owo_mux_core::CoreError::UnknownSession(id))?;
+        assert_eq!(
+            format_helper_empty_state_copy(Some(session)),
+            "OwO Helper exited with an error."
+        );
+
+        controller.set_session_error_message(id, Some("Process exited with code 127".into()))?;
+        let errored = controller
+            .session(id)
+            .ok_or(owo_mux_core::CoreError::UnknownSession(id))?;
+        assert_eq!(
+            format_helper_empty_state_copy(Some(errored)),
+            "OwO Helper exited with an error:\nProcess exited with code 127"
+        );
+        Ok(())
+    }
 }

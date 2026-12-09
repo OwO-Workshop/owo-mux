@@ -2529,6 +2529,12 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     }
 
     fn mark_disconnected(&mut self, reason: String) {
+        owo_mux_core::log_session_error(
+            "remote_tmux::mark_disconnected",
+            None,
+            Some(self.host_config.id.as_str()),
+            &reason,
+        );
         self.flow.clear();
         self.pending_liveness_refresh = false;
         for bound in self.sessions_by_id.values_mut() {
@@ -3856,6 +3862,13 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     /// Forgets a Session whose spawn failed and reports `err` as its `SessionOutputEvent::Error`, unless the user
     /// already closed it (the backend dropped it from `known_sessions` on close).
     fn fail_spawn(&mut self, session_id: SessionId, err: &CoreError) {
+        let err_message = err.to_string();
+        owo_mux_core::log_session_error(
+            "remote_tmux::fail_spawn",
+            Some(session_id),
+            Some(self.host_config.id.as_str()),
+            &err_message,
+        );
         eprintln!(
             "owo-mux remote tmux ({}) fail_spawn: session_id={} err={err}",
             self.host_config.id,

@@ -1477,6 +1477,23 @@ where
                             Err(err) => Err(err),
                         };
                     let status_result = self.sync_session_status(session_id, status);
+                    if status == SessionStatus::Error {
+                        let has_existing_message = self
+                            .controller
+                            .session(session_id)
+                            .and_then(|session| session.error_message.as_ref())
+                            .is_some();
+                        if !has_existing_message {
+                            let reason = match exit_code {
+                                Some(code) => format!("Process exited with code {code}"),
+                                None => "Process exited with an error".to_string(),
+                            };
+                            let _ = ignore_unknown_session(
+                                self.controller
+                                    .set_session_error_message(session_id, Some(reason)),
+                            );
+                        }
+                    }
                     if matches!(telemetry_result, Ok(true))
                         || matches!(agent_result, Ok(true))
                         || matches!(pty_exited_result, Ok(true))
@@ -1531,6 +1548,16 @@ where
                                 .set_session_error_message(session_id, Some(message.clone())),
                         );
                     }
+                    let host_id = self
+                        .controller
+                        .session(session_id)
+                        .map(|session| session.host_id.as_str());
+                    crate::file_logger::log_session_error(
+                        "SessionOutputEvent::Error",
+                        Some(session_id),
+                        host_id,
+                        &message,
+                    );
                     if first_error.is_none() {
                         first_error =
                             Some(CoreError::backend(format!("session {session_id}"), message));

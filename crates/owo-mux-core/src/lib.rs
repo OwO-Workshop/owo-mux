@@ -18,6 +18,7 @@ mod debug_perf;
 mod domain;
 mod ecosystem_state;
 mod error;
+mod file_logger;
 mod ghostty_config;
 mod host_config;
 mod icon_packs;
@@ -241,6 +242,10 @@ pub use ecosystem_state::{
     summary_state_priority,
 };
 pub use error::CoreError;
+pub use file_logger::{
+    DEFAULT_LOG_MAX_BYTES, RollingFileLogger, default_log_path, format_log_line,
+    format_utc_timestamp, init_default_file_logger, init_file_logger, log_session_error,
+};
 pub use ghostty_config::{
     DEFAULT_GHOSTTY_MACOS_RELATIVE_PATH, DEFAULT_GHOSTTY_XDG_RELATIVE_PATH, GhosttyConfigError,
     GhosttyImportReport, MAX_GHOSTTY_CONFIG_BYTES, default_ghostty_config_paths,
