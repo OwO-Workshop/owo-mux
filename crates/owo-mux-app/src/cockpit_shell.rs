@@ -1804,9 +1804,9 @@ impl CockpitShell {
         let terminal_drop_observer =
             macos_window::TerminalDropObserver::attach(window, Arc::clone(&terminal_drop_bridge));
         if terminal_drop_observer.is_none() {
-            eprintln!(
-                "owo-mux: warning: failed to attach macOS TerminalDropObserver; native drag-and-drop bridge disabled"
-            );
+            let msg = "failed to attach macOS TerminalDropObserver; native drag-and-drop bridge disabled";
+            owo_mux_core::log_session_error("dnd.attach", None, None, msg);
+            eprintln!("owo-mux: warning: {msg}");
         }
 
         let mut center_webview = CenterStageWebViewHost::new(theme_colors, false);
@@ -18031,11 +18031,23 @@ impl CockpitShell {
         let (target_session_id, mut panel_mask) = match target {
             macos_window::TerminalDropTarget::CenterTerminal => {
                 if dropped_paths.is_empty() || !self.center_webview.is_terminal() {
+                    let reason = if dropped_paths.is_empty() {
+                        "skipped center terminal drop: empty path list"
+                    } else {
+                        "skipped center terminal drop: center stage is not showing a terminal"
+                    };
+                    owo_mux_core::log_session_error("dnd.drop_skip", None, None, reason);
                     self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                     return;
                 }
                 let blur_mask = blur_docked_helper_pane(&mut self.helper_pane_focused);
                 let Some(session_id) = self.runtime.controller().active_session_id() else {
+                    owo_mux_core::log_session_error(
+                        "dnd.drop_skip",
+                        None,
+                        None,
+                        "skipped center terminal drop: no active session",
+                    );
                     self.notify_panels(PanelDirtyMask::TERMINAL.union(blur_mask), cx);
                     return;
                 };
@@ -18043,10 +18055,22 @@ impl CockpitShell {
             }
             macos_window::TerminalDropTarget::HelperTerminal => {
                 if dropped_paths.is_empty() || !self.is_docked_helper_visible() {
+                    let reason = if dropped_paths.is_empty() {
+                        "skipped helper terminal drop: empty path list"
+                    } else {
+                        "skipped helper terminal drop: docked helper panel is not visible"
+                    };
+                    owo_mux_core::log_session_error("dnd.drop_skip", None, None, reason);
                     self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                     return;
                 }
                 let Some(helper_id) = self.runtime.controller().helper_session_id() else {
+                    owo_mux_core::log_session_error(
+                        "dnd.drop_skip",
+                        None,
+                        None,
+                        "skipped helper terminal drop: no active helper session",
+                    );
                     self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                     return;
                 };
@@ -18075,6 +18099,12 @@ impl CockpitShell {
             })
             .cloned()
         else {
+            owo_mux_core::log_session_error(
+                "dnd.drop_skip",
+                Some(target_session_id),
+                None,
+                "skipped file drop: target session is an external app/webview or its host was not found",
+            );
             self.notify_panels(panel_mask, cx);
             return;
         };
@@ -22241,6 +22271,7 @@ impl CockpitShell {
                     is_focused: helper_is_focused,
                     drag_hover_active: self.native_drag_hover_target
                         == Some(macos_window::TerminalDropTarget::HelperTerminal),
+                    can_accept_drop: !self.has_open_overlay(controller.active_session_id()),
                     terminal_bg: helper_terminal_bg,
                 },
                 addons: &self.addons_state,

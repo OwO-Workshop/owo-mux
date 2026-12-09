@@ -27,6 +27,10 @@ name = "app_menu_dispatch_headless"
 harness = false
 
 [[test]]
+name = "macos_dnd_headless"
+harness = false
+
+[[test]]
 name = "owo_mux_smoke_e2e"
 required-features = ["sim-harness"]
 

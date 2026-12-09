@@ -809,21 +809,35 @@ pub(crate) fn negotiate_drag_operation_bits(source_mask: usize) -> usize {
     }
 }
 
-/// Returns `true` for transient macOS screenshot/promise staging paths (e.g. `TemporaryItems` or
-/// `screencaptureui`) that must not short-circuit `NSFilePromiseReceiver` materialization.
+/// Returns `true` for transient macOS screenshot/promise staging paths (e.g. a `TemporaryItems`,
+/// `screencaptureui`, or `NSIRD_screencaptureui*` parent directory component) that must not
+/// short-circuit `NSFilePromiseReceiver` materialization when a file promise is present.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn is_transient_promise_path(path: &std::path::Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    lower.contains("temporaryitems") || lower.contains("screencaptureui")
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    parent.components().any(|component| {
+        let std::path::Component::Normal(os_str) = component else {
+            return false;
+        };
+        let lower = os_str.to_string_lossy().to_ascii_lowercase();
+        lower == "temporaryitems"
+            || lower == "screencaptureui"
+            || lower.starts_with("nsird_screencaptureui")
+    })
 }
 
-/// Filters pasteboard file URLs to existing, non-transient local paths so floating screenshot
-/// thumbnails and pending file promises fall through to `NSFilePromiseReceiver`.
+/// Filters pasteboard file URLs to existing local paths, deferring transient macOS staging paths
+/// only when the pasteboard also advertises a file promise (`NSFilePromiseReceiver`).
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn filter_ready_file_url_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn filter_ready_file_url_paths(
+    paths: Vec<PathBuf>,
+    has_file_promises: bool,
+) -> Vec<PathBuf> {
     paths
         .into_iter()
-        .filter(|path| !is_transient_promise_path(path) && path.exists())
+        .filter(|path| path.exists() && (!has_file_promises || !is_transient_promise_path(path)))
         .collect()
 }
 
@@ -1093,12 +1107,19 @@ fn expected_promise_callbacks_for_file_names(file_names_len: usize) -> usize {
     file_names_len.max(1)
 }
 
+/// Maximum time to wait for a multi-file `NSFilePromiseReceiver` batch before flushing partial
+/// paths or reporting a timeout error and releasing retained AppKit objects.
+#[cfg(any(target_os = "macos", test))]
+const FILE_PROMISE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Retains async file-promise resources (`NSOperationQueue` and `NSFilePromiseReceiver`s)
-/// until every expected promise callback has finished, then drops them exactly once.
+/// until every expected promise callback has finished or the timeout watchdog expires, then drops
+/// them exactly once.
 #[cfg(any(target_os = "macos", test))]
 struct InFlightPromiseRetainer<T> {
     remaining: std::sync::atomic::AtomicUsize,
     retained: Mutex<Option<T>>,
+    done_cv: std::sync::Condvar,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1108,29 +1129,99 @@ impl<T> InFlightPromiseRetainer<T> {
         Self {
             remaining: std::sync::atomic::AtomicUsize::new(expected_callbacks),
             retained: Mutex::new((expected_callbacks > 0).then_some(payload)),
+            done_cv: std::sync::Condvar::new(),
         }
     }
 
     /// Records one completed callback and drops the retained payload once the count reaches zero.
     fn finish_one(&self) -> PromiseBatchStep {
-        let prev = self.remaining.fetch_update(
+        let prev = self.remaining.try_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
             |current| current.checked_sub(1),
         );
         match prev {
             Ok(1) => {
-                let released = self
-                    .retained
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take();
+                let released = {
+                    let mut guard = self
+                        .retained
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let released = guard.take();
+                    self.done_cv.notify_all();
+                    released
+                };
                 drop(released);
                 PromiseBatchStep::Completed
             }
             Ok(_) => PromiseBatchStep::Pending,
             Err(_) => PromiseBatchStep::Overflow,
         }
+    }
+
+    /// Forces completion if callbacks are still pending, releasing retained resources once.
+    /// Returns `true` iff this call transitioned the batch from pending to completed.
+    fn expire(&self) -> bool {
+        let prev = self.remaining.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if prev == 0 {
+            return false;
+        }
+        let released = {
+            let mut guard = self
+                .retained
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let released = guard.take();
+            self.done_cv.notify_all();
+            released
+        };
+        drop(released);
+        true
+    }
+
+    /// Returns `true` once all callbacks have completed or the watchdog has expired the batch.
+    fn is_completed(&self) -> bool {
+        self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
+
+    /// Spawns a bounded watchdog thread that wakes immediately on normal completion or invokes
+    /// `on_timeout` once after `timeout` if callbacks stall.
+    fn spawn_watchdog(
+        self: &Arc<Self>,
+        timeout: std::time::Duration,
+        on_timeout: impl FnOnce() + Send + 'static,
+    ) where
+        T: Send + 'static,
+    {
+        let retainer = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("owo-dnd-promise-watchdog".to_string())
+            .spawn(move || {
+                let deadline = std::time::Instant::now() + timeout;
+                let mut guard = retainer
+                    .retained
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                while guard.is_some() {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let wait_for = deadline.saturating_duration_since(now);
+                    let (next_guard, wait_res) = retainer
+                        .done_cv
+                        .wait_timeout(guard, wait_for)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard = next_guard;
+                    if wait_res.timed_out() {
+                        break;
+                    }
+                }
+                drop(guard);
+                if retainer.expire() {
+                    on_timeout();
+                }
+            });
     }
 
     /// Returns `true` while the retained payload is still held alive.
@@ -1156,16 +1247,31 @@ impl TerminalDropObserver {
     pub fn attach(window: &Window, bridge: Arc<TerminalDropBridge>) -> Option<Self> {
         #[cfg(target_os = "macos")]
         {
-            let window_handle = HasWindowHandle::window_handle(window).ok()?;
+            let window_handle = match HasWindowHandle::window_handle(window) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    owo_mux_core::log_session_error(
+                        "dnd.attach",
+                        None,
+                        None,
+                        &format!("failed to read GPUI raw window handle: {err}"),
+                    );
+                    return None;
+                }
+            };
             match window_handle.as_raw() {
                 RawWindowHandle::AppKit(appkit_handle) => {
-                    let inner = macos_ffi::MacosTerminalDropObserver::attach(
-                        appkit_handle.ns_view.as_ptr(),
-                        bridge,
-                    )?;
-                    Some(Self { _inner: inner })
+                    Self::attach_ns_view_ptr(appkit_handle.ns_view.as_ptr(), bridge)
                 }
-                _ => None,
+                _ => {
+                    owo_mux_core::log_session_error(
+                        "dnd.attach",
+                        None,
+                        None,
+                        "GPUI window handle was not AppKit; native drag-and-drop bridge disabled",
+                    );
+                    None
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -1173,6 +1279,16 @@ impl TerminalDropObserver {
             let _ = (window, bridge);
             None
         }
+    }
+
+    /// Attaches the drag-and-drop observer directly to an AppKit `NSView` pointer on the main thread.
+    #[cfg(target_os = "macos")]
+    pub fn attach_ns_view_ptr(
+        ns_view_ptr: *mut std::ffi::c_void,
+        bridge: Arc<TerminalDropBridge>,
+    ) -> Option<Self> {
+        let inner = macos_ffi::MacosTerminalDropObserver::attach(ns_view_ptr, bridge)?;
+        Some(Self { _inner: inner })
     }
 }
 
@@ -1216,8 +1332,9 @@ mod macos_ffi {
     };
 
     use super::{
-        BorderlessFullScreenState, CocoaRect, FrontmostAppInfo, InFlightPromiseRetainer,
-        PromiseBatchStep, StageRectHub, TerminalDropBridge, TerminalDropTarget,
+        BorderlessFullScreenState, CocoaRect, FILE_PROMISE_TIMEOUT, FrontmostAppInfo,
+        InFlightPromiseRetainer, PromiseBatchStep, StageRectHub, TerminalDropBridge,
+        TerminalDropTarget,
         WindowStageMetrics, expected_promise_callbacks_for_file_names, filter_ready_file_url_paths,
         negotiate_drag_operation_bits, validate_cg_window_id,
     };
@@ -1661,10 +1778,12 @@ mod macos_ffi {
             return prev_imp;
         }
         if method.is_null() {
-            eprintln!(
-                "owo-mux: warning: failed to install drag hook {} on window class",
+            let msg = format!(
+                "failed to install drag hook {} on window class",
                 sel.name().to_string_lossy()
             );
+            owo_mux_core::log_session_error("dnd.hook", None, None, &msg);
+            eprintln!("owo-mux: warning: {msg}");
             return None;
         }
         unsafe { objc2::ffi::method_setImplementation(method, replacement) }
@@ -1675,7 +1794,9 @@ mod macos_ffi {
         let window_obj: *const AnyObject = (ns_window as *const NSWindow).cast();
         let cls: *const AnyClass = unsafe { msg_send![window_obj, class] };
         if cls.is_null() {
-            eprintln!("owo-mux: warning: NSWindow returned null class while installing drag hooks");
+            let msg = "NSWindow returned null class while installing drag hooks";
+            owo_mux_core::log_session_error("dnd.hook", None, None, msg);
+            eprintln!("owo-mux: warning: {msg}");
             return;
         }
         let cls_key = cls as usize;
@@ -1752,10 +1873,22 @@ mod macos_ffi {
     ) -> Option<(f32, f32)> {
         let ns_window = unsafe { window_obj.cast::<NSWindow>().as_ref()? };
         let drag_loc: NSPoint = unsafe { msg_send![dragging_info, draggingLocation] };
-        let content_height = ns_window
-            .contentView()
-            .map(|view| view.frame().size.height)
-            .unwrap_or_else(|| ns_window.contentRectForFrameRect(ns_window.frame()).size.height);
+        if let Some(content_view) = ns_window.contentView() {
+            let local_pt: NSPoint = unsafe {
+                msg_send![
+                    &*content_view,
+                    convertPoint: drag_loc,
+                    fromView: ptr::null::<AnyObject>()
+                ]
+            };
+            let y = if content_view.isFlipped() {
+                local_pt.y
+            } else {
+                content_view.bounds().size.height - local_pt.y
+            };
+            return Some((local_pt.x as f32, y as f32));
+        }
+        let content_height = ns_window.contentRectForFrameRect(ns_window.frame()).size.height;
         Some((drag_loc.x as f32, (content_height - drag_loc.y) as f32))
     }
 
@@ -1807,6 +1940,44 @@ mod macos_ffi {
     pub(super) fn pasteboard_has_supported_payload(pasteboard: &NSPasteboard) -> bool {
         let types = supported_drag_types();
         pasteboard.availableTypeFromArray(&types).is_some()
+    }
+
+    /// Returns `true` when the pasteboard advertises at least one `NSFilePromiseReceiver` type.
+    pub(super) fn pasteboard_has_file_promises(pasteboard: &NSPasteboard) -> bool {
+        let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
+        pasteboard.availableTypeFromArray(&promise_types).is_some()
+    }
+
+    /// Formats the pasteboard's advertised UTI/type list for concise diagnostic logging.
+    fn describe_pasteboard_types(pasteboard: &NSPasteboard) -> String {
+        let Some(types) = pasteboard.types() else {
+            return "<none>".to_string();
+        };
+        let names: Vec<String> = types.iter().map(|ty| ty.to_string()).collect();
+        if names.is_empty() {
+            "<none>".to_string()
+        } else {
+            names.join(", ")
+        }
+    }
+
+    /// Logs a `draggingEntered:` rejection while deduplicating identical messages within 2s.
+    fn log_drag_hover_entry_rejection(reason: &str) {
+        static LAST_LOGGED: OnceLock<Mutex<Option<(String, std::time::Instant)>>> = OnceLock::new();
+        let now = std::time::Instant::now();
+        let mut guard = LAST_LOGGED
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((prev_msg, prev_time)) = guard.as_ref()
+            && prev_msg == reason
+            && now.saturating_duration_since(*prev_time) < std::time::Duration::from_secs(2)
+        {
+            return;
+        }
+        *guard = Some((reason.to_string(), now));
+        drop(guard);
+        owo_mux_core::log_session_error("dnd.drag_hover", None, None, reason);
     }
 
     /// Resolves a local `file://` `NSURL` (including macOS `file:///.file/id=...` file reference URLs)
@@ -1966,6 +2137,68 @@ mod macos_ffi {
         let collected = Arc::new(Mutex::new(Vec::<PathBuf>::with_capacity(expected_callbacks)));
         let first_error = Arc::new(Mutex::new(None::<String>));
 
+        {
+            let collected = Arc::clone(&collected);
+            let first_error = Arc::clone(&first_error);
+            let fallback_image = Arc::clone(&fallback_image);
+            let cache_dir = cache_dir.clone();
+            let bridge = Arc::clone(bridge);
+            retainer.spawn_watchdog(FILE_PROMISE_TIMEOUT, move || {
+                let paths = std::mem::take(
+                    &mut *collected
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                );
+                let error_msg = first_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                let fallback_snapshot = fallback_image
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                let timeout_secs = FILE_PROMISE_TIMEOUT.as_secs();
+                owo_mux_core::log_session_error(
+                    "dnd.file_promise",
+                    None,
+                    None,
+                    &format!(
+                        "file promise batch timed out after {timeout_secs}s (materialized {} path(s))",
+                        paths.len()
+                    ),
+                );
+                if !paths.is_empty() {
+                    bridge.push_resolved_drop(target, paths);
+                    bridge.push_drop_error(error_msg.unwrap_or_else(|| {
+                        format!(
+                            "some promised files timed out after {timeout_secs}s; delivered partial drop"
+                        )
+                    }));
+                } else if let Some(png_bytes) =
+                    fallback_snapshot.and_then(PasteboardImageSnapshot::into_png_bytes)
+                {
+                    match materialize_dropped_image_png(
+                        &cache_dir,
+                        &png_bytes,
+                        bridge.next_image_sequence(),
+                    ) {
+                        Ok(fallback_path) => {
+                            bridge.push_resolved_drop(target, vec![fallback_path]);
+                        }
+                        Err(fallback_err) => {
+                            bridge.push_drop_error(
+                                error_msg.unwrap_or_else(|| fallback_err.to_string()),
+                            );
+                        }
+                    }
+                } else {
+                    bridge.push_drop_error(error_msg.unwrap_or_else(|| {
+                        format!("promised file drag timed out after {timeout_secs}s")
+                    }));
+                }
+            });
+        }
+
         for receiver in receivers.iter() {
             let retainer = Arc::clone(&retainer);
             let collected = Arc::clone(&collected);
@@ -2043,10 +2276,17 @@ mod macos_ffi {
                     }
                     PromiseBatchStep::Pending => {
                         if let Some(path) = resolved_path {
-                            collected
+                            let mut guard = collected
                                 .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .push(path);
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.push(path);
+                            if retainer.is_completed() {
+                                let late_paths = std::mem::take(&mut *guard);
+                                drop(guard);
+                                if !late_paths.is_empty() {
+                                    bridge.push_resolved_drop(target, late_paths);
+                                }
+                            }
                         }
                     }
                     PromiseBatchStep::Overflow => {
@@ -2232,7 +2472,8 @@ mod macos_ffi {
     /// Reads ready local file URLs from `NSPasteboard::generalPasteboard()` for `Cmd+V`.
     pub(super) fn extract_general_pasteboard_file_url_paths() -> Vec<PathBuf> {
         let pasteboard = NSPasteboard::generalPasteboard();
-        filter_ready_file_url_paths(extract_file_url_paths(&pasteboard))
+        let has_promises = pasteboard_has_file_promises(&pasteboard);
+        filter_ready_file_url_paths(extract_file_url_paths(&pasteboard), has_promises)
     }
 
     /// Materializes clipboard images (e.g. `Cmd+Ctrl+Shift+4` screenshots) from
@@ -2259,6 +2500,18 @@ mod macos_ffi {
         let has_payload = pasteboard_has_supported_payload(&pasteboard);
         let location = unsafe { drag_location_in_window_top_left(this, dragging_info) };
         let accepted = bridge.evaluate_modern_drag(is_entry, has_payload, location);
+        if is_entry && !accepted {
+            let reason = if !has_payload {
+                format!(
+                    "draggingEntered rejected: unsupported pasteboard types ({})",
+                    describe_pasteboard_types(&pasteboard)
+                )
+            } else {
+                "draggingEntered rejected: no terminal or helper target can accept drops"
+                    .to_string()
+            };
+            log_drag_hover_entry_rejection(&reason);
+        }
         Some(if accepted {
             let source_mask: NSDragOperation =
                 unsafe { msg_send![dragging_info, draggingSourceOperationMask] };
@@ -2332,7 +2585,11 @@ mod macos_ffi {
                 return Bool::NO;
             };
 
-            let file_url_paths = filter_ready_file_url_paths(extract_file_url_paths(&pasteboard));
+            let has_file_promises = pasteboard_has_file_promises(&pasteboard);
+            let file_url_paths = filter_ready_file_url_paths(
+                extract_file_url_paths(&pasteboard),
+                has_file_promises,
+            );
             if !file_url_paths.is_empty() {
                 bridge.push_resolved_drop(target, file_url_paths);
                 return Bool::YES;
@@ -2352,7 +2609,18 @@ mod macos_ffi {
                     bridge.push_resolved_drop(target, vec![image_path]);
                     return Bool::YES;
                 }
-                Ok(None) => return Bool::NO,
+                Ok(None) => {
+                    let types = describe_pasteboard_types(&pasteboard);
+                    owo_mux_core::log_session_error(
+                        "dnd.perform_drop",
+                        None,
+                        None,
+                        &format!(
+                            "performDragOperation yielded no file URLs, file promises, or image bytes (pasteboard types: {types})"
+                        ),
+                    );
+                    return Bool::NO;
+                }
                 Err(err) => {
                     bridge.push_drop_error(err);
                     return Bool::NO;
@@ -2392,8 +2660,24 @@ mod macos_ffi {
             ns_view_ptr: *mut c_void,
             bridge: Arc<TerminalDropBridge>,
         ) -> Option<Self> {
-            let _mtm = MainThreadMarker::new()?;
-            let ns_window = ns_window_from_view_ptr(ns_view_ptr)?;
+            let Some(_mtm) = MainThreadMarker::new() else {
+                owo_mux_core::log_session_error(
+                    "dnd.attach",
+                    None,
+                    None,
+                    "MacosTerminalDropObserver::attach called off the AppKit main thread",
+                );
+                return None;
+            };
+            let Some(ns_window) = ns_window_from_view_ptr(ns_view_ptr) else {
+                owo_mux_core::log_session_error(
+                    "dnd.attach",
+                    None,
+                    None,
+                    "MacosTerminalDropObserver::attach failed to resolve NSWindow from NSView pointer",
+                );
+                return None;
+            };
             install_window_drag_hooks(&ns_window);
 
             let window_key = (&*ns_window as *const NSWindow) as usize;
@@ -2947,15 +3231,98 @@ mod tests {
         assert!(!is_transient_promise_path(std::path::Path::new(
             "/Users/me/Desktop/Screenshot.png"
         )));
+        // Sibling directory names and filenames containing substrings must not falsely match.
+        assert!(!is_transient_promise_path(std::path::Path::new(
+            "/Users/me/projects/temporaryitems-docs/readme.md"
+        )));
+        assert!(!is_transient_promise_path(std::path::Path::new(
+            "/Users/me/Desktop/screencaptureui_notes.txt"
+        )));
 
         let existing = std::env::current_exe()?;
-        let filtered = filter_ready_file_url_paths(vec![
-            PathBuf::from("/var/folders/xx/T/TemporaryItems/screencaptureui/shot.png"),
-            PathBuf::from("/nonexistent/path/that/does/not/exist.png"),
-            existing.clone(),
-        ]);
-        assert_eq!(filtered, vec![existing]);
+        let filtered_with_promises = filter_ready_file_url_paths(
+            vec![
+                PathBuf::from("/var/folders/xx/T/TemporaryItems/screencaptureui/shot.png"),
+                PathBuf::from("/nonexistent/path/that/does/not/exist.png"),
+                existing.clone(),
+            ],
+            true,
+        );
+        assert_eq!(filtered_with_promises, vec![existing.clone()]);
+
+        // An existing file under a TemporaryItems directory is kept when no file promise is present,
+        // and deferred only when the pasteboard advertises a file promise.
+        let temp_dir = std::env::temp_dir().join(format!(
+            "owo-dnd-test-{}/TemporaryItems",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir)?;
+        let temp_file = temp_dir.join("real-file.txt");
+        std::fs::write(&temp_file, b"ok")?;
+
+        assert_eq!(
+            filter_ready_file_url_paths(vec![temp_file.clone()], false),
+            vec![temp_file.clone()]
+        );
+        assert!(filter_ready_file_url_paths(vec![temp_file.clone()], true).is_empty());
+
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("owo-dnd-test-{}", std::process::id())),
+        );
         Ok(())
+    }
+
+    #[test]
+    fn in_flight_promise_retainer_watchdog_flushes_and_releases_on_timeout() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let retainer = Arc::new(InFlightPromiseRetainer::new(
+            2,
+            DropCounter(Arc::clone(&dropped)),
+        ));
+        let (tx, rx) = mpsc::channel();
+        retainer.spawn_watchdog(Duration::from_millis(30), move || {
+            let _ = tx.send(());
+        });
+
+        // Deliver only 1 of 2 expected callbacks, then let the watchdog expire.
+        assert_eq!(retainer.finish_one(), PromiseBatchStep::Pending);
+        assert!(retainer.is_retained());
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+        assert!(!retainer.is_retained());
+        assert!(retainer.is_completed());
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+        // Any late callback after timeout must return Overflow without double-dropping.
+        assert_eq!(retainer.finish_one(), PromiseBatchStep::Overflow);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn in_flight_promise_retainer_watchdog_does_not_fire_after_normal_completion() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let retainer = Arc::new(InFlightPromiseRetainer::new(1, ()));
+        let (tx, rx) = mpsc::channel();
+        retainer.spawn_watchdog(Duration::from_millis(40), move || {
+            let _ = tx.send(());
+        });
+
+        assert_eq!(retainer.finish_one(), PromiseBatchStep::Completed);
+        assert!(retainer.is_completed());
+        assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
     }
 
     #[test]
