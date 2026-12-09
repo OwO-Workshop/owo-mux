@@ -1,8 +1,10 @@
 #![cfg(feature = "sim")]
 
 use owo_mux_core::{
-    CoreError, HostId, SessionBackend, SessionId, SessionOutputEvent, SessionSpawnConfig,
-    SimSessionBackend, SimTerminalBackend, TerminalBackend, TerminalEvent, TerminalSize,
+    CockpitRuntime, CoreError, Host, HostId, KITTY_FLAG_DISAMBIGUATE, KITTY_FLAG_REPORT_EVENTS,
+    KeyModifiers, SessionBackend, SessionId, SessionOutputEvent, SessionSpawnConfig,
+    SimSessionBackend, SimTerminalBackend, TerminalBackend, TerminalEvent, TerminalKeyAction,
+    TerminalKeyEvent, TerminalKeyInput, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
 
 #[test]
@@ -123,5 +125,214 @@ fn sim_session_backend_records_io_resizes_and_rejects_unknown_or_duplicate_sessi
         backend.write_input(session_id, b"after close"),
         Err(CoreError::UnknownSession(session_id))
     );
+    Ok(())
+}
+
+#[test]
+fn sim_terminal_backend_default_key_paste_focus_and_kitty_ports() -> Result<(), CoreError> {
+    let size = TerminalSize::new(80, 24, 8, 16)?;
+    let mut terminal = SimTerminalBackend::new(size);
+
+    assert_eq!(terminal.kitty_keyboard_flags()?, 0);
+    assert_eq!(terminal.encode_focus_event(true)?, None);
+    assert_eq!(terminal.encode_paste("a\nb")?, b"a\rb".to_vec());
+
+    terminal.feed_bytes(b"\x1b[?2004h\x1b[?1004h\x1b[>3u")?;
+    assert_eq!(
+        terminal.kitty_keyboard_flags()?,
+        KITTY_FLAG_DISAMBIGUATE | KITTY_FLAG_REPORT_EVENTS
+    );
+    assert_eq!(
+        terminal.encode_paste("a\nb")?,
+        b"\x1b[200~a\rb\x1b[201~".to_vec()
+    );
+    assert_eq!(terminal.encode_focus_event(true)?, Some(b"\x1b[I".to_vec()));
+    assert_eq!(
+        terminal.encode_focus_event(false)?,
+        Some(b"\x1b[O".to_vec())
+    );
+
+    let shift_enter = TerminalKeyEvent::from_input(TerminalKeyInput {
+        key: "enter".into(),
+        key_char: None,
+        modifiers: KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        },
+    });
+    assert_eq!(
+        terminal.encode_key_event(&shift_enter, true)?,
+        Some(b"\x1b[13;2u".to_vec())
+    );
+    assert_eq!(
+        terminal.encode_key_event(
+            &shift_enter.clone().with_action(TerminalKeyAction::Release),
+            true
+        )?,
+        Some(b"\x1b[13;2:3u".to_vec())
+    );
+
+    terminal.feed_bytes(b"\x1b[<u")?;
+    assert_eq!(terminal.kitty_keyboard_flags()?, 0);
+    assert_eq!(
+        terminal.encode_key_event(&shift_enter, true)?,
+        Some(b"\n".to_vec())
+    );
+    assert_eq!(
+        terminal.encode_key_event(&shift_enter.with_action(TerminalKeyAction::Release), true)?,
+        None
+    );
+    Ok(())
+}
+
+struct CustomEncodingBackend {
+    size: TerminalSize,
+    alternate_screen: bool,
+    focus_enabled: bool,
+}
+
+impl CustomEncodingBackend {
+    fn new(size: TerminalSize) -> Result<Self, CoreError> {
+        Ok(Self {
+            size,
+            alternate_screen: false,
+            focus_enabled: true,
+        })
+    }
+}
+
+impl TerminalBackend for CustomEncodingBackend {
+    fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+        if bytes == b"ALT_ON" {
+            self.alternate_screen = true;
+        } else if bytes == b"FOCUS_OFF" {
+            self.focus_enabled = false;
+        }
+        Ok(())
+    }
+
+    fn resize(&mut self, size: TerminalSize) -> Result<(), CoreError> {
+        self.size = size;
+        Ok(())
+    }
+
+    fn size(&self) -> TerminalSize {
+        self.size
+    }
+
+    fn snapshot(&mut self) -> Result<TerminalSnapshot, CoreError> {
+        Ok(TerminalSnapshot::blank(self.size.cols(), self.size.rows()))
+    }
+
+    fn scroll_viewport(&mut self, _scroll: TerminalScroll) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn drain_events(&mut self) -> Vec<TerminalEvent> {
+        Vec::new()
+    }
+
+    fn bracketed_paste_enabled(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
+
+    fn application_cursor_keys_enabled(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
+
+    fn focus_reporting_enabled(&self) -> Result<bool, CoreError> {
+        Ok(self.focus_enabled)
+    }
+
+    fn active_screen_is_alternate(&self) -> Result<bool, CoreError> {
+        Ok(self.alternate_screen)
+    }
+
+    fn kitty_keyboard_flags(&self) -> Result<u8, CoreError> {
+        Ok(KITTY_FLAG_DISAMBIGUATE | KITTY_FLAG_REPORT_EVENTS)
+    }
+
+    fn encode_key_event(
+        &mut self,
+        event: &TerminalKeyEvent,
+        _option_as_alt: bool,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        if event.input.modifiers.platform || event.composing {
+            return Ok(None);
+        }
+        Ok(Some(
+            format!("KEY:{}:{:?}", event.input.key, event.action).into_bytes(),
+        ))
+    }
+
+    fn encode_paste(&self, text: &str) -> Result<Vec<u8>, CoreError> {
+        Ok(format!("PASTE:{text}").into_bytes())
+    }
+
+    fn encode_focus_event(&self, focused: bool) -> Result<Option<Vec<u8>>, CoreError> {
+        if !self.focus_enabled {
+            return Ok(None);
+        }
+        Ok(Some(if focused {
+            b"FOCUS_IN".to_vec()
+        } else {
+            b"FOCUS_OUT".to_vec()
+        }))
+    }
+}
+
+#[test]
+fn cockpit_runtime_delegates_key_paste_focus_and_preserves_primary_cmd_shortcuts()
+-> Result<(), CoreError> {
+    let size = TerminalSize::new(80, 24, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(
+        Host::local(HostId::new("local"), "Local"),
+        SimSessionBackend::new(),
+        size,
+        CustomEncodingBackend::new,
+    );
+    let session_id = runtime.spawn_local_session("custom".into(), None)?;
+
+    assert_eq!(
+        runtime.session_backend().written_input(session_id),
+        Some(&b"FOCUS_IN"[..])
+    );
+
+    let key_a = TerminalKeyInput {
+        key: "a".into(),
+        key_char: Some("a".into()),
+        modifiers: KeyModifiers::default(),
+    };
+    assert_eq!(runtime.send_key_to_session(session_id, &key_a)?, 11);
+    let release_a = TerminalKeyEvent::from_input(key_a).with_action(TerminalKeyAction::Release);
+    assert_eq!(
+        runtime.send_key_event_to_session(session_id, &release_a)?,
+        13
+    );
+
+    let cmd_left = TerminalKeyInput {
+        key: "left".into(),
+        key_char: None,
+        modifiers: KeyModifiers {
+            platform: true,
+            ..KeyModifiers::default()
+        },
+    };
+    assert_eq!(runtime.send_key_to_session(session_id, &cmd_left)?, 1);
+
+    assert_eq!(runtime.send_paste_to_session(session_id, "hi")?, 8);
+
+    runtime.set_window_focused(false)?;
+
+    assert_eq!(
+        runtime.session_backend().written_input(session_id),
+        Some(&b"FOCUS_INKEY:a:PressKEY:a:Release\x01PASTE:hiFOCUS_OUT"[..])
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"ALT_ON".to_vec())?;
+    runtime.pump_events_at(100)?;
+    assert_eq!(runtime.send_key_to_session(session_id, &cmd_left)?, 0);
     Ok(())
 }
