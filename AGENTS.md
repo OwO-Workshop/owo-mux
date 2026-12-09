@@ -23,6 +23,7 @@ Single-context repo (`GLOSSARY.md` and `docs/adr/` at the repo root, created laz
 - **Deploy window / freeze:** none
 - **Shared code needing extra care:** `owo-mux-core` port traits (`TerminalBackend`, `SessionBackend`, `TicketSource`, `ControlServer`, `PowerAssertion`) and `CockpitController` state machine
 - **Expected outages:** none
-- **Documented checks:** `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`
+- **Documented checks:** `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `./scripts/test-headless-verify.sh` (plus `./scripts/test-ship-and-update.sh` when touching packaging/release scripts)
+- **Headless visual & fuzzing gate (required before merge for UI/feature changes):** Run `./scripts/headless-verify.sh --out-dir <scratch-dir>` (or `--exec -- <scenario>`) against a temp build on `mini` or `mbp` so new features, bug fixes, and Tier 4 `/agent-fuzzing` probes are driven over an isolated `control.sock` (`--headless --allow-orchestrate`, `OWO_MUX_DISABLE_OWOD_CLIENT=1`) and visually verified via in-process Metal `capture_screenshot` PNGs without disturbing a live user instance. See `docs/headless-verification.md`.
 - **Merging to `main`:** Agents may merge into `main` without asking (and build/publish locally via `./scripts/ship.sh`) once all reviews and documented checks pass.
 - **Step 13 human review:** standard (as written in `/ticket-runbook`)

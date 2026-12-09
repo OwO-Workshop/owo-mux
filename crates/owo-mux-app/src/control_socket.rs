@@ -101,12 +101,18 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+/// Environment variable overriding the `0o600` Unix control socket path when `--socket` is omitted.
+pub const SOCKET_PATH_ENV: &str = "OWO_MUX_SOCKET_PATH";
+/// Environment variable opting into headless/background launch when `--headless` is omitted.
+pub const HEADLESS_ENV: &str = "OWO_MUX_HEADLESS";
+
 /// Parsed CLI invocation for the `owo-mux` desktop application binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     /// Launch the native macOS GPUI 4-panel desktop application.
     LaunchApp {
         allow_orchestrate: bool,
+        headless: bool,
         socket_path: Option<PathBuf>,
     },
     /// Print CLI usage and exit cleanly.
@@ -116,15 +122,40 @@ pub enum CliCommand {
 /// Returns concise CLI usage text for launching the `owo-mux` desktop application.
 pub fn cli_usage_text() -> &'static str {
     "Usage:
-  owo-mux [--allow-orchestrate] [--socket <path>]
+  owo-mux [--allow-orchestrate] [--headless] [--socket <path>]
 
 Options:
   --allow-orchestrate   Opt into cross-session orchestrate MCP tools.
-  --socket <path>       Override the 0o600 Unix control socket path.
+  --headless            Run hidden with NSApplicationActivationPolicyProhibited (no Dock icon or focus steal).
+  --socket <path>       Override the 0o600 Unix control socket path (or set OWO_MUX_SOCKET_PATH).
   -h, --help            Print this help message.
 
 CLI, Health & MCP:
   Use the unified `owo` CLI (`owo mux <action>`, `owo health --service mux`, `owo mcp --service mux`)."
+}
+
+/// Applies optional environment variable fallbacks (`OWO_MUX_SOCKET_PATH`, `OWO_MUX_HEADLESS`)
+/// without overriding explicit CLI flags (`RULE-024`).
+pub fn resolve_launch_env_overrides(
+    socket_path: Option<PathBuf>,
+    headless: bool,
+    env_socket: Option<&str>,
+    env_headless: Option<&str>,
+) -> (Option<PathBuf>, bool) {
+    let resolved_socket = socket_path.or_else(|| {
+        env_socket
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .map(PathBuf::from)
+    });
+    let resolved_headless = headless
+        || env_headless.is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        });
+    (resolved_socket, resolved_headless)
 }
 
 /// Parses `std::env::args()` into a validated `CliCommand`, ignoring macOS LaunchServices `-psn_*` args
@@ -140,11 +171,13 @@ where
     if remaining.is_empty() {
         return Ok(CliCommand::LaunchApp {
             allow_orchestrate: false,
+            headless: false,
             socket_path: None,
         });
     }
 
     let mut allow_orchestrate = false;
+    let mut headless = false;
     let mut socket_path = None;
     let mut cursor = remaining.into_iter();
 
@@ -158,6 +191,10 @@ where
         }
         if arg == "--allow-orchestrate" {
             allow_orchestrate = true;
+            continue;
+        }
+        if arg == "--headless" {
+            headless = true;
             continue;
         }
         if let Some(rest) = arg.strip_prefix("--socket=") {
@@ -177,6 +214,7 @@ where
 
     Ok(CliCommand::LaunchApp {
         allow_orchestrate,
+        headless,
         socket_path,
     })
 }
