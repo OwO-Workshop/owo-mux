@@ -13352,6 +13352,14 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Reconciles discovered artifacts for the active Session and refreshes the Artifacts drawer.
+    pub(crate) fn refresh_discovered_artifacts(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
+        self.reconcile_active_session_artifacts(true, cx);
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        cx.notify();
+    }
+
     /// Explicitly tears down any headless MCP `ArtifactPanelHost` state and loopback server.
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.buddy_picker = None;

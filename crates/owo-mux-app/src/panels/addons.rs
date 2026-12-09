@@ -354,9 +354,9 @@ fn render_inline_addon_card_shell(
         .flex()
         .flex_col()
         .items_center()
-        .justify_center()
         .text_center()
         .gap_2()
+        .when(!needs_scroll, |el| el.justify_center())
         .when(needs_scroll, |el| el.overflow_y_scroll())
         .child(
             div()

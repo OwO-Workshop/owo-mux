@@ -1303,7 +1303,7 @@ pub(crate) fn render_tickets_tab_content(
     } else {
         None
     };
-    let bypass_scroll = empty_state.is_some() && state.dispatch_launcher.is_none();
+    let bypass_scroll = empty_state.is_some();
 
     let mut content = div()
         .id("tickets-panel-scroll")
@@ -1317,24 +1317,57 @@ pub(crate) fn render_tickets_tab_content(
             el.overflow_y_scroll().p_2p5().gap_3()
         });
 
-    if let Some(launcher) = &state.dispatch_launcher {
-        content = content.child(render_dispatch_launcher(
-            controller,
-            launcher,
-            &state.config.agents,
-            &state.installed_agents,
-            "drawer",
-            colors,
-            cx,
-        ));
-    }
-
-    if let Some(config_err) = &state.config_error {
-        content = content.child(render_error_banner(config_err, colors));
-    }
-
-    if let Some(status_err) = &state.status_error {
-        content = content.child(render_error_banner(status_err, colors));
+    let has_top_banners = state.dispatch_launcher.is_some()
+        || state.config_error.is_some()
+        || state.status_error.is_some();
+    if has_top_banners {
+        if bypass_scroll {
+            let mut banner_stack = div()
+                .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .pt_2p5()
+                .flex()
+                .flex_col()
+                .gap_2();
+            if let Some(launcher) = &state.dispatch_launcher {
+                banner_stack = banner_stack.child(render_dispatch_launcher(
+                    controller,
+                    launcher,
+                    &state.config.agents,
+                    &state.installed_agents,
+                    "drawer",
+                    colors,
+                    cx,
+                ));
+            }
+            if let Some(config_err) = &state.config_error {
+                banner_stack = banner_stack.child(render_error_banner(config_err, colors));
+            }
+            if let Some(status_err) = &state.status_error {
+                banner_stack = banner_stack.child(render_error_banner(status_err, colors));
+            }
+            content = content.child(banner_stack);
+        } else {
+            if let Some(launcher) = &state.dispatch_launcher {
+                content = content.child(render_dispatch_launcher(
+                    controller,
+                    launcher,
+                    &state.config.agents,
+                    &state.installed_agents,
+                    "drawer",
+                    colors,
+                    cx,
+                ));
+            }
+            if let Some(config_err) = &state.config_error {
+                content = content.child(render_error_banner(config_err, colors));
+            }
+            if let Some(status_err) = &state.status_error {
+                content = content.child(render_error_banner(status_err, colors));
+            }
+        }
     }
 
     if !state.cached_session_groups.is_empty() {

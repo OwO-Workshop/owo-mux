@@ -1345,7 +1345,7 @@ mod tests {
         assert!(cockpit_prod.contains("\"terminal-empty-new-session-button\""));
 
         let sidebar_prod = prod_section(include_str!("sidebar.rs"), "sidebar.rs")?;
-        assert!(sidebar_prod.contains("when(visible_session_count > 0"));
+        assert!(sidebar_prod.contains("when(!bypass_sidebar_scroll"));
         assert!(sidebar_prod.contains("render_empty_state_panel("));
         assert!(sidebar_prod.contains("\"sidebar-empty-new-session-button\""));
 
@@ -1368,7 +1368,7 @@ mod tests {
         for required in [
             ".h_full()",
             ".items_center()",
-            ".justify_center()",
+            ".when(!needs_scroll, |el| el.justify_center())",
             ".text_center()",
             ".when(needs_scroll, |el| el.overflow_y_scroll())",
         ] {

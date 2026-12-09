@@ -1109,7 +1109,7 @@ fn render_discovered_items_scroll_region(
                     action_border_color: None,
                 },
                 colors,
-                |shell, _window, cx| shell.reload_artifact_panel(cx),
+                |shell, _window, cx| shell.refresh_discovered_artifacts(cx),
                 cx,
             ),
         }
