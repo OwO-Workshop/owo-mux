@@ -900,6 +900,16 @@ impl TerminalDropBridge {
         guard.helper_bounds = bounds;
     }
 
+    /// Returns `(can_accept_center_drop, can_accept_helper_drop)` for regression tests.
+    #[cfg(test)]
+    pub fn acceptance_flags(&self) -> (bool, bool) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.can_accept_center_drop, guard.can_accept_helper_drop)
+    }
+
     /// Returns which eligible terminal target contains `(local_x, local_y)`, if any.
     pub fn hit_test_target(&self, local_x: f32, local_y: f32) -> Option<TerminalDropTarget> {
         let guard = self
@@ -1033,14 +1043,26 @@ impl TerminalDropBridge {
     }
 }
 
-/// Extracts file URLs or materializes clipboard images (e.g. `Cmd+Ctrl+Shift+4` screenshots) from
-/// `NSPasteboard::generalPasteboard()` for `Cmd+V` terminal paste when plain text is absent.
-pub fn extract_general_pasteboard_drop_paths(
+/// Extracts ready local file URLs from `NSPasteboard::generalPasteboard()` for `Cmd+V` paste.
+pub fn extract_general_pasteboard_file_url_paths() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::extract_general_pasteboard_file_url_paths()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Materializes raw clipboard images (e.g. `Cmd+Ctrl+Shift+4` screenshots) from
+/// `NSPasteboard::generalPasteboard()` for `Cmd+V` terminal paste when file URLs and plain text are absent.
+pub fn extract_general_pasteboard_image_drop_paths(
     bridge: &TerminalDropBridge,
 ) -> Result<Vec<PathBuf>, String> {
     #[cfg(target_os = "macos")]
     {
-        macos_ffi::extract_general_pasteboard_drop_paths(bridge)
+        macos_ffi::extract_general_pasteboard_image_drop_paths(bridge)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1916,7 +1938,7 @@ mod macos_ffi {
             .map(|receiver| expected_promise_callbacks_for_file_names(receiver.fileNames().len()))
             .sum();
 
-        let fallback_png_bytes = Arc::new(Mutex::new(extract_pasteboard_image_png_bytes(pasteboard)));
+        let fallback_image = Arc::new(Mutex::new(snapshot_pasteboard_image_bytes(pasteboard)));
 
         let cache_dir = default_drop_cache_dir().map_err(|err| err.to_string())?;
         let drop_id = next_drop_id(bridge.next_image_sequence());
@@ -1948,7 +1970,7 @@ mod macos_ffi {
             let retainer = Arc::clone(&retainer);
             let collected = Arc::clone(&collected);
             let first_error = Arc::clone(&first_error);
-            let fallback_png_bytes = Arc::clone(&fallback_png_bytes);
+            let fallback_image = Arc::clone(&fallback_image);
             let cache_dir = cache_dir.clone();
             let bridge = Arc::clone(bridge);
 
@@ -1985,7 +2007,7 @@ mod macos_ffi {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .take();
-                        let fallback_bytes = fallback_png_bytes
+                        let fallback_snapshot = fallback_image
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .take();
@@ -1994,7 +2016,9 @@ mod macos_ffi {
                             if let Some(message) = error_msg {
                                 bridge.push_drop_error(message);
                             }
-                        } else if let Some(png_bytes) = fallback_bytes {
+                        } else if let Some(png_bytes) =
+                            fallback_snapshot.and_then(PasteboardImageSnapshot::into_png_bytes)
+                        {
                             match materialize_dropped_image_png(
                                 &cache_dir,
                                 &png_bytes,
@@ -2047,6 +2071,92 @@ mod macos_ffi {
         Ok(true)
     }
 
+    /// Raw pasteboard image bytes captured cheaply on the AppKit main thread so PNG conversion
+    /// only runs off-thread if a file promise fails.
+    enum PasteboardImageSnapshot {
+        Png(Vec<u8>),
+        RawBitmap(Vec<u8>),
+    }
+
+    impl PasteboardImageSnapshot {
+        fn into_png_bytes(self) -> Option<Vec<u8>> {
+            match self {
+                Self::Png(bytes) => (!bytes.is_empty()).then_some(bytes),
+                Self::RawBitmap(raw) => {
+                    if raw.is_empty() {
+                        return None;
+                    }
+                    let data = NSData::with_bytes(&raw);
+                    let png = bitmap_data_to_png(&data)?;
+                    Some(unsafe { png.as_bytes_unchecked() }.to_vec())
+                }
+            }
+        }
+    }
+
+    /// Lists non-PNG image UTIs convertible via `NSBitmapImageRep`.
+    fn convertible_image_pasteboard_types() -> Vec<Retained<NSString>> {
+        let mut convertible_types: Vec<Retained<NSString>> = vec![
+            unsafe { Retained::from(NSPasteboardTypeTIFF) },
+            NSString::from_str("public.jpeg"),
+            NSString::from_str("public.heic"),
+            NSString::from_str("public.webp"),
+            NSString::from_str("com.compuserve.gif"),
+            NSString::from_str("public.image"),
+        ];
+        let mut seen: HashSet<String> = convertible_types.iter().map(|s| s.to_string()).collect();
+        for ty in NSImage::imageTypes().iter() {
+            if seen.insert(ty.to_string()) {
+                convertible_types.push(Retained::from(&*ty));
+            }
+        }
+        convertible_types
+    }
+
+    /// Snapshots direct PNG or raw convertible image bytes from `pasteboard` without running
+    /// synchronous `NSBitmapImageRep` PNG compression on the AppKit main thread.
+    fn snapshot_pasteboard_image_bytes(
+        pasteboard: &NSPasteboard,
+    ) -> Option<PasteboardImageSnapshot> {
+        let png_type = unsafe { NSPasteboardTypePNG };
+        if let Some(direct) = pasteboard.dataForType(png_type).filter(|d| !d.is_empty()) {
+            return Some(PasteboardImageSnapshot::Png(
+                unsafe { direct.as_bytes_unchecked() }.to_vec(),
+            ));
+        }
+        if let Some(items) = pasteboard.pasteboardItems() {
+            for item in items.iter() {
+                if let Some(direct) = item.dataForType(png_type).filter(|d| !d.is_empty()) {
+                    return Some(PasteboardImageSnapshot::Png(
+                        unsafe { direct.as_bytes_unchecked() }.to_vec(),
+                    ));
+                }
+            }
+        }
+
+        let convertible_types = convertible_image_pasteboard_types();
+        for ty in &convertible_types {
+            if let Some(raw) = pasteboard.dataForType(ty).filter(|d| !d.is_empty()) {
+                return Some(PasteboardImageSnapshot::RawBitmap(
+                    unsafe { raw.as_bytes_unchecked() }.to_vec(),
+                ));
+            }
+        }
+        if let Some(items) = pasteboard.pasteboardItems() {
+            for item in items.iter() {
+                for ty in &convertible_types {
+                    if let Some(raw) = item.dataForType(ty).filter(|d| !d.is_empty()) {
+                        return Some(PasteboardImageSnapshot::RawBitmap(
+                            unsafe { raw.as_bytes_unchecked() }.to_vec(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
     /// Converts raw image bytes via `NSBitmapImageRep` into PNG `NSData`.
     fn bitmap_data_to_png(raw: &NSData) -> Option<Retained<NSData>> {
         let rep = NSBitmapImageRep::imageRepWithData(raw)?;
@@ -2070,20 +2180,7 @@ mod macos_ffi {
             }
         }
 
-        let mut convertible_types: Vec<Retained<NSString>> = vec![
-            unsafe { Retained::from(NSPasteboardTypeTIFF) },
-            NSString::from_str("public.jpeg"),
-            NSString::from_str("public.heic"),
-            NSString::from_str("public.webp"),
-            NSString::from_str("com.compuserve.gif"),
-            NSString::from_str("public.image"),
-        ];
-        let mut seen: HashSet<String> = convertible_types.iter().map(|s| s.to_string()).collect();
-        for ty in NSImage::imageTypes().iter() {
-            if seen.insert(ty.to_string()) {
-                convertible_types.push(Retained::from(&*ty));
-            }
-        }
+        let convertible_types = convertible_image_pasteboard_types();
 
         for ty in &convertible_types {
             if let Some(raw) = pasteboard.dataForType(ty).filter(|d| !d.is_empty())
@@ -2132,16 +2229,18 @@ mod macos_ffi {
         Ok(Some(path))
     }
 
-    /// Reads `NSPasteboard::generalPasteboard()` for copied Finder file URLs or clipboard images
-    /// (e.g. `Cmd+Ctrl+Shift+4` screenshots) when plain text is absent during `Cmd+V`.
-    pub(super) fn extract_general_pasteboard_drop_paths(
+    /// Reads ready local file URLs from `NSPasteboard::generalPasteboard()` for `Cmd+V`.
+    pub(super) fn extract_general_pasteboard_file_url_paths() -> Vec<PathBuf> {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        filter_ready_file_url_paths(extract_file_url_paths(&pasteboard))
+    }
+
+    /// Materializes clipboard images (e.g. `Cmd+Ctrl+Shift+4` screenshots) from
+    /// `NSPasteboard::generalPasteboard()` when file URLs and plain text are absent during `Cmd+V`.
+    pub(super) fn extract_general_pasteboard_image_drop_paths(
         bridge: &TerminalDropBridge,
     ) -> Result<Vec<PathBuf>, String> {
         let pasteboard = NSPasteboard::generalPasteboard();
-        let ready_file_urls = filter_ready_file_url_paths(extract_file_url_paths(&pasteboard));
-        if !ready_file_urls.is_empty() {
-            return Ok(ready_file_urls);
-        }
         match materialize_pasteboard_image(&pasteboard, bridge)? {
             Some(path) => Ok(vec![path]),
             None => Ok(Vec::new()),
@@ -2224,6 +2323,12 @@ mod macos_ffi {
             let Some(target) = unsafe { drag_location_in_window_top_left(this, dragging_info) }
                 .and_then(|(x, y)| bridge.hit_test_target(x, y))
             else {
+                owo_mux_core::log_session_error(
+                    "dnd.perform_drop",
+                    None,
+                    None,
+                    "performDragOperation rejected: drop location outside active terminal/helper target",
+                );
                 return Bool::NO;
             };
 
