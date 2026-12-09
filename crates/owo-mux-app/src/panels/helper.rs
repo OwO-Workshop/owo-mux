@@ -8,18 +8,6 @@ use crate::panels::sidebar::HELPER_ACCENT_PURPLE;
 use crate::panels::{simple_tooltip_builder, status_color};
 use crate::terminal_canvas::{ShapedRowCache, paint_terminal_snapshot};
 
-/// Quick-action prompt chips rendered above the docked OwO Helper terminal.
-/// Each entry pairs `(compact_chip_label, prompt_sent_to_helper_pty)`.
-pub(crate) const HELPER_PROMPT_CHIPS: &[(&str, &str)] = &[
-    ("Open settings", "Open OwO Control settings"),
-    ("Check OwO status", "Check OwO status and running services"),
-    (
-        "Summarize sessions",
-        "Summarize my active OwO Mux sessions",
-    ),
-    ("Switch theme", "Help me switch my OwO theme"),
-];
-
 /// Props for the docked always-on `OwO Helper` Right Panel body (`#515`).
 pub(crate) struct HelperPanelProps {
     /// True when keyboard input is currently routed to the docked Helper PTY and the window is focused.
@@ -29,8 +17,8 @@ pub(crate) struct HelperPanelProps {
 }
 
 /// Renders the docked always-on `OwO Helper` panel inside the Right Drawer:
-/// compact header (`OwO Helper`, `+` fresh session button, `Open Control` button),
-/// clickable prompt chips bar, and the live Helper PTY canvas.
+/// compact header (`OwO Helper`, `+` fresh session button, `Open Control` button)
+/// and the live Helper PTY canvas.
 pub(crate) fn render_helper_context_panel(
     controller: &CockpitController,
     props: HelperPanelProps,
@@ -171,54 +159,6 @@ pub(crate) fn render_helper_context_panel(
                 ),
         );
 
-    let mut chips_bar = div()
-        .id("right-drawer-helper-prompt-chips")
-        .flex_shrink_0()
-        .w_full()
-        .min_w_0()
-        .px_2()
-        .py_1p5()
-        .border_b_1()
-        .border_color(rgb(colors.border_subtle))
-        .bg(rgb(colors.bg_panel))
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_1();
-
-    for (idx, &(label, prompt)) in HELPER_PROMPT_CHIPS.iter().enumerate() {
-        chips_bar = chips_bar.child(
-            div()
-                .id(("helper-prompt-chip", idx))
-                .flex_shrink_0()
-                .px_1p5()
-                .py_0p5()
-                .rounded_md()
-                .cursor_pointer()
-                .text_xs()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .text_color(rgb(colors.text_secondary))
-                .hover(|style| {
-                    style
-                        .bg(rgb(colors.bg_surface_hover))
-                        .border_color(rgb(HELPER_ACCENT_PURPLE))
-                        .text_color(rgb(colors.text_primary))
-                })
-                .tooltip(simple_tooltip_builder(prompt, colors))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.send_helper_prompt_chip(prompt, window, cx);
-                    }),
-                )
-                .child(label),
-        );
-    }
-
     let body = if helper_running {
         let shell_entity = cx.entity().clone();
         let is_focused = props.is_focused;
@@ -354,25 +294,5 @@ pub(crate) fn render_helper_context_panel(
         .flex()
         .flex_col()
         .child(header)
-        .child(chips_bar)
         .child(body)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-
-    use super::HELPER_PROMPT_CHIPS;
-
-    #[test]
-    fn helper_prompt_chips_are_compact_unique_and_non_empty() {
-        assert!(!HELPER_PROMPT_CHIPS.is_empty());
-        let mut labels = HashSet::new();
-        for &(label, prompt) in HELPER_PROMPT_CHIPS {
-            assert!(!label.trim().is_empty());
-            assert!(!prompt.trim().is_empty());
-            assert!(!prompt.contains('\n') && !prompt.contains('\r'));
-            assert!(labels.insert(label), "duplicate chip label `{label}`");
-        }
-    }
 }
