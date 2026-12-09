@@ -162,21 +162,25 @@ EOF
     chmod +x "${fake_bin_dir}/xcrun-missing"
 
     # Simulate macOS launchd internal TMPDIR while invoking through documented symlink.
+    local fake_home="${dir}/fake-home"
+    mkdir -p "${fake_home}"
     env -u RUSTFLAGS -u CARGO_BUILD_JOBS \
+    HOME="${fake_home}" \
     TMPDIR="/var/folders/fake/internal" \
     OWO_MUX_TMPDIR="${dir}/custom-tmp" \
     OWO_MUX_CARGO_BIN="${fake_bin_dir}/cargo" \
     OWO_MUX_XCRUN_BIN="${fake_bin_dir}/xcrun-missing" \
     OWO_MUX_PLAY_KIT_DIR="${fake_play_kit}" \
-    OWO_MUX_INSTALL_BIN="${fake_install}" \
         "${symlink_bin}" >/dev/null 2>&1
 
     assert_file_exists "${fake_play_kit}/owo-mux"
     assert_file_exists "${fake_play_kit}/VERSION"
-    assert_file_exists "${fake_install}"
+    if [[ -e "${fake_home}/.cargo/bin/owo-mux" || -L "${fake_home}/.cargo/bin/owo-mux" ]]; then
+        echo "  expected ship.sh not to create ~/.cargo/bin/owo-mux (One-CLI)" >&2
+        return 1
+    fi
     assert_eq "$(stat -f '%Lp' "${fake_play_kit}/VERSION")" "644" "VERSION file permissions"
     assert_eq "$("${fake_play_kit}/owo-mux")" "owo-mux-v1" "play-kit binary output"
-    assert_eq "$("${fake_install}")" "owo-mux-v1" "installed binary output"
     grep -Fq "build --release --bin owo-mux|TMPDIR=${dir}/custom-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
     grep -Fq "metadata --no-deps --format-version 1|TMPDIR=${dir}/custom-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
     # The release build runs under the utility QoS clamp with a job cap; the bench gate keeps this shell's priority.
@@ -190,23 +194,23 @@ EOF
     grep -Eq '^built_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "${fake_play_kit}/VERSION"
 
     local old_inode new_inode
-    old_inode="$(stat -f '%i' "${fake_install}")"
+    old_inode="$(stat -f '%i' "${fake_play_kit}/owo-mux")"
     cat > "${fake_target}/release/owo-mux" <<'BIN'
 #!/usr/bin/env bash
 echo "owo-mux-v2"
 BIN
     chmod +x "${fake_target}/release/owo-mux"
 
+    HOME="${fake_home}" \
     OWO_MUX_TMPDIR="${dir}/custom-tmp" \
     OWO_MUX_CARGO_BIN="${fake_bin_dir}/cargo" \
     OWO_MUX_PLAY_KIT_DIR="${fake_play_kit}" \
-    OWO_MUX_INSTALL_BIN="${fake_install}" \
         "${symlink_bin}" --no-build >/dev/null
 
-    new_inode="$(stat -f '%i' "${fake_install}")"
-    assert_eq "$("${fake_install}")" "owo-mux-v2" "updated installed binary output"
+    new_inode="$(stat -f '%i' "${fake_play_kit}/owo-mux")"
+    assert_eq "$("${fake_play_kit}/owo-mux")" "owo-mux-v2" "updated play-kit binary output"
     if [[ "${old_inode}" == "${new_inode}" ]]; then
-        echo "  expected atomic inode replacement on install binary, got same inode ${old_inode}" >&2
+        echo "  expected atomic inode replacement on play-kit binary, got same inode ${old_inode}" >&2
         return 1
     fi
 }
@@ -1052,9 +1056,11 @@ EOF
     chmod +x "${fake_bin_dir}/tmux"
 
     # Run WITHOUT --restore, invoked through symlink, verifying auto-restore catches missing Docs Agent
-    # even when live_count == snapshot_count == 2, preserves --allow-orchestrate, and ignores owo-mux mcp!
-    OWO_MUX_LOCAL_BIN="${local_bin}" \
-    OWO_MUX_CARGO_BIN_LINK="${cargo_bin}" \
+    # even when live_count == snapshot_count == 2, preserves --allow-orchestrate, ignores owo-mux mcp,
+    # and does not create $PATH symlinks at ~/.local/bin/owo-mux or ~/.cargo/bin/owo-mux!
+    local fake_home="${dir}/fake-home"
+    mkdir -p "${fake_home}"
+    HOME="${fake_home}" \
     OWO_MUX_SNAPSHOT_FILE="${snapshot_file}" \
     OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
     OWO_MUX_PS_BIN="${fake_bin_dir}/ps" \
@@ -1065,8 +1071,14 @@ EOF
         --dest "${install_dir}" >/dev/null
 
     assert_file_exists "${snapshot_file}"
-    assert_eq "$(readlink "${local_bin}")" "${install_dir}/owo-mux" "local bin symlink target"
-    assert_eq "$(readlink "${cargo_bin}")" "${install_dir}/owo-mux" "cargo bin symlink target"
+    if [[ -e "${fake_home}/.local/bin/owo-mux" || -L "${fake_home}/.local/bin/owo-mux" ]]; then
+        echo "  expected update-from-remote.sh not to create ~/.local/bin/owo-mux (One-CLI)" >&2
+        return 1
+    fi
+    if [[ -e "${fake_home}/.cargo/bin/owo-mux" || -L "${fake_home}/.cargo/bin/owo-mux" ]]; then
+        echo "  expected update-from-remote.sh not to create ~/.cargo/bin/owo-mux (One-CLI)" >&2
+        return 1
+    fi
 
     python3 -I - "${snapshot_file}" "${event_log}" "${state_dir}/live-sessions.json" <<'PY'
 import json, sys
@@ -1127,9 +1139,10 @@ exit 1
 EOF
     chmod +x "${fake_bin_dir}/tmux"
 
-    # 1. --no-restart pulls and links without launching or overwriting snapshot.
-    OWO_MUX_LOCAL_BIN="${local_bin}" \
-    OWO_MUX_CARGO_BIN_LINK="${dir}/nonexistent-cargo/owo-mux" \
+    # 1. --no-restart pulls without creating $PATH symlinks, launching, or overwriting snapshot.
+    local fake_home="${dir}/fake-home"
+    mkdir -p "${fake_home}"
+    HOME="${fake_home}" \
     OWO_MUX_SNAPSHOT_FILE="${snapshot_file}" \
     OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
     OWO_MUX_TMUX_BIN="${fake_bin_dir}/tmux" \
@@ -1139,7 +1152,11 @@ EOF
         --source "${play_kit}/" \
         --dest "${install_dir}" >/dev/null
 
-    assert_eq "$(readlink "${local_bin}")" "${install_dir}/owo-mux" "--no-restart symlink"
+    assert_file_exists "${install_dir}/owo-mux"
+    if [[ -e "${fake_home}/.local/bin/owo-mux" || -L "${fake_home}/.local/bin/owo-mux" ]]; then
+        echo "  expected --no-restart not to create ~/.local/bin/owo-mux (One-CLI)" >&2
+        return 1
+    fi
     if [[ -f "${launched_flag}" ]]; then
         echo "  expected --no-restart not to launch owo-mux" >&2
         return 1
@@ -1548,13 +1565,16 @@ BIN
 
     env -u OWO_MUX_PULL_SOURCE -u OWO_MUX_DEST_DIR \
     HOME="${fake_home}" \
-    OWO_MUX_LOCAL_BIN="${fake_home}/.local/bin/owo-mux" \
-    OWO_MUX_CARGO_BIN_LINK="${fake_home}/.cargo/bin/owo-mux" \
+    OWO_MUX_SOCKET="${dir}/nonexistent.sock" \
         "${REPO_ROOT}/scripts/update-from-remote.sh" \
         --no-restart \
         --source "${fake_src}/" >/dev/null
     assert_file_exists "${fake_home}/.local/share/owo-mux/owo-mux"
     assert_eq "$("${fake_home}/.local/share/owo-mux/owo-mux")" "owo-mux-pulled" "default --dest binary"
+    if [[ -e "${fake_home}/.local/bin/owo-mux" || -L "${fake_home}/.local/bin/owo-mux" || -e "${fake_home}/.cargo/bin/owo-mux" || -L "${fake_home}/.cargo/bin/owo-mux" ]]; then
+        echo "  expected update-from-remote.sh not to create PATH symlinks" >&2
+        return 1
+    fi
 
     # 3. macos-aqua-tmux-bootstrap.sh doctor fails closed (exit 2) when <ssh-alias> is omitted,
     #    and single-quotes check_dir when passing it over ssh.

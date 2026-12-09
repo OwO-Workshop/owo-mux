@@ -36,19 +36,19 @@ Agents run unmodified inside real native PTYs or remote SSH `tmux -CC` panes —
 
 | Agent | Native PTY / SSH Execution | Optional Adapter Integration |
 |---|---|---|
-| **Claude Code** (`claude`) | Built-in `[agents.claude]` profile, `CLAUDECODE` env scrub, auto-detected icon | Optional `owo-mux mcp` adapter (`claude mcp add`) + `owo-mux ctl` |
-| **Codex** (`codex`) | Built-in `[agents.codex]` profile, native PTY & remote `tmux -CC` | Optional `owo-mux mcp` adapter (`~/.codex/config.toml` example) + `owo-mux ctl` |
-| **Antigravity** (`agy`) | Built-in `[agents.agy]` profile, direct usage/transcript telemetry | Optional `owo-mux mcp` adapter (`~/.gemini/antigravity/mcp_config.json` example) + `owo-mux ctl` |
-| **OpenCode** (`opencode`) | Built-in `[agents.opencode]` profile, native PTY & remote `tmux -CC` | Optional stdio MCP adapter + `owo-mux ctl` |
-| **Goose** (`goose`) | Built-in `[agents.goose]` profile, native PTY & remote `tmux -CC` | Optional stdio MCP adapter + `owo-mux ctl` |
-| **Cursor** (`cursor` CLI) | Runs directly in local/remote PTY via custom `[agents.*]` profile | Optional stdio MCP adapter + `owo-mux ctl` |
-| **Aider** (`aider`) | Built-in `[agents.aider]` profile, native PTY & remote `tmux -CC` | Native `owo-mux ctl` CLI & passive artifact stream discovery |
-| **Any CLI / MCP / Shell** | Declarative `[agents.<id>]` profile in `~/.config/owo/mux.toml` or plain `zsh` | Dedicated `0o600` `AF_UNIX` JSON-RPC 2.0 socket (`owo-mux ctl` / `owo-mux mcp`) |
+| **Claude Code** (`claude`) | Built-in `[agents.claude]` profile, `CLAUDECODE` env scrub, auto-detected icon | Optional `owo mcp --service mux` adapter (`claude mcp add`) + `owo mux` |
+| **Codex** (`codex`) | Built-in `[agents.codex]` profile, native PTY & remote `tmux -CC` | Optional `owo mcp --service mux` adapter (`~/.codex/config.toml` example) + `owo mux` |
+| **Antigravity** (`agy`) | Built-in `[agents.agy]` profile, direct usage/transcript telemetry | Optional `owo mcp --service mux` adapter (`~/.gemini/antigravity/mcp_config.json` example) + `owo mux` |
+| **OpenCode** (`opencode`) | Built-in `[agents.opencode]` profile, native PTY & remote `tmux -CC` | Optional stdio MCP adapter (`owo mcp --service mux`) + `owo mux` |
+| **Goose** (`goose`) | Built-in `[agents.goose]` profile, native PTY & remote `tmux -CC` | Optional stdio MCP adapter (`owo mcp --service mux`) + `owo mux` |
+| **Cursor** (`cursor` CLI) | Runs directly in local/remote PTY via custom `[agents.*]` profile | Optional stdio MCP adapter (`owo mcp --service mux`) + `owo mux` |
+| **Aider** (`aider`) | Built-in `[agents.aider]` profile, native PTY & remote `tmux -CC` | Unified `owo mux` CLI & passive artifact stream discovery |
+| **Any CLI / MCP / Shell** | Declarative `[agents.<id>]` profile in `~/.config/owo/mux.toml` or plain `zsh` | Dedicated `0o600` `AF_UNIX` JSON-RPC 2.0 socket (`owo mux` / `owo mcp --service mux`) |
 
 ## Workspace Layout
 
 - `crates/owo-mux-core` — pure-Rust domain model (`GLOSSARY.md` types), `CockpitController`, `CockpitRuntime`, MCP JSON-RPC 2.0 protocol handler (`ControlServer`), VT key/paste encoders, benchmark-gated `aarch64` NEON scanners, and port traits (`TerminalBackend`, `SessionBackend`, `TicketSource`, `ControlServer`, `PowerAssertion`) with compile-time gated sim adapters.
-- `crates/owo-mux-app` — native Apple Silicon macOS GPUI Metal desktop shell (`owo-mux`) with full-height Terminal Canvas backed by `libghostty-vt 1.0` (`ghostty-vt`), native local PTYs (`portable-pty`), remote `tmux -CC` over SSH, Sticky Sessions & Collapsible Folders, Tickets + 1-click worktree dispatch, passive Artifact discovery, quiet `+` opt-in sibling add-ons (`OwO Speak` Transcripts, `OwO Harness` usage), inline GPUI Metal **OwO Buddies** on Left Sidebar Session rows, and the opt-in `owo-mux mcp` stdio server over a user-only `0o600` Unix socket.
+- `crates/owo-mux-app` — native Apple Silicon macOS GPUI Metal desktop shell (`OwO Mux.app/Contents/MacOS/owo-mux`) with full-height Terminal Canvas backed by `libghostty-vt 1.0` (`ghostty-vt`), native local PTYs (`portable-pty`), remote `tmux -CC` over SSH, Sticky Sessions & Collapsible Folders, Tickets + 1-click worktree dispatch, passive Artifact discovery, quiet `+` opt-in sibling add-ons (`OwO Speak` Transcripts, `OwO Harness` usage), inline GPUI Metal **OwO Buddies** on Left Sidebar Session rows, and a user-only `0o600` Unix control socket consumed by the unified `owo` CLI (`owo mux`, `owo health --service mux`, `owo mcp --service mux`).
 - `.owo-spec/` — read-only synced mirror of [`OwO-Workshop/owo-spec`](https://github.com/OwO-Workshop/owo-spec) verified in CI (`check-owo-spec.yml`). See [`.owo-spec/products/owo-mux.md`](.owo-spec/products/owo-mux.md) for the full product design doc.
 
 ## Development
@@ -60,7 +60,7 @@ cargo run -p owo-mux-app
 
 ## Local Ship & Remote Pull Update
 
-Build a local release into gitignored `play-kit/` (and `~/.cargo/bin/owo-mux`), or pull an existing build from a remote build host into `~/.local/share/owo-mux`:
+Build a local release into gitignored `play-kit/`, or pull an existing build from a remote build host into `~/.local/share/owo-mux` (no `$PATH` `owo-mux` binary shim is installed; use `owo mux` on `$PATH`):
 
 - **Build and publish locally:**
 
@@ -80,7 +80,7 @@ Build a local release into gitignored `play-kit/` (and `~/.cargo/bin/owo-mux`), 
 ./scripts/restore-sessions.sh snapshot
 ```
 
-- **Restore any missing sessions from a snapshot** (idempotent via `owo-mux ctl`):
+- **Restore any missing sessions from a snapshot** (idempotent):
 
 ```bash
 ./scripts/restore-sessions.sh restore
@@ -167,27 +167,27 @@ cargo bench
 ./scripts/bench-runtime-macos.sh guide
 ```
 
-## Opt-In MCP Customization Server
+## Opt-In MCP Customization Server (`owo mcp --service mux`)
 
-OwO Mux never edits your agent configs or injects system prompts automatically. While running, the desktop app listens on a user-only `0o600` Unix domain socket (`~/Library/Application Support/owo/mux/control.sock`).
+OwO Mux never edits your agent configs or injects system prompts automatically. While running, the desktop app listens on a user-only `0o600` Unix domain socket (`~/Library/Application Support/owo/mux/control.sock`) and registers its `AbilityManifest` with `owod` when available.
 
-To let an agent customize Panels, open URL or local HTML/WASM Artifacts, tweak themes, update Buddies, or inspect/focus Sessions and Tickets, add `owo-mux mcp` as an optional adapter in that agent's MCP config:
+To let an agent customize Panels, open URL or local HTML/WASM Artifacts, tweak themes, update Buddies, or inspect/focus Sessions and Tickets, add `owo mcp --service mux` as an optional adapter in that agent's MCP config:
 
 **Antigravity (`agy`)** — `~/.gemini/antigravity/mcp_config.json`:
 ```json
-{ "mcpServers": { "owo-mux": { "command": "owo-mux", "args": ["mcp"] } } }
+{ "mcpServers": { "owo-mux": { "command": "owo", "args": ["mcp", "--service", "mux"] } } }
 ```
 
 **Claude Code (`claude`)** — CLI or `~/.claude.json`:
 ```bash
-claude mcp add owo-mux -- owo-mux mcp
+claude mcp add owo-mux -- owo mcp --service mux
 ```
 
 **Codex (`codex`)** — `~/.codex/config.toml`:
 ```toml
 [mcp_servers.owo-mux]
-command = "owo-mux"
-args = ["mcp"]
+command = "owo"
+args = ["mcp", "--service", "mux"]
 ```
 
 ### Capability Tiers (Fail-Closed by Default)
@@ -195,35 +195,37 @@ args = ["mcp"]
 - **`customize` + `read` (default, 25 tools):** `get_state`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
 - **`orchestrate` (disabled fail-closed by default, 11 tools):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `quit`.
 
-### Native Control CLI (`owo-mux ctl`)
+### Unified Control CLI (`owo mux`)
+
+All OwO Mux actions are discovered dynamically via `abilities.get` -> `command.invoke` through the single `$PATH` `owo` CLI (run `owo mux --help` for the live schema-generated list):
 
 ```bash
-owo-mux ctl [--socket <path>] state | activate | quit
-owo-mux ctl sessions list [--host <id>] [--status <status>]
-owo-mux ctl sessions focus (<id> | --index <1..N>) [--no-activate]
-owo-mux ctl sessions cycle (next | prev) [--no-activate]
-owo-mux ctl sessions next-attention [--no-activate]
-owo-mux ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]
-owo-mux ctl sessions close [<id>]
-owo-mux ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
-owo-mux ctl read [--session <id>]
-owo-mux ctl panels list | toggle <slot> | set-layout [...] | reset-layout
-owo-mux ctl theme set <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>
-owo-mux ctl keep-alive status | toggle | popover (open | close | toggle)
-owo-mux ctl artifact open (--url <url> | --path <path>) [--title <t>] | reload [--panel <id>] | close
-owo-mux ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
-owo-mux ctl tickets list | filter (all|current-repo|frontier|active|blocked) | refresh | focus <ticket_id> | dispatch <ticket_id> [--host <id>] [--agent <agent>] | launcher (open|select-host|select-agent|confirm|cancel)
+owo mux --help
+owo mux get-state
+owo mux activate
+owo mux quit
+owo mux list-sessions [--host-id <id>] [--status <status>]
+owo mux focus-session [--session-id <id> | --index <1..N>] [--activate <bool>]
+owo mux cycle-session --direction <next|prev> [--activate <bool>]
+owo mux focus-next-attention [--activate <bool>]
+owo mux create-session [--host-id <id>] [--title <t>] [--working-directory <dir>] [--program <p>]
+owo mux close-session [--session-id <id>]
+owo mux send-keys [--session-id <id>] [--text <str>] [--enter <bool>]
+owo mux read-terminal [--session-id <id>]
+owo mux list-panels
+owo mux set-theme --preset <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>
+owo mux list-tickets
 ```
 
-Outputs a single JSON object on stdout and returns nonzero exit + typed error JSON (`{"error":{"code":"...","message":"..."}}`) on failure. Uses the dedicated `ctl/call` channel over the user-only `0o600` socket (restricted to the 32-command CLI allowlist) so **OwO Macros** / **OwO Pad** (and compatible Wooting UwU keypads), local shell automation, and Tier 4 `/agent-fuzzing` work without weakening `owo-mux mcp`'s fail-closed `McpPolicy`. See [`docs/cli-control.md`](docs/cli-control.md) for the complete JSON schemas, exit codes, and hotkey integration snippets for local and remote Hosts.
+Outputs a single JSON object on stdout and returns nonzero exit + typed error JSON (`{"error":{"code":"...","message":"..."}}`) on failure. Routes over `owod.sock` with standalone `control.sock` fallback so **OwO Macros** / **OwO Pad** (and compatible Wooting UwU keypads), local shell automation, and Tier 4 `/agent-fuzzing` work without weakening `owo mcp`'s fail-closed `McpPolicy`. See [`docs/cli-control.md`](docs/cli-control.md) for the complete JSON schemas, exit codes, direct `control.sock` `ctl/watch_stage` streaming protocol, and hotkey integration snippets.
 
-### Health Probe CLI
+### Health Probe CLI (`owo health --service mux`)
 
 ```bash
-owo-mux health [--socket <path>]
+owo health --service mux
 ```
 
-Probes the running desktop app's non-blocking UI heartbeat over `control.sock` with a tight timeout and prints a single JSON object (`ok`, `ui_stalled`, `not_running`, `disabled`, or `error`) with exit code `0` for `ok` and nonzero otherwise.
+Probes the running desktop app's non-blocking UI heartbeat over `owod.sock` / `control.sock` with a tight timeout and prints a single JSON object (`ok`, `ui_stalled`, `not_running`, `disabled`, or `error`) with exit code `0` for `ok` and nonzero otherwise.
 
 To opt into cross-session `orchestrate` tools, either set it in `~/.config/owo/mux.toml`:
 
@@ -232,7 +234,7 @@ To opt into cross-session `orchestrate` tools, either set it in `~/.config/owo/m
 allow_orchestrate = true
 ```
 
-or pass `--allow-orchestrate` to both the desktop app (`owo-mux --allow-orchestrate`) and the specific agent's MCP entry (`owo-mux mcp --allow-orchestrate`).
+or pass `--allow-orchestrate` when launching the desktop app (`"/Applications/OwO Mux.app/Contents/MacOS/owo-mux" --allow-orchestrate`).
 
 ## Planning & Architecture
 

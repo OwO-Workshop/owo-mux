@@ -1,6 +1,8 @@
 # OwO Mux CLI Control & Health Reference
 
-OwO Mux exposes a native, machine-readable CLI (`owo-mux health` and `owo-mux ctl`) over its user-only `0o600` Unix domain socket (`~/Library/Application Support/owo/mux/control.sock`). Every subcommand writes a single compact JSON object to `stdout` and returns deterministic exit codes so `3-key Claude`, shell automation, and Tier 4 `/agent-fuzzing` agents can inspect and drive the entire cockpit without AppleScript or simulated clicks (`PROG-008`, `PROG-010`, `PROG-012`, `PROG-013`).
+OwO Mux exposes its control, health, and MCP surfaces through the unified `$PATH` **`owo` CLI** (`owo mux <action>`, `owo health --service mux`, and `owo mcp --service mux`) backed by `owod.sock` with standalone fallback to OwO Mux's user-only `0o600` Unix domain socket (`~/Library/Application Support/owo/mux/control.sock`). The desktop binary (`OwO Mux.app/Contents/MacOS/owo-mux`) is strictly internal and no longer installed on `$PATH`. Every `owo mux` action writes a single compact JSON object to `stdout` and returns deterministic exit codes so **OwO Macros** / `3-key Claude`, shell automation, and Tier 4 `/agent-fuzzing` agents can inspect and drive the entire cockpit without AppleScript or simulated clicks (`PROG-008`, `PROG-010`, `PROG-012`, `PROG-013`).
+
+Run `owo mux --help` for the live schema-generated list of actions discovered from `abilities.get` -> `command.invoke`.
 
 ## Socket, Config & Security Policy
 
@@ -8,8 +10,8 @@ OwO Mux exposes a native, machine-readable CLI (`owo-mux health` and `owo-mux ct
 
 Socket paths resolve in priority order:
 
-1. Explicit CLI flag `--socket <path>` (accepted anywhere after `ctl`, `health`, or `mcp`).
-2. `[mcp].socket_path` in `~/.config/owo/mux.toml` (`~/` expansion supported).
+1. `owod.sock` hub daemon (when running) routing to the registered `mux` service.
+2. `[mcp].socket_path` in `~/.config/owo/mux.toml` (`~/` expansion supported) or `--socket <path>` when launching the desktop app.
 3. Default macOS path: `~/Library/Application Support/owo/mux/control.sock`.
 
 All socket paths must fit macOS's 103-byte `sun_path` limit, must be direct non-symlink Unix domain sockets, and must carry user-only `0o600` permissions (refusing group/other-accessible sockets fail-closed).
@@ -32,11 +34,21 @@ allow_orchestrate = false
 
 OwO Mux separates local CLI automation from untrusted agent MCP sessions on the same `0o600` socket:
 
-- **`owo-mux health`** sends JSON-RPC `"health"`, answered directly from a lock-free `UiHeartbeat` (plus a dedicated 4-slot overflow pool) without touching or blocking on the GPUI main thread (`PROG-013`).
-- **`owo-mux ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 63-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), including `owo-mux ctl screenshot` backed by in-process macOS Metal `CAMetalLayer` capture (with `OWO_MUX_SCREENCAPTURE_BIN` override / `/usr/sbin/screencapture` fallback). On macOS, `control.sock` verifies peer effective UID via `getpeereid()` and inspects connecting peer process ancestry (`LOCAL_PEERPID` + `PROC_PIDTBSDINFO`) against OwO Mux's own PTY / isolated local `tmux` PIDs: external human terminals and `OwO Macros.app` work out of the box without `--allow-orchestrate`, while `ctl/call` orchestrate-tier mutations (`send_keys`, `read_terminal`, `create_session`, `close_session`, `dispatch_ticket`, `add_remote_host`, `remove_remote_host`, `manage_addon`, `quit`, `update_settings.dangerously_skip_permissions`) originating from inside an active OwO Mux PTY are rejected fail-closed unless `allow_orchestrate = true`.
-- **`owo-mux mcp`** sends JSON-RPC `"tools/call"`, strictly enforcing `McpPolicy` fail-closed:
+- **`owo health --service mux`** sends JSON-RPC `"health"`, answered directly from a lock-free `UiHeartbeat` (plus a dedicated 4-slot overflow pool) without touching or blocking on the GPUI main thread (`PROG-013`).
+- **`owo mux <action>`** discovers actions via `"abilities.get"` / `"service/describe"` and invokes `"command.invoke"` (or `"ctl/call"`), restricted to the explicit action allowlist with full parameter validation before any mutation (`PROG-064`), including screenshots backed by in-process macOS Metal `CAMetalLayer` capture (with `OWO_MUX_SCREENCAPTURE_BIN` override / `/usr/sbin/screencapture` fallback). On macOS, `control.sock` verifies peer effective UID via `getpeereid()` and inspects connecting peer process ancestry (`LOCAL_PEERPID` + `PROC_PIDTBSDINFO`) against OwO Mux's own PTY / isolated local `tmux` PIDs: external human terminals and `OwO Macros.app` work out of the box without `--allow-orchestrate`, while orchestrate-tier mutations (`send_keys`, `read_terminal`, `create_session`, `close_session`, `dispatch_ticket`, `add_remote_host`, `remove_remote_host`, `manage_addon`, `quit`, `update_settings.dangerously_skip_permissions`) originating from inside an active OwO Mux PTY are rejected fail-closed unless `allow_orchestrate = true`.
+- **`owo mcp --service mux`** routes MCP stdio JSON-RPC `"tools/call"` through `owod.sock` (with standalone `control.sock` fallback), strictly enforcing `McpPolicy` fail-closed:
   - **Default (`read` + `customize`, 41 tools):** `get_state`, `get_settings`, `update_settings`, `list_terminal_themes`, `import_ghostty_config`, `send_toast`, `dismiss_toasts`, `navigate_ui`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `create_palette`, `list_palettes`, `delete_palette`, `create_ambient`, `list_ambients`, `delete_ambient`, `create_buddy_sprite`, `list_buddy_sprites`, `delete_buddy_sprite`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
-  - **Opt-in (`orchestrate`, 15 tools — disabled by default):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `capture_screenshot`, `add_remote_host`, `remove_remote_host`, `manage_addon`, `quit`. Enabling requires `[mcp] allow_orchestrate = true` (or `--allow-orchestrate` on both `owo-mux` and `owo-mux mcp`).
+  - **Opt-in (`orchestrate`, 15 tools — disabled by default):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `capture_screenshot`, `add_remote_host`, `remove_remote_host`, `manage_addon`, `quit`. Enabling requires `[mcp] allow_orchestrate = true` (or launching `OwO Mux.app/Contents/MacOS/owo-mux --allow-orchestrate`).
+
+## Direct `control.sock` Streaming (`ctl/watch_stage`)
+
+External docked-app bridges subscribe to zero-polling center-stage rect/visibility NDJSON updates directly over `~/Library/Application Support/owo/mux/control.sock` by sending one JSON-RPC 2.0 request line:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"ctl/watch_stage","params":{"session_id":1}}
+```
+
+The listener responds immediately with the initial `StageRectSnapshot` line and streams subsequent NDJSON lines whenever the target Session's center-stage bounds or visibility change. Closing the socket unsubscribes immediately without extra events.
 
 ## Exit Codes & Error Envelope
 
@@ -44,9 +56,9 @@ OwO Mux separates local CLI automation from untrusted agent MCP sessions on the 
 |-----------|---------|---------------|
 | `0` | Command succeeded (`health` returned `status: "ok"`) | Command result JSON object |
 | `1` | Runtime/control failure or non-`ok` `health` status | `{"error":{"code":"<type>","message":"<detail>"}}` (or `HealthReport` for `health`) |
-| `2` | Invalid CLI flags, missing arguments, or unknown subcommand (`owo-mux ctl`) | `{"error":{"code":"invalid_arguments","message":"<detail>"}}` |
+| `2` | Invalid CLI flags, missing arguments, or unknown subcommand (`owo mux`) | `{"error":{"code":"invalid_arguments","message":"<detail>"}}` |
 
-Typed error `code` values emitted by `owo-mux ctl`:
+Typed error `code` values emitted by `owo mux`:
 
 - `invalid_arguments` — CLI flag or positional validation error (exit `2`).
 - `invalid_params` — Server-side parameter schema validation error or disallowed tool (exit `1`).
@@ -60,10 +72,10 @@ Typed error `code` values emitted by `owo-mux ctl`:
 
 ---
 
-## `owo-mux health`
+## `owo health --service mux`
 
 ```bash
-owo-mux health [--socket <path>]
+owo health --service mux
 ```
 
 Returns a single read-only JSON snapshot with a closed `status` enum (`ok`, `ui_stalled`, `not_running`, `disabled`, `error`):
@@ -86,12 +98,14 @@ On non-`ok` states, `detail` explains the failure (for example socket missing, t
 
 ---
 
-## `owo-mux ctl` Commands
+## `owo mux` Actions
+
+Run `owo mux --help` to inspect the live schema-generated flags for every action. The sections below document the JSON response schemas and capability tiers for each domain.
 
 ### 1. Unified Cockpit State Read
 
 ```bash
-owo-mux ctl state [--socket <path>]
+owo mux get-state
 ```
 
 Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of every cockpit subsystem:
@@ -296,8 +310,8 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
 ### 2. Window & App Lifecycle
 
 ```bash
-owo-mux ctl activate
-owo-mux ctl quit
+owo mux activate
+owo mux quit
 ```
 
 - `activate` -> `{"activated": true, "active_session_id": 1 | null}`
@@ -306,14 +320,14 @@ owo-mux ctl quit
 ### 3. Sessions & Terminal I/O
 
 ```bash
-owo-mux ctl sessions list [--host <id>] [--status <running|needs_attention|stopped|error>]
-owo-mux ctl sessions focus (<id> | --index <1..N>) [--no-activate]
-owo-mux ctl sessions cycle (next | prev) [--no-activate]
-owo-mux ctl sessions next-attention [--no-activate]
-owo-mux ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]
-owo-mux ctl sessions close [<id>]
-owo-mux ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
-owo-mux ctl read [--session <id>]
+owo mux sessions list [--host <id>] [--status <running|needs_attention|stopped|error>]
+owo mux sessions focus (<id> | --index <1..N>) [--no-activate]
+owo mux sessions cycle (next | prev) [--no-activate]
+owo mux sessions next-attention [--no-activate]
+owo mux sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]
+owo mux sessions close [<id>]
+owo mux send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
+owo mux read [--session <id>]
 ```
 
 - `sessions list` -> `{"active_session_id": 1 | null, "sessions": [...]}`
@@ -328,11 +342,11 @@ owo-mux ctl read [--session <id>]
 ### 4. Panels, Layout & Theme
 
 ```bash
-owo-mux ctl panels list
-owo-mux ctl panels toggle <sidebar|buddies|terminal|tickets|artifact>
-owo-mux ctl panels set-layout [--preset <default|focus|review>] [--sidebar <bool>] [--buddies <bool>] [--tickets <bool>] [--artifact <bool>]
-owo-mux ctl panels reset-layout
-owo-mux ctl theme set <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light|custom_id>
+owo mux panels list
+owo mux panels toggle <sidebar|buddies|terminal|tickets|artifact>
+owo mux panels set-layout [--preset <default|focus|review>] [--sidebar <bool>] [--buddies <bool>] [--tickets <bool>] [--artifact <bool>]
+owo mux panels reset-layout
+owo mux theme set <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light|custom_id>
 ```
 
 - `panels list` -> `{"panels": [...], "wasm_panels": [...]}`
@@ -353,18 +367,18 @@ Custom palettes, declarative procedural ambients, and multi-state Buddy sprites 
 All custom IDs must match `^[a-z0-9][a-z0-9_-]{0,47}$` and cannot collide with built-in preset names. All 9 MCP tools (`create_palette`, `list_palettes`, `delete_palette`, `create_ambient`, `list_ambients`, `delete_ambient`, `create_buddy_sprite`, `list_buddy_sprites`, `delete_buddy_sprite`) belong to `CapabilityTier::Customize` (enabled by default).
 
 ```bash
-owo-mux ctl palettes list
-owo-mux ctl palettes create (--file <json_path> | --json <json> | --id <id> [--label <l>] [--base <preset>] [--color <token=#RRGGBB>]...) [--activate]
-owo-mux ctl palettes delete <id>
+owo mux palettes list
+owo mux palettes create (--file <json_path> | --json <json> | --id <id> [--label <l>] [--base <preset>] [--color <token=#RRGGBB>]...) [--activate]
+owo mux palettes delete <id>
 
-owo-mux ctl ambients list
-owo-mux ctl ambients create (--file <json_path> | --json <json>) [--activate]
-owo-mux ctl ambients delete <id>
+owo mux ambients list
+owo mux ambients create (--file <json_path> | --json <json>) [--activate]
+owo mux ambients delete <id>
 
-owo-mux ctl buddies list
-owo-mux ctl buddies create (--file <json_path> | --json <json>) [--session <id> | --apply-to-all]
-owo-mux ctl buddies delete <id>
-owo-mux ctl buddies use <id> (--session <id> | --all)
+owo mux buddies list
+owo mux buddies create (--file <json_path> | --json <json>) [--session <id> | --apply-to-all]
+owo mux buddies delete <id>
+owo mux buddies use <id> (--session <id> | --all)
 ```
 
 - `palettes list` -> `{"active_is_custom": false, "active_palette": "owo-brass", "built_in": [...], "custom": [...]}`
@@ -381,9 +395,9 @@ owo-mux ctl buddies use <id> (--session <id> | --all)
 ### 5. Keep Alive
 
 ```bash
-owo-mux ctl keep-alive status
-owo-mux ctl keep-alive toggle
-owo-mux ctl keep-alive popover (open | close | toggle)
+owo mux keep-alive status
+owo mux keep-alive toggle
+owo mux keep-alive popover (open | close | toggle)
 ```
 
 All three return the Keep Alive status object (`enabled`, `popover_open`, `power_source`, `power_source_label`, `external_display_connected`, `clamshell_behavior`, `button_label`, `headline`, `lid_warning`, `remote_lid_safe_sessions`, `remote_lid_safe_hosts`, `remote_persistence_note`, `error`). Lid-safe Keep Alive is enabled by default on startup; the Keep Alive popover UI has been removed, so `popover close` is an idempotent no-op (`popover_open: false`) while `popover open` and `popover toggle` return `execution_failed`.
@@ -391,10 +405,10 @@ All three return the Keep Alive status object (`enabled`, `popover_open`, `power
 ### 6. Artifacts & Rust -> WASM Panels
 
 ```bash
-owo-mux ctl artifact open (--url <url> | --path <path>) [--title <t>]
-owo-mux ctl artifact reload [--panel <id>]
-owo-mux ctl artifact close
-owo-mux ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
+owo mux artifact open (--url <url> | --path <path>) [--title <t>]
+owo mux artifact reload [--panel <id>]
+owo mux artifact close
+owo mux wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
 ```
 
 - `artifact open` -> `{"kind": "live_url|local_html_file|local_html_directory|wasm_module_directory", "opened": true, "revision": 1 | null, "target": "...", "title": "...", "url": "..."}` (`--url` requires `http://` or `https://` and opens the page in the default browser, never in the app, returning `{"opened": true, "opened_in": "default_browser", "kind": "live_url", "target": "...", "title": "...", "url": "..."}` with the Artifact Panel untouched (`#388`); `--path` expands leading `~/` and requires a local `.html`/`.htm`/`.svg`/`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.pdf` file, HTML directory with `index.html`, or WASM directory).
@@ -405,16 +419,16 @@ owo-mux ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
 ### 7. Tickets & Dispatch Launcher
 
 ```bash
-owo-mux ctl tickets list [--state <frontier|active|blocked|closed>] [--repo <owner/repo>]
-owo-mux ctl tickets filter (all | current-repo | frontier | active | blocked)
-owo-mux ctl tickets refresh
-owo-mux ctl tickets focus <ticket_id> [--no-activate]
-owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <profile|cmd>]
-owo-mux ctl tickets launcher open <ticket_id>
-owo-mux ctl tickets launcher select-host <id>
-owo-mux ctl tickets launcher select-agent <profile|cmd>
-owo-mux ctl tickets launcher confirm
-owo-mux ctl tickets launcher cancel
+owo mux tickets list [--state <frontier|active|blocked|closed>] [--repo <owner/repo>]
+owo mux tickets filter (all | current-repo | frontier | active | blocked)
+owo mux tickets refresh
+owo mux tickets focus <ticket_id> [--no-activate]
+owo mux tickets dispatch <ticket_id> [--host <id>] [--agent <profile|cmd>]
+owo mux tickets launcher open <ticket_id>
+owo mux tickets launcher select-host <id>
+owo mux tickets launcher select-agent <profile|cmd>
+owo mux tickets launcher confirm
+owo mux tickets launcher cancel
 ```
 
 - `tickets list` -> `{"tickets": [...]}`
@@ -429,8 +443,8 @@ owo-mux ctl tickets launcher cancel
 ### 8. Settings (`AppSettings` & Ambient Bar)
 
 ```bash
-owo-mux ctl settings get
-owo-mux ctl settings set \
+owo mux settings get
+owo mux settings set \
   [--theme <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light|custom_id>] \
   [--attention-color <#RRGGBB|amber|cyan|violet|emerald|coral|crisp-white|crisp-ink|default>] \
   [--icon-pack <owo_standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] \
@@ -488,8 +502,8 @@ owo-mux ctl settings set \
   [--status-bar-show-folder <true|false>] \
   [--status-bar-show-audit-button <true|false>] \
   [--status-bar-show-system-summary <true|false>]
-owo-mux ctl settings import-ghostty [--path <file>] [--dry-run]
-owo-mux ctl settings terminal-themes
+owo mux settings import-ghostty [--path <file>] [--dry-run]
+owo mux settings terminal-themes
 ```
 
 - `settings get` (`get_settings`, `CapabilityTier::Read`) and `settings set` (`update_settings`, `CapabilityTier::Customize`) return the full persisted preferences object:
@@ -586,19 +600,19 @@ owo-mux ctl settings terminal-themes
 - `ctl addons (install | uninstall) <speak|control|hardware|harness>` (`manage_addon`) runs the add-on install/uninstall in the background via explicit `owo`/`brew` argv; uninstall needs `--yes` (wire `confirm: true`). Watch `installed_addons` in `ctl settings get` for the result. All three are `orchestrate` tier for MCP.
 - `settings terminal-themes` (`list_terminal_themes`, `CapabilityTier::Read`) returns `{"active_preset": "<slug>", "presets": [{"id", "label", "is_light", "background", "foreground", "cursor", "selection_background", "selection_foreground", "palette_16": ["#RRGGBB"; 16]}]}` for all 11 built-in 16-color terminal schemes.
 - `settings import-ghostty [--path <file>] [--dry-run]` (`import_ghostty_config`, `CapabilityTier::Customize`; MCP also supports inline `content` mutually exclusive with `path`) probes `~/.config/ghostty/config` then `~/Library/Application Support/com.mitchellh.ghostty/config` when omitted, rejects symlinks / non-regular files / files > 256 KiB fail-closed, and returns `{"applied": true|false, "source": "...", "applied_keys": [...], "ignored_keys": [...], "warnings": [...], "settings": {...}}`.
-- Updating `dangerously_skip_permissions` via MCP `update_settings` requires the opt-in `orchestrate` tier (`--allow-orchestrate` or `[mcp] allow_orchestrate = true`), while local `owo-mux ctl settings set --dangerously-skip-permissions <true|false>` is always permitted.
+- Updating `dangerously_skip_permissions` via MCP `update_settings` requires the opt-in `orchestrate` tier (`--allow-orchestrate` or `[mcp] allow_orchestrate = true`), while local `owo mux settings set --dangerously-skip-permissions <true|false>` is always permitted.
 
 ### 8b. Toast Notifications & Bell (`customize` tier)
 
 ```bash
-owo-mux ctl toast send \
+owo mux toast send \
   [--kind <info|attention|error|success>] \
   --title <text> \
   [--body <text>] \
   [--session <id>] \
   [--action <open_settings|configure>] \
   [--action-label <text>]
-owo-mux ctl toast dismiss [<toast_id>]
+owo mux toast dismiss [<toast_id>]
 ```
 
 Maps to MCP `send_toast` and `dismiss_toasts` (`CapabilityTier::Customize`, enabled by default):
@@ -610,17 +624,17 @@ Maps to MCP `send_toast` and `dismiss_toasts` (`CapabilityTier::Customize`, enab
 ### 9. UI Navigation
 
 ```bash
-owo-mux ctl ui settings (open [--tab <appearance|terminal|workspace|alerts|hosts>] | close)
-owo-mux ctl ui kanban (open | close)
-owo-mux ctl ui system-monitor (open | close)
-owo-mux ctl ui session-tracker (open | close)
-owo-mux ctl ui ticket-detail (open --ticket <ticket_id> | close)
-owo-mux ctl ui runbook-popover (open --ticket <ticket_id> | close)
-owo-mux ctl ui command-palette (open [--query <text>] | close)
-owo-mux ctl ui icon-picker (open [--session <id>] | close)
-owo-mux ctl ui ambient-picker (open | close)
-owo-mux ctl ui sidebar-mode (expanded | condensed)
-owo-mux ctl ui right-tab (tickets | artifacts)
+owo mux ui settings (open [--tab <appearance|terminal|workspace|alerts|hosts>] | close)
+owo mux ui kanban (open | close)
+owo mux ui system-monitor (open | close)
+owo mux ui session-tracker (open | close)
+owo mux ui ticket-detail (open --ticket <ticket_id> | close)
+owo mux ui runbook-popover (open --ticket <ticket_id> | close)
+owo mux ui command-palette (open [--query <text>] | close)
+owo mux ui icon-picker (open [--session <id>] | close)
+owo mux ui ambient-picker (open | close)
+owo mux ui sidebar-mode (expanded | condensed)
+owo mux ui right-tab (tickets | artifacts)
 ```
 
 Maps to MCP `navigate_ui` (`CapabilityTier::Customize`). Every command returns the target/action echo plus live `ui` overlay state and macOS `windows` (`CGWindowID`) metadata:
@@ -656,7 +670,7 @@ Maps to MCP `navigate_ui` (`CapabilityTier::Customize`). Every command returns t
 ### 10. macOS Window Screenshots
 
 ```bash
-owo-mux ctl screenshot [--window main|settings] [--open] [--output <path>]
+owo mux screenshot [--window main|settings] [--open] [--output <path>]
 ```
 
 Also available via MCP `capture_screenshot` (`CapabilityTier::Orchestrate`, requiring `--allow-orchestrate`).
@@ -681,12 +695,9 @@ Also available via MCP `capture_screenshot` (`CapabilityTier::Orchestrate`, requ
 
 ---
 
-## `3-key Claude` (Wooting UwU) Integration Snippets
+## `3-key Claude` / OwO Macros Integration Snippets
 
-`3-key Claude` executes scripts under `launchd`'s minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so always reference the installed binary path in `~/.config/uwu/actions.json` or helper scripts:
-
-- Local build (published by `./scripts/ship.sh`): `~/.cargo/bin/owo-mux` (or `<repo>/play-kit/owo-mux`).
-- Remote pull install (pulled by `./scripts/update-from-remote.sh`): `$HOME/.local/bin/owo-mux` (symlink to `$HOME/.local/share/owo-mux/owo-mux`).
+`3-key Claude` / `launchd` executes scripts under a minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so reference the installed `owo` CLI (`$HOME/.local/bin/owo` or `/opt/homebrew/bin/owo`):
 
 ### Hop Key (F13): Attention-First Hop with Deterministic Cycle Fallback
 
@@ -695,22 +706,20 @@ Save as `~/.config/uwu/owo-mux-hop.sh` (`chmod +x`):
 ```bash
 #!/bin/sh
 set -eu
-if [ -n "${OWO_MUX_BIN:-}" ]; then
-    CB="$OWO_MUX_BIN"
-elif [ -x "$HOME/.local/bin/owo-mux" ]; then
-    CB="$HOME/.local/bin/owo-mux"
-elif [ -x "$HOME/.cargo/bin/owo-mux" ]; then
-    CB="$HOME/.cargo/bin/owo-mux"
+if [ -n "${OWO_BIN:-}" ]; then
+    OWO="$OWO_BIN"
+elif [ -x "$HOME/.local/bin/owo" ]; then
+    OWO="$HOME/.local/bin/owo"
 else
-    CB="/Applications/OwO Mux.app/Contents/MacOS/owo-mux"
+    OWO="/opt/homebrew/bin/owo"
 fi
 
 # Prefer any Session waiting for attention; otherwise step cleanly to the next Sidebar Session.
-attn="$("$CB" ctl sessions next-attention 2>/dev/null || true)"
+attn="$("$OWO" mux focus-next-attention 2>/dev/null || true)"
 case "$attn" in
     *'"focused":true'*) exit 0 ;;
 esac
-"$CB" ctl sessions cycle next >/dev/null
+"$OWO" mux cycle-session --direction next >/dev/null
 ```
 
 ### Laptop (`local`) + Remote Host (`devbox`) — `~/.config/uwu/actions.json`
@@ -720,13 +729,13 @@ Controls both local and remote `devbox` Sessions side-by-side (Macro 1 = new Cla
 ```json
 [
   {
-    "run": "\"$HOME/.local/bin/owo-mux\" ctl sessions create --host devbox --cwd ~/projects --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
+    "run": "\"$HOME/.local/bin/owo\" mux create-session --host-id devbox --working-directory ~/projects --program /bin/zsh"
   },
   {
-    "run": "\"$HOME/.local/bin/owo-mux\" ctl send --text yes --enter"
+    "run": "\"$HOME/.local/bin/owo\" mux send-keys --text yes --enter true"
   },
   {
-    "run": "\"$HOME/.local/bin/owo-mux\" ctl send --key ctrl-c"
+    "run": "\"$HOME/.local/bin/owo\" mux send-keys --keys '[\"ctrl-c\"]'"
   }
 ]
 ```
@@ -738,13 +747,13 @@ When running OwO Mux natively on `devbox` with `[local] id = "devbox"` in `~/.co
 ```json
 [
   {
-    "run": "\"$HOME/.cargo/bin/owo-mux\" ctl sessions create --host devbox --cwd ~/projects --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
+    "run": "\"$HOME/.local/bin/owo\" mux create-session --host-id devbox --working-directory ~/projects --program /bin/zsh"
   },
   {
     "script": "owo-mux-hop.sh"
   },
   {
-    "run": "\"$HOME/.cargo/bin/owo-mux\" ctl send --key escape"
+    "run": "\"$HOME/.local/bin/owo\" mux send-keys --keys '[\"escape\"]'"
   }
 ]
 ```
@@ -752,5 +761,5 @@ When running OwO Mux natively on `devbox` with `[local] id = "devbox"` in `~/.co
 ### Quick Health & Fuzzing Sanity Check
 
 ```bash
-owo-mux health && owo-mux ctl state
+owo health --service mux && owo mux get-state
 ```
