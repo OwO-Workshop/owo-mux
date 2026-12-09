@@ -8497,7 +8497,9 @@ fn pillar5_prompt_user_stages_micro_approval_cards_and_fails_closed_on_cancel() 
 
 #[test]
 fn helper_pty_origin_classification_isolates_helper_from_normal_pty_siblings() {
-    use owo_mux_core::{ActivePtyPidSnapshot, ControlPeerOrigin, classify_peer_origin_with_session};
+    use owo_mux_core::{
+        ActivePtyPidSnapshot, ControlPeerOrigin, classify_peer_origin_with_session,
+    };
 
     let helper_session = SessionId::new(10);
     let normal_session = SessionId::new(11);
@@ -8507,11 +8509,7 @@ fn helper_pty_origin_classification_isolates_helper_from_normal_pty_siblings() {
         helper_session_ids: HashSet::from([helper_session]),
     };
     let tdev_to_root_pid = HashMap::from([(555, 1010), (556, 1011)]);
-    let parents = HashMap::from([
-        (2010, 1010),
-        (2011, 1011),
-        (3000, 1),
-    ]);
+    let parents = HashMap::from([(2010, 1010), (2011, 1011), (3000, 1)]);
 
     assert_eq!(
         classify_peer_origin_with_session(2010, None, &snapshot, &tdev_to_root_pid, |pid| {
@@ -8574,11 +8572,11 @@ fn helper_pty_origin_classification_isolates_helper_from_normal_pty_siblings() {
 #[test]
 fn helper_pty_routes_orchestrate_through_micro_approval_while_normal_pty_stays_denied()
 -> Result<(), Box<dyn std::error::Error>> {
-    use std::sync::Mutex;
     use owo_mux_core::{
         ControlPeerOrigin, McpApprovalQueue, McpPolicyTier,
         handle_control_socket_line_with_approvals,
     };
+    use std::sync::Mutex;
 
     let mut sim = SimControlServer::new_with_local_session()?;
     let helper_id = SessionId::new(1);
@@ -8742,7 +8740,12 @@ fn helper_pty_routes_orchestrate_through_micro_approval_while_normal_pty_stays_d
         || JsonValue::Null,
         |cmd| sim.execute(cmd),
     ))?;
-    assert!(helper_direct.get("result").and_then(|r| r.get("session_id")).is_some());
+    assert!(
+        helper_direct
+            .get("result")
+            .and_then(|r| r.get("session_id"))
+            .is_some()
+    );
 
     let normal_still_blocked = parse_json(&handle_control_socket_line_with_approvals(
         r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"rogue-direct"}}}"#,
@@ -8944,5 +8947,31 @@ fn mcp_workspace_presets_list_launch_and_save_round_trip() -> Result<(), Box<dyn
         Some(JSONRPC_INVALID_PARAMS)
     );
 
+    Ok(())
+}
+
+#[test]
+fn service_describe_returns_canonical_ability_manifest() -> Result<(), Box<dyn std::error::Error>> {
+    let line = owo_mux_core::handle_control_socket_line(
+        r#"{"jsonrpc":"2.0","id":42,"method":"service/describe","params":{}}"#,
+        McpPolicy::default(),
+        &mut |_cmd| Ok(JsonValue::Object(BTreeMap::new())),
+    );
+    let resp = parse_json(&line)?;
+    let result = resp
+        .get("result")
+        .ok_or("missing result in service/describe response")?;
+    assert_eq!(
+        result.get("service_id").and_then(JsonValue::as_str),
+        Some("mux")
+    );
+    assert_eq!(
+        result.get("direct_socket_path").and_then(JsonValue::as_str),
+        Some("~/Library/Application Support/owo/mux/control.sock")
+    );
+    assert_eq!(
+        result.get("abilities"),
+        Some(&owo_mux_core::build_ability_manifest_json())
+    );
     Ok(())
 }

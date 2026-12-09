@@ -8182,10 +8182,7 @@ impl ControlPeerOrigin {
 /// Verified `HelperPty` peers respect `McpPolicyTier::Off` and `ReadOnly` fail-closed, but under
 /// `Allow` or `PromptUser` bypass `deny_pty_descendants` and enable `prompt_user_staging` so
 /// orchestrate calls route through Pillar 5 Micro-Approval Cards instead of dead-ending with `capability_denied`.
-const fn effective_policy_for_peer(
-    policy: McpPolicy,
-    peer_origin: ControlPeerOrigin,
-) -> McpPolicy {
+const fn effective_policy_for_peer(policy: McpPolicy, peer_origin: ControlPeerOrigin) -> McpPolicy {
     if !peer_origin.is_helper_pty() {
         return policy;
     }
@@ -9195,6 +9192,14 @@ fn handle_control_socket_line_inner(
     let effective_policy = effective_policy_for_peer(policy, peer_origin);
     match envelope.method.as_str() {
         "ping" => jsonrpc_result_line(response_id, JsonValue::Object(BTreeMap::new())),
+        "service/describe" => jsonrpc_result_line(
+            response_id,
+            build_service_describe_result(
+                env!("CARGO_PKG_VERSION"),
+                std::process::id(),
+                "~/Library/Application Support/owo/mux/control.sock",
+            ),
+        ),
         "health" => match health {
             Some(provider) => jsonrpc_result_line(response_id, provider()),
             None => jsonrpc_error_line(
@@ -9232,12 +9237,7 @@ fn handle_control_socket_line_inner(
                 return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
             }
             if decision == McpPolicyDecision::PromptUser {
-                return stage_prompt_user_response(
-                    response_id,
-                    command,
-                    approvals,
-                    on_card_staged,
-                );
+                return stage_prompt_user_response(response_id, command, approvals, on_card_staged);
             }
             match command {
                 ControlCommand::GetApproval { approval_id } => {
@@ -11035,6 +11035,161 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
     let mut result = BTreeMap::new();
     result.insert("tools".into(), JsonValue::Array(tools));
     JsonValue::Object(result)
+}
+
+/// Builds the canonical `owo-ctl/v1` `AbilityManifest` JSON for OwO Mux covering every CLI and MCP
+/// action (`mux.<action>`), `mux.health`, `mux.version`, `mux.session.attention`, and the `mux` UI surface.
+pub fn build_ability_manifest_json() -> JsonValue {
+    let full_policy = McpPolicy {
+        tier: McpPolicyTier::Allow,
+        allow_orchestrate: true,
+        deny_pty_descendants: false,
+        verify_peer_token: false,
+        prompt_user_staging: true,
+    };
+    let tools_list = build_tools_list_result(full_policy);
+    let mut commands = Vec::new();
+    if let Some(tools) = tools_list.get("tools").and_then(JsonValue::as_array) {
+        for tool in tools {
+            let Some(raw_name) = tool.get("name").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let action = strip_mcp_tool_prefix(raw_name);
+            let Some(tier) = tool_tier_by_name(action) else {
+                continue;
+            };
+            let description = tool
+                .get("description")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            let input_schema = tool
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| json_object_schema(&[], &[]));
+            let (risk_tier, requires_approval) = match tier {
+                CapabilityTier::Read => ("read_only", false),
+                CapabilityTier::Customize => ("write", false),
+                CapabilityTier::Orchestrate => ("privileged", true),
+            };
+            commands.push(ability_command_json(
+                &format!("mux.{action}"),
+                description,
+                input_schema,
+                risk_tier,
+                requires_approval,
+            ));
+        }
+    }
+
+    commands.push(ability_command_json(
+        "mux.health",
+        "Return non-blocking OwO Mux health status, UI heartbeat age, and subsystem readiness.",
+        json_object_schema(&[], &[]),
+        "read_only",
+        false,
+    ));
+    commands.push(ability_command_json(
+        "mux.version",
+        "Return OwO Mux binary version, control protocol version, and process id.",
+        json_object_schema(&[], &[]),
+        "read_only",
+        false,
+    ));
+
+    let mut attention_event = BTreeMap::new();
+    attention_event.insert(
+        "topic".into(),
+        JsonValue::String("mux.session.attention".into()),
+    );
+    attention_event.insert(
+        "description".into(),
+        JsonValue::String(
+            "Metadata-only notification emitted when a Mux Session enters or clears needs_attention state (<= 4 KiB; zero PTY text)."
+                .into(),
+        ),
+    );
+
+    let mut mux_surface = BTreeMap::new();
+    mux_surface.insert("surface".into(), JsonValue::String("mux".into()));
+    mux_surface.insert("title".into(), JsonValue::String("OwO Mux".into()));
+    mux_surface.insert(
+        "description".into(),
+        JsonValue::String(
+            "OwO Mux native terminal cockpit and parallel coding-agent session manager.".into(),
+        ),
+    );
+
+    let mut manifest = BTreeMap::new();
+    manifest.insert("commands".into(), JsonValue::Array(commands));
+    manifest.insert(
+        "events".into(),
+        JsonValue::Array(vec![JsonValue::Object(attention_event)]),
+    );
+    manifest.insert(
+        "surfaces".into(),
+        JsonValue::Array(vec![JsonValue::Object(mux_surface)]),
+    );
+    JsonValue::Object(manifest)
+}
+
+/// Builds the canonical `service/describe` response payload matching `owo-ctl/v1` `RegisterParams`
+/// so standalone `owo/mux/control.sock` fallback exposes the exact same `AbilityManifest`.
+pub fn build_service_describe_result(
+    version: &str,
+    pid: u32,
+    direct_socket_path: &str,
+) -> JsonValue {
+    let mut result = BTreeMap::new();
+    result.insert("service_id".into(), JsonValue::String("mux".into()));
+    result.insert("version".into(), JsonValue::String(version.into()));
+    result.insert("pid".into(), JsonValue::Integer(i64::from(pid)));
+    result.insert(
+        "direct_socket_path".into(),
+        JsonValue::String(direct_socket_path.into()),
+    );
+    result.insert(
+        "capabilities".into(),
+        JsonValue::Array(
+            [
+                "abilities",
+                "commands",
+                "health",
+                "theme",
+                "config",
+                "updates",
+                "events",
+            ]
+            .into_iter()
+            .map(|cap| JsonValue::String(cap.into()))
+            .collect(),
+        ),
+    );
+    result.insert("abilities".into(), build_ability_manifest_json());
+    JsonValue::Object(result)
+}
+
+/// Constructs a single `AbilityManifest` `CommandSpec` JSON object with Draft 2020-12 schemas.
+fn ability_command_json(
+    name: &str,
+    description: &str,
+    input_schema: JsonValue,
+    risk_tier: &str,
+    requires_approval: bool,
+) -> JsonValue {
+    let mut output_schema = BTreeMap::new();
+    output_schema.insert("type".into(), JsonValue::String("object".into()));
+
+    let mut spec = BTreeMap::new();
+    spec.insert("name".into(), JsonValue::String(name.into()));
+    spec.insert("description".into(), JsonValue::String(description.into()));
+    spec.insert("input_schema".into(), input_schema);
+    spec.insert("output_schema".into(), JsonValue::Object(output_schema));
+    spec.insert("risk_tier".into(), JsonValue::String(risk_tier.into()));
+    spec.insert(
+        "requires_approval".into(),
+        JsonValue::Bool(requires_approval),
+    );
+    JsonValue::Object(spec)
 }
 
 /// JSON Schema property type emitted by `json_object_schema` for MCP `tools/list` descriptors.
@@ -13119,7 +13274,8 @@ impl ControlServer for SimControlServer {
                     if let Some(folder_name) = spec.folder.as_deref()
                         && let Some(folder_id) = folder_id_by_name.get(folder_name)
                     {
-                        self.runtime.set_session_folder(session_id, Some(folder_id))?;
+                        self.runtime
+                            .set_session_folder(session_id, Some(folder_id))?;
                     }
                     created_sessions.push(session_id);
                 }

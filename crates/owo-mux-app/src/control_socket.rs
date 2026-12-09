@@ -43,16 +43,16 @@ use owo_mux_core::{
     parse_default_sidebar_mode_arg, parse_hex_rgb_color, parse_json, parse_one_based_index_str,
     parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status,
     parse_sidebar_mode_arg, parse_terminal_font_size_f64, parse_terminal_key_name,
-    validate_workspace_preset_slug,
     parse_terminal_settings_update_strict, parse_theme_or_custom_palette_arg, parse_ticket_filter,
     parse_ticket_state, parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64,
     session_id_to_json, validate_asset_id, validate_custom_ambient_id, validate_custom_palette_id,
     validate_external_app_subtitle, validate_font_family, validate_mux_app_id,
-    validate_unix_socket_path, validate_wasm_panel_id,
+    validate_unix_socket_path, validate_wasm_panel_id, validate_workspace_preset_slug,
 };
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
 use crate::macos_window::StageRectHub;
+use crate::owod_client::{OwodClientConfig, OwodClientHandle, should_auto_connect_owod};
 
 /// Strict POSIX file permissions for `control.sock` (`rw-------`, user-only).
 const CONTROL_SOCKET_MODE: u32 = 0o600;
@@ -4766,7 +4766,7 @@ fn validate_flag_value(flag: &'static str, raw: &str) -> Result<PathBuf, CliErro
 }
 
 /// Callback type executing validated `ControlCommand`s on behalf of `UnixControlListener`.
-type DispatchFn = Arc<dyn Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync>;
+pub type DispatchFn = Arc<dyn Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync>;
 /// Callback returning the snapshot of active OwO Mux PTY root process IDs for peer ancestry enforcement.
 ///
 /// Returns `None` if an internal lock is poisoned so callers fail closed (`ControlPeerOrigin::Unverified`).
@@ -4809,6 +4809,8 @@ pub struct UnixControlListener {
     stage_hub: Option<Arc<StageRectHub>>,
     /// Shared queue of staged Pillar 5 `prompt-user` Micro-Approval Cards.
     approvals: Arc<Mutex<McpApprovalQueue>>,
+    /// Optional background `QOS_CLASS_UTILITY` `owod.sock` client (Pillar 1 standalone-first).
+    owod_client: Option<OwodClientHandle>,
     /// Background thread running the blocking `UnixListener::accept` loop until `Drop`.
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -4996,6 +4998,21 @@ impl UnixControlListener {
         let thread_stage_hub = stage_hub.clone();
         let thread_approvals = Arc::clone(&approvals);
 
+        let owod_client = if should_auto_connect_owod(&socket_path) {
+            let owod_policy_provider = Arc::new(move || policy);
+            let owod_config = OwodClientConfig::with_defaults(
+                owod_policy_provider,
+                Arc::clone(&heartbeat),
+                Arc::clone(&pty_sessions),
+                Arc::clone(&approvals),
+                on_card_staged.clone(),
+                Arc::clone(&dispatch_arc),
+            );
+            OwodClientHandle::spawn(owod_config).ok()
+        } else {
+            None
+        };
+
         let accept_thread = thread::Builder::new()
             .name("owo-mux-control-sock".into())
             .spawn(move || {
@@ -5028,6 +5045,7 @@ impl UnixControlListener {
             shutdown,
             stage_hub,
             approvals,
+            owod_client,
             accept_thread: Some(accept_thread),
         })
     }
@@ -5040,6 +5058,7 @@ impl UnixControlListener {
 
 impl Drop for UnixControlListener {
     fn drop(&mut self) {
+        self.owod_client.take();
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(hub) = &self.stage_hub {
             hub.shutdown();
