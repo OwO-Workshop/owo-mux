@@ -2945,19 +2945,42 @@ fn spawn_while_reconnecting_includes_last_error_reason() -> Result<(), CoreError
         backend.connection_status()
     );
 
-    let err = backend
-        .spawn_session(owo_mux_core::SessionSpawnConfig {
-            session_id: SessionId::new(13),
-            host_id: HostId::new("devbox"),
-            title: Some("mini".into()),
-            working_directory: None,
-            program: None,
-            args: Vec::new(),
-            initial_size: TerminalSize::new(80, 24, 8, 16)?,
-        })
-        .err()
-        .ok_or_else(|| CoreError::backend("test", "expected Reconnecting spawn to fail"))?;
-    let err_str = err.to_string();
+    let session_id = SessionId::new(13);
+    backend.spawn_session(owo_mux_core::SessionSpawnConfig {
+        session_id,
+        host_id: HostId::new("devbox"),
+        title: Some("mini".into()),
+        working_directory: None,
+        program: None,
+        args: Vec::new(),
+        initial_size: TerminalSize::new(80, 24, 8, 16)?,
+    })?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut error_message = None;
+    while Instant::now() < deadline {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Error {
+                session_id: sid,
+                message,
+            } = event
+                && sid == session_id
+            {
+                error_message = Some(message);
+                break;
+            }
+        }
+        if error_message.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let err_str = error_message.ok_or_else(|| {
+        CoreError::backend(
+            "test",
+            "expected SessionOutputEvent::Error when Reconnecting wake fails",
+        )
+    })?;
     assert!(
         err_str.contains(expected_reason),
         "expected spawn error to include Reconnecting last_error {expected_reason:?}, got {err_str:?}"
