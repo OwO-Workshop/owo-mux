@@ -1083,6 +1083,10 @@ pub struct CockpitShell {
     artifact_probe_generation: u64,
     /// Active Session currently undergoing a remote artifact existence probe to avoid duplicate concurrent probes.
     in_flight_artifact_probe_session: Option<SessionId>,
+    /// `true` during the minimum visible refresh pulse after clicking Refresh on the Artifacts empty state (`#598`).
+    artifacts_refreshing: bool,
+    /// Owned timer task clearing `artifacts_refreshing` after the minimum visible refresh pulse (`#598`).
+    artifacts_refresh_pulse_task: Option<Task<()>>,
     /// Parsed `[[hosts]]` SSH configs indexed by `HostId` for remote git probes and worktree dispatch.
     remote_host_configs: HashMap<HostId, RemoteHostConfig>,
     /// Last observed `(active_session_id, host_id, normalized_cwd)` used to short-circuit redundant repo syncs.
@@ -2041,6 +2045,8 @@ impl CockpitShell {
             artifact_probe_task: None,
             artifact_probe_generation: 0,
             in_flight_artifact_probe_session: None,
+            artifacts_refreshing: false,
+            artifacts_refresh_pulse_task: None,
             remote_host_configs,
             last_active_session_cwd: None,
             theme_preset,
@@ -2548,6 +2554,8 @@ impl CockpitShell {
             artifact_probe_task: None,
             artifact_probe_generation: 0,
             in_flight_artifact_probe_session: None,
+            artifacts_refreshing: false,
+            artifacts_refresh_pulse_task: None,
             remote_host_configs: HashMap::new(),
             last_active_session_cwd: None,
             theme_preset,
@@ -13475,12 +13483,35 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Returns `true` while either the manual Refresh pulse or an async remote artifact existence probe is active (`#598`).
+    fn is_artifacts_refreshing(&self) -> bool {
+        self.artifacts_refreshing || self.in_flight_artifact_probe_session.is_some()
+    }
+
     /// Reconciles discovered artifacts for the active Session and refreshes the Artifacts drawer.
     pub(crate) fn refresh_discovered_artifacts(&mut self, cx: &mut Context<Self>) {
+        const ARTIFACTS_REFRESH_MIN_PULSE_MS: u64 = 450;
+
+        if self.is_artifacts_refreshing() {
+            return;
+        }
         self.buddy_picker = None;
+        self.artifacts_refreshing = true;
         self.reconcile_active_session_artifacts(true, cx);
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
         cx.notify();
+
+        self.artifacts_refresh_pulse_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ARTIFACTS_REFRESH_MIN_PULSE_MS))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.artifacts_refreshing = false;
+                shell.artifacts_refresh_pulse_task = None;
+                shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                cx.notify();
+            });
+        }));
     }
 
     /// Explicitly tears down any headless MCP `ArtifactPanelHost` state and loopback server.
@@ -14045,8 +14076,9 @@ impl CockpitShell {
                         | (true, RemoteArtifactExistence::Missing) => {}
                     }
                 }
-                if changed {
+                if changed || !shell.artifacts_refreshing {
                     shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                    cx.notify();
                 }
             });
         }));
@@ -22135,6 +22167,7 @@ impl CockpitShell {
                     show_configure_hosts: self.artifact_panel.show_configure_hosts(),
                     preview,
                     sharing_keys: &self.in_flight_artifact_shares,
+                    is_refreshing: self.is_artifacts_refreshing(),
                 },
                 artifacts_count,
                 transcripts: &self.transcripts_panel,
