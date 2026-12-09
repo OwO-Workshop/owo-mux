@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_mux_core::{
     DropPathError, RemoteHostConfig, build_ssh_multiplexed_command_args, format_shell_path,
@@ -24,6 +24,10 @@ const REMOTE_DROP_DIR_MARKER: &str = "OWO_MUX_DROP_DIR:";
 const FIRST_COLLISION_SLOT_INDEX: u64 = 2;
 /// Maximum stderr bytes captured from local `tar` for diagnostics to keep memory usage bounded.
 const MAX_TRANSFER_STDERR_BYTES: u64 = 16 * 1024;
+/// Maximum total payload size (256 MiB) allowed for a single remote SSH drop transfer.
+pub const MAX_REMOTE_DROP_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum age (24 hours) for cached materialized drop files before best-effort pruning.
+const DROP_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Typed errors returned while validating or staging dropped files and folders (`PROG-069`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +38,8 @@ pub enum FileDropError {
     InvalidPath { path: String, reason: String },
     /// A dropped local file or directory was missing, special (FIFO/device), or unreadable before transfer started.
     LocalSourceUnavailable { path: String, message: String },
+    /// The total local payload size exceeded the bounded remote staging cap.
+    TransferTooLarge { size_bytes: u64, max_bytes: u64 },
     /// The generated or supplied unique drop identifier contained unsafe characters or overflowed.
     InvalidDropId(String),
     /// Local `tar` streaming or remote `ssh` extraction failed.
@@ -52,6 +58,13 @@ impl fmt::Display for FileDropError {
             Self::LocalSourceUnavailable { path, message } => {
                 write!(f, "cannot read dropped path {path:?}: {message}")
             }
+            Self::TransferTooLarge {
+                size_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "dropped payload is too large to stage ({size_bytes} bytes exceeds {max_bytes}-byte limit)"
+            ),
             Self::InvalidDropId(drop_id) => write!(f, "invalid drop staging id {drop_id:?}"),
             Self::TransferFailed { host, message } => {
                 write!(f, "failed to stage dropped file(s) to {host}: {message}")
@@ -138,7 +151,88 @@ pub fn ensure_drop_cache_dir(cache_dir: &Path) -> Result<(), FileDropError> {
             message: format!("failed to set 0700 permissions on drop cache directory: {err}"),
         }
     })?;
+    prune_stale_drop_cache_entries(cache_dir, DROP_CACHE_TTL);
     Ok(())
+}
+
+/// Best-effort removes materialized drop cache files and per-drop subdirectories older than `max_age`.
+pub fn prune_stale_drop_cache_entries(cache_dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < max_age {
+            continue;
+        }
+        let path = entry.path();
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Creates a unique, owner-only (`0700`) per-drop subdirectory (`<cache_dir>/<drop_id>`) so
+/// `NSFilePromiseReceiver` materializations never collide on repeated filenames or race with remote `tar`.
+pub fn create_per_drop_cache_subdir(
+    cache_dir: &Path,
+    drop_id: &str,
+) -> Result<PathBuf, FileDropError> {
+    validate_drop_id(drop_id)?;
+    ensure_drop_cache_dir(cache_dir)?;
+    let subdir = cache_dir.join(drop_id);
+    fs::create_dir(&subdir).map_err(|err| FileDropError::LocalSourceUnavailable {
+        path: subdir.display().to_string(),
+        message: format!("failed to create per-drop cache directory: {err}"),
+    })?;
+    #[cfg(unix)]
+    fs::set_permissions(&subdir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+        let _ = fs::remove_dir(&subdir);
+        FileDropError::LocalSourceUnavailable {
+            path: subdir.display().to_string(),
+            message: format!("failed to set 0700 permissions on per-drop cache directory: {err}"),
+        }
+    })?;
+    Ok(subdir)
+}
+
+/// Best-effort removes materialized files inside `cache_dir` (and their empty per-drop parent
+/// subdirectory) after a remote SSH upload completes, leaving user paths outside `cache_dir` untouched.
+pub fn cleanup_materialized_drop_paths(paths: &[PathBuf], cache_dir: &Path) {
+    let canonical_cache = fs::canonicalize(cache_dir).unwrap_or_else(|_| cache_dir.to_path_buf());
+    for path in paths {
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let inside_cache =
+            (resolved.starts_with(&canonical_cache) && resolved != canonical_cache)
+                || (path.starts_with(cache_dir) && path != cache_dir);
+        if !inside_cache {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&resolved) {
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&resolved);
+            } else {
+                let _ = fs::remove_file(&resolved);
+            }
+        }
+        if let Some(parent) = resolved.parent()
+            && parent != canonical_cache
+            && parent.parent() == Some(canonical_cache.as_path())
+        {
+            let _ = fs::remove_dir(parent);
+        }
+    }
 }
 
 /// Writes raw PNG screenshot bytes into a timestamped `0600` file inside `cache_dir`.
@@ -226,10 +320,10 @@ pub fn plan_drop_entries(paths: &[PathBuf]) -> Result<Vec<StagedDropEntry>, File
                 reason: "path must be absolute".into(),
             });
         }
-        if raw.bytes().any(|byte| byte.is_ascii_control()) {
+        if raw.chars().any(char::is_control) {
             return Err(FileDropError::InvalidPath {
                 path: raw.to_string(),
-                reason: "path contains an unsafe ASCII control character".into(),
+                reason: "path contains an unsafe control character".into(),
             });
         }
         let basename = path
@@ -350,7 +444,7 @@ pub fn build_remote_staging_script(
         }
     };
 
-    Ok(format!(
+    let inner = format!(
         "set -e; \
          umask 077; \
          {base_assignment}; \
@@ -358,7 +452,8 @@ pub fn build_remote_staging_script(
          mkdir -p \"$dest\"; \
          tar -xf - -C \"$dest\"; \
          printf '{REMOTE_DROP_DIR_MARKER}%s\\n' \"$dest\""
-    ))
+    );
+    Ok(format!("sh -c {}", shell_single_quote(&inner)))
 }
 
 /// Builds the follow-up remote POSIX shell script extracting one colliding basename entry into `<remote_drop_dir>/<slot_subdir>`.
@@ -376,9 +471,8 @@ pub fn build_remote_subdir_extract_script(
         format!("{trimmed_root}/{slot_subdir}")
     };
     let quoted_target = shell_single_quote(&target_dir);
-    Ok(format!(
-        "set -e; umask 077; mkdir -p {quoted_target}; tar -xf - -C {quoted_target}"
-    ))
+    let inner = format!("set -e; umask 077; mkdir -p {quoted_target}; tar -xf - -C {quoted_target}");
+    Ok(format!("sh -c {}", shell_single_quote(&inner)))
 }
 
 /// Builds non-interactive OpenSSH arguments reusing the Host's warm one-off command `ControlPersist` socket.
@@ -475,28 +569,83 @@ where
     })
 }
 
-/// Checks that every dropped local path is an existing, readable regular file or directory before starting transfer (`PROG-064`).
+/// Checks that every dropped local path is an existing, readable regular file or directory and
+/// enforces the bounded pre-flight transfer size limit (`MAX_REMOTE_DROP_TRANSFER_BYTES`).
 fn validate_local_sources(paths: &[PathBuf]) -> Result<(), FileDropError> {
+    let _ = validate_local_drop_total_bytes(paths, MAX_REMOTE_DROP_TRANSFER_BYTES)?;
+    Ok(())
+}
+
+/// Validates local drop sources and sums their total payload size, failing early with
+/// `FileDropError::TransferTooLarge` as soon as the cumulative byte count exceeds `max_bytes`.
+pub fn validate_local_drop_total_bytes(
+    paths: &[PathBuf],
+    max_bytes: u64,
+) -> Result<u64, FileDropError> {
+    let mut total_bytes: u64 = 0;
     for path in paths {
         let meta = fs::metadata(path).map_err(|err| FileDropError::LocalSourceUnavailable {
             path: path.display().to_string(),
             message: err.to_string(),
         })?;
         if meta.is_dir() {
-            fs::read_dir(path).map_err(|err| FileDropError::LocalSourceUnavailable {
-                path: path.display().to_string(),
-                message: err.to_string(),
-            })?;
+            accumulate_dir_bytes(path, &mut total_bytes, max_bytes)?;
         } else if meta.is_file() {
             fs::File::open(path).map_err(|err| FileDropError::LocalSourceUnavailable {
                 path: path.display().to_string(),
                 message: err.to_string(),
             })?;
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if total_bytes > max_bytes {
+                return Err(FileDropError::TransferTooLarge {
+                    size_bytes: total_bytes,
+                    max_bytes,
+                });
+            }
         } else {
             return Err(FileDropError::LocalSourceUnavailable {
                 path: path.display().to_string(),
                 message: "only regular files and directories can be staged".into(),
             });
+        }
+    }
+    Ok(total_bytes)
+}
+
+/// Recursively sums regular file sizes inside `dir` without following nested symlinks (matching `tar -H`).
+fn accumulate_dir_bytes(
+    dir: &Path,
+    total_bytes: &mut u64,
+    max_bytes: u64,
+) -> Result<(), FileDropError> {
+    let entries = fs::read_dir(dir).map_err(|err| FileDropError::LocalSourceUnavailable {
+        path: dir.display().to_string(),
+        message: err.to_string(),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| FileDropError::LocalSourceUnavailable {
+            path: dir.display().to_string(),
+            message: err.to_string(),
+        })?;
+        let child_path = entry.path();
+        let meta =
+            fs::symlink_metadata(&child_path).map_err(|err| FileDropError::LocalSourceUnavailable {
+                path: child_path.display().to_string(),
+                message: err.to_string(),
+            })?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            accumulate_dir_bytes(&child_path, total_bytes, max_bytes)?;
+        } else if meta.is_file() {
+            *total_bytes = total_bytes.saturating_add(meta.len());
+            if *total_bytes > max_bytes {
+                return Err(FileDropError::TransferTooLarge {
+                    size_bytes: *total_bytes,
+                    max_bytes,
+                });
+            }
         }
     }
     Ok(())

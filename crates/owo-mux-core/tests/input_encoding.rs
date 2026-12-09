@@ -172,12 +172,20 @@ fn format_dropped_paths_quotes_metacharacters_preserves_safe_paths_and_rejects_n
         "/tmp/ctrl\x03c",
         "/tmp/esc\x1b[201~",
         "/tmp/del\x7f",
+        "/tmp/c1-csi-\u{009b}31m",
+        "/tmp/c1-nel-\u{0085}next",
+        "/tmp/c1-osc-\u{009d}0;title",
     ] {
         assert_eq!(
             format_shell_path(bad_ctrl),
             Err(DropPathError::ContainsControlChar)
         );
     }
+    let macos_screenshot = "/Users/me/Desktop/Screenshot 2026-04-12 at 1.23.45\u{202f}PM.png";
+    assert_eq!(
+        format_shell_path(macos_screenshot)?,
+        "'/Users/me/Desktop/Screenshot 2026-04-12 at 1.23.45\u{202f}PM.png'"
+    );
     assert_eq!(
         format_dropped_paths(&[PathBuf::from("")]),
         Err(DropPathError::EmptyPath)
