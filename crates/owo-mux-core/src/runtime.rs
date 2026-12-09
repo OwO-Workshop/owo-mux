@@ -984,15 +984,20 @@ where
         Ok(())
     }
 
+    /// Returns whether `session_id`'s terminal currently has any DECSET mouse tracking mode enabled.
+    pub fn session_mouse_tracking_enabled(&self, session_id: SessionId) -> Result<bool, CoreError> {
+        match self.terminals.get(&session_id) {
+            Some(terminal) => terminal.mouse_tracking_enabled(),
+            None => Ok(false),
+        }
+    }
+
     /// Returns whether the active Session's terminal currently has any DECSET mouse tracking mode enabled.
     pub fn active_mouse_tracking_enabled(&self) -> Result<bool, CoreError> {
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
-        match self.terminals.get(&active_id) {
-            Some(terminal) => terminal.mouse_tracking_enabled(),
-            None => Ok(false),
-        }
+        self.session_mouse_tracking_enabled(active_id)
     }
 
     /// Returns whether the active Session's terminal currently has `DECSET 1007` (`ALT_SCROLL`) enabled.
@@ -1040,6 +1045,32 @@ where
         Ok(true)
     }
 
+    /// Encodes `steps` mouse scroll-wheel notches into a single batched PTY write for `session_id`.
+    ///
+    /// Coalescing repeated wheel reports avoids saturating bounded remote tmux worker queues.
+    pub fn send_mouse_wheel_to_session(
+        &mut self,
+        session_id: SessionId,
+        event: &TerminalMouseEvent,
+        surface: TerminalMouseSurface,
+        steps: usize,
+    ) -> Result<bool, CoreError> {
+        self.cancel_pending_prompt_edits_for_session(session_id);
+        if steps == 0 {
+            return Ok(false);
+        }
+        let single = match self.terminals.get_mut(&session_id) {
+            Some(terminal) => terminal.encode_mouse_event(event, surface)?,
+            None => return Ok(false),
+        };
+        if single.is_empty() {
+            return Ok(false);
+        }
+        let batched = single.repeat(steps);
+        self.session_backend.write_input(session_id, &batched)?;
+        Ok(true)
+    }
+
     /// Encodes `steps` mouse scroll-wheel notches into a single batched PTY write for the active Session.
     ///
     /// Coalescing repeated wheel reports avoids saturating bounded remote tmux worker queues.
@@ -1050,33 +1081,22 @@ where
         steps: usize,
     ) -> Result<bool, CoreError> {
         self.cancel_pending_prompt_edits();
-        if steps == 0 {
-            return Ok(false);
-        }
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
-        let single = match self.terminals.get_mut(&active_id) {
-            Some(terminal) => terminal.encode_mouse_event(event, surface)?,
-            None => return Ok(false),
-        };
-        if single.is_empty() {
-            return Ok(false);
-        }
-        let batched = single.repeat(steps);
-        self.session_backend.write_input(active_id, &batched)?;
-        Ok(true)
+        self.send_mouse_wheel_to_session(active_id, event, surface, steps)
     }
 
-    /// Translates vertical scroll wheel lines into `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen.
+    /// Translates vertical scroll wheel lines into `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on `session_id`'s alternate screen.
     ///
-    /// Returns `Ok(true)` when `ALT_SCROLL` handled the scroll and wrote arrow bytes to the active PTY.
-    pub fn send_alt_scroll_to_active(&mut self, delta_lines: isize) -> Result<bool, CoreError> {
-        self.cancel_pending_prompt_edits();
-        let Some(active_id) = self.controller.active_session_id() else {
-            return Ok(false);
-        };
-        let Some(terminal) = self.terminals.get(&active_id) else {
+    /// Returns `Ok(true)` when `ALT_SCROLL` handled the scroll and wrote arrow bytes to `session_id`'s PTY.
+    pub fn send_alt_scroll_to_session(
+        &mut self,
+        session_id: SessionId,
+        delta_lines: isize,
+    ) -> Result<bool, CoreError> {
+        self.cancel_pending_prompt_edits_for_session(session_id);
+        let Some(terminal) = self.terminals.get(&session_id) else {
             return Ok(false);
         };
         if terminal.mouse_tracking_enabled()?
@@ -1090,8 +1110,19 @@ where
         if bytes.is_empty() {
             return Ok(false);
         }
-        self.session_backend.write_input(active_id, &bytes)?;
+        self.session_backend.write_input(session_id, &bytes)?;
         Ok(true)
+    }
+
+    /// Translates vertical scroll wheel lines into `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the active alternate screen.
+    ///
+    /// Returns `Ok(true)` when `ALT_SCROLL` handled the scroll and wrote arrow bytes to the active PTY.
+    pub fn send_alt_scroll_to_active(&mut self, delta_lines: isize) -> Result<bool, CoreError> {
+        self.cancel_pending_prompt_edits();
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        self.send_alt_scroll_to_session(active_id, delta_lines)
     }
 
     /// Returns `true` when a 2-phase click-to-cursor move is awaiting the next PTY redraw.
