@@ -6914,33 +6914,6 @@ impl CockpitShell {
         let _ = self.ensure_docked_helper_session(window, cx);
     }
 
-    /// Sends a quick-action prompt chip into the docked OwO Helper PTY (spawning Helper first if needed).
-    pub(crate) fn send_helper_prompt_chip(
-        &mut self,
-        prompt: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(helper_id) = self.ensure_docked_helper_session(window, cx) else {
-            return;
-        };
-        let now_ms = self.elapsed_ms();
-        self.runtime.set_timestamp_ms(now_ms);
-        if let Err(err) = self.runtime.send_paste_to_session(helper_id, prompt) {
-            self.last_error = Some(err.to_string());
-            cx.notify();
-            return;
-        }
-        if let Err(err) = self.runtime.send_raw_input(helper_id, b"\r") {
-            self.last_error = Some(err.to_string());
-            cx.notify();
-            return;
-        }
-        self.last_error = None;
-        self.helper_snapshot_dirty = true;
-        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
-    }
-
     /// Routes keyboard focus into the docked Right Panel OwO Helper PTY without stealing center-stage selection.
     pub(crate) fn focus_docked_helper_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.runtime.controller().helper_session_id().is_none() {
