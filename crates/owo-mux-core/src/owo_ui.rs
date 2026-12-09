@@ -2902,6 +2902,8 @@ pub enum SessionTrackerWebViewAction {
     },
     /// Clears all closed Session history entries.
     ClearHistory,
+    /// Closes all active user Sessions (excluding hidden `is_helper` Sessions and `SessionTracker`).
+    ClearAllSessions,
     /// Idempotently launches a saved workspace preset by slug.
     LaunchWorkspacePreset {
         /// Validated workspace preset slug.
@@ -3012,6 +3014,7 @@ impl SessionTrackerWebViewAction {
                 })
             }
             "clear_history" => Ok(Self::ClearHistory),
+            "clear_all_sessions" => Ok(Self::ClearAllSessions),
             "launch_workspace_preset" | "delete_workspace_preset" => {
                 let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
                     key: "ipc.payload".into(),
@@ -3114,7 +3117,10 @@ pub fn build_session_tracker_webview_snapshot(
     let active_sessions: Vec<JsonValue> = input
         .sessions
         .iter()
-        .filter(|session| session.built_in_webview != Some(MuxBuiltInSurface::SessionTracker))
+        .filter(|session| {
+            !session.is_helper
+                && session.built_in_webview != Some(MuxBuiltInSurface::SessionTracker)
+        })
         .map(|session| {
             let agent_label: Option<&str> = session
                 .agent_profile
@@ -4567,6 +4573,14 @@ button.primary {
 }
 button.danger { color: var(--owo-status-error); }
 button.danger:hover { border-color: var(--owo-status-error); }
+button.danger.confirming {
+  background: var(--owo-status-error);
+  border-color: var(--owo-status-error);
+  color: var(--owo-bg-window);
+  font-weight: 600;
+}
+button:disabled { opacity: 0.45; cursor: default; }
+button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--owo-border-subtle); }
 .toolbar {
   display: flex;
   align-items: center;
@@ -4752,6 +4766,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
     </div>
     <div class="top-actions">
       <button id="refresh-btn" type="button">Refresh</button>
+      <button id="clear-all-sessions-btn" class="danger" type="button">Clear All Sessions</button>
       <button id="clear-history-btn" class="danger" type="button">Clear History</button>
       <button id="close-btn" type="button">Close</button>
     </div>
@@ -4771,6 +4786,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
   const SURFACE = "session-tracker";
   const subtitleEl = document.getElementById("tracker-subtitle");
   const refreshBtn = document.getElementById("refresh-btn");
+  const clearAllSessionsBtn = document.getElementById("clear-all-sessions-btn");
   const clearHistoryBtn = document.getElementById("clear-history-btn");
   const closeBtn = document.getElementById("close-btn");
   const tabsEl = document.getElementById("filter-tabs");
@@ -4783,6 +4799,18 @@ button.danger:hover { border-color: var(--owo-status-error); }
   let searchQuery = "";
   let selectedIndex = 0;
   let visibleActions = [];
+  let confirmClearAll = false;
+  let confirmClearAllTimer = null;
+
+  function resetClearAllConfirm() {
+    if (confirmClearAllTimer !== null) {
+      clearTimeout(confirmClearAllTimer);
+      confirmClearAllTimer = null;
+    }
+    confirmClearAll = false;
+    clearAllSessionsBtn.classList.remove("confirming");
+    clearAllSessionsBtn.textContent = "Clear All Sessions";
+  }
 
   function postIpc(msg) {
     if (window.ipc && typeof window.ipc.postMessage === "function") {
@@ -5014,6 +5042,10 @@ button.danger:hover { border-color: var(--owo-status-error); }
     };
 
     renderTabs(counts);
+    clearAllSessionsBtn.disabled = counts.active === 0;
+    if (counts.active === 0 && confirmClearAll) {
+      resetClearAllConfirm();
+    }
     clearHistoryBtn.disabled = counts.history === 0;
     footerCountsEl.textContent = counts.workspaces + " workspaces · " + counts.active + " active · " + counts.unattached + " unattached · " + counts.history + " history";
     subtitleEl.textContent = counts.workspaces + " workspaces · " + counts.active + " active · " + counts.history + " saved";
@@ -5185,6 +5217,18 @@ button.danger:hover { border-color: var(--owo-status-error); }
 
   refreshBtn.addEventListener("click", function() {
     postIpc({ type: "request_refresh", surface: SURFACE });
+  });
+  clearAllSessionsBtn.addEventListener("click", function() {
+    if (clearAllSessionsBtn.disabled) return;
+    if (!confirmClearAll) {
+      confirmClearAll = true;
+      clearAllSessionsBtn.classList.add("confirming");
+      clearAllSessionsBtn.textContent = "Confirm Clear All?";
+      confirmClearAllTimer = setTimeout(resetClearAllConfirm, 3000);
+      return;
+    }
+    resetClearAllConfirm();
+    postAction("clear_all_sessions", null);
   });
   clearHistoryBtn.addEventListener("click", function() {
     postAction("clear_history", null);

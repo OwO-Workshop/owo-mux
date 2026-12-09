@@ -1308,6 +1308,13 @@ fn session_tracker_webview_action_parses_all_supported_actions_and_rejects_inval
         SessionTrackerWebViewAction::from_built_in_action("clear_history", &JsonValue::Null)?,
         SessionTrackerWebViewAction::ClearHistory
     );
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "clear_all_sessions",
+            &JsonValue::Null,
+        )?,
+        SessionTrackerWebViewAction::ClearAllSessions
+    );
 
     let mut launch_ws = BTreeMap::new();
     launch_ws.insert("slug".into(), JsonValue::String("owo-work".into()));
@@ -1441,6 +1448,8 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
         live_id,
         Some("11111111-2222-4333-8444-555555555555".into()),
     )?;
+    let helper_id = controller.create_session(&local, "OwO Helper".into(), None)?;
+    controller.set_session_helper(helper_id, true)?;
     let _tracker_id =
         controller.open_built_in_webview_session(&local, MuxBuiltInSurface::SessionTracker)?;
 
@@ -1560,7 +1569,7 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
         Some("midnight")
     );
 
-    // Active sessions excludes the SessionTracker built-in WebView itself.
+    // Active sessions excludes the SessionTracker built-in WebView itself and hidden OwO Helper sessions.
     let active = snapshot
         .get("active_sessions")
         .and_then(|v| v.as_array())
@@ -1637,6 +1646,10 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
     assert!(html.contains("reopen_history"));
     assert!(html.contains("delete_history"));
     assert!(html.contains("clear_history"));
+    assert!(html.contains("clear-all-sessions-btn"));
+    assert!(html.contains("clear_all_sessions"));
+    assert!(html.contains("Clear All Sessions"));
+    assert!(html.contains("Confirm Clear All?"));
     assert!(html.contains("launch_workspace_preset"));
     assert!(html.contains("save_workspace_preset"));
     assert!(html.contains("delete_workspace_preset"));
