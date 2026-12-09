@@ -336,6 +336,41 @@ pub fn validate_external_app_subtitle(raw: &str) -> Result<Option<String>, CoreE
     Ok(Some(trimmed.to_string()))
 }
 
+/// Validates and trims an optional per-window discriminator key (`window_key`) for multi-window external apps.
+pub fn validate_external_app_window_key(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.window_key".into(),
+            message: "window_key cannot be empty".into(),
+        });
+    }
+    if trimmed.starts_with('-') {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.window_key".into(),
+            message: "window_key cannot start with '-'".into(),
+        });
+    }
+    if trimmed.chars().count() > MAX_EXTERNAL_APP_IDENTIFIER_CHARS {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.window_key".into(),
+            message: format!(
+                "window_key exceeds maximum length of {MAX_EXTERNAL_APP_IDENTIFIER_CHARS} characters"
+            ),
+        });
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || is_shell_metacharacter(ch) || ch == '/')
+    {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.window_key".into(),
+            message: "window_key contains invalid characters".into(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Target metadata identifying an external local desktop application or headless `owo ui` surface tracked as a first-class Sidebar Session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalAppTarget {
@@ -349,6 +384,8 @@ pub struct ExternalAppTarget {
     pub surface: Option<OwOUiWebViewTarget>,
     /// Optional custom subtitle rendered under the Sidebar Session card.
     pub subtitle: Option<String>,
+    /// Optional per-window discriminator key for multi-window apps sharing the same PID/bundle_id/app_name.
+    pub window_key: Option<String>,
 }
 
 impl ExternalAppTarget {
@@ -474,7 +511,26 @@ impl ExternalAppTarget {
             pid,
             surface,
             subtitle,
+            window_key: None,
         })
+    }
+
+    /// Attaches and strictly validates an optional per-window discriminator key (`window_key`), rejecting combinations with headless `surface` targets.
+    pub fn with_window_key(mut self, window_key: Option<String>) -> Result<Self, CoreError> {
+        let validated = match window_key {
+            Some(raw) => Some(validate_external_app_window_key(&raw)?),
+            None => None,
+        };
+        if self.surface.is_some() && validated.is_some() {
+            return Err(CoreError::InvalidConfig {
+                key: "external_app.surface".into(),
+                message:
+                    "`surface` cannot be combined with `bundle_id`, `app_name`, `pid`, or `window_key`"
+                        .into(),
+            });
+        }
+        self.window_key = validated;
+        Ok(self)
     }
 
     /// Returns `true` when this target routes focus to an in-app `owo ui` webview surface rather than a native OS window.
@@ -490,7 +546,8 @@ impl ExternalAppTarget {
             self.pid,
             self.surface.clone(),
             self.subtitle.clone(),
-        )
+        )?
+        .with_window_key(self.window_key.clone())
     }
 }
 

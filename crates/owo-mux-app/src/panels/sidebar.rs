@@ -5897,6 +5897,7 @@ mod tests {
             pid: None,
             surface: None,
             subtitle: Some("external · app".into()),
+            window_key: None,
         });
         let external_spec = super::session_corner_micro_badge(&external).ok_or_else(|| {
             owo_mux_core::CoreError::backend("test", "external app session must map to micro-badge")
@@ -5913,6 +5914,7 @@ mod tests {
             pid: None,
             surface: Some(OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?),
             subtitle: None,
+            window_key: None,
         });
         assert_eq!(
             super::session_corner_micro_badge(&external_surface).map(|spec| spec.kind),

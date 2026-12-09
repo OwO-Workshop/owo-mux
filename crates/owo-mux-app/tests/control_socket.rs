@@ -1291,6 +1291,7 @@ fn adopt_and_release_app_live_socket_peer_ownership() -> TestResult {
         app_name: Some("Cross".into()),
         pid: Some(current_pid),
         surface: None,
+        window_key: None,
         folder: None,
         adopt_session_id: Some(s2),
     });
@@ -1322,6 +1323,7 @@ fn adopt_and_release_app_live_socket_peer_ownership() -> TestResult {
         app_name: Some("Own Docked".into()),
         pid: Some(current_pid),
         surface: None,
+        window_key: None,
         folder: None,
         adopt_session_id: Some(s1),
     })?;
@@ -1377,6 +1379,7 @@ fn adopt_and_release_app_live_socket_peer_ownership() -> TestResult {
         app_name: Some("External Tool".into()),
         pid: Some(9001),
         surface: None,
+        window_key: None,
         folder: None,
         adopt_session_id: Some(s2),
     })?;
@@ -1756,6 +1759,139 @@ fn control_socket_helper_pty_stages_approval_while_normal_pty_remains_blocked()
             .and_then(JsonValue::as_i64),
         Some(JSONRPC_CAPABILITY_DENIED)
     );
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn inside_pty_peer_can_register_update_and_release_secondary_window_key_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_mux_app::macos_window::StageRectHub;
+    use owo_mux_core::{ExternalAppTarget, SessionStatus, SimControlServer};
+
+    let tmp = ShortTempDir::new("window-key-pty")?;
+    let pty_socket = tmp.path().join("pty.sock");
+
+    let sim = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
+    let s1 = SessionId::new(1);
+    let s2 = {
+        let mut guard = sim.lock().map_err(|_| "sim lock poisoned")?;
+        let created = guard.execute(ControlCommand::CreateSession {
+            host_id: None,
+            title: Some("Sibling".into()),
+            working_directory: None,
+            program: None,
+            args: Vec::new(),
+            activate: false,
+        })?;
+        SessionId::new(
+            created
+                .get("session_id")
+                .and_then(JsonValue::as_u64)
+                .ok_or("missing session_id")?,
+        )
+    };
+
+    let current_pid = std::process::id();
+    let stage_hub = Arc::new(StageRectHub::new(current_pid));
+    let sync_hub = |sim: &Arc<Mutex<SimControlServer>>, hub: &Arc<StageRectHub>| {
+        if let Ok(guard) = sim.lock() {
+            let controller = guard.runtime().controller();
+            hub.update_sessions(
+                controller.active_session_id(),
+                controller
+                    .sessions()
+                    .iter()
+                    .map(|session| (session.id, session.external_app.clone())),
+            );
+        }
+    };
+    sync_hub(&sim, &stage_hub);
+
+    let sim_dispatch = Arc::clone(&sim);
+    let hub_dispatch = Arc::clone(&stage_hub);
+    let _pty_listener = UnixControlListener::bind_with_heartbeat_pty_sessions_and_stage_hub(
+        pty_socket.clone(),
+        McpPolicy::default(),
+        Arc::new(UiHeartbeat::new_now()),
+        Arc::new(move || {
+            Some(ActivePtyPidSnapshot {
+                root_pids: HashSet::from([current_pid]),
+                session_by_root_pid: HashMap::from([(current_pid, s1)]),
+                helper_session_ids: HashSet::new(),
+            })
+        }),
+        Some(Arc::clone(&stage_hub)),
+        move |cmd| {
+            let result = {
+                let mut guard = sim_dispatch
+                    .lock()
+                    .map_err(|_| ControlError::ExecutionFailed("sim lock poisoned".into()))?;
+                guard.execute(cmd)
+            };
+            if result.is_ok() {
+                sync_hub(&sim_dispatch, &hub_dispatch);
+            }
+            result
+        },
+    )?;
+
+    let mut pty_client = UnixControlClient::new(pty_socket);
+
+    // Register secondary window with same PID and window_key.
+    let secondary = pty_client.execute_ctl(ControlCommand::RegisterExternalAppSession {
+        title: "consts-Models".into(),
+        bundle_id: Some("net.runelite.launcher".into()),
+        app_name: Some("RuneLite".into()),
+        pid: Some(current_pid),
+        surface: None,
+        window_key: Some("consts-models:1".into()),
+        folder: None,
+        adopt_session_id: None,
+    })?;
+    let secondary_id = SessionId::new(
+        secondary
+            .get("session_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing secondary session_id")?,
+    );
+    assert_ne!(secondary_id, s1);
+    assert_eq!(
+        stage_hub.external_app_target(secondary_id),
+        Some(
+            ExternalAppTarget::new(
+                Some("net.runelite.launcher".into()),
+                Some("RuneLite".into()),
+                Some(current_pid),
+                None,
+            )?
+            .with_window_key(Some("consts-models:1".into()))?
+        )
+    );
+
+    // InsidePty peer can update status and release its own secondary window_key session.
+    let status = pty_client.execute_ctl(ControlCommand::SetSessionStatus {
+        session_id: secondary_id,
+        status: SessionStatus::NeedsAttention,
+        subtitle: Some("3D viewer".into()),
+    })?;
+    assert_eq!(
+        status.get("status").and_then(JsonValue::as_str),
+        Some("needs_attention")
+    );
+
+    let released = pty_client.execute_ctl(ControlCommand::ReleaseExternalAppSession {
+        session_id: secondary_id,
+    })?;
+    assert_eq!(released.get("released").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(released.get("closed").and_then(JsonValue::as_bool), Some(true));
+
+    // Sibling session s2 remains protected from InsidePty release.
+    let hijack = pty_client.execute_ctl(ControlCommand::ReleaseExternalAppSession {
+        session_id: s2,
+    });
+    assert!(matches!(hijack, Err(ControlError::CapabilityDenied { .. })));
 
     Ok(())
 }

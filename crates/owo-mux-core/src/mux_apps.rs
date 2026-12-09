@@ -228,9 +228,11 @@ pub fn find_matching_session_for_configured_app(
     if let Some(bundle_id) = app.bundle_id.as_deref()
         && let Some(session) = sessions.iter().find(|session| {
             session.external_app.as_ref().is_some_and(|ext| {
-                ext.bundle_id
-                    .as_deref()
-                    .is_some_and(|existing| existing.eq_ignore_ascii_case(bundle_id))
+                ext.window_key.is_none()
+                    && ext
+                        .bundle_id
+                        .as_deref()
+                        .is_some_and(|existing| existing.eq_ignore_ascii_case(bundle_id))
             })
         })
     {
@@ -240,19 +242,24 @@ pub fn find_matching_session_for_configured_app(
     if let Some(app_name) = app.app_name.as_deref()
         && let Some(session) = sessions.iter().find(|session| {
             session.external_app.as_ref().is_some_and(|ext| {
-                ext.app_name
-                    .as_deref()
-                    .is_some_and(|existing| existing.eq_ignore_ascii_case(app_name))
+                ext.window_key.is_none()
+                    && ext
+                        .app_name
+                        .as_deref()
+                        .is_some_and(|existing| existing.eq_ignore_ascii_case(app_name))
             })
         })
     {
         return Some(session.id);
     }
 
-    if let Some(session) = sessions
-        .iter()
-        .find(|session| session.is_external_app() && session.title.eq_ignore_ascii_case(&app.title))
-    {
+    if let Some(session) = sessions.iter().find(|session| {
+        session
+            .external_app
+            .as_ref()
+            .is_some_and(|ext| ext.window_key.is_none())
+            && session.title.eq_ignore_ascii_case(&app.title)
+    }) {
         return Some(session.id);
     }
 
@@ -261,9 +268,11 @@ pub fn find_matching_session_for_configured_app(
         && let Some(derived) = derive_fallback_app_name(app)
         && let Some(session) = sessions.iter().find(|session| {
             session.external_app.as_ref().is_some_and(|ext| {
-                ext.app_name
-                    .as_deref()
-                    .is_some_and(|existing| existing.eq_ignore_ascii_case(&derived))
+                ext.window_key.is_none()
+                    && ext
+                        .app_name
+                        .as_deref()
+                        .is_some_and(|existing| existing.eq_ignore_ascii_case(&derived))
             })
         })
     {

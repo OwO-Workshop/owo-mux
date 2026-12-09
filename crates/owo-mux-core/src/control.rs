@@ -2169,6 +2169,8 @@ pub enum ControlCommand {
         pid: Option<u32>,
         /// Optional headless `owo ui` surface target (`<surface>[/<path>]`), mutually exclusive with native targets.
         surface: Option<OwOUiWebViewTarget>,
+        /// Optional per-window discriminator key for multi-window apps sharing the same PID/bundle_id/app_name.
+        window_key: Option<String>,
         /// Optional Sidebar folder ID or display name (created if absent).
         folder: Option<String>,
         /// Optional existing Session ID to adopt in-place instead of creating a new Sidebar row.
@@ -3739,6 +3741,7 @@ impl ControlCommand {
                         "app_name",
                         "pid",
                         "surface",
+                        "window_key",
                         "folder",
                         "adopt_session_id",
                     ],
@@ -3778,6 +3781,7 @@ impl ControlCommand {
                     })?),
                     None => None,
                 };
+                let window_key = optional_non_empty_string(name, args, "window_key")?;
                 let folder = optional_non_empty_string(name, args, "folder")?;
                 let adopt_session_id = match args.get("adopt_session_id") {
                     None | Some(JsonValue::Null) => None,
@@ -3785,6 +3789,7 @@ impl ControlCommand {
                 };
                 let target =
                     ExternalAppTarget::new_with_surface(bundle_id, app_name, pid, surface, None)
+                        .and_then(|target| target.with_window_key(window_key))
                         .map_err(|err| ControlError::InvalidParams {
                             tool: name.into(),
                             message: err.to_string(),
@@ -3795,6 +3800,7 @@ impl ControlCommand {
                     app_name: target.app_name,
                     pid: target.pid,
                     surface: target.surface,
+                    window_key: target.window_key,
                     folder,
                     adopt_session_id,
                 })
@@ -4717,6 +4723,7 @@ impl ControlCommand {
                 app_name,
                 pid,
                 surface,
+                window_key,
                 folder,
                 adopt_session_id,
             } => {
@@ -4735,6 +4742,9 @@ impl ControlCommand {
                         "surface".into(),
                         JsonValue::String(ExternalAppTarget::format_surface_spec(surface)),
                     );
+                }
+                if let Some(window_key) = window_key {
+                    map.insert("window_key".into(), JsonValue::String(window_key.clone()));
                 }
                 if let Some(folder) = folder {
                     map.insert("folder".into(), JsonValue::String(folder.clone()));
@@ -7406,6 +7416,10 @@ pub fn serialize_session_payload(
                     "subtitle".into(),
                     optional_str_to_json(target.subtitle.as_deref()),
                 );
+                ext.insert(
+                    "window_key".into(),
+                    optional_str_to_json(target.window_key.as_deref()),
+                );
                 JsonValue::Object(ext)
             }
             None => JsonValue::Null,
@@ -8267,6 +8281,61 @@ where
     }
 }
 
+/// Returns `true` when `target_pid` belongs strictly to the same PTY process tree as `(peer_pid, pty_pid)`:
+/// either `target_pid == peer_pid`, `target_pid == pty_pid`, `target_pid` is an ancestor of `peer_pid`
+/// below `pty_pid`, or `target_pid` is a descendant of `peer_pid` / `pty_pid` (`PROG-038`).
+fn pid_matches_pty_peer_ancestry<F>(
+    target_pid: u32,
+    peer_pid: u32,
+    pty_pid: u32,
+    mut parent_pid_lookup: F,
+) -> bool
+where
+    F: FnMut(u32) -> Option<u32>,
+{
+    if target_pid <= 1 || peer_pid == 0 || pty_pid <= 1 {
+        return false;
+    }
+    if target_pid == peer_pid || target_pid == pty_pid {
+        return true;
+    }
+    // Walk up from `peer_pid` stopping at `pty_pid` so a child helper spawned by `target_pid` matches.
+    if peer_pid != pty_pid {
+        let mut current = peer_pid;
+        let mut visited = HashSet::new();
+        visited.insert(current);
+        for _ in 0..MAX_PROCESS_ANCESTRY_DEPTH {
+            let Some(ppid) = parent_pid_lookup(current) else {
+                break;
+            };
+            if ppid == target_pid {
+                return true;
+            }
+            if ppid <= 1 || ppid == pty_pid || !visited.insert(ppid) {
+                break;
+            }
+            current = ppid;
+        }
+    }
+    // Walk up from `target_pid` stopping at PID 1 so any process inside this PTY's subtree (`pty_pid`) matches.
+    let mut current = target_pid;
+    let mut visited = HashSet::new();
+    visited.insert(current);
+    for _ in 0..MAX_PROCESS_ANCESTRY_DEPTH {
+        let Some(ppid) = parent_pid_lookup(current) else {
+            return false;
+        };
+        if ppid == peer_pid || ppid == pty_pid {
+            return true;
+        }
+        if ppid <= 1 || !visited.insert(ppid) {
+            return false;
+        }
+        current = ppid;
+    }
+    false
+}
+
 /// Enforces fail-closed session-ownership authorization for external-app adoption, status updates,
 /// and release commands invoked from inside a PTY or unverified peer (`RULE-025`, `PROG-064`).
 ///
@@ -8278,25 +8347,51 @@ pub fn authorize_command_for_peer(
     peer_origin: ControlPeerOrigin,
     peer_session_id: Option<SessionId>,
 ) -> Result<(), ControlError> {
+    authorize_command_for_peer_with_target(command, peer_origin, peer_session_id, None, |_| None)
+}
+
+/// Enforces fail-closed session-ownership authorization with optional target `ExternalAppTarget`
+/// inspection so `InsidePty` peers can release or update status on their own secondary `window_key`
+/// external-app sessions whose `pid` matches the peer process/ancestry (`RULE-025`, `PROG-064`).
+pub fn authorize_command_for_peer_with_target<F>(
+    command: &ControlCommand,
+    peer_origin: ControlPeerOrigin,
+    peer_session_id: Option<SessionId>,
+    target_external_app: Option<&ExternalAppTarget>,
+    parent_pid_lookup: F,
+) -> Result<(), ControlError>
+where
+    F: FnMut(u32) -> Option<u32>,
+{
     if matches!(
         peer_origin,
         ControlPeerOrigin::External | ControlPeerOrigin::HelperPty { .. }
     ) {
         return Ok(());
     }
-    let (target_session_id, action_verb) = match command {
+    let (target_session_id, action_verb, allow_secondary_window_key) = match command {
         ControlCommand::RegisterExternalAppSession {
             adopt_session_id: Some(target_id),
             ..
-        } => (*target_id, "adopt"),
-        ControlCommand::ReleaseExternalAppSession { session_id } => (*session_id, "release"),
-        ControlCommand::SetSessionStatus { session_id, .. } => (*session_id, "update status for"),
+        } => (*target_id, "adopt", false),
+        ControlCommand::ReleaseExternalAppSession { session_id } => (*session_id, "release", true),
+        ControlCommand::SetSessionStatus { session_id, .. } => {
+            (*session_id, "update status for", true)
+        }
         _ => return Ok(()),
     };
-    if matches!(peer_origin, ControlPeerOrigin::InsidePty { .. })
-        && peer_session_id == Some(target_session_id)
-    {
-        return Ok(());
+    if let ControlPeerOrigin::InsidePty { peer_pid, pty_pid } = peer_origin {
+        if peer_session_id == Some(target_session_id) {
+            return Ok(());
+        }
+        if allow_secondary_window_key
+            && let Some(ext) = target_external_app
+            && ext.window_key.is_some()
+            && let Some(target_pid) = ext.pid
+            && pid_matches_pty_peer_ancestry(target_pid, peer_pid, pty_pid, parent_pid_lookup)
+        {
+            return Ok(());
+        }
     }
     let reason = match peer_origin {
         ControlPeerOrigin::InsidePty { peer_pid, pty_pid } => match peer_session_id {
@@ -9015,6 +9110,45 @@ where
         policy,
         peer_origin,
         peer_session_id,
+        None,
+        None,
+        Some(approvals),
+        Some(&mut on_card_staged),
+        Some(&mut health),
+        &mut dispatch,
+    )
+}
+
+/// Handles one JSON-RPC 2.0 request arriving on `control.sock`, supporting `prompt-user`
+/// Micro-Approval Cards plus secondary `window_key` external-app target & parent-PID lookups
+/// for `InsidePty` peer authorization.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_control_socket_line_with_approvals_and_targets<F, H, A, T, P>(
+    line: &str,
+    policy: McpPolicy,
+    peer_origin: ControlPeerOrigin,
+    peer_session_id: Option<SessionId>,
+    mut target_lookup: T,
+    mut parent_pid_lookup: P,
+    approvals: &Mutex<McpApprovalQueue>,
+    mut on_card_staged: A,
+    mut health: H,
+    mut dispatch: F,
+) -> String
+where
+    F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
+    H: FnMut() -> JsonValue,
+    A: FnMut(&StagedApprovalCard),
+    T: FnMut(SessionId) -> Option<ExternalAppTarget>,
+    P: FnMut(u32) -> Option<u32>,
+{
+    handle_control_socket_line_inner(
+        line,
+        policy,
+        peer_origin,
+        peer_session_id,
+        Some(&mut target_lookup),
+        Some(&mut parent_pid_lookup),
         Some(approvals),
         Some(&mut on_card_staged),
         Some(&mut health),
@@ -9044,6 +9178,8 @@ where
         peer_session_id,
         None,
         None,
+        None,
+        None,
         Some(&mut health),
         &mut dispatch,
     )
@@ -9067,6 +9203,8 @@ where
         line,
         policy,
         peer_origin,
+        None,
+        None,
         None,
         None,
         None,
@@ -9099,6 +9237,8 @@ where
         None,
         None,
         None,
+        None,
+        None,
         Some(&mut health),
         &mut dispatch,
     )
@@ -9118,8 +9258,23 @@ where
         None,
         None,
         None,
+        None,
+        None,
         &mut dispatch,
     )
+}
+
+/// Resolves the target `ExternalAppTarget` for commands subject to secondary-window peer authorization.
+fn lookup_command_target_external_app(
+    command: &ControlCommand,
+    target_lookup: &mut Option<&mut dyn FnMut(SessionId) -> Option<ExternalAppTarget>>,
+) -> Option<ExternalAppTarget> {
+    let session_id = match command {
+        ControlCommand::ReleaseExternalAppSession { session_id }
+        | ControlCommand::SetSessionStatus { session_id, .. } => *session_id,
+        _ => return None,
+    };
+    target_lookup.as_mut().and_then(|lookup| lookup(session_id))
 }
 
 /// Dispatches one JSON-RPC 2.0 `control.sock` request line (`ping`, `health`, `tools/list`, `tools/call`, or `ctl/call`),
@@ -9130,6 +9285,8 @@ fn handle_control_socket_line_inner(
     policy: McpPolicy,
     peer_origin: ControlPeerOrigin,
     peer_session_id: Option<SessionId>,
+    mut target_lookup: Option<&mut dyn FnMut(SessionId) -> Option<ExternalAppTarget>>,
+    mut parent_pid_lookup: Option<&mut dyn FnMut(u32) -> Option<u32>>,
     approvals: Option<&Mutex<McpApprovalQueue>>,
     on_card_staged: Option<&mut dyn FnMut(&StagedApprovalCard)>,
     health: Option<&mut dyn FnMut() -> JsonValue>,
@@ -9175,7 +9332,14 @@ fn handle_control_socket_line_inner(
                         );
                     }
                 };
-            if let Err(err) = authorize_command_for_peer(&command, peer_origin, peer_session_id) {
+            let target_ext = lookup_command_target_external_app(&command, &mut target_lookup);
+            if let Err(err) = authorize_command_for_peer_with_target(
+                &command,
+                peer_origin,
+                peer_session_id,
+                target_ext.as_ref(),
+                |pid| parent_pid_lookup.as_mut().and_then(|lookup| lookup(pid)),
+            ) {
                 return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
             }
             if effective_policy.deny_pty_descendants
@@ -9248,7 +9412,14 @@ fn handle_control_socket_line_inner(
                         );
                     }
                 };
-            if let Err(err) = authorize_command_for_peer(&command, peer_origin, peer_session_id) {
+            let target_ext = lookup_command_target_external_app(&command, &mut target_lookup);
+            if let Err(err) = authorize_command_for_peer_with_target(
+                &command,
+                peer_origin,
+                peer_session_id,
+                target_ext.as_ref(),
+                |pid| parent_pid_lookup.as_mut().and_then(|lookup| lookup(pid)),
+            ) {
                 return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
             }
             if peer_origin.is_helper_pty() {
@@ -10464,6 +10635,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "surface",
                         SchemaType::Scalar("string"),
                         "Optional headless owo ui surface target (<surface>[/<path>], mutually exclusive with bundle_id/app_name/pid)",
+                    ),
+                    (
+                        "window_key",
+                        SchemaType::Scalar("string"),
+                        "Optional per-window discriminator key for multi-window apps sharing the same PID/bundle_id/app_name",
                     ),
                     (
                         "folder",
@@ -13072,11 +13248,13 @@ impl ControlServer for SimControlServer {
                 app_name,
                 pid,
                 surface,
+                window_key,
                 folder,
                 adopt_session_id,
             } => {
                 let target =
                     ExternalAppTarget::new_with_surface(bundle_id, app_name, pid, surface, None)
+                        .and_then(|target| target.with_window_key(window_key))
                         .map_err(|err| ControlError::InvalidParams {
                             tool: "register_external_app_session".into(),
                             message: err.to_string(),

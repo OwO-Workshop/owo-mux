@@ -24,7 +24,7 @@ use owo_mux_core::{
     current_epoch_ms, decode_control_health_response, decode_control_socket_response,
     encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
     encode_control_watch_stage_request, ensure_private_directory_strict, expand_tilde_path,
-    handle_control_socket_line_with_approvals,
+    handle_control_socket_line_with_approvals_and_targets,
     handle_control_socket_line_with_health_origin_and_session, jsonrpc_error_line,
     parse_control_watch_stage_request, parse_json, validate_unix_socket_path,
 };
@@ -1315,6 +1315,20 @@ fn handle_watch_stage_stream(
     }
 }
 
+/// Looks up the parent PID of `pid` for PTY ancestry authorization on macOS.
+#[cfg(target_os = "macos")]
+fn lookup_parent_pid(pid: u32) -> Option<u32> {
+    query_process_bsd_info(pid)
+        .map(|(ppid, _)| ppid)
+        .or_else(|| query_parent_pid_via_sysctl(pid))
+}
+
+/// Non-macOS fail-closed parent-PID stub.
+#[cfg(not(target_os = "macos"))]
+fn lookup_parent_pid(_pid: u32) -> Option<u32> {
+    None
+}
+
 /// Serves line-delimited JSON-RPC control, health, and streaming `watch-stage` requests on a general-pool client socket until EOF, error, or I/O timeout.
 #[allow(clippy::too_many_arguments)]
 fn handle_client_stream(
@@ -1373,11 +1387,17 @@ fn handle_client_stream(
                     }
                     break;
                 }
-                let response = handle_control_socket_line_with_approvals(
+                let response = handle_control_socket_line_with_approvals_and_targets(
                     &line,
                     policy,
                     peer_origin,
                     peer_session_id,
+                    |session_id| {
+                        stage_hub
+                            .as_ref()
+                            .and_then(|hub| hub.external_app_target(session_id))
+                    },
+                    lookup_parent_pid,
                     &approvals,
                     |card| {
                         if let Some(callback) = &on_card_staged {

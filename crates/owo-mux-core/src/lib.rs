@@ -168,7 +168,8 @@ pub use control::{
     SettingsStateSnapshot, StageRectSnapshot, StatusBarSettingsUpdate, TicketsStateSnapshot,
     ToastActionRequest, UiHeartbeat, UiNavigationTarget, UiStateSnapshot, WindowsStateSnapshot,
     apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    artifact_kind_wire_name, authorize_command_for_peer, build_ability_manifest_json,
+    artifact_kind_wire_name, authorize_command_for_peer, authorize_command_for_peer_with_target,
+    build_ability_manifest_json,
     build_service_describe_result, built_in_surface_session_ids, canonical_mcp_tool_name,
     classify_peer_origin, classify_peer_origin_with_session, classify_peer_origin_with_tty,
     current_epoch_ms, decode_control_health_response, decode_control_socket_response,
@@ -177,6 +178,7 @@ pub use control::{
     encode_control_watch_stage_request, evaluate_ui_heartbeat, execute_get_session_status,
     execute_list_sessions, execute_read_terminal, execute_send_keys, execute_set_theme,
     handle_control_socket_line, handle_control_socket_line_with_approvals,
+    handle_control_socket_line_with_approvals_and_targets,
     handle_control_socket_line_with_health, handle_control_socket_line_with_health_and_origin,
     handle_control_socket_line_with_health_origin_and_session, handle_removed_keep_alive_popover,
     is_built_in_surface_active, jsonrpc_error_line, mux_settings_session_ids,
@@ -229,7 +231,7 @@ pub use domain::{
     MAX_EXTERNAL_APP_IDENTIFIER_CHARS, MAX_EXTERNAL_APP_SUBTITLE_CHARS, MAX_FOLDER_NAME_CHARS,
     Panel, PanelId, PanelSlot, RightDrawerTab, Session, SessionFolder, SessionId, SessionStatus,
     SessionTelemetry, Ticket, TicketId, TicketState, validate_external_app_bundle_id,
-    validate_external_app_name, validate_external_app_subtitle,
+    validate_external_app_name, validate_external_app_subtitle, validate_external_app_window_key,
 };
 pub use ecosystem_state::{
     ActiveWorkspaceMetadata, EcosystemServiceState, EcosystemStateCache, EcosystemStateDelta,
