@@ -1049,6 +1049,24 @@ fn render_artifact_hover_preview_container(
         )
 }
 
+/// Action offered directly below the Artifacts drawer empty-state message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactsEmptyStateAction {
+    /// Start a new Terminal Session when no Sessions exist yet.
+    NewSession,
+    /// Reload discovered artifacts when at least one Session is open.
+    Refresh,
+}
+
+/// Resolves the Artifacts drawer empty-state action from whether any Sessions exist.
+const fn artifacts_empty_state_action(has_sessions: bool) -> ArtifactsEmptyStateAction {
+    if has_sessions {
+        ArtifactsEmptyStateAction::Refresh
+    } else {
+        ArtifactsEmptyStateAction::NewSession
+    }
+}
+
 /// Renders the scrollable list of Global Context HTML artifacts grouped by open Session or a clean empty state.
 fn render_discovered_items_scroll_region(
     controller: &CockpitController,
@@ -1061,29 +1079,41 @@ fn render_discovered_items_scroll_region(
 ) -> impl IntoElement {
     let groups = group_artifacts_by_session(controller, items);
     if groups.is_empty() {
-        return div()
-            .id("artifact-discovered-full-scroll")
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .px_4()
-            .py_6()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_1p5()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(colors.text_primary))
-                    .child(EMPTY_ARTIFACTS_HEADING),
-            )
-            .child(div().text_xs().text_color(rgb(colors.text_muted)).child(
-                "HTML files and artifact.sh blocks from open Sessions appear here automatically.",
-            ))
-            .into_any_element();
+        let heading = Some(SharedString::from(EMPTY_ARTIFACTS_HEADING));
+        let body = SharedString::from(
+            "HTML files and artifact.sh blocks from open Sessions appear here automatically.",
+        );
+        return match artifacts_empty_state_action(!controller.sessions().is_empty()) {
+            ArtifactsEmptyStateAction::NewSession => super::render_empty_state_panel(
+                super::EmptyStatePanelSpec {
+                    id: "artifact-discovered-full-scroll",
+                    heading,
+                    body,
+                    action_id: "artifact-empty-new-session-button",
+                    action_label: "New Session",
+                    action_tooltip: "Start a new local interactive Terminal Session (⌘N)",
+                    action_border_color: None,
+                },
+                colors,
+                |shell, window, cx| shell.spawn_new_session(window, cx),
+                cx,
+            ),
+            ArtifactsEmptyStateAction::Refresh => super::render_empty_state_panel(
+                super::EmptyStatePanelSpec {
+                    id: "artifact-discovered-full-scroll",
+                    heading,
+                    body,
+                    action_id: "artifact-empty-refresh-button",
+                    action_label: "Refresh",
+                    action_tooltip: "Reload discovered artifacts",
+                    action_border_color: None,
+                },
+                colors,
+                |shell, _window, cx| shell.refresh_discovered_artifacts(cx),
+                cx,
+            ),
+        }
+        .into_any_element();
     }
 
     let mut sections: Vec<AnyElement> = Vec::with_capacity(groups.len());
@@ -1924,5 +1954,17 @@ mod tests {
         assert!(!collapse.is_expanded(s2, true));
         assert!(collapse.is_expanded(s1, false));
         Ok(())
+    }
+
+    #[test]
+    fn artifacts_empty_state_action_picks_new_session_without_sessions_and_refresh_with_sessions() {
+        assert_eq!(
+            super::artifacts_empty_state_action(false),
+            super::ArtifactsEmptyStateAction::NewSession
+        );
+        assert_eq!(
+            super::artifacts_empty_state_action(true),
+            super::ArtifactsEmptyStateAction::Refresh
+        );
     }
 }

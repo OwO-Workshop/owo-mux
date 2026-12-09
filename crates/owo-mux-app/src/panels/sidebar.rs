@@ -2643,15 +2643,18 @@ pub(crate) fn render_sidebar_panel(
     );
     let accent_foreground = theme::contrasting_foreground_for_bg(colors.accent_primary);
 
+    let bypass_sidebar_scroll = visible_session_count == 0 && display_items.is_empty();
     let mut session_list = div()
         .id("sidebar-session-list")
         .flex()
         .flex_col()
-        .gap_1()
-        .p_2()
         .flex_1()
+        .w_full()
+        .min_w_0()
         .min_h_0()
-        .overflow_y_scroll()
+        .when(!bypass_sidebar_scroll, |el| {
+            el.gap_1().p_2().overflow_y_scroll()
+        })
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
@@ -3369,30 +3372,44 @@ pub(crate) fn render_sidebar_panel(
     }
 
     if visible_session_count == 0 {
-        session_list = session_list.child(
-            div()
-                .p_3()
-                .rounded_md()
-                .bg(rgb(colors.bg_surface))
-                .text_xs()
-                .text_color(rgb(colors.text_secondary))
-                .child("No active Sessions. Press ⌘N or click +."),
-        );
+        session_list = session_list.child(super::render_empty_state_panel(
+            super::EmptyStatePanelSpec {
+                id: "sidebar-empty-state",
+                heading: None,
+                body: SharedString::from("No active Sessions. Press ⌘N or click +."),
+                action_id: "sidebar-empty-new-session-button",
+                action_label: "New Session",
+                action_tooltip: "Start a new local interactive Terminal Session (⌘N)",
+                action_border_color: None,
+            },
+            colors,
+            |shell, window, cx| shell.spawn_new_session(window, cx),
+            cx,
+        ));
     }
 
     if !menu_items.is_empty() || !app_menu_items.is_empty() {
-        session_list = session_list.child(
-            div()
-                .id("sidebar-menu-divider")
-                .flex_shrink_0()
-                .h(px(1.0))
-                .mx_1()
-                .my_1()
-                .bg(rgb(colors.border_subtle)),
-        );
+        let mut menu_stack = div()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(bypass_sidebar_scroll, |el| el.px_2().pb_2())
+            .child(
+                div()
+                    .id("sidebar-menu-divider")
+                    .flex_shrink_0()
+                    .h(px(1.0))
+                    .mx_1()
+                    .my_1()
+                    .bg(rgb(colors.border_subtle)),
+            );
         for item in menu_items.iter().chain(app_menu_items.iter()) {
-            session_list = session_list.child(render_expanded_sidebar_menu_card(item, colors, cx));
+            menu_stack = menu_stack.child(render_expanded_sidebar_menu_card(item, colors, cx));
         }
+        session_list = session_list.child(menu_stack);
     }
 
     let expanded_body = div()

@@ -239,49 +239,23 @@ pub(crate) fn render_helper_context_panel(
             Some(SessionStatus::Error) => "OwO Helper exited with an error.",
             _ => "Start OwO Helper to chat with your configured agent.",
         };
-        div()
-            .id("right-drawer-helper-empty")
-            .flex_1()
-            .w_full()
-            .min_w_0()
-            .min_h_0()
-            .p_4()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(colors.text_secondary))
-                    .child(status_copy),
-            )
-            .child(
-                div()
-                    .id("helper-panel-launch-button")
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(colors.bg_surface_active))
-                    .border_1()
-                    .border_color(rgb(HELPER_ACCENT_PURPLE))
-                    .text_color(rgb(colors.text_primary))
-                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                    .tooltip(simple_tooltip_builder("Launch OwO Helper session", colors))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _, window, cx| {
-                            cx.stop_propagation();
-                            shell.ensure_docked_helper_session(window, cx);
-                        }),
-                    )
-                    .child("Launch Helper"),
-            )
-            .into_any_element()
+        super::render_empty_state_panel(
+            super::EmptyStatePanelSpec {
+                id: "right-drawer-helper-empty",
+                heading: None,
+                body: gpui::SharedString::from(status_copy),
+                action_id: "helper-panel-launch-button",
+                action_label: "Launch Helper",
+                action_tooltip: "Launch OwO Helper session",
+                action_border_color: Some(HELPER_ACCENT_PURPLE),
+            },
+            colors,
+            |shell, window, cx| {
+                let _ = shell.ensure_docked_helper_session(window, cx);
+            },
+            cx,
+        )
+        .into_any_element()
     };
 
     div()
