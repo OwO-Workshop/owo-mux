@@ -1,0 +1,36 @@
+name: ADR-0006 Override Governance
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: override-governance-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  override-ratchet:
+    name: ADR-0006 Override Ratchet Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run ADR-0006 override governance ratchet
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check-override-ratchet.py
+
+      - name: Run override ratchet unit tests
+        shell: bash
+        env:
+          OWO_MUX_TEST_TMP_ROOT: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          ./scripts/test-override-ratchet.sh

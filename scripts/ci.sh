@@ -16,5 +16,6 @@ case "$MODE" in
 esac
 
 python3 scripts/check-comments.py
+python3 scripts/check-override-ratchet.py
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
