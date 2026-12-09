@@ -1497,31 +1497,55 @@ impl CockpitController {
         self.active_session_id = Some(session.id);
     }
 
-    /// Moves active focus by one position in `direction` with wraparound, returning `None` when no Sessions exist.
+    /// Moves active focus by one position in `direction` across non-helper Sessions with wraparound,
+    /// returning `None` when no non-helper Sessions exist.
     fn step_session_focus(&mut self, direction: FocusDirection) -> Option<SessionId> {
-        let count = self.sessions.len();
-        if count == 0 {
+        let cycle_indices: Vec<usize> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, session)| (!session.is_helper).then_some(index))
+            .collect();
+        if cycle_indices.is_empty() {
             return None;
         }
-        let current_index = self
+        let next_index = match self
             .active_session_id
             .and_then(|active_id| self.sessions.iter().position(|s| s.id == active_id))
-            .unwrap_or(0);
-        let next_index = match direction {
-            FocusDirection::Next => {
-                if current_index + 1 < count {
-                    current_index + 1
+        {
+            Some(active_index) => {
+                if let Some(pos) = cycle_indices.iter().position(|&idx| idx == active_index) {
+                    let next_pos = match direction {
+                        FocusDirection::Next => (pos + 1) % cycle_indices.len(),
+                        FocusDirection::Previous => {
+                            if pos == 0 {
+                                cycle_indices.len() - 1
+                            } else {
+                                pos - 1
+                            }
+                        }
+                    };
+                    cycle_indices[next_pos]
                 } else {
-                    0
+                    match direction {
+                        FocusDirection::Next => cycle_indices
+                            .iter()
+                            .copied()
+                            .find(|&idx| idx > active_index)
+                            .unwrap_or(cycle_indices[0]),
+                        FocusDirection::Previous => cycle_indices
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|&idx| idx < active_index)
+                            .unwrap_or(cycle_indices[cycle_indices.len() - 1]),
+                    }
                 }
             }
-            FocusDirection::Previous => {
-                if current_index == 0 {
-                    count - 1
-                } else {
-                    current_index - 1
-                }
-            }
+            None => match direction {
+                FocusDirection::Next => cycle_indices[1 % cycle_indices.len()],
+                FocusDirection::Previous => cycle_indices[cycle_indices.len() - 1],
+            },
         };
         let target_id = self.sessions[next_index].id;
         self.focus_session_at_index(next_index);
