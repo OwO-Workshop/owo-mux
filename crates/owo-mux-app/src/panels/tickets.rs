@@ -582,7 +582,7 @@ impl TicketsPanelState {
             next_fetch_generation: 0,
             in_flight_dir_lookups: HashSet::new(),
             current_repo: None,
-            filter: TicketFilter::CurrentRepo,
+            filter: TicketFilter::AllWatchedRepos,
             records: Vec::new(),
             cached_grouped: GroupedTickets::default(),
             cached_session_groups: Vec::new(),
@@ -2816,6 +2816,7 @@ mod tests {
     fn effective_last_synced_at_ms_tracks_current_repo_freshness_independently()
     -> Result<(), CoreError> {
         let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
+        state.filter = TicketFilter::CurrentRepo;
         let repo_a = RepoSlug::parse("owo-workshop/alpha")?;
         let repo_b = RepoSlug::parse("owo-workshop/beta")?;
 
@@ -2844,6 +2845,7 @@ mod tests {
     fn poll_status_bar_changed_repaints_only_when_visible_and_on_frame_or_bucket_change()
     -> Result<(), CoreError> {
         let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
+        state.filter = TicketFilter::CurrentRepo;
         let repo = RepoSlug::parse("owo-workshop/owo-mux")?;
 
         state.sync_phase = TicketSyncPhase::SyncingRepos {
@@ -2895,7 +2897,10 @@ mod tests {
         use super::tickets_header_title;
 
         let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
-        assert_eq!(state.filter, TicketFilter::CurrentRepo);
+        assert_eq!(state.filter, TicketFilter::AllWatchedRepos);
+        assert_eq!(state.effective_filter(), TicketFilter::AllWatchedRepos);
+
+        state.filter = TicketFilter::CurrentRepo;
         assert_eq!(state.effective_filter(), TicketFilter::CurrentRepo);
         assert_eq!(
             tickets_header_title(state.effective_filter(), state.current_repo.as_ref()),
@@ -3745,6 +3750,7 @@ prompt_args = ["--work", "{prompt}"]
         };
 
         let mut state = TicketsPanelState::new(config, None);
+        state.filter = TicketFilter::CurrentRepo;
         state.records = vec![
             make_record(&repo_a, 1, "Alpha ticket"),
             make_record(&repo_b, 2, "Beta ticket"),
@@ -3822,6 +3828,63 @@ prompt_args = ["--work", "{prompt}"]
         let all_status = super::project_panel_tickets_status_bar(&state, 2, 25_000);
         assert_eq!(all_status.tone, owo_mux_core::TicketsStatusTone::Healthy);
         assert!(all_status.label.contains("2 repos"));
+        Ok(())
+    }
+
+    #[test]
+    fn default_filter_populates_kanban_with_all_tickets_when_current_repo_is_none()
+    -> Result<(), CoreError> {
+        use owo_mux_core::{CockpitController, Host, TicketRecord};
+
+        let controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let repo_a = RepoSlug::parse("owo-workshop/alpha")?;
+        let repo_b = RepoSlug::parse("owo-workshop/beta")?;
+        let mut config = TicketsConfig::default();
+        config.watched_repos = vec![repo_a.clone(), repo_b.clone()];
+
+        let make_record = |repo: &RepoSlug, number: u64, title: &str| TicketRecord {
+            id: repo.ticket_id(number),
+            repository: repo.clone(),
+            number,
+            title: title.into(),
+            url: format!("https://github.com/{repo}/issues/{number}"),
+            body: String::new(),
+            labels: vec!["ready-for-agent".into()],
+            assignees: Vec::new(),
+            is_open: true,
+            parent_number: None,
+            sub_issue_total: 0,
+            sub_issue_completed: 0,
+            open_blocker_count: 0,
+            blocked_by_numbers: Vec::new(),
+            updated_at: None,
+            author: None,
+            comment_count: 0,
+        };
+
+        let mut state = TicketsPanelState::new(config, None);
+        assert_eq!(state.filter, TicketFilter::AllWatchedRepos);
+        assert_eq!(state.effective_filter(), TicketFilter::AllWatchedRepos);
+        assert_eq!(state.current_repo, None);
+
+        state.records = vec![
+            make_record(&repo_a, 1, "Alpha ticket"),
+            make_record(&repo_b, 2, "Beta ticket"),
+        ];
+        state.rebuild_grouped(&controller);
+
+        let columns = state.kanban_columns(&controller);
+        assert_eq!(columns.total_count(), 2);
+        assert_eq!(columns.frontier.len(), 2);
+
+        state.filter = TicketFilter::CurrentRepo;
+        state.current_repo = Some(repo_a);
+        state.rebuild_grouped(&controller);
+
+        let scoped_columns = state.kanban_columns(&controller);
+        assert_eq!(scoped_columns.total_count(), 1);
+        assert_eq!(scoped_columns.frontier.len(), 1);
+        assert_eq!(scoped_columns.frontier[0].grouped.record.number, 1);
         Ok(())
     }
 
