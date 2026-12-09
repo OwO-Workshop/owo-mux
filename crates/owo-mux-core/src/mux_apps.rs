@@ -220,7 +220,7 @@ pub fn resolve_launch_invocation(
     Ok((expanded, app.args.clone()))
 }
 
-/// Finds an existing External App Session matching `app` by `bundle_id`, `app_name`, `title`, or derived `.app` bundle name.
+/// Finds an existing primary (`window_key: None`) External App Session matching `app` by `bundle_id`, `app_name`, `title`, or derived `.app` bundle name.
 pub fn find_matching_session_for_configured_app(
     sessions: &[Session],
     app: &ConfiguredMuxApp,

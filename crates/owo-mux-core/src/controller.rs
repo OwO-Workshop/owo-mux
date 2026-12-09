@@ -757,9 +757,6 @@ impl CockpitController {
                 if validated_target.subtitle.is_some() {
                     existing.subtitle = validated_target.subtitle;
                 }
-                if validated_target.window_key.is_some() {
-                    existing.window_key = validated_target.window_key;
-                }
             } else {
                 session.external_app = Some(validated_target);
             }

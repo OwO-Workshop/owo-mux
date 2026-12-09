@@ -8282,8 +8282,8 @@ where
 }
 
 /// Returns `true` when `target_pid` belongs strictly to the same PTY process tree as `(peer_pid, pty_pid)`:
-/// either `target_pid == peer_pid`, `target_pid == pty_pid`, `target_pid` is an ancestor of `peer_pid`
-/// below `pty_pid`, or `target_pid` is a descendant of `peer_pid` / `pty_pid` (`PROG-038`).
+/// either `target_pid == peer_pid`, `target_pid == pty_pid`, or `target_pid` is a descendant of
+/// `peer_pid` / `pty_pid` (`PROG-038`).
 fn pid_matches_pty_peer_ancestry<F>(
     target_pid: u32,
     peer_pid: u32,
@@ -8293,31 +8293,13 @@ fn pid_matches_pty_peer_ancestry<F>(
 where
     F: FnMut(u32) -> Option<u32>,
 {
-    if target_pid <= 1 || peer_pid == 0 || pty_pid <= 1 {
+    if target_pid <= 1 || peer_pid <= 1 || pty_pid <= 1 {
         return false;
     }
     if target_pid == peer_pid || target_pid == pty_pid {
         return true;
     }
-    // Walk up from `peer_pid` stopping at `pty_pid` so a child helper spawned by `target_pid` matches.
-    if peer_pid != pty_pid {
-        let mut current = peer_pid;
-        let mut visited = HashSet::new();
-        visited.insert(current);
-        for _ in 0..MAX_PROCESS_ANCESTRY_DEPTH {
-            let Some(ppid) = parent_pid_lookup(current) else {
-                break;
-            };
-            if ppid == target_pid {
-                return true;
-            }
-            if ppid <= 1 || ppid == pty_pid || !visited.insert(ppid) {
-                break;
-            }
-            current = ppid;
-        }
-    }
-    // Walk up from `target_pid` stopping at PID 1 so any process inside this PTY's subtree (`pty_pid`) matches.
+    // Walk up from `target_pid` stopping at PID 1 so only processes inside this PTY's subtree (`pty_pid`) match.
     let mut current = target_pid;
     let mut visited = HashSet::new();
     visited.insert(current);
@@ -10634,7 +10616,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "surface",
                         SchemaType::Scalar("string"),
-                        "Optional headless owo ui surface target (<surface>[/<path>], mutually exclusive with bundle_id/app_name/pid)",
+                        "Optional headless owo ui surface target (<surface>[/<path>], mutually exclusive with bundle_id/app_name/pid/window_key)",
                     ),
                     (
                         "window_key",
