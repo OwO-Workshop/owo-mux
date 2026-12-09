@@ -20,18 +20,21 @@ use owo_ctl::{
     HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams, MAX_FRAME_BYTES,
     PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, PollInterest,
     ProductAbilitiesRecord, ReadinessState, ReconnectMachine, RegisterParams, ServiceHealthStatus,
-    SubsystemHealth, ThemePreset as CtlThemePreset, ThemeSetParams, UpdateDrainParams,
-    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
-    is_valid_approval_id, read_frame, resolve_socket_path, wait_ready, write_frame,
+    StateDeltaParams, StateEntry, StatePublishParams, StateWatchParams, StateWatchResult,
+    SubsystemHealth, SummaryState, ThemePreset as CtlThemePreset, ThemeSetParams,
+    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
+    UpdateReadinessParams, is_valid_approval_id, read_frame, resolve_socket_path, wait_ready,
+    write_frame,
 };
 use owo_mux_core::{
     ApprovalStatus, CANONICAL_DIRECT_SOCKET_DISPLAY, CapabilityTier, ControlCommand, ControlError,
-    ControlPeerOrigin, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, HealthReport, HealthStatus,
-    JsonValue, MUX_ABILITY_CAPABILITIES, McpApprovalQueue, McpPolicy, McpPolicyDecision,
-    SpeakEventKind, SpeakEventUpdate, StagedApprovalCard, ThemeOverrides, ThemePreset, UiHeartbeat,
-    build_ability_manifest_json, classify_peer_origin_with_session, current_epoch_ms,
-    default_app_control_socket_path, evaluate_ui_heartbeat, parse_json,
-    validate_speak_transcript_id,
+    ControlPeerOrigin, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, EcosystemStateCache,
+    EcosystemStateDelta, EcosystemStateEntry, HealthReport, HealthStatus, JsonValue,
+    MUX_ABILITY_CAPABILITIES, MUX_STATE_TABLE_KEY, McpApprovalQueue, McpPolicy, McpPolicyDecision,
+    MuxLiveStateSnapshot, OwOAvatarState, SpeakEventKind, SpeakEventUpdate, StagedApprovalCard,
+    ThemeOverrides, ThemePreset, UiHeartbeat, build_ability_manifest_json,
+    classify_peer_origin_with_session, current_epoch_ms, default_app_control_socket_path,
+    evaluate_ui_heartbeat, parse_json, validate_speak_transcript_id,
 };
 use serde_json::{Map, Value};
 
@@ -85,6 +88,61 @@ pub type ConfigChangedCallback = Arc<dyn Fn(&ConfigChangedParams) + Send + Sync>
 
 /// Callback invoked when a metadata-only `speak.*` `event.emit` or `event.lagged` arrives from `owod`.
 pub type SpeakEventCallback = Arc<dyn Fn(&SpeakEventUpdate) + Send + Sync>;
+
+/// Callback invoked whenever `owod` `state.watch` / `state.delta` updates or clears [`EcosystemStateCache`].
+pub type EcosystemStateCallback = Arc<dyn Fn(&EcosystemStateCache) + Send + Sync>;
+
+/// Maps `owo-mux-core`'s 6-state [`OwOAvatarState`] onto `owo-ctl`'s [`SummaryState`].
+#[must_use]
+pub const fn map_avatar_to_summary_state(state: OwOAvatarState) -> SummaryState {
+    match state {
+        OwOAvatarState::Idle => SummaryState::Idle,
+        OwOAvatarState::Thinking => SummaryState::Thinking,
+        OwOAvatarState::Working => SummaryState::Working,
+        OwOAvatarState::Happy => SummaryState::Happy,
+        OwOAvatarState::Alert => SummaryState::Alert,
+        OwOAvatarState::Sleeping => SummaryState::Sleeping,
+    }
+}
+
+/// Maps `owo-ctl`'s [`SummaryState`] onto `owo-mux-core`'s [`OwOAvatarState`].
+#[must_use]
+pub const fn map_summary_to_avatar_state(state: SummaryState) -> Option<OwOAvatarState> {
+    match state {
+        SummaryState::Idle => Some(OwOAvatarState::Idle),
+        SummaryState::Thinking => Some(OwOAvatarState::Thinking),
+        SummaryState::Working => Some(OwOAvatarState::Working),
+        SummaryState::Happy => Some(OwOAvatarState::Happy),
+        SummaryState::Alert => Some(OwOAvatarState::Alert),
+        SummaryState::Sleeping => Some(OwOAvatarState::Sleeping),
+        _ => None,
+    }
+}
+
+/// Builds and fail-closed validates a `state.publish` payload from [`MuxLiveStateSnapshot`]
+/// (`<= 4_096` B, zero PTY content, zero `RULE-036` secrets).
+pub fn build_mux_state_publish_params(
+    snapshot: &MuxLiveStateSnapshot,
+) -> Result<StatePublishParams, Box<CtlError>> {
+    let payload = json_value_to_map(&snapshot.to_bounded_json()).ok_or_else(|| {
+        Box::new(CtlError::InvalidParams(
+            "mux state.publish snapshot did not serialize to JSON object".into(),
+        ))
+    })?;
+    if contains_secret_in_json(&Value::Object(payload.clone())) {
+        return Err(Box::new(CtlError::InvalidParams(
+            "mux state.publish payload rejected by RULE-036 secret scanner".into(),
+        )));
+    }
+    let params = StatePublishParams {
+        service_id: "mux".into(),
+        key: MUX_STATE_TABLE_KEY.into(),
+        summary_state: Some(map_avatar_to_summary_state(snapshot.summary_state)),
+        payload,
+    };
+    params.validate().map_err(Box::new)?;
+    Ok(params)
+}
 
 /// Metadata-only `mux.session.attention` event input (`SPEC.md` §6.7 & §7: `<= 4_096` B, zero PTY text/secrets).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +264,10 @@ pub struct OwodClientConfig {
     pub on_config_changed: Option<ConfigChangedCallback>,
     /// Optional callback notified on live `speak.*` `event.emit` and `event.lagged` notifications.
     pub on_speak_event: Option<SpeakEventCallback>,
+    /// Optional callback notified when `state.watch` / `state.delta` updates or clears [`EcosystemStateCache`].
+    pub on_ecosystem_state: Option<EcosystemStateCallback>,
+    /// Optional initial live Mux snapshot published automatically upon `owod` connect/reconnect.
+    pub initial_state_snapshot: Option<MuxLiveStateSnapshot>,
     /// Provider answering `update.prepare` readiness probes.
     pub readiness_provider: UpdateReadinessProvider,
     /// Callback flushing `sessions.json` cleanly within `deadline_ms` on `update.drain`.
@@ -248,6 +310,8 @@ impl OwodClientConfig {
             echo_suppressor: Arc::new(Mutex::new(EchoSuppressor::new())),
             on_config_changed: None,
             on_speak_event: None,
+            on_ecosystem_state: None,
+            initial_state_snapshot: None,
             readiness_provider: Arc::new(|| UpdatePrepareResult {
                 ready: true,
                 busy_reason: None,
@@ -270,12 +334,21 @@ fn default_parent_pid_lookup(pid: u32) -> Option<u32> {
     u32::try_from(ppid).ok()
 }
 
+#[derive(Default)]
+struct StatePublishSlot {
+    latest: Option<StatePublishParams>,
+    last_sent: Option<StatePublishParams>,
+}
+
 /// Handle owning the background `QOS_CLASS_UTILITY` `owod.sock` client thread.
 pub struct OwodClientHandle {
     shutdown: Arc<AtomicBool>,
     state: Arc<Mutex<OwodClientState>>,
     speak_events_subscribed: Arc<AtomicBool>,
+    state_watch_subscribed: Arc<AtomicBool>,
     outbound_events: Arc<Mutex<VecDeque<EventEmitParams>>>,
+    state_publish: Arc<Mutex<StatePublishSlot>>,
+    ecosystem_state: Arc<Mutex<EcosystemStateCache>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -285,12 +358,25 @@ impl OwodClientHandle {
         let shutdown = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(OwodClientState::Standalone));
         let speak_events_subscribed = Arc::new(AtomicBool::new(false));
+        let state_watch_subscribed = Arc::new(AtomicBool::new(false));
         let outbound_events = Arc::new(Mutex::new(VecDeque::new()));
+        let initial_publish = config
+            .initial_state_snapshot
+            .as_ref()
+            .and_then(|snap| build_mux_state_publish_params(snap).ok());
+        let state_publish = Arc::new(Mutex::new(StatePublishSlot {
+            latest: initial_publish,
+            last_sent: None,
+        }));
+        let ecosystem_state = Arc::new(Mutex::new(EcosystemStateCache::new()));
 
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_state = Arc::clone(&state);
         let thread_speak_sub = Arc::clone(&speak_events_subscribed);
+        let thread_state_watch_sub = Arc::clone(&state_watch_subscribed);
         let thread_outbound = Arc::clone(&outbound_events);
+        let thread_state_publish = Arc::clone(&state_publish);
+        let thread_ecosystem_state = Arc::clone(&ecosystem_state);
         let worker = thread::Builder::new()
             .name("owo-mux-owod-ctl".into())
             .spawn(move || {
@@ -300,7 +386,10 @@ impl OwodClientHandle {
                     thread_shutdown,
                     thread_state,
                     thread_speak_sub,
+                    thread_state_watch_sub,
                     thread_outbound,
+                    thread_state_publish,
+                    thread_ecosystem_state,
                 );
             })
             .map_err(|err| ControlError::Io {
@@ -312,7 +401,10 @@ impl OwodClientHandle {
             shutdown,
             state,
             speak_events_subscribed,
+            state_watch_subscribed,
             outbound_events,
+            state_publish,
+            ecosystem_state,
             worker: Some(worker),
         })
     }
@@ -330,6 +422,38 @@ impl OwodClientHandle {
     #[must_use]
     pub fn is_speak_events_subscribed(&self) -> bool {
         self.speak_events_subscribed.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when connected to `owod.sock` with an active `state.watch` subscription.
+    #[must_use]
+    pub fn is_state_watch_subscribed(&self) -> bool {
+        self.state_watch_subscribed.load(Ordering::Acquire)
+    }
+
+    /// Returns a cloned snapshot of the live open-world [`EcosystemStateCache`].
+    #[must_use]
+    pub fn ecosystem_state_snapshot(&self) -> EcosystemStateCache {
+        lock_ecosystem_cache(&self.ecosystem_state).clone()
+    }
+
+    /// Validates, deduplicates, and stages a live [`MuxLiveStateSnapshot`] for `state.publish`.
+    ///
+    /// Always enforces `<= 4_096` B and `RULE-036` secret scanning. Retains the latest snapshot
+    /// so initial connect and every reconnect automatically re-publish it. Returns `Ok(true)`
+    /// when a changed snapshot is queued while connected, or `Ok(false)` when suppressed as a
+    /// duplicate or while in Pillar 1 standalone mode.
+    pub fn publish_state(&self, snapshot: &MuxLiveStateSnapshot) -> Result<bool, Box<CtlError>> {
+        let params = build_mux_state_publish_params(snapshot)?;
+        let changed = {
+            let mut slot = lock_state_publish_slot(&self.state_publish);
+            if slot.latest.as_ref() == Some(&params) {
+                false
+            } else {
+                slot.latest = Some(params);
+                true
+            }
+        };
+        Ok(changed && self.state() == OwodClientState::Connected)
     }
 
     /// Validates and enqueues a metadata-only `mux.session.attention` event for `owod.sock`.
@@ -538,12 +662,16 @@ enum SessionExit {
     SecurityHalt(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_client_loop(
     config: OwodClientConfig,
     shutdown: Arc<AtomicBool>,
     state: Arc<Mutex<OwodClientState>>,
     speak_events_subscribed: Arc<AtomicBool>,
+    state_watch_subscribed: Arc<AtomicBool>,
     outbound_events: Arc<Mutex<VecDeque<EventEmitParams>>>,
+    state_publish: Arc<Mutex<StatePublishSlot>>,
+    ecosystem_state: Arc<Mutex<EcosystemStateCache>>,
 ) {
     let started_at = Instant::now();
     let mut reconnect = ReconnectMachine::new(config.backoff_config, config.rng_seed);
@@ -582,13 +710,24 @@ fn run_client_loop(
                     &shutdown,
                     &state,
                     &speak_events_subscribed,
+                    &state_watch_subscribed,
                     &outbound_events,
+                    &state_publish,
+                    &ecosystem_state,
                     started_at,
                     &mut consumed_tokens,
                     &mut reconnect,
                 );
                 speak_events_subscribed.store(false, Ordering::Release);
+                state_watch_subscribed.store(false, Ordering::Release);
                 clear_outbound_events(&outbound_events);
+                let cleared_ecosystem = {
+                    let mut cache = lock_ecosystem_cache(&ecosystem_state);
+                    cache.clear()
+                };
+                if cleared_ecosystem && let Some(ref callback) = config.on_ecosystem_state {
+                    callback(&EcosystemStateCache::new());
+                }
                 match outcome {
                     SessionExit::Shutdown | SessionExit::DrainedForUpdate => {
                         return;
@@ -671,7 +810,10 @@ fn run_connected_session(
     shutdown: &AtomicBool,
     state: &Arc<Mutex<OwodClientState>>,
     speak_events_subscribed: &AtomicBool,
+    state_watch_subscribed: &AtomicBool,
     outbound_events: &Arc<Mutex<VecDeque<EventEmitParams>>>,
+    state_publish: &Arc<Mutex<StatePublishSlot>>,
+    ecosystem_state: &Arc<Mutex<EcosystemStateCache>>,
     started_at: Instant,
     consumed_tokens: &mut HashSet<String>,
     reconnect: &mut ReconnectMachine,
@@ -772,6 +914,51 @@ fn run_connected_session(
         }
     }
 
+    let watch_params = StateWatchParams::default();
+    if watch_params.validate().is_ok()
+        && let Ok(Value::Object(watch_map)) = serde_json::to_value(&watch_params)
+    {
+        match client.call("state.watch", watch_map) {
+            Ok(res_map) => {
+                match serde_json::from_value::<StateWatchResult>(Value::Object(res_map)) {
+                    Ok(parsed) if parsed.subscribed && parsed.validate().is_ok() => {
+                        let entries = project_state_watch_entries(&parsed.snapshot);
+                        let snapshot_clone = {
+                            let mut cache = lock_ecosystem_cache(ecosystem_state);
+                            cache.apply_snapshot(entries);
+                            cache.clone()
+                        };
+                        state_watch_subscribed.store(true, Ordering::Release);
+                        if let Some(ref callback) = config.on_ecosystem_state {
+                            callback(&snapshot_clone);
+                        }
+                    }
+                    Ok(_) => {
+                        eprintln!(
+                            "owo-mux: owod state.watch response unsubscribed or invalid; continuing standalone"
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("owo-mux: owod state.watch response malformed ({err})");
+                    }
+                }
+            }
+            Err(CtlError::Io { .. } | CtlError::Timeout(_)) => {
+                return SessionExit::Disconnected;
+            }
+            Err(err) => {
+                eprintln!(
+                    "owo-mux: owod state.watch failed ({err}); continuing without ecosystem state"
+                );
+            }
+        }
+    }
+
+    {
+        let mut slot = lock_state_publish_slot(state_publish);
+        slot.last_sent = None;
+    }
+
     clear_outbound_events(outbound_events);
     reconnect.on_handshake_complete();
     set_state(state, OwodClientState::Connected);
@@ -803,9 +990,35 @@ fn run_connected_session(
     let mut last_health_push = Instant::now();
     let mut outbound_seq: u64 = 1;
 
+    if flush_state_publish(
+        &mut stream,
+        max_frame_bytes,
+        state_publish,
+        &mut outbound_seq,
+    )
+    .is_err()
+    {
+        return SessionExit::Disconnected;
+    }
+
     while !shutdown.load(Ordering::SeqCst) {
-        if flush_outbound_events(&mut stream, max_frame_bytes, outbound_events, &mut outbound_seq)
-            .is_err()
+        if flush_outbound_events(
+            &mut stream,
+            max_frame_bytes,
+            outbound_events,
+            &mut outbound_seq,
+        )
+        .is_err()
+        {
+            return SessionExit::Disconnected;
+        }
+        if flush_state_publish(
+            &mut stream,
+            max_frame_bytes,
+            state_publish,
+            &mut outbound_seq,
+        )
+        .is_err()
         {
             return SessionExit::Disconnected;
         }
@@ -867,6 +1080,7 @@ fn run_connected_session(
             max_frame_bytes,
             consumed_tokens,
             state,
+            ecosystem_state,
         ) {
             InboundAction::Continue => {}
             InboundAction::Exit(exit) => return exit,
@@ -894,6 +1108,7 @@ fn handle_inbound_envelope(
     max_frame_bytes: usize,
     consumed_tokens: &mut HashSet<String>,
     state: &Arc<Mutex<OwodClientState>>,
+    ecosystem_state: &Arc<Mutex<EcosystemStateCache>>,
 ) -> InboundAction {
     match envelope {
         Envelope::Ping { ts_ms } => {
@@ -906,7 +1121,7 @@ fn handle_inbound_envelope(
             InboundAction::Continue
         }
         Envelope::Notify { method, params, .. } => {
-            handle_inbound_notify(&method, params, config, state)
+            handle_inbound_notify(&method, params, config, state, ecosystem_state)
         }
         Envelope::Req { id, method, params } => handle_inbound_request(
             stream,
@@ -931,6 +1146,7 @@ fn handle_inbound_notify(
     params: Map<String, Value>,
     config: &OwodClientConfig,
     state: &Arc<Mutex<OwodClientState>>,
+    ecosystem_state: &Arc<Mutex<EcosystemStateCache>>,
 ) -> InboundAction {
     match method {
         "theme.set" => {
@@ -993,6 +1209,38 @@ fn handle_inbound_notify(
                 }
                 Err(err) => {
                     eprintln!("owo-mux: dropped malformed owod event.lagged ({err})");
+                }
+            }
+            InboundAction::Continue
+        }
+        "state.delta" => {
+            match serde_json::from_value::<StateDeltaParams>(Value::Object(params)) {
+                Ok(parsed) => {
+                    if let Err(err) = parsed.validate() {
+                        eprintln!("owo-mux: dropped invalid owod state.delta ({err})");
+                    } else if parsed
+                        .payload
+                        .as_ref()
+                        .is_some_and(|p| contains_secret_in_json(&Value::Object(p.clone())))
+                    {
+                        eprintln!(
+                            "owo-mux: dropped owod state.delta rejected by RULE-036 secret scanner"
+                        );
+                    } else {
+                        let delta = project_state_delta(&parsed);
+                        let updated_snapshot = {
+                            let mut cache = lock_ecosystem_cache(ecosystem_state);
+                            cache.apply_delta(delta).then(|| cache.clone())
+                        };
+                        if let Some(snapshot) = updated_snapshot
+                            && let Some(ref callback) = config.on_ecosystem_state
+                        {
+                            callback(&snapshot);
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("owo-mux: dropped malformed owod state.delta ({err})");
                 }
             }
             InboundAction::Continue
@@ -1903,8 +2151,8 @@ fn contains_token_prefixed_by(haystack: &str, prefix: &str) -> bool {
     let mut offset = 0usize;
     while let Some(pos) = haystack[offset..].find(prefix) {
         let abs = offset + pos;
-        let at_boundary = abs == 0
-            || !bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'_';
+        let at_boundary =
+            abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'_';
         if at_boundary {
             return true;
         }
@@ -1919,4 +2167,105 @@ fn clear_outbound_events(outbound_events: &Arc<Mutex<VecDeque<EventEmitParams>>>
         Err(poisoned) => poisoned.into_inner(),
     };
     queue.clear();
+}
+
+fn lock_state_publish_slot(
+    slot: &Arc<Mutex<StatePublishSlot>>,
+) -> std::sync::MutexGuard<'_, StatePublishSlot> {
+    match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn lock_ecosystem_cache(
+    cache: &Arc<Mutex<EcosystemStateCache>>,
+) -> std::sync::MutexGuard<'_, EcosystemStateCache> {
+    match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn flush_state_publish(
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    state_publish: &Arc<Mutex<StatePublishSlot>>,
+    next_seq: &mut u64,
+) -> Result<(), Box<CtlError>> {
+    let pending = {
+        let slot = lock_state_publish_slot(state_publish);
+        match (&slot.latest, &slot.last_sent) {
+            (Some(latest), Some(last_sent)) if latest == last_sent => None,
+            (Some(latest), _) => Some(latest.clone()),
+            (None, _) => None,
+        }
+    };
+    let Some(params) = pending else {
+        return Ok(());
+    };
+    let Value::Object(map) = serde_json::to_value(&params).map_err(|err| {
+        Box::new(CtlError::InvalidFrame(format!(
+            "serialize state.publish: {err}"
+        )))
+    })?
+    else {
+        return Ok(());
+    };
+    let seq = *next_seq;
+    *next_seq = next_seq.saturating_add(1);
+    write_frame(
+        stream,
+        &Envelope::Notify {
+            method: "state.publish".into(),
+            seq: Some(seq),
+            ts_ms: Some(current_epoch_ms()),
+            params: map,
+        },
+        max_frame_bytes,
+    )
+    .map_err(Box::new)?;
+    let mut slot = lock_state_publish_slot(state_publish);
+    slot.last_sent = Some(params);
+    Ok(())
+}
+
+fn extract_display_label_from_payload(payload: &Map<String, Value>) -> Option<String> {
+    for key in ["display_name", "label", "name"] {
+        if let Some(raw) = payload.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn project_state_watch_entries(entries: &[StateEntry]) -> Vec<EcosystemStateEntry> {
+    entries
+        .iter()
+        .filter(|entry| !contains_secret_in_json(&Value::Object(entry.payload.clone())))
+        .map(|entry| EcosystemStateEntry {
+            service_id: entry.service_id.clone(),
+            key: entry.key.clone(),
+            summary_state: entry.summary_state.and_then(map_summary_to_avatar_state),
+            display_label: extract_display_label_from_payload(&entry.payload),
+            updated_at_unix_ms: entry.updated_at_unix_ms,
+        })
+        .collect()
+}
+
+fn project_state_delta(delta: &StateDeltaParams) -> EcosystemStateDelta {
+    EcosystemStateDelta {
+        service_id: delta.service_id.clone(),
+        key: delta.key.clone(),
+        removed: delta.removed,
+        summary_state: delta.summary_state.and_then(map_summary_to_avatar_state),
+        display_label: delta
+            .payload
+            .as_ref()
+            .and_then(extract_display_label_from_payload),
+        updated_at_unix_ms: delta.updated_at_unix_ms,
+    }
 }

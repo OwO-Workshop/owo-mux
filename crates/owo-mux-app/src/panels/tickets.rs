@@ -446,7 +446,8 @@ const fn resolve_session_group_style(
     let accent_rgb = if is_active {
         colors.accent_primary & 0x00FF_FFFF
     } else {
-        SESSION_GROUP_ACCENT_PALETTE[(session_id.raw() as usize) % SESSION_GROUP_ACCENT_PALETTE.len()]
+        SESSION_GROUP_ACCENT_PALETTE
+            [(session_id.raw() as usize) % SESSION_GROUP_ACCENT_PALETTE.len()]
     };
     let border_alpha = if is_active {
         SESSION_GROUP_ACTIVE_BORDER_ALPHA
@@ -1313,9 +1314,7 @@ pub(crate) fn render_tickets_tab_content(
         .min_h_0()
         .flex()
         .flex_col()
-        .when(!bypass_scroll, |el| {
-            el.overflow_y_scroll().p_2p5().gap_3()
-        });
+        .when(!bypass_scroll, |el| el.overflow_y_scroll().p_2p5().gap_3());
 
     let has_top_banners = state.dispatch_launcher.is_some()
         || state.config_error.is_some()
@@ -3779,6 +3778,7 @@ prompt_args = ["--work", "{prompt}"]
             "SETTINGS_TOGGLE_KNOB_PX",
             "DROP_INDICATOR_HEIGHT_PX",
             "DROP_INDICATOR_CAP_SIZE_PX",
+            "ECOSYSTEM_STATUS_DOT_PX",
         ];
         let sources: [(&str, &str); 11] = [
             (

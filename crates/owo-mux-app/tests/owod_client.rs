@@ -18,20 +18,24 @@ use owo_ctl::{
     CtlUnixListener, Envelope, ErrorCode, EventEmitParams, EventSubscribeParams,
     EventSubscribeResult, HealthReportParams, HelloSnapshot, HubDrainingParams, HubDrainingReason,
     HubHandoffMode, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, RegisterParams, RegisterResult,
-    ServerConfig, ThemePreset as CtlThemePreset, ThemeSetParams, UpdateDrainParams,
-    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, read_frame, write_frame,
+    ServerConfig, StateDeltaParams, StateEntry, StatePublishParams, StateWatchParams,
+    StateWatchResult, SummaryState, ThemePreset as CtlThemePreset, ThemeSetParams,
+    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, read_frame,
+    write_frame,
 };
 use owo_mux_app::control_socket::UnixControlListener;
 use owo_mux_app::owod_client::{
     EchoSuppressor, MuxSessionAttentionEvent, OwodClientConfig, OwodClientHandle, OwodClientState,
-    SPEAK_EVENT_SUBSCRIPTION_TOPIC, build_mux_session_attention_event, contains_secret_in_json,
-    is_data_plane_forbidden_action, mux_ability_manifest, should_auto_connect_owod,
+    SPEAK_EVENT_SUBSCRIPTION_TOPIC, build_mux_session_attention_event,
+    build_mux_state_publish_params, contains_secret_in_json, is_data_plane_forbidden_action,
+    mux_ability_manifest, should_auto_connect_owod,
 };
 use owo_mux_core::{
-    ActivePtyPidSnapshot, ApprovalDecision, ControlCommand, JsonValue, McpApprovalQueue, McpPolicy,
-    McpPolicyTier, OwOUiSurface, OwOUiWebViewTarget, SpeakLiveEventState, SpeakRefreshDecision,
-    ThemePreset, UiHeartbeat, build_ability_manifest_json, current_epoch_ms,
-    evaluate_speak_refresh_tick_with_owod,
+    ActivePtyPidSnapshot, ActiveWorkspaceMetadata, ApprovalDecision, ControlCommand, JsonValue,
+    MUX_STATE_TABLE_KEY, McpApprovalQueue, McpPolicy, McpPolicyTier, MuxLiveStateSnapshot,
+    OwOAvatarState, OwOUiSurface, OwOUiWebViewTarget, SpeakBridgePort, SpeakLiveEventState,
+    SpeakRefreshDecision, ThemePreset, UiHeartbeat, UnixSpeakBridgeClient,
+    build_ability_manifest_json, current_epoch_ms, evaluate_speak_refresh_tick_with_owod,
 };
 use serde_json::{Map, Value, json};
 
@@ -62,6 +66,13 @@ impl Drop for TempDirGuard {
 
 fn accept_and_register(
     listener: &CtlUnixListener,
+) -> TestResult<(UnixStream, RegisterParams, HealthReportParams)> {
+    accept_and_register_with_state_snapshot(listener, Vec::new())
+}
+
+fn accept_and_register_with_state_snapshot(
+    listener: &CtlUnixListener,
+    initial_snapshot: Vec<StateEntry>,
 ) -> TestResult<(UnixStream, RegisterParams, HealthReportParams)> {
     let (stream, peer) = listener.accept_verified()?;
     let mut session = CtlServerSession::new(stream, peer);
@@ -120,6 +131,32 @@ fn accept_and_register(
         &Envelope::ResOk {
             id: sub_id,
             result: sub_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    let watch_env = read_frame(&mut stream, MAX_FRAME_BYTES)?;
+    let watch_id = match watch_env {
+        Envelope::Req { id, method, params } => {
+            assert_eq!(method, "state.watch");
+            let parsed: StateWatchParams = serde_json::from_value(Value::Object(params))?;
+            parsed.validate()?;
+            id
+        }
+        other => return Err(format!("expected state.watch Req, got {other:?}").into()),
+    };
+    let watch_res = StateWatchResult {
+        subscribed: true,
+        snapshot: initial_snapshot,
+    };
+    let Value::Object(watch_map) = serde_json::to_value(&watch_res)? else {
+        return Err("StateWatchResult did not serialize to object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::ResOk {
+            id: watch_id,
+            result: watch_map,
         },
         MAX_FRAME_BYTES,
     )?;
@@ -1170,6 +1207,354 @@ fn owod_config_changed_and_kqueue_watcher_deduplicate_with_real_blake3() -> Test
     assert_eq!(ev.file, "owo.toml");
     assert_eq!(ev.blake3, owo_hash);
     assert!(reload_rx.recv_timeout(Duration::from_millis(350)).is_err());
+
+    drop(handle);
+    Ok(())
+}
+
+fn read_next_state_publish(
+    stream: &mut UnixStream,
+    timeout: Duration,
+) -> TestResult<StatePublishParams> {
+    let deadline = Instant::now() + timeout;
+    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+    loop {
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for state.publish notify".into());
+        }
+        match read_frame(stream, MAX_FRAME_BYTES) {
+            Ok(Envelope::Notify { method, params, .. }) if method == "state.publish" => {
+                let parsed: StatePublishParams = serde_json::from_value(Value::Object(params))?;
+                return Ok(parsed);
+            }
+            Ok(Envelope::Notify { .. }) => continue,
+            Ok(other) => {
+                return Err(
+                    format!("unexpected envelope while awaiting state.publish: {other:?}").into(),
+                );
+            }
+            Err(owo_ctl::CtlError::Io { ref source, .. })
+                if matches!(
+                    source.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(Box::new(err)),
+        }
+    }
+}
+
+#[test]
+fn state_publish_fires_on_connect_transitions_reconnect_suppresses_duplicates_and_blocks_secrets()
+-> TestResult {
+    let dir = TempDirGuard(temp_test_dir("stpub")?);
+    let sock_path = dir.0.join("owod.sock");
+    let approvals_dir = dir.0.join("approvals");
+    fs::create_dir_all(&approvals_dir)?;
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let initial_snapshot = MuxLiveStateSnapshot {
+        summary_state: OwOAvatarState::Idle,
+        active_session_count: 0,
+        attention_count: 0,
+        error_count: 0,
+        total_session_count: 1,
+        active_workspace: Some(ActiveWorkspaceMetadata {
+            session_label: "Shell".into(),
+            folder_name: None,
+            host_id: "local".into(),
+        }),
+    };
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = make_test_config(
+        sock_path,
+        McpPolicy::default(),
+        approvals_dir,
+        recorded,
+        HashSet::new(),
+    );
+    cfg.initial_state_snapshot = Some(initial_snapshot.clone());
+    cfg.drain_reconnect_ms = (20, 40);
+    let handle = OwodClientHandle::spawn(cfg)?;
+
+    let (mut stream1, _, _) = accept_and_register(&listener)?;
+    wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
+
+    let first_pub = read_next_state_publish(&mut stream1, Duration::from_secs(2))?;
+    assert_eq!(first_pub.service_id, "mux");
+    assert_eq!(first_pub.key, MUX_STATE_TABLE_KEY);
+    assert_eq!(first_pub.summary_state, Some(SummaryState::Idle));
+    assert_eq!(
+        first_pub.payload.get("active_session_count"),
+        Some(&json!(0))
+    );
+
+    assert!(!handle.publish_state(&initial_snapshot)?);
+    assert!(read_next_state_publish(&mut stream1, Duration::from_millis(250)).is_err());
+
+    let working_snapshot = MuxLiveStateSnapshot {
+        summary_state: OwOAvatarState::Working,
+        active_session_count: 2,
+        attention_count: 0,
+        error_count: 0,
+        total_session_count: 2,
+        active_workspace: Some(ActiveWorkspaceMetadata {
+            session_label: "Claude".into(),
+            folder_name: Some("Backend".into()),
+            host_id: "local".into(),
+        }),
+    };
+    assert!(handle.publish_state(&working_snapshot)?);
+    let second_pub = read_next_state_publish(&mut stream1, Duration::from_secs(2))?;
+    assert_eq!(second_pub.summary_state, Some(SummaryState::Working));
+    assert_eq!(
+        second_pub.payload.get("active_session_count"),
+        Some(&json!(2))
+    );
+
+    let secret_snapshot = MuxLiveStateSnapshot {
+        summary_state: OwOAvatarState::Working,
+        active_session_count: 1,
+        attention_count: 0,
+        error_count: 0,
+        total_session_count: 1,
+        active_workspace: Some(ActiveWorkspaceMetadata {
+            session_label: "ghp_1234567890abcdef1234567890abcdef".into(),
+            folder_name: None,
+            host_id: "local".into(),
+        }),
+    };
+    assert!(build_mux_state_publish_params(&secret_snapshot).is_err());
+    assert!(handle.publish_state(&secret_snapshot).is_err());
+
+    let draining = HubDrainingParams {
+        target_version: "0.2.0".into(),
+        reason: HubDrainingReason::SelfUpdate,
+        deadline_ms: 2_000,
+        reconnect_after_ms: 25,
+        handoff_mode: HubHandoffMode::LaunchdFd,
+    };
+    let Value::Object(drain_map) = serde_json::to_value(&draining)? else {
+        return Err("HubDrainingParams not object".into());
+    };
+    write_frame(
+        &mut stream1,
+        &Envelope::Notify {
+            method: "hub.draining".into(),
+            seq: Some(1),
+            ts_ms: Some(current_epoch_ms()),
+            params: drain_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    drop(stream1);
+
+    let (mut stream2, _, _) = accept_and_register(&listener)?;
+    wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
+    let reconnect_pub = read_next_state_publish(&mut stream2, Duration::from_secs(2))?;
+    assert_eq!(reconnect_pub.summary_state, Some(SummaryState::Working));
+    assert_eq!(
+        reconnect_pub.payload.get("active_session_count"),
+        Some(&json!(2))
+    );
+
+    drop(handle);
+    Ok(())
+}
+
+#[test]
+fn state_watch_updates_ecosystem_cache_for_arbitrary_unknown_services_and_clears_on_disconnect()
+-> TestResult {
+    let dir = TempDirGuard(temp_test_dir("stwatch")?);
+    let sock_path = dir.0.join("owod.sock");
+    let approvals_dir = dir.0.join("approvals");
+    fs::create_dir_all(&approvals_dir)?;
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let (badge_tx, badge_rx) = std::sync::mpsc::channel();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = make_test_config(
+        sock_path,
+        McpPolicy::default(),
+        approvals_dir,
+        recorded,
+        HashSet::new(),
+    );
+    cfg.on_ecosystem_state = Some(Arc::new(move |cache| {
+        let _ = badge_tx.send(cache.project_badges(Some("mux")));
+    }));
+    let handle = OwodClientHandle::spawn(cfg)?;
+
+    let mut print_payload = Map::new();
+    print_payload.insert("display_name".into(), json!("OwO Print"));
+    let initial_entries = vec![
+        StateEntry {
+            service_id: "print".into(),
+            key: MUX_STATE_TABLE_KEY.into(),
+            summary_state: Some(SummaryState::Working),
+            payload: print_payload,
+            updated_at_unix_ms: 1_000,
+        },
+        StateEntry {
+            service_id: "custom-plugin".into(),
+            key: "status".into(),
+            summary_state: Some(SummaryState::Thinking),
+            payload: Map::new(),
+            updated_at_unix_ms: 1_001,
+        },
+        StateEntry {
+            service_id: "mux".into(),
+            key: MUX_STATE_TABLE_KEY.into(),
+            summary_state: Some(SummaryState::Idle),
+            payload: Map::new(),
+            updated_at_unix_ms: 1_002,
+        },
+    ];
+    let (mut stream, _, _) = accept_and_register_with_state_snapshot(&listener, initial_entries)?;
+    wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
+    assert!(handle.is_state_watch_subscribed());
+
+    let initial_badges = badge_rx.recv_timeout(Duration::from_secs(2))?;
+    assert_eq!(initial_badges.len(), 2);
+    assert_eq!(initial_badges[0].service_id, "custom-plugin");
+    assert_eq!(initial_badges[0].summary_state, OwOAvatarState::Thinking);
+    assert_eq!(initial_badges[1].service_id, "print");
+    assert_eq!(initial_badges[1].display_label, "OwO Print");
+    assert_eq!(initial_badges[1].summary_state, OwOAvatarState::Working);
+
+    let maker_delta = StateDeltaParams {
+        service_id: "maker".into(),
+        key: MUX_STATE_TABLE_KEY.into(),
+        removed: false,
+        summary_state: Some(SummaryState::Alert),
+        payload: Some(Map::new()),
+        updated_at_unix_ms: 2_000,
+    };
+    let Value::Object(maker_map) = serde_json::to_value(&maker_delta)? else {
+        return Err("StateDeltaParams not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::Notify {
+            method: "state.delta".into(),
+            seq: Some(1),
+            ts_ms: Some(2_000),
+            params: maker_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let after_maker = badge_rx.recv_timeout(Duration::from_secs(2))?;
+    assert_eq!(after_maker.len(), 3);
+    assert!(
+        after_maker
+            .iter()
+            .any(|b| b.service_id == "maker" && b.summary_state == OwOAvatarState::Alert)
+    );
+
+    let remove_print = StateDeltaParams {
+        service_id: "print".into(),
+        key: MUX_STATE_TABLE_KEY.into(),
+        removed: true,
+        summary_state: None,
+        payload: None,
+        updated_at_unix_ms: 2_500,
+    };
+    let Value::Object(remove_map) = serde_json::to_value(&remove_print)? else {
+        return Err("StateDeltaParams not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::Notify {
+            method: "state.delta".into(),
+            seq: Some(2),
+            ts_ms: Some(2_500),
+            params: remove_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let after_remove = badge_rx.recv_timeout(Duration::from_secs(2))?;
+    assert_eq!(after_remove.len(), 2);
+    assert!(!after_remove.iter().any(|b| b.service_id == "print"));
+
+    drop(stream);
+    drop(listener);
+    let after_disconnect = badge_rx.recv_timeout(Duration::from_secs(3))?;
+    assert!(after_disconnect.is_empty());
+    assert!(handle.ecosystem_state_snapshot().is_empty());
+
+    drop(handle);
+    Ok(())
+}
+
+#[test]
+fn pillar1_standalone_without_owod_keeps_direct_speak_socket_fallback_intact() -> TestResult {
+    let dir = TempDirGuard(temp_test_dir("p1alone")?);
+    let missing_owod_sock = dir.0.join("missing-owod.sock");
+    let approvals_dir = dir.0.join("approvals");
+    fs::create_dir_all(&approvals_dir)?;
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let cfg = make_test_config(
+        missing_owod_sock.clone(),
+        McpPolicy::default(),
+        approvals_dir,
+        recorded,
+        HashSet::new(),
+    );
+    let handle = OwodClientHandle::spawn(cfg)?;
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(handle.state(), OwodClientState::Standalone);
+    assert!(!handle.is_state_watch_subscribed());
+    assert!(handle.ecosystem_state_snapshot().is_empty());
+    assert!(!missing_owod_sock.exists());
+
+    let snapshot = MuxLiveStateSnapshot {
+        summary_state: OwOAvatarState::Idle,
+        active_session_count: 0,
+        attention_count: 0,
+        error_count: 0,
+        total_session_count: 0,
+        active_workspace: None,
+    };
+    assert!(!handle.publish_state(&snapshot)?);
+
+    let speak_sock = dir.0.join("speak-control.sock");
+    let speak_listener = std::os::unix::net::UnixListener::bind(&speak_sock)?;
+    fs::set_permissions(&speak_sock, Permissions::from_mode(0o600))?;
+    let server = thread::spawn(move || -> Result<(), String> {
+        let (mut conn, _) = speak_listener.accept().map_err(|err| err.to_string())?;
+        let mut reader = BufReader::new(conn.try_clone().map_err(|err| err.to_string())?);
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(|err| err.to_string())?;
+        let reply = json!({
+            "ok": true,
+            "data": {
+                "version": "0.1.0",
+                "protocol_version": 1,
+                "standalone": true,
+                "transcript_count": 3,
+                "encrypted": true,
+                "latest_updated_at_unix_ms": 1_700_000_000_000u64
+            }
+        });
+        writeln!(conn, "{reply}").map_err(|err| err.to_string())?;
+        conn.flush().map_err(|err| err.to_string())?;
+        Ok(())
+    });
+
+    let speak_client = UnixSpeakBridgeClient::new(vec![speak_sock]);
+    let status = speak_client.fetch_status()?;
+    assert!(status.standalone);
+    assert!(status.encrypted);
+    assert_eq!(status.transcript_count, 3);
+    match server.join() {
+        Ok(res) => res.map_err(std::io::Error::other)?,
+        Err(_) => return Err("mock speak server thread panicked".into()),
+    }
 
     drop(handle);
     Ok(())
