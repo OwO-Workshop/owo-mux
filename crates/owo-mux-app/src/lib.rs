@@ -51,7 +51,7 @@ use gpui::{
 };
 use owo_mux_core::{
     AppSettings, BuddyStateController, CockpitRuntime, CoreError, PanelSlot, SessionBackend,
-    TerminalBackend, ThemeColors, ThemePreset,
+    TerminalBackend, ThemeColors, ThemePreset, WorkspacePreset,
 };
 
 pub use cockpit_shell::CockpitShell;
@@ -104,6 +104,8 @@ actions!(
         ToggleCommandPalette,
         ToggleTicketsKanban,
         ToggleSystemMonitor,
+        SaveWorkspacePresetAction,
+        OpenManageSessions,
         EditUndo,
         EditRedo,
         EditCut,
@@ -112,6 +114,14 @@ actions!(
         EditSelectAll,
     ]
 );
+
+/// GPUI menu action launching a specific saved workspace preset by slug.
+#[derive(Clone, Debug, PartialEq, Eq, Action)]
+#[action(namespace = owo_mux, no_json)]
+pub struct LaunchWorkspacePresetAction {
+    /// Validated workspace preset slug from `~/.config/owo/workspaces/<slug>.toml`.
+    pub slug: String,
+}
 
 /// UI-visible display name shown in window titles, macOS app menus, and the Left Sidebar header (`PROG-051`).
 pub const APP_DISPLAY_NAME: &str = "OwO Mux";
@@ -136,9 +146,31 @@ where
     Ok((settings.theme_preset, theme_colors))
 }
 
-/// Builds the canonical macOS application menu bar for OwO Mux, including the standard `Edit`
-/// menu so AppKit's responder chain delivers `cut:`/`copy:`/`paste:`/`selectAll:` to focused `WKWebView`s.
-pub fn build_app_menus() -> Vec<Menu> {
+/// Builds the canonical macOS application menu bar for OwO Mux, including the `Workspaces` submenu
+/// populated from `presets` and the standard `Edit` menu so AppKit's responder chain delivers
+/// `cut:`/`copy:`/`paste:`/`selectAll:` to focused `WKWebView`s.
+pub fn build_app_menus_with_workspaces(presets: &[WorkspacePreset]) -> Vec<Menu> {
+    let mut workspace_items = Vec::with_capacity(presets.len() + 3);
+    if !presets.is_empty() {
+        for preset in presets {
+            workspace_items.push(MenuItem::action(
+                preset.label.clone(),
+                LaunchWorkspacePresetAction {
+                    slug: preset.slug.clone(),
+                },
+            ));
+        }
+        workspace_items.push(MenuItem::separator());
+    }
+    workspace_items.push(MenuItem::action(
+        "Save Current Workspace",
+        SaveWorkspacePresetAction,
+    ));
+    workspace_items.push(MenuItem::action(
+        "Manage Workspaces & History…",
+        OpenManageSessions,
+    ));
+
     vec![
         Menu {
             name: APP_DISPLAY_NAME.into(),
@@ -146,6 +178,10 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::action("Command Palette…", ToggleCommandPalette),
+                MenuItem::submenu(Menu {
+                    name: "Workspaces".into(),
+                    items: workspace_items,
+                }),
                 MenuItem::action("Tickets Kanban Board", ToggleTicketsKanban),
                 MenuItem::action("System Monitor", ToggleSystemMonitor),
                 MenuItem::action("Reset Panel Layout", ResetLayout),
@@ -169,6 +205,11 @@ pub fn build_app_menus() -> Vec<Menu> {
             ],
         },
     ]
+}
+
+/// Builds the canonical macOS application menu bar for OwO Mux with an empty Workspaces list.
+pub fn build_app_menus() -> Vec<Menu> {
+    build_app_menus_with_workspaces(&[])
 }
 
 /// Runtime launch options controlling the desktop app's `0o600` Unix control socket.
@@ -232,7 +273,10 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             KeyBinding::new("cmd-a", EditSelectAll, Some("EditMenu")),
         ]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
-        cx.set_menus(build_app_menus());
+        let initial_presets = owo_mux_core::default_workspace_presets_dir()
+            .and_then(|dir| owo_mux_core::list_workspace_presets(&dir).ok())
+            .unwrap_or_default();
+        cx.set_menus(build_app_menus_with_workspaces(&initial_presets));
 
         let bounds = Bounds::centered(
             None,
@@ -302,6 +346,39 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                     cx,
                     |shell, window, cx| {
                         shell.toggle_system_monitor(window, cx);
+                    },
+                );
+                cx.on_action(move |action: &LaunchWorkspacePresetAction, cx| {
+                    let slug = action.slug.clone();
+                    cx.defer(move |cx| {
+                        let main_handle = AnyWindowHandle::from(window_handle);
+                        if let Err(err) = window_handle.update(cx, |shell, _window, cx| {
+                            shell.launch_workspace_preset_with_toast(&slug, cx);
+                        }) && cx.windows().contains(&main_handle)
+                        {
+                            eprintln!(
+                                "owo-mux menu action {} failed: {err}",
+                                LaunchWorkspacePresetAction::name_for_type()
+                            );
+                        }
+                    });
+                });
+                on_window_action::<SaveWorkspacePresetAction, _>(
+                    window_handle,
+                    cx,
+                    |shell, _window, cx| {
+                        shell.save_workspace_preset_with_toast(
+                            "default",
+                            Some("Default Workspace"),
+                            cx,
+                        );
+                    },
+                );
+                on_window_action::<OpenManageSessions, _>(
+                    window_handle,
+                    cx,
+                    |shell, window, cx| {
+                        shell.open_session_tracker(window, cx);
                     },
                 );
                 on_window_action::<EditCut, _>(window_handle, cx, |shell, _window, cx| {

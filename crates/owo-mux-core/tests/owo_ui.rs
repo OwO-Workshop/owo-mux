@@ -1243,6 +1243,79 @@ fn session_tracker_webview_action_parses_all_supported_actions_and_rejects_inval
         SessionTrackerWebViewAction::ClearHistory
     );
 
+    let mut launch_ws = BTreeMap::new();
+    launch_ws.insert("slug".into(), JsonValue::String("owo-work".into()));
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "launch_workspace_preset",
+            &JsonValue::Object(launch_ws.clone()),
+        )?,
+        SessionTrackerWebViewAction::LaunchWorkspacePreset {
+            slug: "owo-work".into(),
+        }
+    );
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "delete_workspace_preset",
+            &JsonValue::Object(launch_ws),
+        )?,
+        SessionTrackerWebViewAction::DeleteWorkspacePreset {
+            slug: "owo-work".into(),
+        }
+    );
+
+    let mut save_ws = BTreeMap::new();
+    save_ws.insert("slug".into(), JsonValue::String("owo-work".into()));
+    save_ws.insert("label".into(), JsonValue::String("  OwO Work  ".into()));
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "save_workspace_preset",
+            &JsonValue::Object(save_ws),
+        )?,
+        SessionTrackerWebViewAction::SaveWorkspacePreset {
+            slug: "owo-work".into(),
+            label: Some("OwO Work".into()),
+        }
+    );
+
+    let mut save_ws_no_label = BTreeMap::new();
+    save_ws_no_label.insert("slug".into(), JsonValue::String("default".into()));
+    save_ws_no_label.insert("label".into(), JsonValue::Null);
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "save_workspace_preset",
+            &JsonValue::Object(save_ws_no_label),
+        )?,
+        SessionTrackerWebViewAction::SaveWorkspacePreset {
+            slug: "default".into(),
+            label: None,
+        }
+    );
+
+    let mut bad_ws = BTreeMap::new();
+    bad_ws.insert("slug".into(), JsonValue::String("../escape".into()));
+    assert!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "launch_workspace_preset",
+            &JsonValue::Object(bad_ws.clone()),
+        )
+        .is_err()
+    );
+    assert!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "delete_workspace_preset",
+            &JsonValue::Object(bad_ws.clone()),
+        )
+        .is_err()
+    );
+    assert!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "save_workspace_preset",
+            &JsonValue::Object(bad_ws),
+        )
+        .is_err()
+    );
+
     // Invalid payloads fail closed.
     let mut bad_attach = BTreeMap::new();
     bad_attach.insert("host_id".into(), JsonValue::String("devbox".into()));
@@ -1287,7 +1360,9 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
     use owo_mux_core::{
         BuddySpecies, CockpitController, DetectedAgentKind, Host, HostId, MuxBuiltInSurface,
         SessionHistoryEntry, SessionTrackerSnapshotInput, ThemeColors, ThemePreset, TicketId,
-        UnattachedPaneItem, build_session_tracker_webview_snapshot, render_built_in_surface_html,
+        UnattachedPaneItem, WORKSPACE_PRESET_SCHEMA_VERSION, WorkspacePreset,
+        WorkspacePresetSession, build_session_tracker_webview_snapshot,
+        render_built_in_surface_html,
     };
 
     let local = HostId::new("local");
@@ -1342,6 +1417,29 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
         },
     ];
 
+    let workspaces = vec![WorkspacePreset {
+        slug: "owo-work".into(),
+        schema_version: WORKSPACE_PRESET_SCHEMA_VERSION,
+        label: "OwO Work".into(),
+        include: vec!["base".into()],
+        sessions: vec![
+            WorkspacePresetSession {
+                folder: Some("OwO".into()),
+                title: "Mux".into(),
+                host: "mini".into(),
+                cwd: Some("/work/owo-mux".into()),
+                agent: Some("claude".into()),
+            },
+            WorkspacePresetSession {
+                folder: None,
+                title: "Local".into(),
+                host: "local".into(),
+                cwd: None,
+                agent: None,
+            },
+        ],
+    }];
+
     let live_sessions_by_pane = HashMap::new();
     let snapshot = build_session_tracker_webview_snapshot(&SessionTrackerSnapshotInput {
         theme: "midnight",
@@ -1351,8 +1449,41 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
         unattached_panes: &unattached,
         history_entries: &history,
         live_sessions_by_pane: &live_sessions_by_pane,
+        workspaces: &workspaces,
         now_epoch_ms: 124_000,
     });
+
+    let workspaces_out = snapshot
+        .get("workspaces")
+        .and_then(|v| v.as_array())
+        .ok_or("missing workspaces")?;
+    assert_eq!(workspaces_out.len(), 1);
+    assert_eq!(
+        workspaces_out[0].get("slug").and_then(|v| v.as_str()),
+        Some("owo-work")
+    );
+    assert_eq!(
+        workspaces_out[0].get("label").and_then(|v| v.as_str()),
+        Some("OwO Work")
+    );
+    assert_eq!(
+        workspaces_out[0]
+            .get("session_count")
+            .and_then(|v| v.as_i64()),
+        Some(2)
+    );
+    assert_eq!(
+        workspaces_out[0]
+            .get("include_count")
+            .and_then(|v| v.as_i64()),
+        Some(1)
+    );
+    let ws_hosts = workspaces_out[0]
+        .get("hosts")
+        .and_then(|v| v.as_array())
+        .ok_or("missing workspace hosts")?;
+    let host_strs: Vec<&str> = ws_hosts.iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(host_strs, vec!["local", "mini"]);
 
     assert_eq!(
         snapshot.get("surface").and_then(|v| v.as_str()),
@@ -1440,6 +1571,10 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
     assert!(html.contains("reopen_history"));
     assert!(html.contains("delete_history"));
     assert!(html.contains("clear_history"));
+    assert!(html.contains("launch_workspace_preset"));
+    assert!(html.contains("save_workspace_preset"));
+    assert!(html.contains("delete_workspace_preset"));
+    assert!(html.contains("Save Current Workspace"));
     assert!(html.contains("agent_session_id"));
     assert!(html.contains("session-id"));
     assert!(html.contains("Copy ID"));

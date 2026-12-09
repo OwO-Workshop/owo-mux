@@ -740,6 +740,40 @@ pub fn save_workspace_preset(
     Ok(path)
 }
 
+/// Safely deletes `<dir>/<slug>.toml`, rejecting traversal, invalid slugs, symlinks, and non-regular files.
+pub fn delete_workspace_preset(dir: &Path, slug: &str) -> Result<PathBuf, WorkspacePresetError> {
+    validate_preset_dir_path(dir)?;
+    let validated_slug = validate_workspace_preset_slug(slug)?;
+    let path = dir.join(format!("{validated_slug}.toml"));
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(WorkspacePresetError::InvalidPath {
+                path,
+                message: "refusing to delete symlink or non-regular file".into(),
+            });
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(WorkspacePresetError::NotFound {
+                slug: validated_slug,
+                path,
+            });
+        }
+        Err(err) => {
+            return Err(WorkspacePresetError::Io {
+                context: format!("stat {}", path.display()),
+                message: err.to_string(),
+            });
+        }
+    }
+
+    fs::remove_file(&path).map_err(|err| WorkspacePresetError::Io {
+        context: format!("remove {}", path.display()),
+        message: err.to_string(),
+    })?;
+    Ok(path)
+}
+
 /// Computes the idempotent launch plan for `resolved_sessions` against currently open `existing_folders` and `existing_sessions`.
 pub fn plan_preset_launch(
     existing_folders: &[SessionFolder],

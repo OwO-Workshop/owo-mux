@@ -3513,7 +3513,7 @@ pub(crate) fn render_sidebar_panel(
                                         .text_color(rgb(colors.text_primary))
                                 })
                                 .tooltip(simple_tooltip_builder(
-                                    "Session Tracker & History (⌘⇧S)",
+                                    "Manage Workspaces & History (⌘⇧S)",
                                     colors,
                                 ))
                                 .text_xs()
@@ -3525,7 +3525,7 @@ pub(crate) fn render_sidebar_panel(
                                         shell.toggle_session_tracker(window, cx);
                                     }),
                                 )
-                                .child("History"),
+                                .child("Manage"),
                         ),
                 ),
         )
@@ -5348,6 +5348,8 @@ mod tests {
             plus_idx < history_idx,
             "new-session-button must sit immediately to the left of sidebar-session-tracker-button"
         );
+        assert!(sidebar_prod[history_idx..].contains("\"Manage\""));
+        assert!(sidebar_prod[history_idx..].contains("\"Manage Workspaces & History (⌘⇧S)\""));
         Ok(())
     }
 }

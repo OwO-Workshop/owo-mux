@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use owo_mux_core::{
     BuddyId, DetectedAgentKind, ExternalAppTarget, HostId, MuxBuiltInSurface, Session,
     SessionFolder, SessionId, SessionStatus, SessionTelemetry, WORKSPACE_PRESET_SCHEMA_VERSION,
-    WorkspacePreset, WorkspacePresetError, WorkspacePresetSession, list_workspace_presets,
-    load_workspace_preset, parse_workspace_preset_toml, plan_preset_launch,
+    WorkspacePreset, WorkspacePresetError, WorkspacePresetSession, delete_workspace_preset,
+    list_workspace_presets, load_workspace_preset, parse_workspace_preset_toml, plan_preset_launch,
     resolve_workspace_preset_sessions, save_workspace_preset, serialize_workspace_preset_toml,
     snapshot_workspace_preset, validate_workspace_preset_slug,
 };
@@ -533,5 +533,52 @@ fn snapshot_workspace_preset_excludes_helper_webview_and_external_app_sessions()
         Some("/Volumes/Tabletop/Office/OwO/owo-spec")
     );
     assert_eq!(preset.sessions[0].agent.as_deref(), Some("agy"));
+    Ok(())
+}
+
+#[test]
+fn delete_workspace_preset_removes_regular_file_and_rejects_traversal_missing_or_symlink()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempWorkspacesDir::new("delete")?;
+    let dir = temp.workspaces_dir();
+    let preset = WorkspacePreset {
+        slug: "owo-work".into(),
+        schema_version: WORKSPACE_PRESET_SCHEMA_VERSION,
+        label: "OwO Work".into(),
+        include: vec![],
+        sessions: vec![],
+    };
+    let saved_path = save_workspace_preset(&dir, "owo-work", &preset)?;
+    assert!(saved_path.exists());
+
+    let deleted_path = delete_workspace_preset(&dir, "owo-work")?;
+    assert_eq!(deleted_path, saved_path);
+    assert!(!saved_path.exists());
+
+    assert!(matches!(
+        delete_workspace_preset(&dir, "owo-work"),
+        Err(WorkspacePresetError::NotFound { .. })
+    ));
+    assert!(matches!(
+        delete_workspace_preset(&dir, "../escape"),
+        Err(WorkspacePresetError::InvalidSlug { .. })
+    ));
+    let traversal_dir = temp.root.join("workspaces").join("..").join("workspaces");
+    assert!(matches!(
+        delete_workspace_preset(&traversal_dir, "owo-work"),
+        Err(WorkspacePresetError::InvalidPath { .. })
+    ));
+
+    #[cfg(unix)]
+    {
+        let outside = temp.root.join("outside-delete.toml");
+        fs::write(&outside, "schema_version = 1\nlabel = \"Outside\"\n")?;
+        symlink(&outside, dir.join("evil-del.toml"))?;
+        assert!(matches!(
+            delete_workspace_preset(&dir, "evil-del"),
+            Err(WorkspacePresetError::InvalidPath { .. })
+        ));
+        assert!(outside.exists());
+    }
     Ok(())
 }

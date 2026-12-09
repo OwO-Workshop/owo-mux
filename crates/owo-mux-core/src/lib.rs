@@ -348,10 +348,11 @@ pub use presets::{
     MAX_WORKSPACE_PRESET_LABEL_CHARS, MAX_WORKSPACE_PRESET_SESSIONS, MAX_WORKSPACE_PRESET_SLUG_LEN,
     MAX_WORKSPACE_PRESET_TITLE_CHARS, WORKSPACE_PRESET_SCHEMA_VERSION, WorkspacePreset,
     WorkspacePresetError, WorkspacePresetLaunchPlan, WorkspacePresetSession,
-    default_workspace_presets_dir, list_workspace_presets, load_workspace_preset,
-    parse_workspace_preset_toml, plan_preset_launch, resolve_workspace_preset_sessions,
-    resolve_workspace_preset_sessions_in_memory, save_workspace_preset,
-    serialize_workspace_preset_toml, snapshot_workspace_preset, validate_workspace_preset_slug,
+    default_workspace_presets_dir, delete_workspace_preset, list_workspace_presets,
+    load_workspace_preset, parse_workspace_preset_toml, plan_preset_launch,
+    resolve_workspace_preset_sessions, resolve_workspace_preset_sessions_in_memory,
+    save_workspace_preset, serialize_workspace_preset_toml, snapshot_workspace_preset,
+    validate_workspace_preset_slug,
 };
 pub use prompt_edit::{
     ClickCursorPlan, CursorSource, EffectiveCursor, MAX_SELECTION_DELETE_STEPS, MultiRowDeleteJob,

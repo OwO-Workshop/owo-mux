@@ -1,11 +1,15 @@
 //! App menu bar and startup settings tests for the OwO Mux desktop shell.
 
 use gpui::{MenuItem, OsAction, SystemMenuType};
-use owo_mux_app::{APP_DISPLAY_NAME, apply_startup_app_settings, build_app_menus};
+use owo_mux_app::{
+    APP_DISPLAY_NAME, LaunchWorkspacePresetAction, apply_startup_app_settings, build_app_menus,
+    build_app_menus_with_workspaces,
+};
 use owo_mux_core::{
     AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime, DefaultSidebarMode, Host,
     HostId, IconPackId, NotificationSettings, PanelSlot, SimSessionBackend, SimTerminalBackend,
-    StandardBuddy, TerminalSize, ThemeColors, ThemePreset,
+    StandardBuddy, TerminalSize, ThemeColors, ThemePreset, WORKSPACE_PRESET_SCHEMA_VERSION,
+    WorkspacePreset,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -18,7 +22,7 @@ fn macos_application_menu_includes_settings_services_and_separators() {
     assert_eq!(menus.len(), 2);
     let app_menu = &menus[0];
     assert_eq!(app_menu.name.as_ref(), "OwO Mux");
-    assert_eq!(app_menu.items.len(), 10);
+    assert_eq!(app_menu.items.len(), 11);
 
     assert!(matches!(
         &app_menu.items[0],
@@ -31,26 +35,30 @@ fn macos_application_menu_includes_settings_services_and_separators() {
     ));
     assert!(matches!(
         &app_menu.items[3],
-        MenuItem::Action { name, .. } if name.as_ref() == "Tickets Kanban Board"
+        MenuItem::Submenu(sub) if sub.name.as_ref() == "Workspaces" && sub.items.len() == 2
     ));
     assert!(matches!(
         &app_menu.items[4],
-        MenuItem::Action { name, .. } if name.as_ref() == "System Monitor"
+        MenuItem::Action { name, .. } if name.as_ref() == "Tickets Kanban Board"
     ));
     assert!(matches!(
         &app_menu.items[5],
+        MenuItem::Action { name, .. } if name.as_ref() == "System Monitor"
+    ));
+    assert!(matches!(
+        &app_menu.items[6],
         MenuItem::Action { name, .. } if name.as_ref() == "Reset Panel Layout"
     ));
-    assert!(matches!(&app_menu.items[6], MenuItem::Separator));
+    assert!(matches!(&app_menu.items[7], MenuItem::Separator));
     assert!(matches!(
-        &app_menu.items[7],
+        &app_menu.items[8],
         MenuItem::SystemMenu(os_menu)
             if os_menu.name.as_ref() == "Services"
                 && os_menu.menu_type == SystemMenuType::Services
     ));
-    assert!(matches!(&app_menu.items[8], MenuItem::Separator));
+    assert!(matches!(&app_menu.items[9], MenuItem::Separator));
     assert!(matches!(
-        &app_menu.items[9],
+        &app_menu.items[10],
         MenuItem::Action { name, .. } if name.as_ref() == "Quit OwO Mux"
     ));
 
@@ -83,6 +91,62 @@ fn macos_application_menu_includes_settings_services_and_separators() {
         &edit_menu.items[7],
         MenuItem::Action { name, os_action: Some(OsAction::SelectAll), .. } if name.as_ref() == "Select All"
     ));
+}
+
+#[test]
+fn build_app_menus_with_workspaces_populates_presets_and_manage_actions() -> TestResult {
+    let presets = vec![
+        WorkspacePreset {
+            slug: "default".into(),
+            schema_version: WORKSPACE_PRESET_SCHEMA_VERSION,
+            label: "Default Workspace".into(),
+            include: vec![],
+            sessions: vec![],
+        },
+        WorkspacePreset {
+            slug: "owo-work".into(),
+            schema_version: WORKSPACE_PRESET_SCHEMA_VERSION,
+            label: "OwO Work".into(),
+            include: vec![],
+            sessions: vec![],
+        },
+    ];
+
+    let menus = build_app_menus_with_workspaces(&presets);
+    let MenuItem::Submenu(workspaces) = &menus[0].items[3] else {
+        return Err("expected Workspaces submenu at index 3".into());
+    };
+    assert_eq!(workspaces.name.as_ref(), "Workspaces");
+    assert_eq!(workspaces.items.len(), 5);
+
+    match &workspaces.items[0] {
+        MenuItem::Action { name, action, .. } => {
+            assert_eq!(name.as_ref(), "Default Workspace");
+            assert!(action.partial_eq(&LaunchWorkspacePresetAction {
+                slug: "default".into(),
+            }));
+        }
+        _ => return Err("expected preset action at index 0".into()),
+    }
+    match &workspaces.items[1] {
+        MenuItem::Action { name, action, .. } => {
+            assert_eq!(name.as_ref(), "OwO Work");
+            assert!(action.partial_eq(&LaunchWorkspacePresetAction {
+                slug: "owo-work".into(),
+            }));
+        }
+        _ => return Err("expected preset action at index 1".into()),
+    }
+    assert!(matches!(&workspaces.items[2], MenuItem::Separator));
+    assert!(matches!(
+        &workspaces.items[3],
+        MenuItem::Action { name, .. } if name.as_ref() == "Save Current Workspace"
+    ));
+    assert!(matches!(
+        &workspaces.items[4],
+        MenuItem::Action { name, .. } if name.as_ref() == "Manage Workspaces & History…"
+    ));
+    Ok(())
 }
 
 #[test]

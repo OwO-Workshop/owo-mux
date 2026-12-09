@@ -2,7 +2,7 @@
 //! HTTP/1.1 client for `owo ui serve-socket`, scoped `owo-artifact://` path validator,
 //! offline themed HTML fallback renderer, and Left Sidebar `MENUS` projection.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -26,6 +26,7 @@ use crate::host_config::current_euid;
 use crate::json::{JsonValue, parse_json};
 use crate::mux_apps::{ConfiguredMuxApp, find_matching_session_for_configured_app};
 use crate::power::KeepAliveSummary;
+use crate::presets::{WorkspacePreset, validate_workspace_preset_slug};
 use crate::selection::is_safe_openable_url;
 use crate::system_metrics::{
     LoadLevel, SystemMetricsSnapshot, UsageCacheState, classify_load_level, format_bytes,
@@ -2792,6 +2793,23 @@ pub enum SessionTrackerWebViewAction {
     },
     /// Clears all closed Session history entries.
     ClearHistory,
+    /// Idempotently launches a saved workspace preset by slug.
+    LaunchWorkspacePreset {
+        /// Validated workspace preset slug.
+        slug: String,
+    },
+    /// Snapshots currently open Sessions and folders into `<slug>.toml`.
+    SaveWorkspacePreset {
+        /// Validated workspace preset slug.
+        slug: String,
+        /// Optional human-readable label (defaults to `slug` when omitted).
+        label: Option<String>,
+    },
+    /// Safely deletes a saved workspace preset by slug.
+    DeleteWorkspacePreset {
+        /// Validated workspace preset slug.
+        slug: String,
+    },
 }
 
 impl SessionTrackerWebViewAction {
@@ -2885,6 +2903,67 @@ impl SessionTrackerWebViewAction {
                 })
             }
             "clear_history" => Ok(Self::ClearHistory),
+            "launch_workspace_preset" | "delete_workspace_preset" => {
+                let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload".into(),
+                    message: format!("session-tracker action `{name}` requires object payload"),
+                })?;
+                let slug_raw = obj
+                    .get("slug")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload.slug".into(),
+                        message: format!(
+                            "session-tracker action `{name}` requires non-empty `payload.slug`"
+                        ),
+                    })?;
+                let slug =
+                    validate_workspace_preset_slug(slug_raw).map_err(|err| CoreError::InvalidConfig {
+                        key: "ipc.payload.slug".into(),
+                        message: err.to_string(),
+                    })?;
+                if name == "launch_workspace_preset" {
+                    Ok(Self::LaunchWorkspacePreset { slug })
+                } else {
+                    Ok(Self::DeleteWorkspacePreset { slug })
+                }
+            }
+            "save_workspace_preset" => {
+                let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload".into(),
+                    message: "session-tracker action `save_workspace_preset` requires object payload".into(),
+                })?;
+                let slug_raw = obj
+                    .get("slug")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload.slug".into(),
+                        message: "session-tracker action `save_workspace_preset` requires non-empty `payload.slug`".into(),
+                    })?;
+                let slug =
+                    validate_workspace_preset_slug(slug_raw).map_err(|err| CoreError::InvalidConfig {
+                        key: "ipc.payload.slug".into(),
+                        message: err.to_string(),
+                    })?;
+                let label = match obj.get("label") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(raw)) => {
+                        let trimmed = raw.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    }
+                    Some(_) => {
+                        return Err(CoreError::InvalidConfig {
+                            key: "ipc.payload.label".into(),
+                            message: "session-tracker action `save_workspace_preset` requires string or null `payload.label`".into(),
+                        });
+                    }
+                };
+                Ok(Self::SaveWorkspacePreset { slug, label })
+            }
             other => Err(CoreError::InvalidConfig {
                 key: "ipc.name".into(),
                 message: format!(
@@ -2913,6 +2992,8 @@ pub struct SessionTrackerSnapshotInput<'a> {
     pub history_entries: &'a [SessionHistoryEntry],
     /// Map of currently open live Sessions keyed by `(host_id, tmux_pane_id)`.
     pub live_sessions_by_pane: &'a HashMap<(HostId, String), SessionId>,
+    /// Saved workspace presets from `~/.config/owo/workspaces/<slug>.toml`.
+    pub workspaces: &'a [WorkspacePreset],
     /// Current Unix epoch timestamp in milliseconds for relative closed-age labels.
     pub now_epoch_ms: u64,
 }
@@ -3131,9 +3212,38 @@ pub fn build_session_tracker_webview_snapshot(
         })
         .collect();
 
+    let workspaces: Vec<JsonValue> = input
+        .workspaces
+        .iter()
+        .map(|preset| {
+            let hosts: Vec<JsonValue> = preset
+                .sessions
+                .iter()
+                .map(|session| session.host.as_str())
+                .collect::<BTreeSet<&str>>()
+                .into_iter()
+                .map(|host| JsonValue::String(host.to_string()))
+                .collect();
+            let mut item = BTreeMap::new();
+            item.insert("slug".into(), JsonValue::String(preset.slug.clone()));
+            item.insert("label".into(), JsonValue::String(preset.label.clone()));
+            item.insert(
+                "session_count".into(),
+                JsonValue::Integer(i64::try_from(preset.sessions.len()).unwrap_or(i64::MAX)),
+            );
+            item.insert(
+                "include_count".into(),
+                JsonValue::Integer(i64::try_from(preset.include.len()).unwrap_or(i64::MAX)),
+            );
+            item.insert("hosts".into(), JsonValue::Array(hosts));
+            JsonValue::Object(item)
+        })
+        .collect();
+
     let mut root = BTreeMap::new();
     root.insert("surface".into(), MuxBuiltInSurface::SessionTracker.to_json());
     root.insert("theme".into(), JsonValue::String(input.theme.to_string()));
+    root.insert("workspaces".into(), JsonValue::Array(workspaces));
     root.insert("active_sessions".into(), JsonValue::Array(active_sessions));
     root.insert(
         "unattached_panes".into(),
@@ -4472,6 +4582,33 @@ button.danger:hover { border-color: var(--owo-status-error); }
   color: var(--owo-text-secondary);
 }
 .row-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.workspace-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--owo-bg-panel);
+  border: 1px dashed var(--owo-border-subtle);
+}
+.workspace-input {
+  flex: 1 1 140px;
+  min-width: 120px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-surface);
+  color: var(--owo-text-primary);
+  font-size: 12px;
+  outline: none;
+}
+.workspace-input:focus { border-color: var(--owo-accent-primary); }
+.workspace-form-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--owo-text-secondary);
+}
 .empty {
   padding: 28px 16px;
   text-align: center;
@@ -4567,7 +4704,8 @@ button.danger:hover { border-color: var(--owo-status-error); }
 
   function renderTabs(counts) {
     const defs = [
-      { id: "all", label: "All (" + (counts.active + counts.unattached + counts.history) + ")" },
+      { id: "all", label: "All (" + (counts.workspaces + counts.active + counts.unattached + counts.history) + ")" },
+      { id: "workspaces", label: "Workspaces (" + counts.workspaces + ")" },
       { id: "active", label: "Active (" + counts.active + ")" },
       { id: "unattached", label: "Unattached (" + counts.unattached + ")" },
       { id: "history", label: "History (" + counts.history + ")" }
@@ -4661,7 +4799,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "danger";
-      delBtn.textContent = "Remove";
+      delBtn.textContent = opts.deleteLabel || "Remove";
       delBtn.addEventListener("click", function(e) {
         e.stopPropagation();
         opts.onDelete();
@@ -4715,12 +4853,52 @@ button.danger:hover { border-color: var(--owo-status-error); }
     return section;
   }
 
+  const workspaceForm = document.createElement("form");
+  workspaceForm.className = "workspace-form";
+  const workspaceFormLabel = document.createElement("span");
+  workspaceFormLabel.className = "workspace-form-label";
+  workspaceFormLabel.textContent = "Save Current Workspace:";
+  const workspaceSlugInput = document.createElement("input");
+  workspaceSlugInput.className = "workspace-input";
+  workspaceSlugInput.type = "text";
+  workspaceSlugInput.placeholder = "slug (e.g. owo-work)";
+  workspaceSlugInput.autocomplete = "off";
+  workspaceSlugInput.setAttribute("aria-label", "Workspace slug");
+  const workspaceLabelInput = document.createElement("input");
+  workspaceLabelInput.className = "workspace-input";
+  workspaceLabelInput.type = "text";
+  workspaceLabelInput.placeholder = "Label (optional)";
+  workspaceLabelInput.autocomplete = "off";
+  workspaceLabelInput.setAttribute("aria-label", "Workspace label");
+  const workspaceSaveBtn = document.createElement("button");
+  workspaceSaveBtn.type = "submit";
+  workspaceSaveBtn.className = "primary";
+  workspaceSaveBtn.textContent = "Save";
+  workspaceForm.appendChild(workspaceFormLabel);
+  workspaceForm.appendChild(workspaceSlugInput);
+  workspaceForm.appendChild(workspaceLabelInput);
+  workspaceForm.appendChild(workspaceSaveBtn);
+  workspaceForm.addEventListener("submit", function(e) {
+    e.preventDefault();
+    const slug = workspaceSlugInput.value.trim();
+    if (!slug) {
+      workspaceSlugInput.focus();
+      return;
+    }
+    const label = workspaceLabelInput.value.trim();
+    postAction("save_workspace_preset", { slug: slug, label: label || null });
+    workspaceSlugInput.value = "";
+    workspaceLabelInput.value = "";
+  });
+
   function render() {
     if (!state) return;
+    const workspaces = Array.isArray(state.workspaces) ? state.workspaces : [];
     const activeSessions = Array.isArray(state.active_sessions) ? state.active_sessions : [];
     const unattachedPanes = Array.isArray(state.unattached_panes) ? state.unattached_panes : [];
     const historyEntries = Array.isArray(state.history_entries) ? state.history_entries : [];
     const counts = {
+      workspaces: workspaces.length,
       active: activeSessions.length,
       unattached: unattachedPanes.length,
       history: historyEntries.length
@@ -4728,9 +4906,15 @@ button.danger:hover { border-color: var(--owo-status-error); }
 
     renderTabs(counts);
     clearHistoryBtn.disabled = counts.history === 0;
-    footerCountsEl.textContent = counts.active + " active · " + counts.unattached + " unattached · " + counts.history + " history";
-    subtitleEl.textContent = counts.active + " active · " + counts.history + " saved";
+    footerCountsEl.textContent = counts.workspaces + " workspaces · " + counts.active + " active · " + counts.unattached + " unattached · " + counts.history + " history";
+    subtitleEl.textContent = counts.workspaces + " workspaces · " + counts.active + " active · " + counts.history + " saved";
 
+    const filteredWorkspaces = (activeTab === "all" || activeTab === "workspaces")
+      ? workspaces.filter(function(w) {
+          const hosts = Array.isArray(w.hosts) ? w.hosts.join(" ") : "";
+          return matchesQuery([w.slug, w.label, hosts]);
+        })
+      : [];
     const filteredActive = (activeTab === "all" || activeTab === "active")
       ? activeSessions.filter(function(s) {
           return matchesQuery([s.title, s.host_id, s.status, s.agent, s.folder, s.working_directory, s.linked_ticket_id, s.agent_session_id]);
@@ -4748,7 +4932,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
       : [];
 
     visibleActions = [];
-    const total = filteredActive.length + filteredUnattached.length + filteredHistory.length;
+    const total = filteredWorkspaces.length + filteredActive.length + filteredUnattached.length + filteredHistory.length;
     if (total === 0) {
       selectedIndex = 0;
     } else if (selectedIndex >= total) {
@@ -4757,6 +4941,47 @@ button.danger:hover { border-color: var(--owo-status-error); }
 
     const sections = [];
     let flatIdx = 0;
+
+    if (activeTab === "all" || activeTab === "workspaces") {
+      const showWorkspacesSection = filteredWorkspaces.length > 0 || !searchQuery;
+      if (showWorkspacesSection) {
+        const wsSection = document.createElement("section");
+        wsSection.className = "section";
+        const wsHeader = document.createElement("div");
+        wsHeader.className = "section-header";
+        wsHeader.textContent = "Workspaces (" + filteredWorkspaces.length + ")";
+        wsSection.appendChild(wsHeader);
+        wsSection.appendChild(workspaceForm);
+        if (filteredWorkspaces.length > 0) {
+          const rows = filteredWorkspaces.map(function(w) {
+            const badges = [{ text: w.slug, cls: "session-id" }];
+            const count = Number(w.session_count || 0);
+            badges.push({ text: count + (count === 1 ? " session" : " sessions"), cls: "" });
+            if (w.include_count > 0) {
+              badges.push({ text: "+" + w.include_count + " included", cls: "" });
+            }
+            const hosts = Array.isArray(w.hosts) && w.hosts.length > 0 ? w.hosts.join(", ") : "no sessions";
+            const activate = function() { postAction("launch_workspace_preset", { slug: w.slug }); };
+            visibleActions.push(activate);
+            return buildRow({
+              title: w.label || w.slug,
+              dotClass: "dot running",
+              badges: badges,
+              meta: hosts,
+              actionLabel: "Launch",
+              deleteLabel: "Delete",
+              onActivate: activate,
+              onDelete: function() { postAction("delete_workspace_preset", { slug: w.slug }); }
+            }, flatIdx++);
+          });
+          const list = document.createElement("div");
+          list.className = "rows";
+          list.replaceChildren.apply(list, rows);
+          wsSection.appendChild(list);
+        }
+        sections.push(wsSection);
+      }
+    }
 
     if (filteredActive.length > 0) {
       const rows = filteredActive.map(function(s) {
@@ -4864,6 +5089,12 @@ button.danger:hover { border-color: var(--owo-status-error); }
     render();
   });
   window.addEventListener("keydown", function(e) {
+    if (e.target === workspaceSlugInput || e.target === workspaceLabelInput) {
+      if (e.key === "Escape") {
+        e.target.blur();
+      }
+      return;
+    }
     if (e.key === "Escape") {
       if (searchInput.value) {
         searchInput.value = "";
