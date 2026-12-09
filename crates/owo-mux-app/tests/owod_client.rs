@@ -14,11 +14,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AbilityManifest, BackoffConfig, CommandInvokeParams, ConfigChangedParams, ConfigFile,
-    CtlServerSession, CtlUnixListener, Envelope, ErrorCode, EventEmitParams, EventSubscribeParams,
-    EventSubscribeResult, EventTopic, HealthReportParams, HelloSnapshot, HubDrainingParams,
-    HubDrainingReason, HubHandoffMode, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, RegisterParams,
-    RegisterResult, ServerConfig, ThemePreset as CtlThemePreset, ThemeSetParams, UpdateDrainParams,
+    AbilityManifest, BackoffConfig, CommandInvokeParams, ConfigChangedParams, CtlServerSession,
+    CtlUnixListener, Envelope, ErrorCode, EventEmitParams, EventSubscribeParams,
+    EventSubscribeResult, HealthReportParams, HelloSnapshot, HubDrainingParams, HubDrainingReason,
+    HubHandoffMode, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, RegisterParams, RegisterResult,
+    ServerConfig, ThemePreset as CtlThemePreset, ThemeSetParams, UpdateDrainParams,
     UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, read_frame, write_frame,
 };
 use owo_mux_app::control_socket::UnixControlListener;
@@ -38,11 +38,10 @@ use serde_json::{Map, Value, json};
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn temp_test_dir(label: &str) -> TestResult<PathBuf> {
-    let unique = format!(
-        "owo-mux-owod-test-{label}-{}-{}",
-        std::process::id(),
-        current_epoch_ms()
-    );
+    static NEXT_DIR_ID: AtomicUsize = AtomicUsize::new(1);
+    let seq = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+    let short_label: String = label.chars().take(8).collect();
+    let unique = format!("om-{short_label}-{}-{seq}", std::process::id());
     let base = std::env::var_os("OWO_MUX_TEST_TMP_ROOT")
         .map(PathBuf::from)
         .filter(|path| path.is_dir())
@@ -293,7 +292,7 @@ fn hello_register_and_service_describe_parity() -> TestResult {
         reg.abilities
             .surfaces
             .iter()
-            .any(|s| s.surface == owo_ctl::SurfaceKind::Mux)
+            .any(|s| s.surface == "mux")
     );
     assert_eq!(initial_health.service_id, "mux");
     wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
@@ -614,11 +613,11 @@ fn theme_config_echo_health_update_drain_and_hub_draining() -> TestResult {
     let hash_local = "b".repeat(64);
     let hash_new = "c".repeat(64);
     if let Ok(mut sup) = echo_sup.lock() {
-        sup.record_local_hash(ConfigFile::MuxToml, hash_local.clone());
+        sup.record_local_hash("mux.toml", hash_local.clone());
     }
     for (seq, hash) in [(3u64, hash_local), (4u64, hash_new)] {
         let cfg_params = ConfigChangedParams {
-            file: ConfigFile::MuxToml,
+            file: "mux.toml".into(),
             generation: seq,
             blake3: hash,
             changed_keys: vec!["theme".into()],
@@ -781,9 +780,9 @@ fn security_halted_on_symlink_owod_sock_and_standalone_when_absent() -> TestResu
     assert!(!is_data_plane_forbidden_action("get_state"));
 
     let mut sup = EchoSuppressor::new();
-    assert!(sup.should_apply(ConfigFile::OwoToml, "abc"));
-    assert!(!sup.should_apply(ConfigFile::OwoToml, "abc"));
-    assert!(sup.should_apply(ConfigFile::OwoToml, "def"));
+    assert!(sup.should_apply("owo.toml", "abc"));
+    assert!(!sup.should_apply("owo.toml", "abc"));
+    assert!(sup.should_apply("owo.toml", "def"));
     assert!(!should_auto_connect_owod(std::path::Path::new(
         "/tmp/om-m-123/Library/Application Support/owo/mux/control.sock"
     )));
@@ -917,7 +916,7 @@ fn speak_event_subscription_drives_live_updates_and_falls_back_on_disconnect() -
     payload.insert("dictating".into(), Value::Bool(false));
     payload.insert("record_id".into(), Value::String("rec_live_001".into()));
     let emit = EventEmitParams {
-        topic: EventTopic::SpeakDictationCommitted,
+        topic: "speak.dictation.committed".into(),
         source_service: "speak".into(),
         payload,
     };
@@ -1058,7 +1057,7 @@ fn mux_session_attention_event_enforces_4kib_limit_rejects_secrets_and_emits_ove
             && method == "event.emit"
         {
             let parsed: EventEmitParams = serde_json::from_value(Value::Object(params))?;
-            assert_eq!(parsed.topic, EventTopic::MuxSessionAttention);
+            assert_eq!(parsed.topic, "mux.session.attention");
             assert_eq!(parsed.source_service, "mux");
             assert_eq!(parsed.payload.get("session_id"), Some(&json!(42)));
             assert_eq!(parsed.payload.get("needs_attention"), Some(&json!(true)));

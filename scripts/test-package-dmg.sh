@@ -77,6 +77,103 @@ png_dimensions() {
     printf '%sx%s' "${width}" "${height}"
 }
 
+assert_png_transparent_corners() {
+    local file="$1"
+    local context="${2:-${file}}"
+    python3 - "${file}" "${context}" <<'PY'
+import struct
+import sys
+import zlib
+
+path, context = sys.argv[1], sys.argv[2]
+with open(path, "rb") as f:
+    data = f.read()
+
+if data[:8] != b"\x89PNG\r\n\x1a\n":
+    sys.stderr.write(f"  {context}: not a valid PNG file\n")
+    sys.exit(1)
+
+pos = 8
+idat = bytearray()
+width = height = bit_depth = color_type = interlace = None
+while pos + 12 <= len(data):
+    length = struct.unpack(">I", data[pos : pos + 4])[0]
+    tag = data[pos + 4 : pos + 8]
+    chunk = data[pos + 8 : pos + 8 + length]
+    pos += 12 + length
+    if tag == b"IHDR":
+        width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", chunk[:13])
+    elif tag == b"IDAT":
+        idat.extend(chunk)
+    elif tag == b"IEND":
+        break
+
+if width is None or height is None or width == 0 or height == 0:
+    sys.stderr.write(f"  {context}: missing or empty IHDR\n")
+    sys.exit(1)
+if color_type != 6 or bit_depth != 8 or interlace != 0:
+    sys.stderr.write(
+        f"  {context}: expected 8-bit non-interlaced RGBA PNG (ct=6, bd=8, interlace=0), "
+        f"got ct={color_type}, bd={bit_depth}, interlace={interlace}\n"
+    )
+    sys.exit(1)
+
+raw = zlib.decompress(bytes(idat))
+bpp = 4
+stride = width * bpp
+expected_len = height * (stride + 1)
+if len(raw) != expected_len:
+    sys.stderr.write(f"  {context}: unexpected decompressed size {len(raw)} != {expected_len}\n")
+    sys.exit(1)
+
+recon = bytearray(height * stride)
+for y in range(height):
+    ft = raw[y * (stride + 1)]
+    row = raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)]
+    out = y * stride
+    for x in range(stride):
+        a = recon[out + x - bpp] if x >= bpp else 0
+        b = recon[out - stride + x] if y > 0 else 0
+        c = recon[out - stride + x - bpp] if (x >= bpp and y > 0) else 0
+        v = row[x]
+        if ft == 0:
+            p = v
+        elif ft == 1:
+            p = (v + a) & 0xFF
+        elif ft == 2:
+            p = (v + b) & 0xFF
+        elif ft == 3:
+            p = (v + ((a + b) >> 1)) & 0xFF
+        elif ft == 4:
+            pa = abs(b - c)
+            pb = abs(a - c)
+            pc = abs(a + b - 2 * c)
+            pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+            p = (v + pr) & 0xFF
+        else:
+            sys.stderr.write(f"  {context}: unsupported PNG filter {ft} on row {y}\n")
+            sys.exit(1)
+        recon[out + x] = p
+
+def alpha_at(px, py):
+    return recon[py * stride + px * bpp + 3]
+
+corners = [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)]
+for cx, cy in corners:
+    a = alpha_at(cx, cy)
+    if a != 0:
+        sys.stderr.write(f"  {context}: corner ({cx},{cy}) expected alpha=0, got alpha={a}\n")
+        sys.exit(1)
+
+center_a = alpha_at(width // 2, height // 2)
+if center_a != 255:
+    sys.stderr.write(
+        f"  {context}: center ({width // 2},{height // 2}) expected alpha=255, got alpha={center_a}\n"
+    )
+    sys.exit(1)
+PY
+}
+
 plist_value() {
     local file="$1"
     local key="$2"
@@ -161,10 +258,12 @@ test_icon_swift_generates_iconset_backgrounds_and_logo() {
         dims="${entry##*:}"
         assert_file_exists "${out_adhoc}/AppIcon.iconset/${fname}"
         assert_eq "$(png_dimensions "${out_adhoc}/AppIcon.iconset/${fname}")" "${dims}" "${fname} dimensions"
+        assert_png_transparent_corners "${out_adhoc}/AppIcon.iconset/${fname}" "AppIcon.iconset/${fname}"
     done
 
     assert_file_exists "${logo_path}"
     assert_eq "$(png_dimensions "${logo_path}")" "512x512" "logo.png dimensions"
+    assert_png_transparent_corners "${logo_path}" "generated logo.png"
 
     local figma_icon="${REPO_ROOT}/.owo-spec/assets/product-icons/png/owo-mux.png"
     assert_file_exists "${figma_icon}"
@@ -205,6 +304,7 @@ test_icon_swift_generates_iconset_backgrounds_and_logo() {
 test_docs_logo_committed_and_readme_references_it() {
     assert_file_exists "${REPO_ROOT}/docs/logo.png"
     assert_eq "$(png_dimensions "${REPO_ROOT}/docs/logo.png")" "512x512" "docs/logo.png dimensions"
+    assert_png_transparent_corners "${REPO_ROOT}/docs/logo.png" "docs/logo.png"
     if ! grep -q "docs/logo.png" "${REPO_ROOT}/README.md"; then
         echo "  README.md does not reference docs/logo.png" >&2
         return 1

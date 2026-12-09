@@ -15,15 +15,14 @@ use std::time::{Duration, Instant};
 
 use owo_ctl::{
     AbilitiesGetResult, AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams,
-    CommandInvokeResult, ConfigChangedParams, ConfigFile, CtlClient, CtlError, DirWatcher,
-    Envelope, ErrorCode, ErrorObject, EventEmitParams, EventLaggedParams, EventSubscribeParams,
-    EventSubscribeResult, EventTopic, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams,
-    HubDrainingParams, MAX_FRAME_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PeerRole, PollInterest, ProductAbilitiesRecord, ReadinessState, ReconnectMachine,
-    RegisterParams, ServiceHealthStatus, SubsystemHealth, ThemePreset as CtlThemePreset,
-    ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
-    UpdateReadinessParams, is_valid_approval_id, read_frame, resolve_socket_path, wait_ready,
-    write_frame,
+    CommandInvokeResult, ConfigChangedParams, CtlClient, CtlError, DirWatcher, Envelope, ErrorCode,
+    ErrorObject, EventEmitParams, EventLaggedParams, EventSubscribeParams, EventSubscribeResult,
+    HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams, MAX_FRAME_BYTES,
+    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, PollInterest,
+    ProductAbilitiesRecord, ReadinessState, ReconnectMachine, RegisterParams, ServiceHealthStatus,
+    SubsystemHealth, ThemePreset as CtlThemePreset, ThemeSetParams, UpdateDrainParams,
+    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
+    is_valid_approval_id, read_frame, resolve_socket_path, wait_ready, write_frame,
 };
 use owo_mux_core::{
     ApprovalStatus, CANONICAL_DIRECT_SOCKET_DISPLAY, CapabilityTier, ControlCommand, ControlError,
@@ -131,7 +130,7 @@ pub fn build_mux_session_attention_event(
     }
 
     let params = EventEmitParams {
-        topic: EventTopic::MuxSessionAttention,
+        topic: "mux.session.attention".into(),
         source_service: "mux".into(),
         payload,
     };
@@ -151,11 +150,11 @@ pub type PolicyProvider = Arc<dyn Fn() -> McpPolicy + Send + Sync>;
 /// Fail-closed parent-PID lookup seam used for `LOCAL_PEERPID` PTY-ancestry verification.
 pub type ParentPidLookup = Arc<dyn Fn(u32) -> Option<u32> + Send + Sync>;
 
-/// Tracks last-applied `(ConfigFile, blake3)` hashes so local `kqueue` reloads and inbound
+/// Tracks last-applied `(config_file, blake3)` hashes so local `kqueue` reloads and inbound
 /// `owod` `theme.set` / `config.changed` notifications suppress duplicate echo reloads.
 #[derive(Debug, Default)]
 pub struct EchoSuppressor {
-    last_hashes: HashMap<ConfigFile, String>,
+    last_hashes: HashMap<String, String>,
 }
 
 impl EchoSuppressor {
@@ -166,17 +165,17 @@ impl EchoSuppressor {
     }
 
     /// Records the latest hash observed by the local `kqueue` watcher or written locally.
-    pub fn record_local_hash(&mut self, file: ConfigFile, blake3: impl Into<String>) {
-        self.last_hashes.insert(file, blake3.into());
+    pub fn record_local_hash(&mut self, file: impl Into<String>, blake3: impl Into<String>) {
+        self.last_hashes.insert(file.into(), blake3.into());
     }
 
     /// Returns `true` if `(file, blake3)` differs from the last known hash and records it;
     /// returns `false` when the notification is an echo of already-applied state.
-    pub fn should_apply(&mut self, file: ConfigFile, blake3: &str) -> bool {
-        if self.last_hashes.get(&file).map(String::as_str) == Some(blake3) {
+    pub fn should_apply(&mut self, file: &str, blake3: &str) -> bool {
+        if self.last_hashes.get(file).map(String::as_str) == Some(blake3) {
             return false;
         }
-        self.last_hashes.insert(file, blake3.to_owned());
+        self.last_hashes.insert(file.to_owned(), blake3.to_owned());
         true
     }
 }
@@ -950,7 +949,7 @@ fn handle_inbound_notify(
                 let should_reload = config
                     .echo_suppressor
                     .lock()
-                    .map(|mut sup| sup.should_apply(parsed.file, &parsed.blake3))
+                    .map(|mut sup| sup.should_apply(&parsed.file, &parsed.blake3))
                     .unwrap_or(true);
                 if should_reload && let Some(ref callback) = config.on_config_changed {
                     callback(&parsed);
@@ -1161,10 +1160,7 @@ fn apply_theme_set(
 ) -> Result<bool, ControlError> {
     if let Some(ref blake3) = params.blake3 {
         let already_applied = config.echo_suppressor.lock().is_ok_and(|sup| {
-            sup.last_hashes
-                .get(&ConfigFile::OwoToml)
-                .map(String::as_str)
-                == Some(blake3.as_str())
+            sup.last_hashes.get("owo.toml").map(String::as_str) == Some(blake3.as_str())
         });
         if already_applied {
             return Ok(false);
@@ -1184,7 +1180,7 @@ fn apply_theme_set(
     if let Some(ref blake3) = params.blake3
         && let Ok(mut sup) = config.echo_suppressor.lock()
     {
-        sup.record_local_hash(ConfigFile::OwoToml, blake3.clone());
+        sup.record_local_hash("owo.toml", blake3.clone());
     }
     Ok(true)
 }
@@ -1860,11 +1856,11 @@ fn flush_outbound_events(
 ///
 /// Drops any raw transcript text fields so only coarse state flags and opaque `record_id` cross.
 fn project_speak_event_update(event: &EventEmitParams) -> Option<SpeakEventUpdate> {
-    let kind = match event.topic {
-        EventTopic::SpeakStateChanged => SpeakEventKind::StateChanged,
-        EventTopic::SpeakDictationCommitted => SpeakEventKind::DictationCommitted,
-        EventTopic::SpeakMeetingState => SpeakEventKind::MeetingState,
-        EventTopic::SpeakMeetingDetected => SpeakEventKind::MeetingDetected,
+    let kind = match event.topic.as_str() {
+        "speak.state.changed" => SpeakEventKind::StateChanged,
+        "speak.dictation.committed" => SpeakEventKind::DictationCommitted,
+        "speak.meeting.state" => SpeakEventKind::MeetingState,
+        "speak.meeting.detected" => SpeakEventKind::MeetingDetected,
         _ => return None,
     };
     let dictating = event
