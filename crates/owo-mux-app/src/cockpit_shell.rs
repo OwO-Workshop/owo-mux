@@ -1111,6 +1111,10 @@ pub struct CockpitShell {
     helper_snapshot_dirty: bool,
     /// Last applied terminal grid size for the docked `OwO Helper` PTY so resizing only runs when dimensions change.
     helper_viewport_size: Option<TerminalSize>,
+    /// Accumulated fractional vertical scroll pixels for smooth trackpad scrolling in the docked `OwO Helper` PTY.
+    helper_scroll_pixel_remainder: f32,
+    /// Cached canvas geometry and cell metrics for the docked `OwO Helper` PTY (used for mouse-tracking wheel reports).
+    helper_terminal_selection: TerminalSelectionState,
     /// Tickets currently undergoing background worktree creation to block duplicate concurrent dispatches.
     in_flight_dispatches: HashSet<TicketId>,
     /// Active Sessions with a coordinated Ticket dispatch paste awaiting its delayed `\r` submit.
@@ -2060,6 +2064,8 @@ impl CockpitShell {
             helper_cached_snapshot: None,
             helper_snapshot_dirty: true,
             helper_viewport_size: None,
+            helper_scroll_pixel_remainder: 0.0,
+            helper_terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
             in_flight_audit_nudges: HashSet::new(),
@@ -2569,6 +2575,8 @@ impl CockpitShell {
             helper_cached_snapshot: None,
             helper_snapshot_dirty: true,
             helper_viewport_size: None,
+            helper_scroll_pixel_remainder: 0.0,
+            helper_terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
             in_flight_audit_nudges: HashSet::new(),
@@ -6964,6 +6972,7 @@ impl CockpitShell {
         self.helper_cached_snapshot = None;
         self.helper_snapshot_dirty = true;
         self.helper_viewport_size = None;
+        self.helper_scroll_pixel_remainder = 0.0;
         self.persist_sessions_now();
         Ok(session_id)
     }
@@ -7021,6 +7030,7 @@ impl CockpitShell {
         self.helper_cached_snapshot = None;
         self.helper_snapshot_dirty = true;
         self.helper_viewport_size = None;
+        self.helper_scroll_pixel_remainder = 0.0;
         let _ = self.ensure_docked_helper_session(window, cx);
     }
 
@@ -7076,6 +7086,7 @@ impl CockpitShell {
         let Some(helper_id) = self.runtime.controller().helper_session_id() else {
             self.helper_cached_snapshot = None;
             self.helper_snapshot_dirty = false;
+            self.helper_scroll_pixel_remainder = 0.0;
             return (None, None);
         };
         let line_height_px = self.active_terminal_line_height_px();
@@ -7085,6 +7096,13 @@ impl CockpitShell {
         let padding_y_px = f32::from(clamp_terminal_padding_px(
             self.app_settings.terminal.padding_y_px,
         ));
+        self.helper_terminal_selection.update_geometry_with_padding(
+            bounds,
+            cell_width_px,
+            line_height_px,
+            padding_x_px,
+            padding_y_px,
+        );
         let width_px = f32::from(bounds.size.width);
         let height_px = f32::from(bounds.size.height);
         let min_usable_width = padding_x_px * 2.0 + 1.0;
@@ -7132,29 +7150,25 @@ impl CockpitShell {
         event: &ScrollWheelEvent,
         cx: &mut Context<Self>,
     ) {
-        let Some(helper_id) = self.runtime.controller().helper_session_id() else {
-            return;
-        };
         let line_height_px = self.active_terminal_line_height_px();
         let scroll_multiplier = f32::from(clamp_mouse_scroll_multiplier(
             self.app_settings.terminal.mouse_scroll_multiplier,
         ));
-        let (delta_lines, _) =
-            wheel_scroll_lines(event, 0.0, false, false, scroll_multiplier, line_height_px);
-        if delta_lines == 0 {
-            return;
-        }
-        let Some(inverted_delta) = delta_lines.checked_neg() else {
-            return;
-        };
-        match self
-            .runtime
-            .scroll_session_viewport(helper_id, TerminalScroll::Delta(inverted_delta))
-        {
-            Ok(()) => {
+        match dispatch_helper_scroll_wheel(
+            &mut self.runtime,
+            event,
+            &mut self.helper_scroll_pixel_remainder,
+            &self.helper_terminal_selection,
+            self.helper_cached_snapshot.as_deref(),
+            scroll_multiplier,
+            line_height_px,
+        ) {
+            Ok(true) => {
+                self.last_error = None;
                 self.helper_snapshot_dirty = true;
                 self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
             }
+            Ok(false) => {}
             Err(err) => {
                 self.last_error = Some(err.to_string());
                 cx.notify();
@@ -24338,6 +24352,75 @@ fn finalize_docked_helper_spawn(
     }
 }
 
+/// Routes discrete line or smooth pixel scroll-wheel events for the docked OwO Helper PTY:
+/// accumulates fractional trackpad pixel remainders, forwards TUI wheel reports (`64`/`65`)
+/// when mouse tracking is active (unless Shift is held), forwards `DECSET 1007` (`ALT_SCROLL`)
+/// Up/Down arrows on the alternate screen, or scrolls the Helper viewport scrollback.
+fn dispatch_helper_scroll_wheel(
+    runtime: &mut AppRuntime,
+    event: &ScrollWheelEvent,
+    scroll_pixel_remainder: &mut f32,
+    helper_selection: &TerminalSelectionState,
+    helper_snapshot: Option<&TerminalSnapshot>,
+    scroll_multiplier: f32,
+    line_height_px: f32,
+) -> Result<bool, CoreError> {
+    let Some(helper_id) = runtime.controller().helper_session_id() else {
+        return Ok(false);
+    };
+    let mouse_tracking = runtime.session_mouse_tracking_enabled(helper_id)?;
+    let mouse_tracking_wheel = mouse_tracking && !event.modifiers.shift;
+    let (delta_lines, remainder) = wheel_scroll_lines(
+        event,
+        *scroll_pixel_remainder,
+        false,
+        mouse_tracking_wheel,
+        scroll_multiplier,
+        line_height_px,
+    );
+    *scroll_pixel_remainder = remainder;
+
+    let Some(inverted_delta) = delta_lines.checked_neg() else {
+        return Ok(false);
+    };
+    if inverted_delta == 0 {
+        return Ok(false);
+    }
+
+    if mouse_tracking_wheel {
+        if let Some((surface, surface_x_px, surface_y_px, cell)) = helper_snapshot
+            .and_then(|snapshot| helper_selection.mouse_surface_and_position(event.position, snapshot))
+        {
+            let wheel_button = if delta_lines > 0 {
+                TerminalMouseButton::ScrollUp
+            } else {
+                TerminalMouseButton::ScrollDown
+            };
+            let steps = delta_lines
+                .unsigned_abs()
+                .min(MAX_MOUSE_WHEEL_STEPS_PER_EVENT);
+            let mouse_event = TerminalMouseEvent {
+                action: TerminalMouseAction::Press,
+                button: Some(wheel_button),
+                modifiers: to_key_modifiers(event.modifiers),
+                surface_x_px,
+                surface_y_px,
+                cell,
+                any_button_pressed: false,
+            };
+            return runtime.send_mouse_wheel_to_session(helper_id, &mouse_event, surface, steps);
+        }
+        return Ok(false);
+    }
+
+    if !mouse_tracking && runtime.send_alt_scroll_to_session(helper_id, delta_lines)? {
+        return Ok(true);
+    }
+
+    runtime.scroll_session_viewport(helper_id, TerminalScroll::Delta(inverted_delta))?;
+    Ok(true)
+}
+
 /// Extracts a trailing `#N` label suffix (for example `"zsh #4"` -> `Some(4)`) to prevent duplicate numbers after restore.
 fn parse_trailing_session_number(title: &str) -> Option<u64> {
     let (_, suffix) = title.rsplit_once('#')?;
@@ -31792,6 +31875,284 @@ command = "true"
         assert!(runtime.controller().session(helper_two).is_none());
         assert_eq!(runtime.controller().helper_session_id(), Some(helper_three));
         assert_eq!(runtime.controller().active_session_id(), Some(regular));
+        Ok(())
+    }
+
+    #[test]
+    fn helper_scroll_wheel_accumulates_fractional_trackpad_pixels_across_events()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local_id = HostId::new("local");
+        let size = TerminalSize::new(40, 4, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(local_id, "Local"),
+            AppSessionBackend::sim(BTreeMap::new()),
+            size,
+            AppTerminalBackend::new_live,
+        );
+        let helper_id = runtime.spawn_local_session("OwO Helper".into(), None)?;
+        finalize_docked_helper_spawn(&mut runtime, helper_id, None, None);
+
+        // Push enough lines to populate scrollback above the 4-row viewport.
+        let output: String = (0..20).map(|i| format!("line-{i:02}\r\n")).collect();
+        runtime
+            .session_backend_mut()
+            .as_sim_mut()
+            .ok_or("expected sim backend")?
+            .push_output(helper_id, output.into_bytes())?;
+        let _ = runtime.pump_events_detailed_at(100)?;
+        let initial_snapshot = runtime
+            .snapshot_session_shared(helper_id)?
+            .ok_or("expected helper snapshot")?;
+        assert!(initial_snapshot.scrollback.viewport_top > initial_snapshot.scrollback.first_row);
+
+        let helper_selection = TerminalSelectionState::new(8.0);
+        let mut remainder = 0.0_f32;
+        let line_height_px = 16.0_f32;
+        let scroll_multiplier = f32::from(owo_mux_core::DEFAULT_MOUSE_SCROLL_MULTIPLIER);
+
+        // Three sub-line trackpad ticks (+6px each = +18px > 16px line height):
+        // the first two accumulate without scrolling; the third crosses one line.
+        let tick = |touch_phase| ScrollWheelEvent {
+            position: gpui::point(px(20.0), px(20.0)),
+            delta: ScrollDelta::Pixels(gpui::point(px(0.0), px(6.0))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase,
+        };
+        assert!(!dispatch_helper_scroll_wheel(
+            &mut runtime,
+            &tick(gpui::TouchPhase::Started),
+            &mut remainder,
+            &helper_selection,
+            Some(&initial_snapshot),
+            scroll_multiplier,
+            line_height_px,
+        )?);
+        assert!((remainder - 6.0).abs() < 0.01);
+
+        assert!(!dispatch_helper_scroll_wheel(
+            &mut runtime,
+            &tick(gpui::TouchPhase::Moved),
+            &mut remainder,
+            &helper_selection,
+            Some(&initial_snapshot),
+            scroll_multiplier,
+            line_height_px,
+        )?);
+        assert!((remainder - 12.0).abs() < 0.01);
+
+        assert!(dispatch_helper_scroll_wheel(
+            &mut runtime,
+            &tick(gpui::TouchPhase::Moved),
+            &mut remainder,
+            &helper_selection,
+            Some(&initial_snapshot),
+            scroll_multiplier,
+            line_height_px,
+        )?);
+        assert!((remainder - 2.0).abs() < 0.01);
+
+        let scrolled_snapshot = runtime
+            .snapshot_session_shared(helper_id)?
+            .ok_or("expected helper snapshot")?;
+        assert!(
+            scrolled_snapshot.scrollback.viewport_top < initial_snapshot.scrollback.viewport_top,
+            "accumulated fractional trackpad pixels must scroll helper viewport"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn helper_scroll_wheel_forwards_mouse_tracking_and_shift_bypasses_to_scrollback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local_id = HostId::new("local");
+        let size = TerminalSize::new(40, 6, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(local_id, "Local"),
+            AppSessionBackend::sim(BTreeMap::new()),
+            size,
+            AppTerminalBackend::new_live,
+        );
+        let regular_id = runtime.spawn_local_session("Main".into(), None)?;
+        runtime.focus_session(regular_id)?;
+        let helper_id = runtime.spawn_local_session("OwO Helper".into(), None)?;
+        finalize_docked_helper_spawn(&mut runtime, helper_id, None, Some(regular_id));
+
+        // Populate scrollback, then enable normal + SGR mouse tracking on Helper (as a TUI agent does).
+        let mut output: String = (0..20).map(|i| format!("helper-line-{i:02}\r\n")).collect();
+        output.push_str("\x1b[?1000;1006h");
+        runtime
+            .session_backend_mut()
+            .as_sim_mut()
+            .ok_or("expected sim backend")?
+            .push_output(helper_id, output.into_bytes())?;
+        let _ = runtime.pump_events_detailed_at(100)?;
+        assert!(runtime.session_mouse_tracking_enabled(helper_id)?);
+
+        let snapshot = runtime
+            .snapshot_session_shared(helper_id)?
+            .ok_or("expected helper snapshot")?;
+        let mut helper_selection = TerminalSelectionState::new(8.0);
+        helper_selection.update_geometry_with_padding(
+            Bounds::new(
+                gpui::point(px(100.0), px(50.0)),
+                gpui::size(px(340.0), px(116.0)),
+            ),
+            8.0,
+            16.0,
+            10.0,
+            10.0,
+        );
+
+        let mut remainder = 0.0_f32;
+        let line_height_px = 16.0_f32;
+        let scroll_multiplier = f32::from(owo_mux_core::DEFAULT_MOUSE_SCROLL_MULTIPLIER);
+
+        // 1. Plain wheel up forwards SGR wheel-up (button 64) to Helper PTY, not the active center session.
+        let wheel_up = ScrollWheelEvent {
+            position: gpui::point(px(126.0), px(76.0)),
+            delta: ScrollDelta::Lines(gpui::point(0.0, 1.0)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        };
+        assert!(dispatch_helper_scroll_wheel(
+            &mut runtime,
+            &wheel_up,
+            &mut remainder,
+            &helper_selection,
+            Some(&snapshot),
+            scroll_multiplier,
+            line_height_px,
+        )?);
+
+        let sim = runtime
+            .session_backend()
+            .as_sim()
+            .ok_or("expected sim backend")?;
+        let helper_written = String::from_utf8_lossy(
+            sim.written_input(helper_id).ok_or("expected helper input")?,
+        );
+        assert!(
+            helper_written.contains("\x1b[<64;"),
+            "expected SGR wheel-up sequence in helper PTY, got: {helper_written:?}"
+        );
+        assert!(
+            sim.written_input(regular_id)
+                .ok_or("expected regular input")?
+                .is_empty(),
+            "helper wheel must never write to the center-stage active session"
+        );
+        assert_eq!(
+            runtime
+                .snapshot_session_shared(helper_id)?
+                .ok_or("expected helper snapshot")?
+                .scrollback
+                .viewport_top,
+            snapshot.scrollback.viewport_top,
+            "mouse-tracked wheel must not scroll local viewport"
+        );
+
+        // 2. Shift+wheel bypasses mouse tracking and scrolls Helper's local scrollback instead.
+        let written_len_before_shift = runtime
+            .session_backend()
+            .as_sim()
+            .ok_or("expected sim backend")?
+            .written_input(helper_id)
+            .ok_or("expected helper input")?
+            .len();
+        let shift_wheel_up = ScrollWheelEvent {
+            position: gpui::point(px(126.0), px(76.0)),
+            delta: ScrollDelta::Lines(gpui::point(0.0, 1.0)),
+            modifiers: gpui::Modifiers {
+                shift: true,
+                ..gpui::Modifiers::default()
+            },
+            touch_phase: gpui::TouchPhase::Moved,
+        };
+        assert!(dispatch_helper_scroll_wheel(
+            &mut runtime,
+            &shift_wheel_up,
+            &mut remainder,
+            &helper_selection,
+            Some(&snapshot),
+            scroll_multiplier,
+            line_height_px,
+        )?);
+        assert_eq!(
+            runtime
+                .session_backend()
+                .as_sim()
+                .ok_or("expected sim backend")?
+                .written_input(helper_id)
+                .ok_or("expected helper input")?
+                .len(),
+            written_len_before_shift,
+            "Shift+wheel must not forward mouse report bytes to helper PTY"
+        );
+        assert!(
+            runtime
+                .snapshot_session_shared(helper_id)?
+                .ok_or("expected helper snapshot")?
+                .scrollback
+                .viewport_top
+                < snapshot.scrollback.viewport_top,
+            "Shift+wheel must scroll helper local viewport scrollback"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn helper_scroll_wheel_forwards_alt_scroll_arrows_on_alternate_screen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local_id = HostId::new("local");
+        let size = TerminalSize::new(40, 6, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(local_id, "Local"),
+            AppSessionBackend::sim(BTreeMap::new()),
+            size,
+            AppTerminalBackend::new_live,
+        );
+        let helper_id = runtime.spawn_local_session("OwO Helper".into(), None)?;
+        finalize_docked_helper_spawn(&mut runtime, helper_id, None, None);
+
+        // Enter alternate screen with DECSET 1007 (ALT_SCROLL) enabled and no mouse tracking.
+        runtime
+            .session_backend_mut()
+            .as_sim_mut()
+            .ok_or("expected sim backend")?
+            .push_output(helper_id, b"\x1b[?1049h\x1b[?1007h".to_vec())?;
+        let _ = runtime.pump_events_detailed_at(100)?;
+        assert!(!runtime.session_mouse_tracking_enabled(helper_id)?);
+
+        let snapshot = runtime
+            .snapshot_session_shared(helper_id)?
+            .ok_or("expected helper snapshot")?;
+        let helper_selection = TerminalSelectionState::new(8.0);
+        let mut remainder = 0.0_f32;
+        let wheel_down = ScrollWheelEvent {
+            position: gpui::point(px(20.0), px(20.0)),
+            delta: ScrollDelta::Lines(gpui::point(0.0, -1.0)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        };
+        assert!(dispatch_helper_scroll_wheel(
+            &mut runtime,
+            &wheel_down,
+            &mut remainder,
+            &helper_selection,
+            Some(&snapshot),
+            1.0,
+            16.0,
+        )?);
+
+        let sim = runtime
+            .session_backend()
+            .as_sim()
+            .ok_or("expected sim backend")?;
+        let written = sim.written_input(helper_id).ok_or("expected helper input")?;
+        assert!(
+            written == b"\x1b[B" || written == b"\x1bOB",
+            "expected Down arrow sequence for alt-scroll wheel down, got: {written:?}"
+        );
         Ok(())
     }
 
