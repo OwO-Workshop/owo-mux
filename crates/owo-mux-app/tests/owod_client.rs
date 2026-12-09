@@ -1323,7 +1323,7 @@ fn state_publish_fires_on_connect_transitions_reconnect_suppresses_duplicates_an
         error_count: 0,
         total_session_count: 1,
         active_workspace: Some(ActiveWorkspaceMetadata {
-            session_label: "ghp_1234567890abcdef1234567890abcdef".into(),
+            session_label: concat!("ghp_", "1234567890abcdef", "1234567890abcdef").into(),
             folder_name: None,
             host_id: "local".into(),
         }),

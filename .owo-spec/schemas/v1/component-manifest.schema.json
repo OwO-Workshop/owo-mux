@@ -64,6 +64,22 @@
     "ui_surface": {
       "$ref": "#/$defs/uiSurface"
     },
+    "csp_opt_in": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["wasm-unsafe-eval"]
+      },
+      "uniqueItems": true,
+      "maxItems": 1,
+      "default": [],
+      "description": "Optional scoped Content-Security-Policy directive opt-ins for the component's mounted `owo ui` surface. Strictly limited to 'wasm-unsafe-eval'; JS 'unsafe-eval' and 'unsafe-inline' are forbidden. Omitted or empty defaults to strict default-deny `script-src 'self'` (zero opt-in needed under OwO Mux Docked Metal Stage)."
+    },
+    "supports_mux_metal_stage": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, the component supports docking a native 120 Hz Metal viewport surface inside OwO Mux (Path B Mux Metal Stage) without WebView WASM or CSP relaxation."
+    },
     "default_policy_tier": {
       "$ref": "#/$defs/policyTier",
       "default": "off",

@@ -555,7 +555,7 @@ JSON
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "\$*" >> "${tmux_log}"
-if [[ "\${1:-}" == "-L" && "\${2:-}" == "owo-mux-local" ]]; then
+if [[ "\${1:-}" == "-u" && "\${2:-}" == "-L" && "\${3:-}" == "owo-mux-local" ]]; then
     printf '%%1\tzsh-window\t/workspace/owo-mux\tclaude\t0\n'
     printf '%%2\tExtra Local Pane\t/workspace/owo-mux\tagy\t0\n'
     exit 0
@@ -622,8 +622,8 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "\$*" >> "${tmux_log}"
-if [[ "\${1:-}" == "-L" && "\${2:-}" == "custom-local-sock" ]]; then
-    [[ "\${3:-}" == "list-panes" && "\${4:-}" == "-s" && "\${5:-}" == "-t" && "\${6:-}" == "=custom-local-sess" ]]
+if [[ "\${1:-}" == "-u" && "\${2:-}" == "-L" && "\${3:-}" == "custom-local-sock" ]]; then
+    [[ "\${4:-}" == "list-panes" && "\${5:-}" == "-s" && "\${6:-}" == "-t" && "\${7:-}" == "=custom-local-sess" ]]
     printf '%%1\tlive-agent\t/workspace/owo-mux\tclaude\t0\n'
     printf '%%2\tlive-agent\t/workspace/owo-mux\tagy\t0\n'
     printf '%%3\tdead-shell\t/workspace/owo-mux\tzsh\t1\n'
