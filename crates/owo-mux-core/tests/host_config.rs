@@ -254,13 +254,15 @@ fn builds_openssh_control_persist_args_prevents_socket_collisions_and_rejects_ba
     let remote_cmd = build_remote_tmux_command(&host)?;
     assert!(remote_cmd.contains("/opt/homebrew/bin"));
     assert!(
-        remote_cmd.contains("if tmux has-session 2>/dev/null; then exec tmux -C attach-session;")
+        remote_cmd.contains(
+            "if tmux has-session 2>/dev/null; then exec tmux -u -C attach-session; else exec tmux -u -C new-session -s 'owo-mux'; fi"
+        )
     );
 
     let mut isolated = host.clone();
     isolated.tmux_socket = Some("owo-mux".into());
     let isolated_cmd = build_remote_tmux_command(&isolated)?;
-    assert!(isolated_cmd.contains("exec tmux -L 'owo-mux' -C new-session -A -s 'owo-mux'"));
+    assert!(isolated_cmd.contains("exec tmux -L 'owo-mux' -u -C new-session -A -s 'owo-mux'"));
 
     let dot_host = RemoteHostConfig::new(HostId::new("devbox.1"), "DevBox Dot", "devbox")?;
     let flat_host = RemoteHostConfig::new(HostId::new("devbox1"), "DevBox Flat", "devbox")?;

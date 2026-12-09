@@ -1373,6 +1373,8 @@ pub fn prepare_ssh_control_socket_dir(socket_path: &Path) -> Result<(), HostConf
 
 /// Builds the remote shell command launching `tmux -C` over non-PTY `ssh -T` with Homebrew on `PATH`.
 ///
+/// Uses `-u` before `-C` so `tmux` enables `CLIENT_UTF8` even under non-UTF-8 SSH locales (on
+/// `tmux 3.8`, unset `CLIENT_UTF8` causes `utf8_sanitize()` to turn `\t` into `_`).
 /// Uses single `-C` (not `-CC`) because `tmux -CC` calls `tcgetattr(STDIN_FILENO)` and fails over
 /// non-PTY pipes; `ssh -T` already disables remote TTY echo and login banners.
 ///
@@ -1392,12 +1394,12 @@ pub fn build_remote_tmux_command(host: &RemoteHostConfig) -> Result<String, Host
         && host.tmux_session == DEFAULT_TMUX_SESSION_NAME
     {
         return Ok(format!(
-            "export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$PATH\"; if tmux has-session 2>/dev/null; then exec tmux -C attach-session; else exec tmux -C new-session -s {quoted_session}; fi"
+            "export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$PATH\"; if tmux has-session 2>/dev/null; then exec tmux -u -C attach-session; else exec tmux -u -C new-session -s {quoted_session}; fi"
         ));
     }
 
     Ok(format!(
-        "export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$PATH\"; exec tmux{socket_flag} -C new-session -A -s {quoted_session}"
+        "export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$PATH\"; exec tmux{socket_flag} -u -C new-session -A -s {quoted_session}"
     ))
 }
 

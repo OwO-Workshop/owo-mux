@@ -430,6 +430,7 @@ impl TmuxTransport for LocalTmuxAdoptTransport {
                 &self.socket_name,
                 "-f",
                 "/dev/null",
+                "-u",
                 "-C",
                 "attach-session",
             ])
@@ -3434,6 +3435,178 @@ fn real_tmux_integration_spawns_15_concurrent_sessions_and_binds_all_cleanly()
             pane.pane.pane_id
         );
     }
+
+    drop(backend);
+    Ok(())
+}
+
+struct CLocaleTmuxTransport {
+    tmux_bin: String,
+    socket_name: String,
+}
+
+impl TmuxTransport for CLocaleTmuxTransport {
+    fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError> {
+        let mut child = Command::new(&self.tmux_bin)
+            .args([
+                "-L",
+                &self.socket_name,
+                "-f",
+                "/dev/null",
+                "-u",
+                "-C",
+                "attach-session",
+            ])
+            .env("LC_ALL", "C")
+            .env_remove("LANG")
+            .env_remove("LC_CTYPE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| CoreError::backend("spawn local tmux -u -C", err.to_string()))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CoreError::backend("local tmux stdin", "missing piped stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CoreError::backend("local tmux stdout", "missing piped stdout"))?;
+
+        Ok(TmuxTransportConnection {
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            shutdown: Box::new(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            }),
+        })
+    }
+}
+
+#[test]
+fn real_tmux_integration_utf8_flag_preserves_tabs_under_c_locale() -> Result<(), CoreError> {
+    let Some(tmux_bin) = find_tmux_binary() else {
+        return Ok(());
+    };
+    let Ok(home_raw) = std::env::var("HOME") else {
+        return Ok(());
+    };
+
+    let socket_name = format!("cb-int-utf8-c-locale-{}", std::process::id());
+    let _ = Command::new(&tmux_bin)
+        .args(["-L", &socket_name, "kill-server"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let _cleanup_guard = TempTmuxServer {
+        tmux_bin: tmux_bin.clone(),
+        socket_name: socket_name.clone(),
+    };
+
+    let create_status = Command::new(&tmux_bin)
+        .args([
+            "-L",
+            &socket_name,
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "utf8-base",
+            "-c",
+            &home_raw,
+            "/bin/sh",
+        ])
+        .env("LC_ALL", "C")
+        .env_remove("LANG")
+        .env_remove("LC_CTYPE")
+        .status()
+        .map_err(|err| CoreError::backend("pre-create utf8 tmux session", err.to_string()))?;
+    assert!(create_status.success());
+
+    let mut host_config = make_test_host_config()?;
+    host_config.adopt_existing_sessions = true;
+    let transport = CLocaleTmuxTransport {
+        tmux_bin: tmux_bin.clone(),
+        socket_name: socket_name.clone(),
+    };
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        host_config.clone(),
+        transport,
+        Duration::from_millis(50),
+        Duration::from_millis(200),
+    )?;
+
+    // Wait for initial handshake & bootstrap `list-panes` discovery under LC_ALL=C.
+    let handshake_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < handshake_deadline {
+        if backend.connection_status() == RemoteConnectionStatus::Connected
+            && backend.has_completed_initial_sync()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(backend.connection_status(), RemoteConnectionStatus::Connected);
+
+    let discovered = backend.drain_discovered_panes();
+    assert!(
+        !discovered.is_empty(),
+        "expected initial list-panes rows to retain tabs and parse cleanly under LC_ALL=C"
+    );
+    assert!(
+        discovered
+            .iter()
+            .any(|pane| pane.pane.session_name == "utf8-base" && pane.pane.pane_id.starts_with('%')),
+        "expected discovered pane in session `utf8-base`, got: {discovered:?}"
+    );
+
+    // Also verify `new-window -P -F` parses cleanly under LC_ALL=C.
+    let sid = SessionId::new(901);
+    backend.spawn_session(owo_mux_core::SessionSpawnConfig {
+        session_id: sid,
+        host_id: host_config.id.clone(),
+        title: Some("utf8-spawn".into()),
+        working_directory: Some(home_raw),
+        program: Some("/bin/sh".into()),
+        args: vec![],
+        initial_size: TerminalSize::new(80, 24, 8, 16)?,
+    })?;
+
+    let bind_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < bind_deadline {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Error {
+                session_id,
+                message,
+            } = event
+            {
+                return Err(CoreError::backend(
+                    "utf8-c-locale",
+                    format!("session {session_id:?} failed under LC_ALL=C: {message}"),
+                ));
+            }
+        }
+        if backend.session_tmux_pane_id(sid).is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let bound_pane_id = backend.session_tmux_pane_id(sid).ok_or_else(|| {
+        CoreError::backend(
+            "utf8-c-locale",
+            "new-window pane did not bind under LC_ALL=C",
+        )
+    })?;
+    assert!(
+        bound_pane_id.starts_with('%'),
+        "expected valid tmux pane id, got `{bound_pane_id}`"
+    );
 
     drop(backend);
     Ok(())
