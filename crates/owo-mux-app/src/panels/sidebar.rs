@@ -73,6 +73,8 @@ const DROP_EDGE_BAND_FRACTION: f32 = 0.25;
 const FOLDER_STATUS_DOT_PX: f32 = 7.0;
 /// Logical height in pixels of a compact clickable folder tile in the Condensed icon rail.
 const CONDENSED_FOLDER_TILE_HEIGHT_PX: f32 = 30.0;
+/// Shared logical height in pixels for the `SESSIONS` header action buttons (`Manage` and `+`).
+const SESSIONS_HEADER_BUTTON_HEIGHT_PX: f32 = 22.0;
 /// Logical width and height in pixels of the framed icon badge inside an Expanded Sidebar menu/app card.
 const SIDEBAR_MENU_ICON_BADGE_PX: f32 = 26.0;
 /// Logical width and height in pixels of the crisp geometric icon centered inside Sidebar menu/app badges.
@@ -1155,11 +1157,6 @@ fn build_sidebar_row_subtitle(
     }
     let note = buddy_note.and_then(normalize_sidebar_note);
     SidebarRowSubtitle { segments, note }
-}
-
-/// Formats the clickable Sidebar unread attention badge copy (`"{N} waiting"`).
-fn format_unread_attention_label(unread_count: usize) -> String {
-    format!("{unread_count} waiting")
 }
 
 /// Hover tooltip copy shown on the `⌘B` panel-cycle control while the Context Drawer is hidden (`0 px`).
@@ -2627,7 +2624,6 @@ pub(crate) fn render_sidebar_panel(
     let sessions = controller.sessions();
     let active_visual_drag = active_drag.filter(|drag| drag.is_dragging);
     let active_drop_target = active_visual_drag.and_then(|drag| drag.drop_target.as_ref());
-    let unread_count = controller.unread_attention_count();
     let buddies_visible = controller.is_panel_visible(PanelSlot::BuddiesSliver);
     let projected_buddies = if buddies_visible {
         buddies_state.controller.project_buddies(controller, now_ms)
@@ -3442,65 +3438,15 @@ pub(crate) fn render_sidebar_panel(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .when(unread_count > 0, |el| {
-                            el.child(
-                                div()
-                                    .id("unread-attention-badge")
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(rgb(colors.status_attention))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(theme::contrasting_foreground_for_bg(
-                                        colors.status_attention,
-                                    )))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|shell, _, window, cx| {
-                                            shell.jump_next_attention_session(window, cx);
-                                        }),
-                                    )
-                                    .child(format_unread_attention_label(unread_count)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("new-session-button")
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(colors.accent_primary))
-                                .border_1()
-                                .border_color(rgb(colors.accent_primary))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgb(colors.accent_primary_hover))
-                                        .border_color(rgb(colors.accent_primary_hover))
-                                })
-                                .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(accent_foreground))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, window, cx| {
-                                        cx.stop_propagation();
-                                        shell.spawn_new_session_on_active_or_default_host(
-                                            window, cx,
-                                        );
-                                    }),
-                                )
-                                .child("+"),
-                        )
                         .child(
                             div()
                                 .id("sidebar-session-tracker-button")
+                                .flex_shrink_0()
+                                .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
                                 .px_1p5()
-                                .py_0p5()
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .rounded_sm()
                                 .cursor_pointer()
                                 .bg(rgb(colors.bg_surface))
@@ -3526,6 +3472,40 @@ pub(crate) fn render_sidebar_panel(
                                     }),
                                 )
                                 .child("Manage"),
+                        )
+                        .child(
+                            div()
+                                .id("new-session-button")
+                                .flex_shrink_0()
+                                .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
+                                .px_1p5()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .bg(rgb(colors.accent_primary))
+                                .border_1()
+                                .border_color(rgb(colors.accent_primary))
+                                .hover(|style| {
+                                    style
+                                        .bg(rgb(colors.accent_primary_hover))
+                                        .border_color(rgb(colors.accent_primary_hover))
+                                })
+                                .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(accent_foreground))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.spawn_new_session_on_active_or_default_host(
+                                            window, cx,
+                                        );
+                                    }),
+                                )
+                                .child("+"),
                         ),
                 ),
         )
@@ -3583,7 +3563,7 @@ mod tests {
         compute_sidebar_folder_drop_target, count_sidebar_sessions, drop_slot_to_target_index,
         format_condensed_folder_tooltip, format_condensed_session_tooltip,
         format_quick_new_session_tooltip, format_sidebar_subagent_badge,
-        format_unread_attention_label, group_sidebar_display_items, is_local_host_target,
+        group_sidebar_display_items, is_local_host_target,
         normalize_sidebar_note, resolve_default_spawn_host, resolve_session_item_palette,
         sidebar_edge_toggle_tooltip,
     };
@@ -3727,13 +3707,6 @@ mod tests {
             normalize_sidebar_note("  building\t\ncrate…  ").as_deref(),
             Some("building crate…")
         );
-    }
-
-    #[test]
-    fn unread_attention_label_drops_cmd_shift_u_and_shows_waiting_copy() {
-        assert_eq!(format_unread_attention_label(1), "1 waiting");
-        assert_eq!(format_unread_attention_label(4), "4 waiting");
-        assert!(!format_unread_attention_label(2).contains("⌘⇧U"));
     }
 
     #[test]
@@ -4488,17 +4461,9 @@ mod tests {
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
-        let unread_idx = sidebar_prod.find("unread-attention-badge").ok_or_else(|| {
-            owo_mux_core::CoreError::backend("test", "missing unread-attention-badge")
-        })?;
-        let unread_window = &sidebar_prod[unread_idx..(unread_idx + 240).min(sidebar_prod.len())];
         assert!(
-            unread_window.contains(".rounded_sm()") || unread_window.contains(".rounded_md()"),
-            "unread-attention-badge must use rounded_sm/rounded_md"
-        );
-        assert!(
-            !unread_window.contains(".rounded_full()"),
-            "unread-attention-badge must not use rounded_full()"
+            !sidebar_prod.contains("unread-attention-badge"),
+            "sidebar header must not render unread-attention-badge"
         );
 
         let folder_title_idx = sidebar_prod
@@ -5345,8 +5310,15 @@ mod tests {
                 owo_mux_core::CoreError::backend("test", "missing sidebar-session-tracker-button")
             })?;
         assert!(
-            plus_idx < history_idx,
-            "new-session-button must sit immediately to the left of sidebar-session-tracker-button"
+            history_idx < plus_idx,
+            "sidebar-session-tracker-button must sit to the left of new-session-button"
+        );
+        let manage_block = &sidebar_prod[history_idx..plus_idx];
+        let plus_block = &sidebar_prod[plus_idx..(plus_idx + 900).min(sidebar_prod.len())];
+        assert!(
+            manage_block.contains(".h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))")
+                && plus_block.contains(".h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))"),
+            "Manage and + header buttons must share SESSIONS_HEADER_BUTTON_HEIGHT_PX"
         );
         assert!(sidebar_prod[history_idx..].contains("\"Manage\""));
         assert!(sidebar_prod[history_idx..].contains("\"Manage Workspaces & History (⌘⇧S)\""));
