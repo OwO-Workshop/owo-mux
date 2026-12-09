@@ -12,6 +12,8 @@ use crate::terminal_canvas::{ShapedRowCache, paint_terminal_snapshot};
 pub(crate) struct HelperPanelProps {
     /// True when keyboard input is currently routed to the docked Helper PTY and the window is focused.
     pub(crate) is_focused: bool,
+    /// True while a native AppKit drag is hovering over the docked Helper terminal pane.
+    pub(crate) drag_hover_active: bool,
     /// Active terminal background color from user terminal settings.
     pub(crate) terminal_bg: u32,
 }
@@ -216,11 +218,14 @@ pub(crate) fn render_helper_context_panel(
             .overflow_hidden()
             .bg(rgb(props.terminal_bg))
             .border_1()
-            .border_color(rgb(if props.is_focused {
+            .border_color(rgb(if props.drag_hover_active {
+                colors.border_accent
+            } else if props.is_focused {
                 HELPER_ACCENT_PURPLE
             } else {
                 props.terminal_bg
             }))
+            .on_drop(cx.listener(CockpitShell::handle_helper_file_drop))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {

@@ -357,7 +357,7 @@ pub fn shell_single_quote(input: &str) -> String {
 }
 
 /// Formats a single path string for safe POSIX shell pasting: leaves `[A-Za-z0-9_./:@%+=,-]+`
-/// unquoted, POSIX single-quotes anything else, and rejects empty strings, NUL bytes, or ASCII control bytes.
+/// unquoted, POSIX single-quotes anything else, and rejects empty strings, NUL bytes, or Unicode control characters.
 pub fn format_shell_path(raw: &str) -> Result<String, DropPathError> {
     if raw.is_empty() {
         return Err(DropPathError::EmptyPath);
@@ -365,7 +365,7 @@ pub fn format_shell_path(raw: &str) -> Result<String, DropPathError> {
     if raw.as_bytes().contains(&0) {
         return Err(DropPathError::ContainsNulByte);
     }
-    if raw.bytes().any(|byte| byte.is_ascii_control()) {
+    if raw.chars().any(char::is_control) {
         return Err(DropPathError::ContainsControlChar);
     }
     if raw.bytes().all(is_safe_unquoted_shell_path_byte) {

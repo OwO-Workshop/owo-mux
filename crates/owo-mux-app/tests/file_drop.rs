@@ -1,13 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_mux_app::file_drop::{
-    FileDropError, build_local_tar_args, build_remote_staging_script,
-    build_remote_staging_ssh_args, build_staged_remote_paths, ensure_drop_cache_dir,
-    format_staging_status_banner, materialize_dropped_image_png, next_drop_id,
-    parse_remote_staging_dir, plan_drop_entries, stage_dropped_paths_with_executor,
+    FileDropError, MAX_REMOTE_DROP_TRANSFER_BYTES, build_local_tar_args,
+    build_remote_staging_script, build_remote_staging_ssh_args, build_remote_subdir_extract_script,
+    build_staged_remote_paths, cleanup_materialized_drop_paths, create_per_drop_cache_subdir,
+    ensure_drop_cache_dir, format_staging_status_banner, materialize_dropped_image_png,
+    next_drop_id, parse_remote_staging_dir, plan_drop_entries, prune_stale_drop_cache_entries,
+    stage_dropped_paths_with_executor, validate_local_drop_total_bytes,
 };
 use owo_mux_core::{
     DEFAULT_SSH_CONNECT_TIMEOUT_SECS, HostId, RemoteHostConfig, command_control_socket_path_checked,
@@ -101,6 +103,7 @@ fn plans_drop_entries_preserving_basenames_and_avoiding_case_and_duplicate_colli
 fn builds_remote_staging_script_ssh_control_persist_args_and_parses_marker()
 -> Result<(), Box<dyn std::error::Error>> {
     let default_script = build_remote_staging_script("drop-42", None)?;
+    assert!(default_script.starts_with("sh -c '"));
     assert!(default_script.contains("umask 077;"));
     assert!(!default_script.contains("/Volumes/"));
     assert!(default_script.contains("${TMPDIR:-/tmp}"));
@@ -111,10 +114,16 @@ fn builds_remote_staging_script_ssh_control_persist_args_and_parses_marker()
 
     let custom_script =
         build_remote_staging_script("drop-99", Some("/home/user/My Drops/staging///"))?;
+    assert!(custom_script.starts_with("sh -c '"));
     assert!(!custom_script.contains("/Volumes/"));
     assert!(!custom_script.contains("${TMPDIR:-/tmp}"));
-    assert!(custom_script.contains("'/home/user/My Drops/staging'"));
+    assert!(custom_script.contains("/home/user/My Drops/staging"));
     assert!(!custom_script.contains("staging/"));
+
+    let subdir_script = build_remote_subdir_extract_script("/tmp/owo-mux-drops/drop-42", "2")?;
+    assert!(subdir_script.starts_with("sh -c '"));
+    assert!(subdir_script.contains("umask 077;"));
+    assert!(subdir_script.contains("/tmp/owo-mux-drops/drop-42/2"));
 
     assert!(matches!(
         build_remote_staging_script("../escape", None),
@@ -359,5 +368,84 @@ fn materializes_dropped_images_with_private_permissions_and_rejects_symlink_cach
         assert_eq!(file_mode, 0o600);
     }
 
+    Ok(())
+}
+
+#[test]
+fn per_drop_cache_subdir_avoids_collisions_and_cleanup_only_deletes_cache_entries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempTestDir::create("per-drop-cache")?;
+    let cache_dir = temp.path().join("drops");
+    let external_dir = temp.path().join("desktop");
+    fs::create_dir_all(&external_dir)?;
+    let external_file = external_dir.join("keep-me.png");
+    fs::write(&external_file, b"user-owned")?;
+
+    let drop_a = create_per_drop_cache_subdir(&cache_dir, "drop-100-1")?;
+    let drop_b = create_per_drop_cache_subdir(&cache_dir, "drop-100-2")?;
+    assert_ne!(drop_a, drop_b);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&drop_a)?.permissions().mode() & 0o777, 0o700);
+    }
+
+    // Reusing the exact same drop id fails rather than colliding.
+    assert!(matches!(
+        create_per_drop_cache_subdir(&cache_dir, "drop-100-1"),
+        Err(FileDropError::LocalSourceUnavailable { .. })
+    ));
+    assert!(matches!(
+        create_per_drop_cache_subdir(&cache_dir, "../escape"),
+        Err(FileDropError::InvalidDropId(_))
+    ));
+
+    // Repeated filename ("Screenshot.png") in distinct per-drop subdirs never collides.
+    let promised_a = drop_a.join("Screenshot.png");
+    let promised_b = drop_b.join("Screenshot.png");
+    fs::write(&promised_a, b"first")?;
+    fs::write(&promised_b, b"second")?;
+    let direct_png = materialize_dropped_image_png(&cache_dir, b"\x89PNGdirect", 1)?;
+
+    cleanup_materialized_drop_paths(&[promised_a.clone(), direct_png.clone(), external_file.clone()], &cache_dir);
+    assert!(!promised_a.exists());
+    assert!(!drop_a.exists(), "empty per-drop subdir should be removed");
+    assert!(!direct_png.exists());
+    assert!(promised_b.exists(), "unreferenced drop subdir must remain");
+    assert!(external_file.exists(), "files outside drop cache must never be deleted");
+
+    // Zero-duration TTL prunes remaining entries; large TTL keeps fresh entries.
+    prune_stale_drop_cache_entries(&cache_dir, Duration::from_secs(3600));
+    assert!(promised_b.exists());
+    prune_stale_drop_cache_entries(&cache_dir, Duration::ZERO);
+    assert!(!drop_b.exists());
+    assert!(external_file.exists());
+    Ok(())
+}
+
+#[test]
+fn remote_transfer_size_guard_enforces_limit_across_files_and_nested_directories()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(MAX_REMOTE_DROP_TRANSFER_BYTES, 256 * 1024 * 1024);
+
+    let temp = TempTestDir::create("size-guard")?;
+    let nested = temp.path().join("folder/sub");
+    fs::create_dir_all(&nested)?;
+    let file_a = temp.path().join("a.bin");
+    let file_b = nested.join("b.bin");
+    fs::write(&file_a, vec![1u8; 40])?;
+    fs::write(&file_b, vec![2u8; 30])?;
+
+    let total = validate_local_drop_total_bytes(&[file_a.clone(), temp.path().join("folder")], 100)?;
+    assert_eq!(total, 70);
+
+    let err = validate_local_drop_total_bytes(&[file_a, temp.path().join("folder")], 64);
+    assert!(matches!(
+        err,
+        Err(FileDropError::TransferTooLarge {
+            size_bytes: 70,
+            max_bytes: 64
+        })
+    ));
     Ok(())
 }
