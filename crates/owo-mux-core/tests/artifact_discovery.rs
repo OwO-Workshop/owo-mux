@@ -1507,9 +1507,9 @@ fn auto_discovers_antigravity_brain_markdown_artifacts_and_ignores_generic_markd
         concat!(
             "Updated README.md and /repo/docs/notes.md.\n",
             "Traversal ~/.gemini/antigravity-cli/brain/../../README.md should be ignored.\n",
-            "Plan: /Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/plan.md\n",
+            "Plan: /Users/example/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/plan.md\n",
             "Walkthrough: $HOME/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/walkthrough.md\n",
-            "File URL: file:///Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/report.md\n",
+            "File URL: file:///Users/example/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/report.md\n",
         )
         .as_bytes(),
         &mut found,
@@ -1530,7 +1530,7 @@ fn auto_discovers_antigravity_brain_markdown_artifacts_and_ignores_generic_markd
             (
                 DiscoveredArtifactKind::Markdown,
                 DiscoveredArtifactSource::Text,
-                "/Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/plan.md"
+                "/Users/example/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/plan.md"
                     .to_string(),
             ),
             (
@@ -1542,7 +1542,7 @@ fn auto_discovers_antigravity_brain_markdown_artifacts_and_ignores_generic_markd
             (
                 DiscoveredArtifactKind::Markdown,
                 DiscoveredArtifactSource::Text,
-                "/Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/report.md"
+                "/Users/example/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/report.md"
                     .to_string(),
             ),
         ]
@@ -1553,7 +1553,7 @@ fn auto_discovers_antigravity_brain_markdown_artifacts_and_ignores_generic_markd
     runtime.focus_session(s1)?;
     runtime.session_backend_mut().push_output(
         s1,
-        b"Link: \x1b]8;;file:///Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/osc8-notes.md\x1b\\notes\x1b]8;;\x1b\\\n"
+        b"Link: \x1b]8;;file:///Users/example/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/osc8-notes.md\x1b\\notes\x1b]8;;\x1b\\\n"
             .to_vec(),
     )?;
     runtime.pump_events_detailed_at(100)?;
@@ -1564,7 +1564,7 @@ fn auto_discovers_antigravity_brain_markdown_artifacts_and_ignores_generic_markd
     assert_eq!(
         items[0].target,
         DiscoveredArtifactTarget::FilePath(
-            "/Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/osc8-notes.md"
+            "/Users/example/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/osc8-notes.md"
                 .into()
         )
     );

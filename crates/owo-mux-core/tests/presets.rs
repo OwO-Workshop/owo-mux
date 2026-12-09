@@ -21,12 +21,10 @@ struct TempWorkspacesDir {
 
 impl TempWorkspacesDir {
     fn new(tag: &str) -> Result<Self, std::io::Error> {
-        let base = PathBuf::from("/Volumes/Tabletop/.tmp");
-        let parent = if base.is_dir() {
-            base
-        } else {
-            std::env::temp_dir()
-        };
+        let parent = std::env::var_os("OWO_MUX_TEST_TMP_ROOT")
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
         let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let root = parent.join(format!("owo-presets-test-{tag}-{}-{seq}", std::process::id()));
         fs::create_dir_all(&root)?;
@@ -90,7 +88,7 @@ include = [
 folder = "OwO"
 title = "Spec"
 host = "mini"
-cwd = "/Volumes/Tabletop/Office/OwO/owo-spec"
+cwd = "/Volumes/Data/Office/OwO/owo-spec"
 agent = "agy"
 
 [[sessions]]
@@ -108,7 +106,7 @@ title = "Scratch"
     assert_eq!(parsed.sessions[0].host, "mini");
     assert_eq!(
         parsed.sessions[0].cwd.as_deref(),
-        Some("/Volumes/Tabletop/Office/OwO/owo-spec")
+        Some("/Volumes/Data/Office/OwO/owo-spec")
     );
     assert_eq!(parsed.sessions[0].agent.as_deref(), Some("agy"));
     assert_eq!(parsed.sessions[1].folder, None);
@@ -171,7 +169,7 @@ fn save_list_and_load_presets_enforce_private_permissions() -> Result<(), Box<dy
             folder: Some("OwO".into()),
             title: "Spec".into(),
             host: "mini".into(),
-            cwd: Some("/Volumes/Tabletop/Office/OwO/owo-spec".into()),
+            cwd: Some("/Volumes/Data/Office/OwO/owo-spec".into()),
             agent: Some("agy".into()),
         }],
     };
@@ -241,7 +239,7 @@ fn resolve_nested_includes_deduplicates_preserving_first_seen_order() -> Result<
                     folder: Some("OwO".into()),
                     title: "Mux".into(),
                     host: "mini".into(),
-                    cwd: Some("/Volumes/Tabletop/Office/OwO/owo-mux".into()),
+                    cwd: Some("/Volumes/Data/Office/OwO/owo-mux".into()),
                     agent: Some("agy".into()),
                 },
             ],
@@ -431,7 +429,7 @@ fn plan_preset_launch_is_idempotent_and_skips_existing_folders_and_sessions() {
         "Spec",
         "mini",
         Some("folder-1"),
-        Some("/Volumes/Tabletop/Office/OwO/owo-spec"),
+        Some("/Volumes/Data/Office/OwO/owo-spec"),
         Some("agy"),
     )];
 
@@ -440,14 +438,14 @@ fn plan_preset_launch_is_idempotent_and_skips_existing_folders_and_sessions() {
             folder: Some("OwO".into()),
             title: "Spec".into(),
             host: "mini".into(),
-            cwd: Some("/Volumes/Tabletop/Office/OwO/owo-spec".into()),
+            cwd: Some("/Volumes/Data/Office/OwO/owo-spec".into()),
             agent: Some("agy".into()),
         },
         WorkspacePresetSession {
             folder: Some("OwO".into()),
             title: "Mux".into(),
             host: "mini".into(),
-            cwd: Some("/Volumes/Tabletop/Office/OwO/owo-mux".into()),
+            cwd: Some("/Volumes/Data/Office/OwO/owo-mux".into()),
             agent: Some("agy".into()),
         },
         WorkspacePresetSession {
@@ -512,7 +510,7 @@ fn snapshot_workspace_preset_excludes_helper_webview_and_external_app_sessions()
         "Spec",
         "mini",
         Some("folder-1"),
-        Some("/Volumes/Tabletop/Office/OwO/owo-spec"),
+        Some("/Volumes/Data/Office/OwO/owo-spec"),
         Some("agy"),
     );
 
@@ -530,7 +528,7 @@ fn snapshot_workspace_preset_excludes_helper_webview_and_external_app_sessions()
     assert_eq!(preset.sessions[0].host, "mini");
     assert_eq!(
         preset.sessions[0].cwd.as_deref(),
-        Some("/Volumes/Tabletop/Office/OwO/owo-spec")
+        Some("/Volumes/Data/Office/OwO/owo-spec")
     );
     assert_eq!(preset.sessions[0].agent.as_deref(), Some("agy"));
     Ok(())

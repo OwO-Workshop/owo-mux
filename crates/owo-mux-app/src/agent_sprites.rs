@@ -50,6 +50,12 @@ const OPEN_CLI_CYAN: [u8; 4] = [57, 197, 207, 255];
 const OPEN_CLI_GLYPH_BRIGHT: [u8; 4] = [236, 234, 228, 255];
 /// Alert coral glyph RGBA for `OpenCli` in `BuddyPose::Alarmed` (`#FF6A5C`).
 const OPEN_CLI_ALERT: [u8; 4] = [255, 106, 92, 255];
+/// Moonlit indigo primary chassis RGBA for `Kimi` (`#6366F1`).
+const KIMI_CHASSIS: [u8; 4] = [99, 102, 241, 255];
+/// Soft periwinkle highlight top trim RGBA for `Kimi` (`#A5B4FC`).
+const KIMI_CHASSIS_TOP: [u8; 4] = [165, 180, 252, 255];
+/// Ice-blue visor glyph RGBA for `Kimi` (`#93C5FD`).
+const KIMI_GLYPH: [u8; 4] = [147, 197, 253, 255];
 /// Logical pixel-art grid edge length upscaled 2x nearest-neighbor for pixel sprites (`ClaudeCode`, `OpenCli`, `Shell`).
 const PIXEL_GRID_DIM: usize = 32;
 /// Integer upscale factor turning 32x32 pixel grids into crisp 64x64 Retina BGRA8 buffers.
@@ -164,9 +170,8 @@ pub fn render_agent_buddy_bgra(
         DetectedAgentKind::GeminiCli => render_gemini_star_bgra(pose, frame, true),
         DetectedAgentKind::Codex => render_codex_knot_bgra(pose, frame),
         DetectedAgentKind::Grok => render_grok_slash_bgra(pose, frame),
-        DetectedAgentKind::Kimi | DetectedAgentKind::OpenCli => {
-            render_open_cli_buddy_bgra(pose, frame)
-        }
+        DetectedAgentKind::Kimi => render_open_cli_buddy_bgra(pose, frame, true),
+        DetectedAgentKind::OpenCli => render_open_cli_buddy_bgra(pose, frame, false),
         DetectedAgentKind::Shell => render_shell_buddy_bgra(pose, frame),
     }
 }
@@ -784,9 +789,14 @@ fn render_grok_slash_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
     })
 }
 
-/// Renders the open-source CLI agent pixel companion (`OpenCli`: brass chassis with glowing cyan `< >` visor).
-fn render_open_cli_buddy_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
+/// Renders the open-source CLI / Kimi pixel companion (brass/cyan for `OpenCli`, moonlit indigo for `Kimi`).
+fn render_open_cli_buddy_bgra(pose: BuddyPose, frame: usize, kimi: bool) -> Vec<u8> {
     let mut grid = PixelGrid32::new();
+    let (chassis, chassis_top, glyph_base) = if kimi {
+        (KIMI_CHASSIS, KIMI_CHASSIS_TOP, KIMI_GLYPH)
+    } else {
+        (OPEN_CLI_BRASS, OPEN_CLI_BRASS_TOP, OPEN_CLI_CYAN)
+    };
     let (dx, dy) = match pose {
         BuddyPose::Typing => (
             0,
@@ -807,17 +817,17 @@ fn render_open_cli_buddy_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
     let y1 = 23 + dy;
 
     let antenna_bob = i32::from(pose == BuddyPose::Typing && frame.is_multiple_of(2));
-    grid.fill_rect(x0 + 3, y0 - 3 + antenna_bob, x0 + 5, y0, OPEN_CLI_BRASS);
+    grid.fill_rect(x0 + 3, y0 - 3 + antenna_bob, x0 + 5, y0, chassis);
     grid.fill_rect(
         x1 - 5,
         y0 - 3 + (1 - antenna_bob),
         x1 - 3,
         y0,
-        OPEN_CLI_BRASS,
+        chassis,
     );
 
-    grid.fill_rect(x0, y0, x1, y1, OPEN_CLI_BRASS);
-    grid.fill_rect(x0 + 1, y0, x1 - 1, y0 + 2, OPEN_CLI_BRASS_TOP);
+    grid.fill_rect(x0, y0, x1, y1, chassis);
+    grid.fill_rect(x0 + 1, y0, x1 - 1, y0 + 2, chassis_top);
     grid.fill_rect(x0 + 2, y0 + 3, x1 - 2, y1 - 2, OPEN_CLI_VISOR);
 
     let foot_lift = match pose {
@@ -825,15 +835,15 @@ fn render_open_cli_buddy_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
         BuddyPose::Alarmed => i32::from(frame.is_multiple_of(2)),
         _ => 0,
     };
-    grid.fill_rect(x0 + 4, y1, x0 + 7, y1 + 2 - foot_lift, OPEN_CLI_BRASS);
-    grid.fill_rect(x1 - 7, y1, x1 - 4, y1 + 2 - foot_lift, OPEN_CLI_BRASS);
+    grid.fill_rect(x0 + 4, y1, x0 + 7, y1 + 2 - foot_lift, chassis);
+    grid.fill_rect(x1 - 7, y1, x1 - 4, y1 + 2 - foot_lift, chassis);
 
     grid.apply_outline(SHELL_OUTLINE);
 
     let glyph = match pose {
         BuddyPose::Alarmed => OPEN_CLI_ALERT,
         BuddyPose::Typing if frame.is_multiple_of(4) => OPEN_CLI_GLYPH_BRIGHT,
-        _ => OPEN_CLI_CYAN,
+        _ => glyph_base,
     };
     let gy = y0 + 6;
     let lx = x0 + 4;

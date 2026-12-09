@@ -29149,11 +29149,11 @@ command = "true"
     }
 
     #[test]
-    fn commit_sidebar_drag_drop_moving_last_session_out_of_folder_keeps_empty_folder()
+    fn commit_sidebar_drag_drop_moving_last_session_out_of_folder_prunes_empty_folder()
     -> Result<(), CoreError> {
         let mut runtime = build_sim_runtime()?;
         let s1 = runtime.spawn_local_session("solo".into(), None)?;
-        let folder = runtime.create_folder("Keep Me")?;
+        let folder = runtime.create_folder("Prune Me")?;
         runtime.set_session_folder(s1, Some(&folder.id))?;
 
         let spans = vec![
@@ -29194,8 +29194,7 @@ command = "true"
                 .and_then(|s| s.folder_id.as_deref()),
             None
         );
-        assert_eq!(runtime.controller().folders().len(), 1);
-        assert_eq!(runtime.controller().folders()[0].id, folder.id);
+        assert!(runtime.controller().folders().is_empty());
         Ok(())
     }
 
@@ -31066,11 +31065,11 @@ command = "true"
 
         // Skips an unreachable host and returns the first matching remote repo slug.
         let resolved = probe_fallback_remote_hosts(
-            "/Volumes/Tabletop/Office/OwO/owo-spec",
+            "/Volumes/Data/Office/OwO/owo-spec",
             &hosts,
             |alias, _, dir| match alias {
                 "offline" => Err(CoreError::backend("ssh offline", "connection refused")),
-                "mini" if dir == "/Volumes/Tabletop/Office/OwO/owo-spec" => {
+                "mini" if dir == "/Volumes/Data/Office/OwO/owo-spec" => {
                     Ok(Some(expected.clone()))
                 }
                 _ => Ok(None),
@@ -31080,7 +31079,7 @@ command = "true"
 
         // Returns Err when every host fails with a transport error so negative cache isn't poisoned.
         let all_err = probe_fallback_remote_hosts(
-            "/Volumes/Tabletop/Office/OwO/owo-spec",
+            "/Volumes/Data/Office/OwO/owo-spec",
             &hosts,
             |alias, _, _| Err(CoreError::backend(format!("ssh {alias}"), "timeout")),
         );
@@ -31088,7 +31087,7 @@ command = "true"
 
         // Returns Ok(None) when at least one host succeeded cleanly with no repo match.
         let clean_none = probe_fallback_remote_hosts(
-            "/Volumes/Tabletop/not-a-repo",
+            "/Volumes/Data/not-a-repo",
             &hosts,
             |alias, _, _| match alias {
                 "offline" => Err(CoreError::backend("ssh offline", "timeout")),

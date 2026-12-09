@@ -5461,6 +5461,57 @@ fn query_process_bsd_info(pid: u32) -> Option<(u32, Option<u32>)> {
     Some((info.pbi_ppid, tdev))
 }
 
+/// Fallback parent-PID lookup via macOS `sysctl([CTL_KERN, KERN_PROC, KERN_PROC_PID, pid])`.
+///
+/// `proc_pidinfo(PROC_PIDTBSDINFO)` returns `EPERM` when walking across a cross-UID ancestor
+/// such as a root-owned `sshd-session [priv]` process; `KERN_PROC_PID` reads the kernel-owned
+/// `kinfo_proc.kp_eproc.e_ppid` across UID boundaries while still failing closed on missing PIDs.
+#[cfg(target_os = "macos")]
+fn query_parent_pid_via_sysctl(pid: u32) -> Option<u32> {
+    const CTL_KERN: c_int = 1;
+    const KERN_PROC: c_int = 14;
+    const KERN_PROC_PID: c_int = 1;
+    const KINFO_PROC_BYTES: usize = 648;
+    const KINFO_PROC_PPID_OFFSET: usize = 560;
+
+    unsafe extern "C" {
+        fn sysctl(
+            name: *mut c_int,
+            namelen: u32,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    let pid_i32 = c_int::try_from(pid).ok()?;
+    if pid_i32 <= 0 {
+        return None;
+    }
+    let mut mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid_i32];
+    let mut buf = [0u8; KINFO_PROC_BYTES];
+    let mut len = buf.len();
+    let rc = unsafe {
+        sysctl(
+            mib.as_mut_ptr(),
+            4,
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len != KINFO_PROC_BYTES {
+        return None;
+    }
+    let ppid_bytes: [u8; 4] = buf[KINFO_PROC_PPID_OFFSET..KINFO_PROC_PPID_OFFSET + 4]
+        .try_into()
+        .ok()?;
+    let ppid = i32::from_ne_bytes(ppid_bytes);
+    u32::try_from(ppid).ok()
+}
+
 /// Classifies whether an accepted `UnixStream` originates from inside an active OwO Mux PTY and
 /// resolves its owning `SessionId`, failing closed (`ControlPeerOrigin::Unverified`) on errors.
 #[cfg(target_os = "macos")]
@@ -5489,7 +5540,9 @@ fn classify_stream_peer_origin(
         }
     }
     classify_peer_origin_with_session(peer_pid, peer_tdev, &snapshot, &tdev_to_root_pid, |pid| {
-        query_process_bsd_info(pid).map(|(ppid, _)| ppid)
+        query_process_bsd_info(pid)
+            .map(|(ppid, _)| ppid)
+            .or_else(|| query_parent_pid_via_sysctl(pid))
     })
 }
 
