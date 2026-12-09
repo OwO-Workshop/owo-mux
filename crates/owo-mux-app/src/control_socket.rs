@@ -31,7 +31,10 @@ use owo_mux_core::{
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
 use crate::macos_window::StageRectHub;
-use crate::owod_client::{OwodClientConfig, OwodClientHandle, should_auto_connect_owod};
+use crate::owod_client::{
+    ConfigChangedCallback, EchoSuppressor, OwodClientConfig, OwodClientHandle,
+    should_auto_connect_owod,
+};
 
 /// Strict POSIX file permissions for `control.sock` (`rw-------`, user-only).
 const CONTROL_SOCKET_MODE: u32 = 0o600;
@@ -371,6 +374,36 @@ impl UnixControlListener {
     where
         F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
     {
+        Self::bind_with_approvals_and_config(
+            socket_path,
+            policy,
+            heartbeat,
+            pty_sessions,
+            stage_hub,
+            on_card_staged,
+            Arc::new(Mutex::new(EchoSuppressor::new())),
+            None,
+            dispatcher,
+        )
+    }
+
+    /// Binds a user-only `0o600` Unix domain socket and wires shared `(file, blake3)` echo
+    /// suppression and `config.changed` hot-reload callbacks into the background `owod.sock` client.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_with_approvals_and_config<F>(
+        socket_path: PathBuf,
+        policy: McpPolicy,
+        heartbeat: Arc<UiHeartbeat>,
+        pty_sessions: PtySessionPidProvider,
+        stage_hub: Option<Arc<StageRectHub>>,
+        on_card_staged: Option<ApprovalStagedCallback>,
+        echo_suppressor: Arc<Mutex<EchoSuppressor>>,
+        on_config_changed: Option<ConfigChangedCallback>,
+        dispatcher: F,
+    ) -> Result<Self, ControlError>
+    where
+        F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
+    {
         validate_unix_socket_path(&socket_path)?;
         ensure_existing_path_not_unsafe(&socket_path)?;
         prepare_socket_directory(&socket_path)?;
@@ -421,7 +454,7 @@ impl UnixControlListener {
 
         let owod_client = if should_auto_connect_owod(&socket_path) {
             let owod_policy_provider = Arc::new(move || policy);
-            let owod_config = OwodClientConfig::with_defaults(
+            let mut owod_config = OwodClientConfig::with_defaults(
                 owod_policy_provider,
                 Arc::clone(&heartbeat),
                 Arc::clone(&pty_sessions),
@@ -429,6 +462,8 @@ impl UnixControlListener {
                 on_card_staged.clone(),
                 Arc::clone(&dispatch_arc),
             );
+            owod_config.echo_suppressor = echo_suppressor;
+            owod_config.on_config_changed = on_config_changed;
             match OwodClientHandle::spawn(owod_config) {
                 Ok(handle) => Some(handle),
                 Err(err) => {

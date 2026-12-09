@@ -1,0 +1,622 @@
+//! Pillar 1 `QOS_CLASS_UTILITY` `kqueue` (`EVFILT_VNODE`) watcher for `~/.config/owo/{owo.toml,mux.toml}`.
+//!
+//! Watches both the directory vnode (for creations and atomic renames) and the individual config file
+//! vnodes (for in-place writes), blocking with zero wakeups while idle (0% idle CPU) and waking
+//! immediately via `EVFILT_USER` on `Drop`. Deduplicates against `owod` via `(file, blake3)`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use owo_mux_core::{
+    MUX_CONFIG_FILE_NAME, OWO_SHARED_CONFIG_FILE_NAME, read_config_file_blake3_bounded,
+};
+
+use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
+use crate::owod_client::EchoSuppressor;
+
+/// Config filenames watched inside `~/.config/owo/`.
+const WATCHED_CONFIG_FILES: [&str; 2] = [OWO_SHARED_CONFIG_FILE_NAME, MUX_CONFIG_FILE_NAME];
+
+/// Non-echo config change event emitted by `owod` or the standalone `kqueue` watcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigReloadEvent {
+    pub file: String,
+    pub blake3: String,
+}
+
+/// Callback invoked whenever a non-echo `owo.toml` or `mux.toml` change is observed.
+pub type ConfigReloadCallback = Arc<dyn Fn(ConfigReloadEvent) + Send + Sync>;
+
+/// Owned background `QOS_CLASS_UTILITY` `kqueue` (`EVFILT_VNODE`) watcher on `~/.config/owo/`.
+pub struct ConfigDirWatcher {
+    stop: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    kq_fd: Option<Arc<std::os::fd::OwnedFd>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ConfigDirWatcher {
+    /// Seeds `echo_suppressor` with current on-disk hashes and spawns the `kqueue` watcher thread.
+    pub fn spawn(
+        config_dir: PathBuf,
+        echo_suppressor: Arc<Mutex<EchoSuppressor>>,
+        on_reload: ConfigReloadCallback,
+    ) -> Result<Self, String> {
+        seed_initial_hashes(&config_dir, &echo_suppressor);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+
+        #[cfg(target_os = "macos")]
+        {
+            let kq = Arc::new(macos_kq::create_kqueue()?);
+            macos_kq::register_stop_event(&kq)?;
+            let mut watched = macos_kq::WatchedDescriptors::new();
+            watched.refresh(&kq, &config_dir);
+            let thread_kq = Arc::clone(&kq);
+            let thread = thread::Builder::new()
+                .name("owo-mux-config-kqueue".into())
+                .spawn(move || {
+                    apply_thread_qos(ThreadQosClass::Utility);
+                    macos_kq::run_kqueue_loop(
+                        &thread_kq,
+                        watched,
+                        &config_dir,
+                        &echo_suppressor,
+                        &on_reload,
+                        &thread_stop,
+                    );
+                })
+                .map_err(|err| format!("failed to spawn config kqueue watcher thread: {err}"))?;
+            Ok(Self {
+                stop,
+                kq_fd: Some(kq),
+                thread: Some(thread),
+            })
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let thread = thread::Builder::new()
+                .name("owo-mux-config-watch".into())
+                .spawn(move || {
+                    apply_thread_qos(ThreadQosClass::Utility);
+                    fallback::run_fallback_loop(
+                        &config_dir,
+                        &echo_suppressor,
+                        &on_reload,
+                        &thread_stop,
+                    );
+                })
+                .map_err(|err| format!("failed to spawn config watcher thread: {err}"))?;
+            Ok(Self {
+                stop,
+                thread: Some(thread),
+            })
+        }
+    }
+}
+
+impl Drop for ConfigDirWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        if let Some(ref kq) = self.kq_fd {
+            macos_kq::trigger_stop_event(kq);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn seed_initial_hashes(config_dir: &Path, echo_suppressor: &Arc<Mutex<EchoSuppressor>>) {
+    for file_name in WATCHED_CONFIG_FILES {
+        let path = config_dir.join(file_name);
+        if let Ok(Some((_, digest))) = read_config_file_blake3_bounded(&path)
+            && let Ok(mut sup) = echo_suppressor.lock()
+        {
+            sup.record_local_hash(file_name, &digest);
+        }
+    }
+}
+
+fn scan_config_dir(
+    config_dir: &Path,
+    echo_suppressor: &Arc<Mutex<EchoSuppressor>>,
+    on_reload: &ConfigReloadCallback,
+) {
+    for file_name in WATCHED_CONFIG_FILES {
+        let path = config_dir.join(file_name);
+        match read_config_file_blake3_bounded(&path) {
+            Ok(Some((_, digest))) => {
+                let should_reload = echo_suppressor
+                    .lock()
+                    .map(|mut sup| sup.should_apply(file_name, &digest))
+                    .unwrap_or(false);
+                if should_reload {
+                    on_reload(ConfigReloadEvent {
+                        file: file_name.into(),
+                        blake3: digest,
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("owo-mux: config watcher refused {}: {err}", path.display());
+            }
+        }
+    }
+}
+
+fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+mod macos_kq {
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::{
+        ConfigReloadCallback, WATCHED_CONFIG_FILES, nearest_existing_dir, scan_config_dir,
+    };
+    use crate::owod_client::EchoSuppressor;
+
+    const O_EVTONLY: c_int = 0x0000_8000;
+    const O_DIRECTORY: c_int = 0x0010_0000;
+    const O_NOFOLLOW: c_int = 0x0000_0100;
+    const O_CLOEXEC: c_int = 0x0100_0000;
+
+    const EVFILT_VNODE: i16 = -4;
+    const EVFILT_USER: i16 = -10;
+    const EV_ADD: u16 = 0x0001;
+    const EV_ENABLE: u16 = 0x0004;
+    const EV_CLEAR: u16 = 0x0020;
+    const NOTE_TRIGGER: u32 = 0x0100_0000;
+    const VNODE_FFLAGS: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0020;
+
+    const STOP_USER_IDENT: usize = 1;
+    const DEBOUNCE_NS: i64 = 2_000_000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Kevent {
+        ident: usize,
+        filter: i16,
+        flags: u16,
+        fflags: u32,
+        data: isize,
+        udata: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    unsafe extern "C" {
+        fn kqueue() -> c_int;
+        fn kevent(
+            kq: c_int,
+            changelist: *const Kevent,
+            nchanges: c_int,
+            eventlist: *mut Kevent,
+            nevents: c_int,
+            timeout: *const Timespec,
+        ) -> c_int;
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+    }
+
+    fn zero_kevent() -> Kevent {
+        Kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }
+    }
+
+    pub(super) fn create_kqueue() -> Result<OwnedFd, String> {
+        let raw = unsafe { kqueue() };
+        if raw < 0 {
+            return Err(format!(
+                "kqueue() failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    pub(super) fn register_stop_event(kq: &OwnedFd) -> Result<(), String> {
+        let change = Kevent {
+            ident: STOP_USER_IDENT,
+            filter: EVFILT_USER,
+            flags: EV_ADD | EV_ENABLE | EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            kevent(
+                kq.as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            return Err(format!(
+                "EVFILT_USER registration failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn trigger_stop_event(kq: &OwnedFd) {
+        let change = Kevent {
+            ident: STOP_USER_IDENT,
+            filter: EVFILT_USER,
+            flags: 0,
+            fflags: NOTE_TRIGGER,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = kevent(
+                kq.as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            );
+        }
+    }
+
+    fn open_evtonly(path: &Path, is_dir: bool) -> Option<OwnedFd> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut flags = O_EVTONLY | O_NOFOLLOW | O_CLOEXEC;
+        if is_dir {
+            flags |= O_DIRECTORY;
+        }
+        let raw = unsafe { open(c_path.as_ptr(), flags) };
+        if raw < 0 {
+            return None;
+        }
+        Some(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    fn register_vnode(kq: &OwnedFd, fd: &OwnedFd) -> bool {
+        let change = Kevent {
+            ident: fd.as_raw_fd() as usize,
+            filter: EVFILT_VNODE,
+            flags: EV_ADD | EV_ENABLE | EV_CLEAR,
+            fflags: VNODE_FFLAGS,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            kevent(
+                kq.as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        rc >= 0
+    }
+
+    pub(super) struct WatchedDescriptors {
+        dir_path: Option<PathBuf>,
+        dir_fd: Option<OwnedFd>,
+        file_fds: Vec<OwnedFd>,
+    }
+
+    impl WatchedDescriptors {
+        pub(super) fn new() -> Self {
+            Self {
+                dir_path: None,
+                dir_fd: None,
+                file_fds: Vec::new(),
+            }
+        }
+
+        pub(super) fn refresh(&mut self, kq: &OwnedFd, config_dir: &Path) {
+            self.file_fds.clear();
+            let target_dir = if config_dir.is_dir() {
+                Some(config_dir.to_path_buf())
+            } else {
+                nearest_existing_dir(config_dir)
+            };
+            if target_dir != self.dir_path || self.dir_fd.is_none() {
+                self.dir_fd = target_dir
+                    .as_deref()
+                    .and_then(|dir| open_evtonly(dir, true))
+                    .filter(|fd| register_vnode(kq, fd));
+                self.dir_path = if self.dir_fd.is_some() {
+                    target_dir
+                } else {
+                    None
+                };
+            }
+            if self.dir_path.as_deref() == Some(config_dir) {
+                for file_name in WATCHED_CONFIG_FILES {
+                    let path = config_dir.join(file_name);
+                    if let Some(fd) = open_evtonly(&path, false)
+                        && register_vnode(kq, &fd)
+                    {
+                        self.file_fds.push(fd);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn run_kqueue_loop(
+        kq: &OwnedFd,
+        mut watched: WatchedDescriptors,
+        config_dir: &Path,
+        echo_suppressor: &Arc<Mutex<EchoSuppressor>>,
+        on_reload: &ConfigReloadCallback,
+        stop: &Arc<AtomicBool>,
+    ) {
+        let mut events = [zero_kevent(); 8];
+        let debounce = Timespec {
+            tv_sec: 0,
+            tv_nsec: DEBOUNCE_NS,
+        };
+
+        while !stop.load(Ordering::Acquire) {
+            let n = unsafe {
+                kevent(
+                    kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as c_int,
+                    std::ptr::null(),
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                continue;
+            }
+
+            let count = (n as usize).min(events.len());
+            if events[..count]
+                .iter()
+                .any(|ev| ev.filter == EVFILT_USER && ev.ident == STOP_USER_IDENT)
+                || stop.load(Ordering::Acquire)
+            {
+                break;
+            }
+
+            loop {
+                let more = unsafe {
+                    kevent(
+                        kq.as_raw_fd(),
+                        std::ptr::null(),
+                        0,
+                        events.as_mut_ptr(),
+                        events.len() as c_int,
+                        &debounce,
+                    )
+                };
+                if more <= 0 {
+                    break;
+                }
+                let more_count = (more as usize).min(events.len());
+                if events[..more_count]
+                    .iter()
+                    .any(|ev| ev.filter == EVFILT_USER && ev.ident == STOP_USER_IDENT)
+                {
+                    return;
+                }
+            }
+
+            if config_dir.is_dir() {
+                scan_config_dir(config_dir, echo_suppressor, on_reload);
+            }
+            watched.refresh(kq, config_dir);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod fallback {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use owo_ctl::DirWatcher;
+
+    use super::{ConfigReloadCallback, nearest_existing_dir, scan_config_dir};
+    use crate::owod_client::EchoSuppressor;
+
+    const FALLBACK_WAIT_SLICE: Duration = Duration::from_millis(250);
+
+    pub(super) fn run_fallback_loop(
+        config_dir: &Path,
+        echo_suppressor: &Arc<Mutex<EchoSuppressor>>,
+        on_reload: &ConfigReloadCallback,
+        stop: &Arc<AtomicBool>,
+    ) {
+        let mut watched_path: Option<PathBuf> = None;
+        let mut watcher: Option<DirWatcher> = None;
+        while !stop.load(Ordering::SeqCst) {
+            let target_dir = if config_dir.is_dir() {
+                Some(config_dir.to_path_buf())
+            } else {
+                nearest_existing_dir(config_dir)
+            };
+            if target_dir != watched_path {
+                watcher = target_dir
+                    .as_deref()
+                    .and_then(|dir| DirWatcher::new(dir).ok());
+                watched_path = if watcher.is_some() { target_dir } else { None };
+            }
+            if let Some(ref mut dir_watcher) = watcher {
+                if matches!(dir_watcher.wait_change(FALLBACK_WAIT_SLICE), Ok(true))
+                    && config_dir.is_dir()
+                {
+                    scan_config_dir(config_dir, echo_suppressor, on_reload);
+                }
+            } else {
+                thread::sleep(FALLBACK_WAIT_SLICE);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::mpsc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use owo_mux_core::{
+        HostId, RemoteHostConfig, add_remote_host_to_config_path_with_hash, blake3_hex,
+    };
+
+    use super::*;
+
+    fn temp_config_dir(label: &str) -> Result<PathBuf, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|err| err.to_string())?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "owo-mux-cfg-watch-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn kqueue_watcher_detects_owo_and_mux_toml_edits_standalone() -> Result<(), String> {
+        let dir = temp_config_dir("standalone")?;
+        let sup = Arc::new(Mutex::new(EchoSuppressor::new()));
+        let (tx, rx) = mpsc::channel();
+        let _watcher = ConfigDirWatcher::spawn(
+            dir.clone(),
+            Arc::clone(&sup),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )?;
+
+        let owo_body = "[theme]\npreset = \"tokyo_night\"\n";
+        fs::write(dir.join("owo.toml"), owo_body).map_err(|err| err.to_string())?;
+        let ev1 = rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|err| format!("timed out waiting for owo.toml event: {err}"))?;
+        assert_eq!(ev1.file, "owo.toml");
+        assert_eq!(ev1.blake3, blake3_hex(owo_body.as_bytes()));
+
+        let mux_body = "schema_version = 1\n[theme]\npreset = \"nord\"\n";
+        fs::write(dir.join("mux.toml"), mux_body).map_err(|err| err.to_string())?;
+        let ev2 = rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|err| format!("timed out waiting for mux.toml event: {err}"))?;
+        assert_eq!(ev2.file, "mux.toml");
+        assert_eq!(ev2.blake3, blake3_hex(mux_body.as_bytes()));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn kqueue_watcher_suppresses_echo_for_local_mux_write() -> Result<(), String> {
+        let dir = temp_config_dir("echo")?;
+        let sup = Arc::new(Mutex::new(EchoSuppressor::new()));
+        let (tx, rx) = mpsc::channel();
+        let _watcher = ConfigDirWatcher::spawn(
+            dir.clone(),
+            Arc::clone(&sup),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )?;
+
+        let host = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")
+            .map_err(|err| err.to_string())?;
+        let mux_path = dir.join("mux.toml");
+        let digest = add_remote_host_to_config_path_with_hash(&mux_path, &host)
+            .map_err(|err| err.to_string())?;
+        if let Ok(mut guard) = sup.lock() {
+            guard.record_local_hash("mux.toml", &digest);
+        }
+
+        assert!(rx.recv_timeout(Duration::from_millis(350)).is_err());
+
+        let external_body = "schema_version = 1\n[theme]\npreset = \"catppuccin_mocha\"\n";
+        fs::write(&mux_path, external_body).map_err(|err| err.to_string())?;
+        let ev = rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|err| format!("expected external edit reload: {err}"))?;
+        assert_eq!(ev.file, "mux.toml");
+        assert_eq!(ev.blake3, blake3_hex(external_body.as_bytes()));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_echo_suppressor_deduplicates_owod_and_kqueue_events() -> Result<(), String> {
+        let dir = temp_config_dir("dedup")?;
+        let sup = Arc::new(Mutex::new(EchoSuppressor::new()));
+        let (tx, rx) = mpsc::channel();
+        let _watcher = ConfigDirWatcher::spawn(
+            dir.clone(),
+            Arc::clone(&sup),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )?;
+
+        let owo_body = "[theme]\npreset = \"solarized_dark\"\n";
+        let expected_hash = blake3_hex(owo_body.as_bytes());
+        let owod_applied = sup
+            .lock()
+            .map(|mut guard| guard.should_apply("owo.toml", &expected_hash))
+            .unwrap_or(false);
+        assert!(owod_applied);
+
+        fs::write(dir.join("owo.toml"), owo_body).map_err(|err| err.to_string())?;
+        assert!(rx.recv_timeout(Duration::from_millis(350)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

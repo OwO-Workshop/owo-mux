@@ -227,6 +227,66 @@ test_info_plist_valid_and_required_keys() {
     assert_eq "$(plist_value "${plist}" OwOComponent:capabilities:3)" "external-app-dock" "OwOComponent.capabilities[3]"
 }
 
+test_component_manifest_valid_and_schema_compliant() {
+    local manifest="${REPO_ROOT}/packaging/owo-component.json"
+    local component_schema="${REPO_ROOT}/.owo-spec/schemas/v1/component-manifest.schema.json"
+    local mux_schema="${REPO_ROOT}/.owo-spec/schemas/v1/mux.schema.json"
+    assert_file_exists "${manifest}"
+    assert_file_exists "${component_schema}"
+    assert_file_exists "${mux_schema}"
+
+    python3 - "${manifest}" "${component_schema}" "${mux_schema}" <<'PY'
+import json
+import re
+import sys
+
+manifest_path, comp_schema_path, mux_schema_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(manifest_path, "r", encoding="utf-8") as f:
+    m = json.load(f)
+with open(comp_schema_path, "r", encoding="utf-8") as f:
+    comp_schema = json.load(f)
+with open(mux_schema_path, "r", encoding="utf-8") as f:
+    mux_schema = json.load(f)
+
+allowed_top = set(comp_schema["properties"].keys())
+required_top = set(comp_schema["required"])
+actual_top = set(m.keys())
+assert required_top.issubset(actual_top), f"missing required keys: {required_top - actual_top}"
+assert actual_top.issubset(allowed_top), f"unexpected keys: {actual_top - allowed_top}"
+
+assert m["schema_version"] == 1
+assert m["service_id"] == "mux"
+assert m["display_name"] == "OwO Mux"
+assert m["binary_path"] == "Contents/MacOS/owo-mux"
+assert m["direct_socket"] == "~/Library/Application Support/owo/mux/control.sock"
+assert len(m["direct_socket"].encode("utf-8")) <= 103
+assert m["config_file"] == "mux.toml"
+assert m["config_schema_path"] == "mux.schema.json"
+assert m["default_policy_tier"] == "off"
+
+ui = m["ui_surface"]
+assert set(ui.keys()) <= set(comp_schema["$defs"]["uiSurface"]["properties"].keys())
+assert set(comp_schema["$defs"]["uiSurface"]["required"]) <= set(ui.keys())
+assert ui["surface"] == "mux"
+
+purge = m["purge_metadata"]
+assert set(purge.keys()) <= set(comp_schema["$defs"]["purgeMetadata"]["properties"].keys())
+assert purge["runtime_dir"] == "mux"
+assert purge["bundle_id"] == "dev.constdecimalserrno.owo-mux"
+assert purge["tcc_reset"] is True
+
+cold = m["cold_start"]
+assert set(cold.keys()) <= set(comp_schema["$defs"]["coldStart"]["properties"].keys())
+assert cold["kind"] == "app_bundle"
+assert cold["label"] == "dev.constdecimalserrno.owo-mux"
+
+for field_val in [m["binary_path"], m["direct_socket"], m["config_schema_path"], ui["bundle_dir"], ui.get("icon", "")]:
+    assert not re.search(r"(^|/)\.\.(/|$)", field_val), f"traversal found in {field_val}"
+
+assert isinstance(mux_schema, dict) and "$schema" in mux_schema
+PY
+}
+
 test_icon_swift_generates_iconset_backgrounds_and_logo() {
     local dir="$1"
     local modcache="${dir}/swift-modcache"
@@ -334,6 +394,16 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
     assert_file_exists "${app}/Contents/Info.plist"
     assert_file_exists "${app}/Contents/Resources/AppIcon.icns"
     assert_file_exists "${app}/Contents/Resources/uninstall.sh"
+    assert_file_exists "${app}/Contents/Resources/owo-component.json"
+    assert_file_exists "${app}/Contents/Resources/mux.schema.json"
+    if ! cmp -s "${app}/Contents/Resources/owo-component.json" "${REPO_ROOT}/packaging/owo-component.json"; then
+        echo "  packaged owo-component.json differs from packaging/owo-component.json" >&2
+        return 1
+    fi
+    if ! cmp -s "${app}/Contents/Resources/mux.schema.json" "${REPO_ROOT}/.owo-spec/schemas/v1/mux.schema.json"; then
+        echo "  packaged mux.schema.json differs from .owo-spec/schemas/v1/mux.schema.json" >&2
+        return 1
+    fi
     if [[ ! -x "${app}/Contents/Resources/uninstall.sh" ]]; then
         echo "  expected bundled uninstall.sh to be executable" >&2
         return 1
@@ -354,6 +424,16 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
     assert_eq "${icns_magic}" "icns" "AppIcon.icns magic header"
 
     codesign --verify --deep --strict "${app}"
+
+    # Tampering with Contents/Resources/owo-component.json must break codesign sealing.
+    local tampered_app="${dir}/tampered/OwO Mux.app"
+    mkdir -p "${dir}/tampered"
+    ditto "${app}" "${tampered_app}"
+    printf ' ' >> "${tampered_app}/Contents/Resources/owo-component.json"
+    if codesign --verify --deep --strict "${tampered_app}" >/dev/null 2>&1; then
+        echo "  expected tampered owo-component.json to fail codesign --verify --deep --strict" >&2
+        return 1
+    fi
 
     local dmg_format
     dmg_format="$(hdiutil imageinfo "${dmg}" | awk '/Format:/ { print $2; exit }')"
@@ -377,6 +457,8 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
     assert_file_exists "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/MacOS/owo-mux"
     assert_file_exists "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/Resources/AppIcon.icns"
     assert_file_exists "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/Resources/uninstall.sh"
+    assert_file_exists "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/Resources/owo-component.json"
+    assert_file_exists "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/Resources/mux.schema.json"
     if [[ ! -x "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/Resources/uninstall.sh" ]]; then
         echo "  expected mounted DMG uninstall.sh to be executable" >&2
         return 1
@@ -791,6 +873,7 @@ trap 'exit 143' TERM
 run_test test_gitignore_ignores_dist
 run_test test_bash_syntax_packaging_scripts
 run_test test_info_plist_valid_and_required_keys
+run_test test_component_manifest_valid_and_schema_compliant
 run_test test_icon_swift_generates_iconset_backgrounds_and_logo
 run_test test_docs_logo_committed_and_readme_references_it
 run_test test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums

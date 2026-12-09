@@ -34,13 +34,14 @@ use owo_mux_core::{
     FrameTimingRingBuffer, Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue,
     KeepAliveController, KeyModifiers, LayoutPreset, LocalBuddyPack, LocalBuddyPackAsset,
     MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION,
-    MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig, McpPolicy, McpPolicyLoadOutcome,
-    MuxBuiltInSurface, NotificationSettingsUpdate, OwOAddonId, OwOUiSurface, OwOUiWebViewTarget,
-    OwoMuxConfig, PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem,
-    PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot, PersistedSession,
-    PersistedSessionsState, PowerAssertion, PowerSource, PtyThroughputTracker, PumpOutcome,
-    QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
-    RightDrawerTab, SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
+    MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, MUX_CONFIG_FILE_NAME, McpConfig, McpPolicy,
+    McpPolicyLoadOutcome, MuxBuiltInSurface, NotificationSettingsUpdate,
+    OWO_SHARED_CONFIG_FILE_NAME, OwOAddonId, OwOUiSurface, OwOUiWebViewTarget, OwoMuxConfig,
+    PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind,
+    PaletteKeyAction, PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState,
+    PowerAssertion, PowerSource, PtyThroughputTracker, PumpOutcome, QuotaProvider,
+    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact, RightDrawerTab,
+    SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
     SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
     SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
     SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
@@ -55,35 +56,36 @@ use owo_mux_core::{
     TicketsStateSnapshot, TmuxPaneInfo, ToastAction, ToastActionButton, ToastCenter,
     ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
     UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UnixSpeakBridgeClient,
-    UsageCacheState, WebViewBounds, WindowsStateSnapshot,
-    add_remote_host_to_config_path_with_legacy, apply_buddy_note_command,
-    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
-    artifact_kind_wire_name, build_ambient_webview_snapshot, build_attach_pane_palette_item,
-    build_daily_audit_nudge_prompt, build_reopen_session_palette_item,
-    build_sidebar_app_menu_items, build_sidebar_menu_items, build_terminal_text_palette_items,
-    build_ticket_dispatch_prompt, capture_closed_session_history_entry,
-    capture_persisted_sessions_preserving_order, center_view_for_session,
-    clamp_mouse_scroll_multiplier, clamp_terminal_font_size_px, clamp_terminal_padding_px,
-    clear_dismissed_remote_pane, current_epoch_ms, debug_hud_next_deadline_ms,
-    decode_working_directory_path, default_ambient_state_path, default_assets_dir,
-    default_session_history_path, default_sessions_state_path, default_settings_path,
-    detect_owo_speak_installed, encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick,
-    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
-    expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
+    UsageCacheState, WebViewBounds, WindowsStateSnapshot, add_remote_host_to_config_path_with_hash,
+    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
+    apply_restored_session_metadata, artifact_kind_wire_name, build_ambient_webview_snapshot,
+    build_attach_pane_palette_item, build_daily_audit_nudge_prompt,
+    build_reopen_session_palette_item, build_sidebar_app_menu_items, build_sidebar_menu_items,
+    build_terminal_text_palette_items, build_ticket_dispatch_prompt,
+    capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
+    center_view_for_session, clamp_mouse_scroll_multiplier, clamp_terminal_font_size_px,
+    clamp_terminal_padding_px, clear_dismissed_remote_pane, current_epoch_ms,
+    debug_hud_next_deadline_ms, decode_working_directory_path, default_ambient_state_path,
+    default_assets_dir, default_owo_config_dir, default_session_history_path,
+    default_sessions_state_path, default_settings_path, detect_owo_speak_installed,
+    encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick, execute_get_session_status,
+    execute_list_sessions, execute_read_terminal, execute_send_keys, expand_tilde_path,
+    extract_logical_line_at, extract_word_at, file_url_to_html_path,
     find_matching_session_for_configured_app, format_dropped_paths, format_shell_path,
     group_tickets, handle_removed_keep_alive_popover, is_safe_openable_url, is_ticket_sync_stale,
     is_unsafe_paste, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
     load_default_configured_mux_apps, load_default_mcp_policy, load_session_history,
-    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
-    merge_session_telemetry_with_structured, normalize_html_artifact_path,
-    open_artifact_in_browser_response, open_ui_surface_response, parse_local_pack_character_id,
-    persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
-    probe_speak_store_fingerprint, project_status_bar_audit_pill, project_status_bar_folder_name,
-    project_status_bar_for_agent, quota_provider_for_agent, record_dismissed_remote_pane,
-    remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
-    resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
-    resolve_and_parse_ghostty_import, resolve_cmd_hover_link, resolve_launch_invocation,
-    resolve_owo_cli_binary, resolve_relative_artifact_path, resolve_restored_working_directory,
+    load_sessions_state, load_theme_preset_from_config_dir, match_configured_repo_for_dir,
+    merge_repo_ticket_records, merge_session_telemetry_with_structured,
+    normalize_html_artifact_path, open_artifact_in_browser_response, open_ui_surface_response,
+    parse_local_pack_character_id, persisted_adoption_target_index,
+    plan_worktree_dispatch_with_registry, probe_speak_store_fingerprint,
+    project_status_bar_audit_pill, project_status_bar_folder_name, project_status_bar_for_agent,
+    quota_provider_for_agent, record_dismissed_remote_pane,
+    remove_remote_host_from_config_path_with_hash, resolve_active_context_plugin,
+    resolve_active_session_repo, resolve_addon_lifecycle_command, resolve_and_parse_ghostty_import,
+    resolve_cmd_hover_link, resolve_launch_invocation, resolve_owo_cli_binary,
+    resolve_relative_artifact_path, resolve_restored_working_directory,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
     resolve_target_session_id, sanitize_speak_terminal_insert_text,
     select_agy_quota_pool_for_model, serialize_ambient_state, serialize_ambients_list_payload,
@@ -105,12 +107,12 @@ use owo_mux_core::{
 use owo_mux_core::{
     KanbanSnapshotInput, KanbanWebViewAction, SessionTrackerSnapshotInput,
     SessionTrackerWebViewAction, SystemMonitorHostSummary, SystemMonitorSnapshotInput,
-    SystemMonitorWebViewAction, build_kanban_webview_snapshot,
+    SystemMonitorWebViewAction, WorkspacePreset, build_kanban_webview_snapshot,
     build_session_tracker_webview_snapshot, build_system_monitor_webview_snapshot,
     built_in_surface_session_ids, default_workspace_presets_dir, delete_workspace_preset,
-    is_built_in_surface_active, list_workspace_presets, mux_settings_session_ids, mux_settings_ui_state, plan_mux_settings_open,
-    plan_preset_launch, resolve_workspace_preset_sessions, save_workspace_preset,
-    snapshot_workspace_preset, WorkspacePreset,
+    is_built_in_surface_active, list_workspace_presets, mux_settings_session_ids,
+    mux_settings_ui_state, plan_mux_settings_open, plan_preset_launch,
+    resolve_workspace_preset_sessions, save_workspace_preset, snapshot_workspace_preset,
 };
 
 use crate::agent_shim::{apply_harness_status_line, apply_local_session_id, status_line_launcher};
@@ -128,6 +130,7 @@ use crate::artifact_snapshot::{
 };
 use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
 use crate::clipboard_writer::ClipboardWriter;
+use crate::config_watcher::{ConfigDirWatcher, ConfigReloadEvent};
 use crate::control_socket::{self, PtySessionPidProvider, UnixControlListener};
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::file_index::join_workspace_path;
@@ -147,6 +150,7 @@ use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_enviro
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
 use crate::mouse_coalesce::{MouseReport, MouseReportCoalescer};
+use crate::owod_client::{ConfigChangedCallback, EchoSuppressor};
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::panels::ArtifactPreviewStatus;
 use crate::panels::{
@@ -154,19 +158,18 @@ use crate::panels::{
     ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState,
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CenterStageWebViewHost,
     CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HelperPanelProps, HoverLeaveOutcome,
-    PREVIEW_HOVER_DEBOUNCE_MS,
-    PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX,
-    SessionDragReorderState, SessionSectionCollapseState, SidebarContextMenuTarget,
-    SidebarDragSource, SidebarDropTarget, SidebarItemSpan, SpeakFilterTab, SystemMonitorState,
-    TicketsPanelState, TranscriptsPanelState, active_builtin_icon_for_session,
-    apply_buddy_picker_sprite, artifact_row_subtitle, compute_artifact_preview_layout,
-    detect_completed_tickets, detect_installed_agents, drop_slot_to_target_index,
-    error_should_offer_configure_hosts, filter_valid_artifacts, project_panel_tickets_status_bar,
-    render_ambient_sliver, render_buddy_character_picker, render_center_stage_webview_panel,
-    render_command_palette, render_debug_hud_left_overlay, render_debug_hud_right_overlay,
-    render_right_drawer, render_runbook_step_popover, render_sidebar_panel, render_status_bar,
-    render_toast_overlay, sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
-    select_buddy_picker_local_pack, select_buddy_picker_pack,
+    PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
+    RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
+    SessionSectionCollapseState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
+    SidebarItemSpan, SpeakFilterTab, SystemMonitorState, TicketsPanelState, TranscriptsPanelState,
+    active_builtin_icon_for_session, apply_buddy_picker_sprite, artifact_row_subtitle,
+    compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
+    drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
+    project_panel_tickets_status_bar, render_ambient_sliver, render_buddy_character_picker,
+    render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
+    render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
+    render_sidebar_panel, render_status_bar, render_toast_overlay, sanitize_lifecycle_error_output,
+    select_buddy_picker_custom_tab, select_buddy_picker_local_pack, select_buddy_picker_pack,
     toggle_buddy_character_picker_with_local_pack, uses_link_card_preview,
 };
 use crate::persistence_worker::PersistenceWorker;
@@ -747,7 +750,8 @@ impl Render for TerminalPanelView {
             return div().into_any_element();
         };
         shell.update(cx, |shell, shell_cx| {
-            let is_focused = shell.focus_handle.is_focused(window) && !shell.is_docked_helper_focused();
+            let is_focused =
+                shell.focus_handle.is_focused(window) && !shell.is_docked_helper_focused();
             shell
                 .render_terminal_panel(is_focused, shell_cx)
                 .into_any_element()
@@ -1136,6 +1140,12 @@ pub struct CockpitShell {
     control_rx: Option<mpsc::Receiver<PendingControlRequest>>,
     /// Owned `0o600` Unix control socket listener; dropped on shutdown to stop accepting and unlink `control.sock`.
     _control_listener: Option<UnixControlListener>,
+    /// Shared `(file, blake3)` echo suppressor coordinated across local writes, `owod`, and `kqueue`.
+    echo_suppressor: Arc<Mutex<EchoSuppressor>>,
+    /// Receiving end of non-echo `owo.toml` / `mux.toml` reload notifications.
+    config_reload_rx: Option<mpsc::Receiver<ConfigReloadEvent>>,
+    /// Owned Pillar 1 `QOS_CLASS_UTILITY` `kqueue` (`EVFILT_VNODE`) watcher on `~/.config/owo/`.
+    _config_watcher: Option<ConfigDirWatcher>,
     /// Shared set of active OwO Helper `SessionId`s read by `control.sock` `LOCAL_PEERPID` ancestry verification.
     helper_session_ids: Arc<Mutex<HashSet<SessionId>>>,
     /// Shared zero-polling stage-rect pub/sub hub backing `stage-rect` and `watch-stage`.
@@ -1790,13 +1800,44 @@ impl CockpitShell {
             snapshot.helper_session_ids = helpers.clone();
             Some(snapshot)
         });
+        let echo_suppressor = Arc::new(Mutex::new(EchoSuppressor::new()));
+        let (config_reload_tx, config_reload_rx) = mpsc::channel::<ConfigReloadEvent>();
+        let owod_reload_tx = config_reload_tx.clone();
+        let owod_reload_wakeup = control_wakeup_signal.clone();
+        let on_config_changed: ConfigChangedCallback = Arc::new(move |params| {
+            let _ = owod_reload_tx.send(ConfigReloadEvent {
+                file: params.file.clone(),
+                blake3: params.blake3.clone(),
+            });
+            owod_reload_wakeup.signal();
+        });
         let (control_rx, control_listener, control_error) = start_control_socket_listener(
             &options,
             Arc::clone(&ui_heartbeat),
             pty_sessions,
             Some(Arc::clone(&stage_rect_hub)),
-            control_wakeup_signal,
+            control_wakeup_signal.clone(),
+            Arc::clone(&echo_suppressor),
+            Some(on_config_changed),
         );
+        let config_watcher = default_owo_config_dir().and_then(|config_dir| {
+            let kq_reload_tx = config_reload_tx.clone();
+            let kq_reload_wakeup = control_wakeup_signal.clone();
+            match ConfigDirWatcher::spawn(
+                config_dir,
+                Arc::clone(&echo_suppressor),
+                Arc::new(move |event| {
+                    let _ = kq_reload_tx.send(event);
+                    kq_reload_wakeup.signal();
+                }),
+            ) {
+                Ok(watcher) => Some(watcher),
+                Err(err) => {
+                    eprintln!("owo-mux config kqueue watcher disabled: {err}");
+                    None
+                }
+            }
+        });
         if let Some(err_msg) = control_error {
             eprintln!("owo-mux control socket startup error: {err_msg}");
             if last_error.is_none() {
@@ -2007,6 +2048,9 @@ impl CockpitShell {
             ui_heartbeat,
             control_rx,
             _control_listener: control_listener,
+            echo_suppressor,
+            config_reload_rx: Some(config_reload_rx),
+            _config_watcher: config_watcher,
             helper_session_ids,
             stage_rect_hub,
             _stage_workspace_observer: stage_workspace_observer,
@@ -2510,6 +2554,9 @@ impl CockpitShell {
             ui_heartbeat,
             control_rx: None,
             _control_listener: None,
+            echo_suppressor: Arc::new(Mutex::new(EchoSuppressor::new())),
+            config_reload_rx: None,
+            _config_watcher: None,
             helper_session_ids: Arc::new(Mutex::new(HashSet::new())),
             stage_rect_hub: sim_stage_rect_hub,
             _stage_workspace_observer: None,
@@ -4221,7 +4268,7 @@ impl CockpitShell {
                 pending.push(request);
             }
         }
-        let mut ui_changed = false;
+        let mut ui_changed = self.drain_config_reload_events(cx);
         for request in pending {
             if self.control_rx.is_none() {
                 break;
@@ -7021,14 +7068,8 @@ impl CockpitShell {
         let scroll_multiplier = f32::from(clamp_mouse_scroll_multiplier(
             self.app_settings.terminal.mouse_scroll_multiplier,
         ));
-        let (delta_lines, _) = wheel_scroll_lines(
-            event,
-            0.0,
-            false,
-            false,
-            scroll_multiplier,
-            line_height_px,
-        );
+        let (delta_lines, _) =
+            wheel_scroll_lines(event, 0.0, false, false, scroll_multiplier, line_height_px);
         if delta_lines == 0 {
             return;
         }
@@ -7593,9 +7634,7 @@ impl CockpitShell {
         } else {
             let active_changed = previous_active != Some(session_id);
             self.finish_session_focus_change(active_changed, Some(window), true, cx);
-            if !active_changed
-                && let Err(err) = self.center_webview.reload_if_owo_ui_offline()
-            {
+            if !active_changed && let Err(err) = self.center_webview.reload_if_owo_ui_offline() {
                 self.last_error = Some(err.to_string());
             }
         }
@@ -9313,9 +9352,7 @@ impl CockpitShell {
             {
                 Ok(changed) => telemetry_changed |= changed,
                 Err(err) => {
-                    eprintln!(
-                        "owo-mux failed to apply agent session ID for {session_id}: {err}"
-                    );
+                    eprintln!("owo-mux failed to apply agent session ID for {session_id}: {err}");
                 }
             }
         }
@@ -10114,7 +10151,11 @@ impl CockpitShell {
             true,
             self.status_bar_usage_poll_task.is_some(),
             current,
-            Some((&target_host_id, target_provider, active_structured_session_id)),
+            Some((
+                &target_host_id,
+                target_provider,
+                active_structured_session_id,
+            )),
         )
     }
 
@@ -10834,13 +10875,11 @@ impl CockpitShell {
             return Err("Unable to resolve ~/.config/owo/mux.toml ($HOME unset).".into());
         };
 
-        let legacy_config_path = OwoMuxConfig::legacy_default_path();
-        add_remote_host_to_config_path_with_legacy(
-            &config_path,
-            legacy_config_path.as_deref(),
-            &config,
-        )
-        .map_err(|err| err.to_string())?;
+        let digest = add_remote_host_to_config_path_with_hash(&config_path, &config)
+            .map_err(|err| err.to_string())?;
+        if let Ok(mut sup) = self.echo_suppressor.lock() {
+            sup.record_local_hash(MUX_CONFIG_FILE_NAME, &digest);
+        }
 
         let remote_backend = match RemoteTmuxSessionBackend::new_with_wakeup(
             config.clone(),
@@ -10848,13 +10887,19 @@ impl CockpitShell {
         ) {
             Ok(backend) => backend,
             Err(err) => {
-                if let Err(rollback_err) =
-                    remove_remote_host_from_config_path(&config_path, &config.id)
-                {
-                    eprintln!(
-                        "owo-mux failed to roll back mux.toml for host `{}`: {rollback_err}",
-                        config.id
-                    );
+                match remove_remote_host_from_config_path_with_hash(&config_path, &config.id) {
+                    Ok(Some(rollback_digest)) => {
+                        if let Ok(mut sup) = self.echo_suppressor.lock() {
+                            sup.record_local_hash(MUX_CONFIG_FILE_NAME, &rollback_digest);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(rollback_err) => {
+                        eprintln!(
+                            "owo-mux failed to roll back mux.toml for host `{}`: {rollback_err}",
+                            config.id
+                        );
+                    }
                 }
                 return Err(err.to_string());
             }
@@ -10868,10 +10913,18 @@ impl CockpitShell {
                 backend.finish_shutdown();
             })
             .detach();
-            if let Err(rollback_err) = remove_remote_host_from_config_path(&config_path, &host_id) {
-                eprintln!(
-                    "owo-mux failed to roll back mux.toml for host `{host_id}`: {rollback_err}"
-                );
+            match remove_remote_host_from_config_path_with_hash(&config_path, &host_id) {
+                Ok(Some(rollback_digest)) => {
+                    if let Ok(mut sup) = self.echo_suppressor.lock() {
+                        sup.record_local_hash(MUX_CONFIG_FILE_NAME, &rollback_digest);
+                    }
+                }
+                Ok(None) => {}
+                Err(rollback_err) => {
+                    eprintln!(
+                        "owo-mux failed to roll back mux.toml for host `{host_id}`: {rollback_err}"
+                    );
+                }
             }
             return Err(err.to_string());
         }
@@ -10916,13 +10969,12 @@ impl CockpitShell {
             return Err("Unable to resolve ~/.config/owo/mux.toml ($HOME unset).".into());
         };
 
-        let legacy_config_path = OwoMuxConfig::legacy_default_path();
-        remove_remote_host_from_config_path_with_legacy(
-            &config_path,
-            legacy_config_path.as_deref(),
-            host_id,
-        )
-        .map_err(|err| err.to_string())?;
+        if let Some(digest) = remove_remote_host_from_config_path_with_hash(&config_path, host_id)
+            .map_err(|err| err.to_string())?
+            && let Ok(mut sup) = self.echo_suppressor.lock()
+        {
+            sup.record_local_hash(MUX_CONFIG_FILE_NAME, &digest);
+        }
 
         let detached_session_ids = self
             .runtime
@@ -12848,9 +12900,10 @@ impl CockpitShell {
             .hosts()
             .iter()
             .filter_map(|host| match &host.kind {
-                HostKind::RemoteSsh { alias } => {
-                    Some((alias.clone(), self.remote_host_configs.get(&host.id).cloned()))
-                }
+                HostKind::RemoteSsh { alias } => Some((
+                    alias.clone(),
+                    self.remote_host_configs.get(&host.id).cloned(),
+                )),
                 HostKind::Local => None,
             })
             .collect()
@@ -13113,7 +13166,10 @@ impl CockpitShell {
                                 .or_insert(root);
                         }
                         shell.tickets.discovered_repos.insert(slug.clone());
-                        shell.tickets.dir_repo_cache.insert(cache_key, Some(slug.clone()));
+                        shell
+                            .tickets
+                            .dir_repo_cache
+                            .insert(cache_key, Some(slug.clone()));
                         if still_active {
                             shell.sync_active_session_repo(cx);
                         } else {
@@ -14177,9 +14233,7 @@ impl CockpitShell {
         let (session_id, created) = self.runtime.open_webview_session(target)?;
         let active_changed = created || previous_active != Some(session_id);
         self.finish_session_focus_change(active_changed, window, false, cx);
-        if !active_changed
-            && let Err(err) = self.center_webview.reload_if_owo_ui_offline()
-        {
+        if !active_changed && let Err(err) = self.center_webview.reload_if_owo_ui_offline() {
             self.last_error = Some(err.to_string());
         }
         self.notify_panels(
@@ -14791,6 +14845,122 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Drains non-echo `owo.toml` / `mux.toml` reload events from `owod` or the standalone `kqueue` watcher.
+    fn drain_config_reload_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.config_reload_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        let mut changed = false;
+        for ev in events {
+            changed |= self.apply_config_reload_event(&ev, cx);
+        }
+        changed
+    }
+
+    /// Applies one non-echo `owo.toml` or `mux.toml` reload event on the UI thread.
+    fn apply_config_reload_event(
+        &mut self,
+        event: &ConfigReloadEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.sim_mode {
+            return false;
+        }
+        let mut changed = false;
+        if (event.file == OWO_SHARED_CONFIG_FILE_NAME || event.file == MUX_CONFIG_FILE_NAME)
+            && let Some(config_dir) = default_owo_config_dir()
+        {
+            let (preset, err) = load_theme_preset_from_config_dir(&config_dir);
+            if let Some(err) = err {
+                eprintln!(
+                    "owo-mux: config hot-reload theme parse warning ({}): {err}",
+                    event.file
+                );
+            }
+            if let Some(next_preset) = preset
+                && next_preset != self.theme_preset
+            {
+                changed |= self.apply_theme_update(Some(next_preset), None, None, cx);
+            }
+        }
+        if event.file == MUX_CONFIG_FILE_NAME {
+            self.reload_configured_apps(cx);
+            if let Ok(bridge_cfg) = TerminalBridgeConfig::load_default()
+                && bridge_cfg.enabled != self.terminal_bridge.is_some()
+            {
+                self.terminal_bridge = TerminalBridgeController::start_if_enabled(bridge_cfg);
+                self.sync_terminal_bridge(self.elapsed_ms());
+                changed = true;
+            }
+            if let Some(config_path) = self.host_config_path.clone()
+                && let Ok(parsed) = OwoMuxConfig::load_from_path(&config_path)
+            {
+                changed |= self.reconcile_remote_hosts_from_config(parsed.hosts, cx);
+            }
+        }
+        changed
+    }
+
+    /// Reconciles live remote SSH Hosts against a freshly reloaded `mux.toml` without dropping active local sessions.
+    fn reconcile_remote_hosts_from_config(
+        &mut self,
+        desired_remotes: Vec<RemoteHostConfig>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut changed = false;
+        let desired_ids: HashSet<HostId> = desired_remotes.iter().map(|r| r.id.clone()).collect();
+        let existing_ids: Vec<HostId> = self.remote_host_configs.keys().cloned().collect();
+
+        for old_id in existing_ids {
+            if !desired_ids.contains(&old_id)
+                && self.runtime.unregister_remote_host(&old_id).is_ok()
+            {
+                self.remote_host_configs.remove(&old_id);
+                if let Some(mut remote) = self
+                    .runtime
+                    .session_backend_mut()
+                    .remove_remote_host(&old_id)
+                {
+                    remote.begin_shutdown();
+                    spawn_on_qos_queue(ThreadQosClass::Background, move || {
+                        remote.finish_shutdown();
+                    })
+                    .detach();
+                }
+                changed = true;
+            }
+        }
+
+        for remote in desired_remotes {
+            if &remote.id == self.runtime.local_host_id()
+                || self.remote_host_configs.contains_key(&remote.id)
+            {
+                continue;
+            }
+            if let Ok(backend) = RemoteTmuxSessionBackend::new_with_wakeup(
+                remote.clone(),
+                self.pty_wakeup_signal.clone(),
+            ) && self.runtime.register_host(remote.to_host()).is_ok()
+            {
+                let host_id = remote.id.clone();
+                self.remote_host_configs.insert(host_id.clone(), remote);
+                self.runtime
+                    .session_backend_mut()
+                    .add_remote_host(host_id, backend);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+            cx.notify();
+        }
+        changed
+    }
+
     /// Reloads declarative `[mux.apps.<id>]` launchers from `~/.config/owo/mux.toml` without touching sim state.
     fn reload_configured_apps(&mut self, cx: &mut Context<Self>) {
         if self.sim_mode {
@@ -15030,7 +15200,8 @@ impl CockpitShell {
             if let Some(folder_name) = spec.folder.as_deref()
                 && let Some(folder_id) = folder_id_by_name.get(folder_name)
             {
-                self.runtime.set_session_folder(session_id, Some(folder_id))?;
+                self.runtime
+                    .set_session_folder(session_id, Some(folder_id))?;
             }
             created_sessions.push(session_id);
         }
@@ -15082,7 +15253,11 @@ impl CockpitShell {
     }
 
     /// Launches a workspace preset by slug, showing a summary/error toast and refreshing the Manage view.
-    pub(crate) fn launch_workspace_preset_with_toast(&mut self, slug: &str, cx: &mut Context<Self>) {
+    pub(crate) fn launch_workspace_preset_with_toast(
+        &mut self,
+        slug: &str,
+        cx: &mut Context<Self>,
+    ) {
         match self.launch_workspace_preset(slug, cx) {
             Ok((created_folders, created_sessions, skipped_sessions)) => {
                 let body = format!(
@@ -15091,11 +15266,9 @@ impl CockpitShell {
                     created_sessions.len(),
                     skipped_sessions
                 );
-                let request = ToastRequest::new(
-                    ToastKind::Info,
-                    format!("Launched Workspace: {slug}"),
-                )
-                .with_body(body);
+                let request =
+                    ToastRequest::new(ToastKind::Info, format!("Launched Workspace: {slug}"))
+                        .with_body(body);
                 let _ = self.push_toast(request, cx);
                 self.refresh_open_session_tracker();
             }
@@ -15136,11 +15309,8 @@ impl CockpitShell {
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
-                let request = ToastRequest::new(
-                    ToastKind::Error,
-                    "Couldn't save workspace preset",
-                )
-                .with_body(err.to_string());
+                let request = ToastRequest::new(ToastKind::Error, "Couldn't save workspace preset")
+                    .with_body(err.to_string());
                 let _ = self.push_toast(request, cx);
             }
         }
@@ -15160,11 +15330,9 @@ impl CockpitShell {
             Ok(path) => {
                 self.refresh_app_menus(cx);
                 self.refresh_open_session_tracker();
-                let request = ToastRequest::new(
-                    ToastKind::Info,
-                    format!("Deleted Workspace Preset: {slug}"),
-                )
-                .with_body(format!("Removed {}", path.display()));
+                let request =
+                    ToastRequest::new(ToastKind::Info, format!("Deleted Workspace Preset: {slug}"))
+                        .with_body(format!("Removed {}", path.display()));
                 let _ = self.push_toast(request, cx);
             }
             Err(err) => {
@@ -15521,7 +15689,10 @@ impl CockpitShell {
     ) {
         self.center_webview.sync_bounds(bounds, window);
         let gpui_drag_active = self.right_drawer_resize.is_dragging()
-            || self.sidebar_drag.as_ref().is_some_and(|drag| drag.is_dragging);
+            || self
+                .sidebar_drag
+                .as_ref()
+                .is_some_and(|drag| drag.is_dragging);
         if !gpui_drag_active
             && let Some(style) = self
                 .center_webview
@@ -21499,15 +21670,15 @@ impl CockpitShell {
                 .max(0.0);
         let preview_layout =
             compute_artifact_preview_layout(drawer_body_width_px, drawer_body_height_px);
-        let preview_matches_open_session = self
-            .artifact_hover_preview
-            .active_preview()
-            .is_none_or(|active| {
-                self.runtime
-                    .controller()
-                    .session(active.key.session_id)
-                    .is_some()
-            });
+        let preview_matches_open_session =
+            self.artifact_hover_preview
+                .active_preview()
+                .is_none_or(|active| {
+                    self.runtime
+                        .controller()
+                        .session(active.key.session_id)
+                        .is_some()
+                });
         if active_plugin != ContextPluginId::Artifacts
             || !self.can_show_artifact_hover_preview()
             || !preview_matches_open_session
@@ -23168,7 +23339,10 @@ const fn resolve_terminal_input_target(
 fn build_helper_owo_mcp_config_json(owo_cli_binary: &Path) -> Option<String> {
     let command = owo_cli_binary.to_str().filter(|s| !s.is_empty())?;
     let mut owo_server = BTreeMap::new();
-    owo_server.insert("command".to_string(), JsonValue::String(command.to_string()));
+    owo_server.insert(
+        "command".to_string(),
+        JsonValue::String(command.to_string()),
+    );
     owo_server.insert(
         "args".to_string(),
         JsonValue::Array(vec![JsonValue::String("mcp".to_string())]),
@@ -23243,11 +23417,10 @@ fn resolve_helper_session_spawn_command(
     {
         prompt_args.push("--mcp-config".to_string());
         prompt_args.push(mcp_json);
-        if profile
-            .prompt_args
-            .first()
-            .is_some_and(|arg| !arg.replace("{prompt}", HELPER_INITIAL_PROMPT).starts_with('-'))
-        {
+        if profile.prompt_args.first().is_some_and(|arg| {
+            !arg.replace("{prompt}", HELPER_INITIAL_PROMPT)
+                .starts_with('-')
+        }) {
             prompt_args.push("--".to_string());
         }
     }
@@ -23760,9 +23933,7 @@ where
             Err(err) => last_err = Some(err),
         }
     }
-    if !any_succeeded
-        && let Some(err) = last_err
-    {
+    if !any_succeeded && let Some(err) = last_err {
         return Err(err);
     }
     Ok(None)
@@ -24232,6 +24403,8 @@ fn start_control_socket_listener(
     pty_sessions: PtySessionPidProvider,
     stage_hub: Option<Arc<macos_window::StageRectHub>>,
     control_wakeup: WakeupSignal,
+    echo_suppressor: Arc<Mutex<EchoSuppressor>>,
+    on_config_changed: Option<ConfigChangedCallback>,
 ) -> (
     Option<mpsc::Receiver<PendingControlRequest>>,
     Option<UnixControlListener>,
@@ -24273,13 +24446,15 @@ fn start_control_socket_listener(
         }
     });
 
-    match UnixControlListener::bind_with_approvals(
+    match UnixControlListener::bind_with_approvals_and_config(
         socket_path,
         policy,
         ui_heartbeat,
         pty_sessions,
         stage_hub,
         Some(on_card_staged),
+        echo_suppressor,
+        on_config_changed,
         move |command| {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let timed_out = Arc::new(AtomicBool::new(false));
@@ -24592,7 +24767,8 @@ impl CloseButtonHoldState {
 
     fn progress_at(&self, now: Instant) -> f32 {
         let elapsed = now.saturating_duration_since(self.started_at);
-        let raw = (elapsed.as_secs_f32() / CLOSE_BUTTON_HOLD_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        let raw =
+            (elapsed.as_secs_f32() / CLOSE_BUTTON_HOLD_DURATION.as_secs_f32()).clamp(0.0, 1.0);
         CLOSE_BUTTON_HOLD_INITIAL_FILL + (1.0 - CLOSE_BUTTON_HOLD_INITIAL_FILL) * raw
     }
 
@@ -24613,10 +24789,12 @@ fn record_close_button_short_click(
     target: CloseHoldTarget,
     now: Instant,
 ) -> bool {
-    let is_double_click = last_short_click.as_ref().is_some_and(|(prev_target, prev_at)| {
-        *prev_target == target
-            && now.saturating_duration_since(*prev_at) <= CLOSE_BUTTON_DOUBLE_CLICK_WINDOW
-    });
+    let is_double_click = last_short_click
+        .as_ref()
+        .is_some_and(|(prev_target, prev_at)| {
+            *prev_target == target
+                && now.saturating_duration_since(*prev_at) <= CLOSE_BUTTON_DOUBLE_CLICK_WINDOW
+        });
     if is_double_click {
         *last_short_click = None;
         true
@@ -25535,9 +25713,7 @@ fn status_bar_poll_target_changed(
     let Some((next_host, next_provider, next_session)) = next else {
         return true;
     };
-    current.0 != Some(next_host)
-        || current.1 != Some(next_provider)
-        || current.2 != next_session
+    current.0 != Some(next_host) || current.1 != Some(next_provider) || current.2 != next_session
 }
 
 /// Returns `true` when the Bottom Status Bar should poll plan quota for `(is_local_host, provider)`.
@@ -25716,9 +25892,7 @@ fn poll_local_claude_hook_telemetry_from_home<S: SessionBackend, T: TerminalBack
             {
                 Ok(updated) => changed |= updated,
                 Err(err) => {
-                    eprintln!(
-                        "owo-mux failed to apply Claude session ID for {session_id}: {err}"
-                    );
+                    eprintln!("owo-mux failed to apply Claude session ID for {session_id}: {err}");
                 }
             }
         }
@@ -30731,11 +30905,8 @@ command = "true"
         );
         let claude_cmd = claude_spawn.args.join(" ");
         let mcp_idx = claude_cmd.find("'--mcp-config'");
-        let terminator_idx = mcp_idx.and_then(|idx| {
-            claude_cmd[idx..]
-                .find("'--'")
-                .map(|offset| idx + offset)
-        });
+        let terminator_idx =
+            mcp_idx.and_then(|idx| claude_cmd[idx..].find("'--'").map(|offset| idx + offset));
         let prompt_idx = claude_cmd.find("'/owo-harness:owo'");
         assert!(
             matches!(
@@ -31057,10 +31228,7 @@ command = "true"
     #[test]
     fn probe_fallback_remote_hosts_resolves_remote_repo_and_surfaces_all_error_failure()
     -> Result<(), Box<dyn std::error::Error>> {
-        let hosts = vec![
-            ("offline".to_string(), None),
-            ("mini".to_string(), None),
-        ];
+        let hosts = vec![("offline".to_string(), None), ("mini".to_string(), None)];
         let expected = RepoSlug::parse("OwO-Workshop/owo-spec")?;
 
         // Skips an unreachable host and returns the first matching remote repo slug.
@@ -31069,9 +31237,7 @@ command = "true"
             &hosts,
             |alias, _, dir| match alias {
                 "offline" => Err(CoreError::backend("ssh offline", "connection refused")),
-                "mini" if dir == "/Volumes/Data/Office/OwO/owo-spec" => {
-                    Ok(Some(expected.clone()))
-                }
+                "mini" if dir == "/Volumes/Data/Office/OwO/owo-spec" => Ok(Some(expected.clone())),
                 _ => Ok(None),
             },
         )?;
@@ -31086,14 +31252,13 @@ command = "true"
         assert!(all_err.is_err());
 
         // Returns Ok(None) when at least one host succeeded cleanly with no repo match.
-        let clean_none = probe_fallback_remote_hosts(
-            "/Volumes/Data/not-a-repo",
-            &hosts,
-            |alias, _, _| match alias {
-                "offline" => Err(CoreError::backend("ssh offline", "timeout")),
-                _ => Ok(None),
-            },
-        )?;
+        let clean_none =
+            probe_fallback_remote_hosts("/Volumes/Data/not-a-repo", &hosts, |alias, _, _| {
+                match alias {
+                    "offline" => Err(CoreError::backend("ssh offline", "timeout")),
+                    _ => Ok(None),
+                }
+            })?;
         assert_eq!(clean_none, None);
         Ok(())
     }
@@ -31115,10 +31280,7 @@ command = "true"
             &mut last_launch_ms,
             1_000 + OWO_SPEAK_LAUNCH_COOLDOWN_MS
         ));
-        assert_eq!(
-            last_launch_ms,
-            Some(1_000 + OWO_SPEAK_LAUNCH_COOLDOWN_MS)
-        );
+        assert_eq!(last_launch_ms, Some(1_000 + OWO_SPEAK_LAUNCH_COOLDOWN_MS));
     }
 
     #[test]

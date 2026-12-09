@@ -29,8 +29,8 @@ use owo_mux_app::owod_client::{
 };
 use owo_mux_core::{
     ActivePtyPidSnapshot, ApprovalDecision, ControlCommand, JsonValue, McpApprovalQueue, McpPolicy,
-    McpPolicyTier, OwOUiSurface, OwOUiWebViewTarget, SpeakLiveEventState, SpeakRefreshDecision, ThemePreset,
-    UiHeartbeat, build_ability_manifest_json, current_epoch_ms,
+    McpPolicyTier, OwOUiSurface, OwOUiWebViewTarget, SpeakLiveEventState, SpeakRefreshDecision,
+    ThemePreset, UiHeartbeat, build_ability_manifest_json, current_epoch_ms,
     evaluate_speak_refresh_tick_with_owod,
 };
 use serde_json::{Map, Value, json};
@@ -288,12 +288,7 @@ fn hello_register_and_service_describe_parity() -> TestResult {
             .iter()
             .any(|e| e.topic == "mux.session.attention")
     );
-    assert!(
-        reg.abilities
-            .surfaces
-            .iter()
-            .any(|s| s.surface == "mux")
-    );
+    assert!(reg.abilities.surfaces.iter().any(|s| s.surface == "mux"));
     assert_eq!(initial_health.service_id, "mux");
     wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
 
@@ -1065,6 +1060,114 @@ fn mux_session_attention_event_enforces_4kib_limit_rejects_secrets_and_emits_ove
             break;
         }
     }
+
+    drop(handle);
+    Ok(())
+}
+
+#[test]
+fn owod_config_changed_and_kqueue_watcher_deduplicate_with_real_blake3() -> TestResult {
+    use owo_mux_app::config_watcher::{ConfigDirWatcher, ConfigReloadEvent};
+    use owo_mux_core::{
+        HostId, RemoteHostConfig, add_remote_host_to_config_path_with_hash, blake3_hex,
+    };
+    use std::sync::mpsc;
+
+    let tmp = TempDirGuard(temp_test_dir("cfg-dedup")?);
+    let owod_sock = tmp.0.join("owod.sock");
+    let approvals_dir = tmp.0.join("approvals");
+    let cfg_dir = tmp.0.join("cfg");
+    fs::create_dir_all(&approvals_dir)?;
+    fs::create_dir_all(&cfg_dir)?;
+
+    let listener = CtlUnixListener::bind(&owod_sock)?;
+    let (reload_tx, reload_rx) = mpsc::channel::<ConfigReloadEvent>();
+
+    let mut cfg = make_test_config(
+        owod_sock,
+        McpPolicy::default(),
+        approvals_dir,
+        Arc::new(Mutex::new(Vec::new())),
+        HashSet::new(),
+    );
+    let owod_tx = reload_tx.clone();
+    cfg.on_config_changed = Some(Arc::new(move |params| {
+        let _ = owod_tx.send(ConfigReloadEvent {
+            file: params.file.clone(),
+            blake3: params.blake3.clone(),
+        });
+    }));
+    let echo_sup = Arc::clone(&cfg.echo_suppressor);
+    let handle = OwodClientHandle::spawn(cfg)?;
+    let (mut server_stream, _, _) = accept_and_register(&listener)?;
+    wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
+
+    let kq_tx = reload_tx.clone();
+    let _watcher = ConfigDirWatcher::spawn(
+        cfg_dir.clone(),
+        Arc::clone(&echo_sup),
+        Arc::new(move |ev| {
+            let _ = kq_tx.send(ev);
+        }),
+    )?;
+
+    let host = RemoteHostConfig::new(HostId::new("box1"), "Box 1", "box1")?;
+    let mux_path = cfg_dir.join("mux.toml");
+    let local_hash = add_remote_host_to_config_path_with_hash(&mux_path, &host)?;
+    if let Ok(mut sup) = echo_sup.lock() {
+        sup.record_local_hash("mux.toml", &local_hash);
+    }
+
+    let local_cfg_params = ConfigChangedParams {
+        file: "mux.toml".into(),
+        changed_keys: vec!["hosts.box1".into()],
+        generation: 1,
+        blake3: local_hash,
+    };
+    let Value::Object(local_map) = serde_json::to_value(&local_cfg_params)? else {
+        return Err("ConfigChangedParams not object".into());
+    };
+    write_frame(
+        &mut server_stream,
+        &Envelope::Notify {
+            method: "config.changed".into(),
+            seq: Some(1),
+            ts_ms: Some(current_epoch_ms()),
+            params: local_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    assert!(reload_rx.recv_timeout(Duration::from_millis(350)).is_err());
+
+    let owo_body = "[theme]\npreset = \"tokyo_night\"\n";
+    let owo_hash = blake3_hex(owo_body.as_bytes());
+    let owo_params = ConfigChangedParams {
+        file: "owo.toml".into(),
+        changed_keys: vec!["theme.preset".into()],
+        generation: 2,
+        blake3: owo_hash.clone(),
+    };
+    let Value::Object(owo_map) = serde_json::to_value(&owo_params)? else {
+        return Err("ConfigChangedParams not object".into());
+    };
+    write_frame(
+        &mut server_stream,
+        &Envelope::Notify {
+            method: "config.changed".into(),
+            seq: Some(2),
+            ts_ms: Some(current_epoch_ms()),
+            params: owo_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    fs::write(cfg_dir.join("owo.toml"), owo_body)?;
+
+    let ev = reload_rx
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|err| format!("expected one reload for owo.toml: {err}"))?;
+    assert_eq!(ev.file, "owo.toml");
+    assert_eq!(ev.blake3, owo_hash);
+    assert!(reload_rx.recv_timeout(Duration::from_millis(350)).is_err());
 
     drop(handle);
     Ok(())

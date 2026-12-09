@@ -38,11 +38,11 @@ pub const MAX_CONTROL_PATH_BYTES: usize = 86;
 /// Canonical OwO configuration directory name under `$XDG_CONFIG_HOME` or `$HOME/.config`.
 const OWO_CONFIG_DIR_NAME: &str = "owo";
 /// Canonical shared OwO hub configuration filename inside the OwO config directory.
-const OWO_SHARED_CONFIG_FILE_NAME: &str = "owo.toml";
+pub const OWO_SHARED_CONFIG_FILE_NAME: &str = "owo.toml";
 /// Maximum byte length accepted when reading `~/.config/owo/owo.toml` or `mux.toml` theme settings (`64 KiB`).
 pub const MAX_OWO_SHARED_CONFIG_BYTES: usize = 65_536;
 /// Canonical OwO Mux configuration filename inside the OwO config directory.
-const MUX_CONFIG_FILE_NAME: &str = "mux.toml";
+pub const MUX_CONFIG_FILE_NAME: &str = "mux.toml";
 /// Schema version required at the root of `~/.config/owo/mux.toml`.
 pub const MUX_CONFIG_SCHEMA_VERSION: u64 = 1;
 /// Owner-only POSIX permissions (`rw-------`) enforced on `~/.config/owo/mux.toml`.
@@ -690,6 +690,17 @@ pub fn parse_shared_theme_preset_toml(
     }
 
     Ok(resolved)
+}
+
+/// Reads `path` with non-symlink `O_NOFOLLOW` and `MAX_OWO_SHARED_CONFIG_BYTES` bounds, returning `(content, blake3_hex)`.
+pub fn read_config_file_blake3_bounded(
+    path: &Path,
+) -> Result<Option<(String, String)>, HostConfigError> {
+    let Some(content) = read_regular_config_file_bounded(path, MAX_OWO_SHARED_CONFIG_BYTES)? else {
+        return Ok(None);
+    };
+    let digest = crate::blake3::blake3_hex(content.as_bytes());
+    Ok(Some((content, digest)))
 }
 
 /// Reads and parses `[theme].preset` from `path` with non-symlink `O_NOFOLLOW` and `MAX_OWO_SHARED_CONFIG_BYTES` bounds.
@@ -2352,9 +2363,11 @@ fn trailing_section_header_comments<'a, 'b>(lines: &'b [&'a str]) -> &'b [&'a st
 }
 
 /// Atomically writes `mux.toml` with root `schema_version = 1`, `0o700` parent directory permissions,
-/// and `0o600` file permissions (safely tightening any legacy `0o644` file owned by the current UID).
-fn write_mux_config_atomic(primary: &Path, content: &str) -> Result<(), HostConfigError> {
+/// and `0o600` file permissions (safely tightening any legacy `0o644` file owned by the current UID),
+/// returning the written file's lowercase hex BLAKE3 digest for echo suppression.
+fn write_mux_config_atomic(primary: &Path, content: &str) -> Result<String, HostConfigError> {
     let normalized = ensure_mux_toml_schema_version(content);
+    let digest = crate::blake3::blake3_hex(normalized.as_bytes());
     if let Some(parent) = primary.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         ensure_private_directory_strict(parent).map_err(|(context, err)| HostConfigError::Io {
             path: primary.display().to_string(),
@@ -2365,14 +2378,16 @@ fn write_mux_config_atomic(primary: &Path, content: &str) -> Result<(), HostConf
     write_text_file_atomic(primary, &normalized).map_err(|(context, err)| HostConfigError::Io {
         path: primary.display().to_string(),
         message: format!("{context}: {err}"),
-    })
+    })?;
+    Ok(digest)
 }
 
-/// Reads `path` (creating it if absent), appends a validated `[hosts.<id>]` entry, and writes atomically (`0o600`, `sync_all`, `rename`).
-pub fn add_remote_host_to_config_path(
+/// Reads `path` (creating it if absent), appends a validated `[hosts.<id>]` entry, writes atomically
+/// (`0o600`, `sync_all`, `rename`), and returns the written file's lowercase hex BLAKE3 digest.
+pub fn add_remote_host_to_config_path_with_hash(
     path: &Path,
     host: &RemoteHostConfig,
-) -> Result<(), HostConfigError> {
+) -> Result<String, HostConfigError> {
     host.validate()?;
     let existing = match read_default_config_file(path) {
         Ok(Some(content)) => content,
@@ -2388,6 +2403,14 @@ pub fn add_remote_host_to_config_path(
     write_mux_config_atomic(path, &updated)
 }
 
+/// Reads `path` (creating it if absent), appends a validated `[hosts.<id>]` entry, and writes atomically (`0o600`, `sync_all`, `rename`).
+pub fn add_remote_host_to_config_path(
+    path: &Path,
+    host: &RemoteHostConfig,
+) -> Result<(), HostConfigError> {
+    add_remote_host_to_config_path_with_hash(path, host).map(|_| ())
+}
+
 /// Forwarding shim for `add_remote_host_to_config_path`; legacy config seeding has been retired.
 pub fn add_remote_host_to_config_path_with_legacy(
     primary: &Path,
@@ -2397,14 +2420,15 @@ pub fn add_remote_host_to_config_path_with_legacy(
     add_remote_host_to_config_path(primary, host)
 }
 
-/// Reads `path`, removes the remote Host matching `host_id` while preserving all other sections, and writes atomically if changed (`PROG-074`).
-pub fn remove_remote_host_from_config_path(
+/// Reads `path`, removes the remote Host matching `host_id` while preserving all other sections,
+/// and writes atomically if changed (`PROG-074`), returning `Some(blake3_hex)` when written.
+pub fn remove_remote_host_from_config_path_with_hash(
     path: &Path,
     host_id: &HostId,
-) -> Result<bool, HostConfigError> {
+) -> Result<Option<String>, HostConfigError> {
     let existing = match read_default_config_file(path) {
         Ok(Some(content)) => content,
-        Ok(None) => return Ok(false),
+        Ok(None) => return Ok(None),
         Err((err_path, err)) => {
             return Err(HostConfigError::Io {
                 path: err_path.display().to_string(),
@@ -2414,9 +2438,18 @@ pub fn remove_remote_host_from_config_path(
     };
     let (updated, removed) = remove_remote_host_from_toml(&existing, host_id)?;
     if removed {
-        write_mux_config_atomic(path, &updated)?;
+        let digest = write_mux_config_atomic(path, &updated)?;
+        return Ok(Some(digest));
     }
-    Ok(removed)
+    Ok(None)
+}
+
+/// Reads `path`, removes the remote Host matching `host_id` while preserving all other sections, and writes atomically if changed (`PROG-074`).
+pub fn remove_remote_host_from_config_path(
+    path: &Path,
+    host_id: &HostId,
+) -> Result<bool, HostConfigError> {
+    remove_remote_host_from_config_path_with_hash(path, host_id).map(|digest| digest.is_some())
 }
 
 /// Forwarding shim for `remove_remote_host_from_config_path`; legacy config seeding has been retired.

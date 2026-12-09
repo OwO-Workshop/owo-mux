@@ -214,7 +214,7 @@ XCRUN_BIN="${OWO_MUX_XCRUN_BIN:-xcrun}"
 SPCTL_BIN="${OWO_MUX_SPCTL_BIN:-spctl}"
 CREATE_DMG_BIN="${OWO_MUX_CREATE_DMG_BIN:-create-dmg}"
 
-for cmd in swift iconutil tiffutil hdiutil "${CODESIGN_BIN}" plutil shasum xattr ditto; do
+for cmd in swift iconutil tiffutil hdiutil "${CODESIGN_BIN}" plutil python3 shasum xattr ditto; do
     need_cmd "${cmd}"
 done
 if [[ "${SIGNED_MODE}" -eq 1 ]]; then
@@ -223,9 +223,13 @@ if [[ "${SIGNED_MODE}" -eq 1 ]]; then
 fi
 
 INFO_PLIST_TEMPLATE="${REPO_ROOT}/packaging/Info.plist"
+COMPONENT_MANIFEST_TEMPLATE="${REPO_ROOT}/packaging/owo-component.json"
+MUX_CONFIG_SCHEMA_TEMPLATE="${REPO_ROOT}/.owo-spec/schemas/v1/mux.schema.json"
 ICON_GENERATOR="${REPO_ROOT}/scripts/icon.swift"
 UNINSTALL_SCRIPT="${REPO_ROOT}/scripts/uninstall.sh"
 [[ -f "${INFO_PLIST_TEMPLATE}" ]] || { echo "error: missing template plist: ${INFO_PLIST_TEMPLATE}" >&2; exit 1; }
+[[ -f "${COMPONENT_MANIFEST_TEMPLATE}" ]] || { echo "error: missing component manifest: ${COMPONENT_MANIFEST_TEMPLATE}" >&2; exit 1; }
+[[ -f "${MUX_CONFIG_SCHEMA_TEMPLATE}" ]] || { echo "error: missing mux config schema: ${MUX_CONFIG_SCHEMA_TEMPLATE}" >&2; exit 1; }
 [[ -f "${ICON_GENERATOR}" ]] || { echo "error: missing icon generator: ${ICON_GENERATOR}" >&2; exit 1; }
 [[ -f "${UNINSTALL_SCRIPT}" ]] || { echo "error: missing uninstall script: ${UNINSTALL_SCRIPT}" >&2; exit 1; }
 
@@ -391,6 +395,27 @@ cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/${EXECUTABLE_NAME}"
 chmod 0755 "${APP_BUNDLE}/Contents/MacOS/${EXECUTABLE_NAME}"
 cp "${UNINSTALL_SCRIPT}" "${APP_BUNDLE}/Contents/Resources/uninstall.sh"
 chmod 0755 "${APP_BUNDLE}/Contents/Resources/uninstall.sh"
+cp "${COMPONENT_MANIFEST_TEMPLATE}" "${APP_BUNDLE}/Contents/Resources/owo-component.json"
+chmod 0644 "${APP_BUNDLE}/Contents/Resources/owo-component.json"
+cp "${MUX_CONFIG_SCHEMA_TEMPLATE}" "${APP_BUNDLE}/Contents/Resources/mux.schema.json"
+chmod 0644 "${APP_BUNDLE}/Contents/Resources/mux.schema.json"
+python3 - "${APP_BUNDLE}/Contents/Resources/owo-component.json" "${APP_BUNDLE}/Contents/Resources/mux.schema.json" <<'PY'
+import json
+import sys
+
+manifest_path, schema_path = sys.argv[1], sys.argv[2]
+with open(manifest_path, "r", encoding="utf-8") as f:
+    manifest = json.load(f)
+with open(schema_path, "r", encoding="utf-8") as f:
+    schema = json.load(f)
+
+if not isinstance(manifest, dict) or manifest.get("schema_version") != 1 or manifest.get("service_id") != "mux":
+    sys.stderr.write("error: invalid owo-component.json manifest metadata\n")
+    sys.exit(1)
+if not isinstance(schema, dict) or "$schema" not in schema:
+    sys.stderr.write("error: invalid mux.schema.json\n")
+    sys.exit(1)
+PY
 xattr -cr "${APP_BUNDLE}"
 
 notarize_artifact() {
