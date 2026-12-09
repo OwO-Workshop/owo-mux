@@ -3377,17 +3377,16 @@ fn feed_input_line_buffer(buffer: &mut String, bytes: &[u8]) -> Option<String> {
                 }
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        if let Ok(valid) = std::str::from_utf8(&bytes[i..i + valid_up_to])
-                            && let Some(ch) = valid.chars().next()
-                        {
-                            let ch_len = ch.len_utf8();
-                            if buffer.len().saturating_add(ch_len) <= MAX_INPUT_LINE_BUFFER_BYTES {
-                                buffer.push(ch);
-                            }
-                            i += ch_len;
-                            continue;
+                    if valid_up_to > 0
+                        && let Ok(valid) = std::str::from_utf8(&bytes[i..i + valid_up_to])
+                        && let Some(ch) = valid.chars().next()
+                    {
+                        let ch_len = ch.len_utf8();
+                        if buffer.len().saturating_add(ch_len) <= MAX_INPUT_LINE_BUFFER_BYTES {
+                            buffer.push(ch);
                         }
+                        i += ch_len;
+                        continue;
                     }
                     i += err.error_len().unwrap_or(1);
                 }

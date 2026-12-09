@@ -2241,7 +2241,7 @@ default_host = "local"
 default_agent = "claude"
 
 [repos]
-"OwO-Workshop/owo-mux" = "/Volumes/Tabletop/Office/OwO/owo-mux"
+"OwO-Workshop/owo-mux" = "/Volumes/Data/Office/OwO/owo-mux"
 
 [hosts.devbox]
 label = "Dev Box"
@@ -2260,7 +2260,7 @@ ssh_alias = "devbox"
             .repo_paths
             .get(&RepoSlug::parse("OwO-Workshop/owo-mux")?)
             .map(String::as_str),
-        Some("/Volumes/Tabletop/Office/OwO/owo-mux")
+        Some("/Volumes/Data/Office/OwO/owo-mux")
     );
 
     Ok(())

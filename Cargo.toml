@@ -4,6 +4,7 @@ members = [
     "crates/owo-mux-core",
     "crates/owo-mux-app",
 ]
+exclude = [".owo-spec"]
 
 [workspace.package]
 version = "0.1.0"

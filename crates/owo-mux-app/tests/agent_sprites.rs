@@ -94,7 +94,7 @@ fn agent_pack_renders_valid_distinct_unclipped_64x64_bgra_frames_for_all_agents_
     assert_eq!(
         typing_frame_zero_by_agent.len(),
         DetectedAgentKind::ALL.len(),
-        "all 5 DetectedAgentKind icons must render distinct artwork"
+        "all DetectedAgentKind icons must render distinct artwork"
     );
     Ok(())
 }

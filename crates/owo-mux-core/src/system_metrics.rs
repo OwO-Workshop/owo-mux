@@ -4973,7 +4973,7 @@ pub fn load_codex_session_telemetry_from_home_with_session(
     let canonical_norm = canonical_cwd.as_deref().map(normalize_workspace_path_key);
 
     // Single pass over the most recent rollouts: prefer head session_id match, remembering newest cwd match.
-    let mut cwd_fallback: Option<(PathBuf, Option<String>, Option<String>, Option<String>)> = None;
+    let mut cwd_fallback = None;
     for (_, path) in files.into_iter().take(CODEX_MAX_RECENT_ROLLOUTS) {
         let Some(head) = read_codex_rollout_head_meta(&path) else {
             continue;
@@ -5004,12 +5004,12 @@ pub fn load_codex_session_telemetry_from_home_with_session(
                     return Some(parsed);
                 }
             } else if cwd_fallback.is_none() {
-                cwd_fallback = Some((path, head.model, head.effort, head.session_id));
+                cwd_fallback = Some((path, head));
             }
         }
     }
-    let (path, head_model, head_effort, head_session_id) = cwd_fallback?;
-    load_codex_rollout_with_head_fallback(&path, head_model, head_effort, head_session_id)
+    let (path, head) = cwd_fallback?;
+    load_codex_rollout_with_head_fallback(&path, head.model, head.effort, head.session_id)
 }
 
 /// Reads the newest Codex CLI `rollout-*.jsonl` under `home_dir/.codex/sessions` matching `cwd`

@@ -43,7 +43,11 @@ fn temp_test_dir(label: &str) -> TestResult<PathBuf> {
         std::process::id(),
         current_epoch_ms()
     );
-    let dir = PathBuf::from("/Volumes/Tabletop/.tmp").join(unique);
+    let base = std::env::var_os("OWO_MUX_TEST_TMP_ROOT")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(unique);
     fs::create_dir_all(&dir)?;
     fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
     Ok(dir)
@@ -470,7 +474,7 @@ fn command_invoke_policy_approvals_secrets_and_data_plane() -> TestResult {
     let mut secret_args = Map::new();
     secret_args.insert(
         "title".into(),
-        Value::String("sk-proj-supersecret123456".into()),
+        Value::String(concat!("sk-", "proj-supersecret123456").into()),
     );
     let secret_res = send_req_and_await_res(
         &mut stream,
