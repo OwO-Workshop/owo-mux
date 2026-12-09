@@ -673,6 +673,7 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
     struct SpySessionBackend {
         inner: SimSessionBackend,
         last_prioritized_active: Option<SessionId>,
+        last_prioritized_secondary: Option<SessionId>,
         last_osc7_notified: Option<(SessionId, String, u64)>,
         metadata_dirty: bool,
     }
@@ -710,6 +711,17 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
             active_session: Option<SessionId>,
         ) -> Vec<owo_mux_core::SessionOutputEvent> {
             self.last_prioritized_active = active_session;
+            self.last_prioritized_secondary = None;
+            self.inner.poll_events()
+        }
+
+        fn poll_events_prioritized_with_secondary(
+            &mut self,
+            active_session: Option<SessionId>,
+            secondary_active_session: Option<SessionId>,
+        ) -> Vec<owo_mux_core::SessionOutputEvent> {
+            self.last_prioritized_active = active_session;
+            self.last_prioritized_secondary = secondary_active_session;
             self.inner.poll_events()
         }
 
@@ -747,6 +759,7 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
         SpySessionBackend {
             inner: SimSessionBackend::new(),
             last_prioritized_active: None,
+            last_prioritized_secondary: None,
             last_osc7_notified: None,
             metadata_dirty: false,
         },
@@ -783,6 +796,7 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
         runtime.session_backend().last_prioritized_active,
         Some(session_id)
     );
+    assert_eq!(runtime.session_backend().last_prioritized_secondary, None);
     assert_eq!(
         runtime.session_backend().last_osc7_notified,
         Some((session_id, "/workspace/owo-mux".to_string(), 1_000))
@@ -810,6 +824,24 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
         Some(owo_mux_core::SessionStatus::Stopped)
     );
     assert_eq!(runtime.next_timer_deadline_ms(1_050), None);
+
+    let helper_id = runtime.spawn_local_session("OwO Helper".into(), None)?;
+    runtime.set_session_helper(helper_id, true)?;
+    runtime.focus_session(session_id)?;
+    runtime.set_helper_prioritized(true);
+    let _ = runtime.pump_events_at(1_100)?;
+    assert_eq!(
+        runtime.session_backend().last_prioritized_active,
+        Some(session_id)
+    );
+    assert_eq!(
+        runtime.session_backend().last_prioritized_secondary,
+        Some(helper_id)
+    );
+
+    runtime.set_helper_prioritized(false);
+    let _ = runtime.pump_events_at(1_150)?;
+    assert_eq!(runtime.session_backend().last_prioritized_secondary, None);
     Ok(())
 }
 

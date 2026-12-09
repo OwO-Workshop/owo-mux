@@ -232,6 +232,8 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) now_ms: u64,
     /// Active-Session discovered HTML artifacts and inline loading/error banners for the Artifacts panel.
     pub(crate) artifact_list: ArtifactListProps<'a>,
+    /// Total discovered artifacts count displayed on the Artifacts plugin tile without cloning the list on non-Artifacts tabs.
+    pub(crate) artifacts_count: usize,
     /// Cached `OwO Speak` read-only transcripts state.
     pub(crate) transcripts: &'a TranscriptsPanelState,
     /// Registered custom Rust -> WASM plugin panels rendered as tiles in the Context Drawer grid.
@@ -405,11 +407,14 @@ pub(crate) fn render_right_drawer(
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let tickets_count = props.tickets.global_context_ticket_count();
-    let global_discovered_count: usize =
+    let global_discovered_count: usize = if props.active_plugin == ContextPluginId::Artifacts {
         artifact_webview::group_artifacts_by_session(controller, props.artifact_list.items)
             .iter()
             .map(|group| group.items.len())
-            .sum();
+            .sum()
+    } else {
+        props.artifacts_count
+    };
     let transcripts_count = props.transcripts.transcripts.len();
     let tickets_syncing = props.tickets.is_syncing();
     let tickets_has_error =
