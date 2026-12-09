@@ -2,10 +2,10 @@
 //! (Pillar 1 Standalone-First: never auto-spawns `owod`, 0% idle CPU via `DirWatcher`).
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,20 +25,17 @@ use owo_ctl::{
     write_frame,
 };
 use owo_mux_core::{
-    ApprovalStatus, CapabilityTier, ControlCommand, ControlError, ControlPeerOrigin,
-    DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, HealthReport,
-    HealthStatus, JsonValue, McpApprovalQueue, McpPolicy, McpPolicyDecision, StagedApprovalCard,
-    ThemeOverrides, ThemePreset, UiHeartbeat, build_ability_manifest_json,
-    classify_peer_origin_with_session, current_epoch_ms, evaluate_ui_heartbeat, parse_json,
+    ApprovalStatus, CANONICAL_DIRECT_SOCKET_DISPLAY, CapabilityTier, ControlCommand, ControlError,
+    ControlPeerOrigin, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, HealthReport, HealthStatus,
+    JsonValue, MUX_ABILITY_CAPABILITIES, McpApprovalQueue, McpPolicy, McpPolicyDecision,
+    StagedApprovalCard, ThemeOverrides, ThemePreset, UiHeartbeat, build_ability_manifest_json,
+    classify_peer_origin_with_session, current_epoch_ms, default_app_control_socket_path,
+    evaluate_ui_heartbeat, parse_json,
 };
 use serde_json::{Map, Value};
 
 use crate::control_socket::{ApprovalStagedCallback, DispatchFn, PtySessionPidProvider};
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
-
-/// Canonical direct standalone `control.sock` display path registered in `AbilityManifest`.
-pub const CANONICAL_DIRECT_SOCKET_DISPLAY: &str =
-    "~/Library/Application Support/owo/mux/control.sock";
 
 /// Environment variable disabling automatic `owod.sock` background dial in `UnixControlListener`.
 pub const DISABLE_OWOD_CLIENT_ENV: &str = "OWO_MUX_DISABLE_OWOD_CLIENT";
@@ -49,16 +46,13 @@ const APPROVALS_RELATIVE_DIR: &str = "Library/Application Support/owo/approvals"
 /// Maximum file size accepted when reading an on-disk `apr_*.json` approval record (`16 KiB`).
 const MAX_ON_DISK_APPROVAL_BYTES: u64 = 16 * 1024;
 
-/// Capabilities advertised by OwO Mux during `hello` and `register`.
-const MUX_CAPABILITIES: &[&str] = &[
-    "abilities",
-    "commands",
-    "health",
-    "theme",
-    "config",
-    "updates",
-    "events",
-];
+/// macOS `<sys/fcntl.h>` `O_NOFOLLOW` refusing symlinks atomically on `open(2)`.
+#[cfg(target_os = "macos")]
+const MACOS_O_NOFOLLOW: i32 = 0x0000_0100;
+
+/// macOS `<sys/fcntl.h>` `O_NONBLOCK` preventing FIFO open stalls.
+#[cfg(target_os = "macos")]
+const MACOS_O_NONBLOCK: i32 = 0x0000_0004;
 
 /// Poll tick slice used while connected so `Drop`/shutdown wakes promptly without busy-waiting.
 const CONNECTED_POLL_SLICE: Duration = Duration::from_millis(200);
@@ -90,6 +84,9 @@ pub type UpdateDrainCallback = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 /// Callback returning the effective `McpPolicy` (reloaded or configured).
 pub type PolicyProvider = Arc<dyn Fn() -> McpPolicy + Send + Sync>;
+
+/// Fail-closed parent-PID lookup seam used for `LOCAL_PEERPID` PTY-ancestry verification.
+pub type ParentPidLookup = Arc<dyn Fn(u32) -> Option<u32> + Send + Sync>;
 
 /// Tracks last-applied `(ConfigFile, blake3)` hashes so local `kqueue` reloads and inbound
 /// `owod` `theme.set` / `config.changed` notifications suppress duplicate echo reloads.
@@ -159,6 +156,8 @@ pub struct OwodClientConfig {
     pub drain_reconnect_ms: (u64, u64),
     /// Deterministic PRNG seed for reconnect jitter.
     pub rng_seed: u64,
+    /// Fail-closed parent-PID lookup used by PTY-ancestry verification (defaults to `owo_ctl::parent_pid`).
+    pub parent_pid_lookup: ParentPidLookup,
 }
 
 impl OwodClientConfig {
@@ -171,6 +170,7 @@ impl OwodClientConfig {
         on_card_staged: Option<ApprovalStagedCallback>,
         dispatcher: DispatchFn,
     ) -> Self {
+        let drain_dispatcher = Arc::clone(&dispatcher);
         Self {
             socket_path: None,
             direct_socket_path: CANONICAL_DIRECT_SOCKET_DISPLAY.into(),
@@ -188,21 +188,27 @@ impl OwodClientConfig {
                 busy_reason: None,
                 retry_after_ms: None,
             }),
-            on_drain: Arc::new(|_deadline_ms| true),
+            on_drain: Arc::new(move |_deadline_ms| drain_dispatcher(ControlCommand::Quit).is_ok()),
             heartbeat_interval: Duration::from_millis(PING_INTERVAL_MS),
             connect_timeout: Duration::from_millis(HANDSHAKE_TIMEOUT_MS),
             backoff_config: BackoffConfig::default(),
             drain_reconnect_ms: (100, 250),
             rng_seed: u64::from(std::process::id()) ^ 0x517C_C1B7_2722_0A95,
+            parent_pid_lookup: Arc::new(default_parent_pid_lookup),
         }
     }
+}
+
+fn default_parent_pid_lookup(pid: u32) -> Option<u32> {
+    let pid_i32 = i32::try_from(pid).ok()?;
+    let ppid = owo_ctl::parent_pid(pid_i32).ok()??;
+    u32::try_from(ppid).ok()
 }
 
 /// Handle owning the background `QOS_CLASS_UTILITY` `owod.sock` client thread.
 pub struct OwodClientHandle {
     shutdown: Arc<AtomicBool>,
     state: Arc<Mutex<OwodClientState>>,
-    echo_suppressor: Arc<Mutex<EchoSuppressor>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -211,7 +217,6 @@ impl OwodClientHandle {
     pub fn spawn(config: OwodClientConfig) -> Result<Self, ControlError> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(OwodClientState::Standalone));
-        let echo_suppressor = Arc::clone(&config.echo_suppressor);
 
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_state = Arc::clone(&state);
@@ -229,7 +234,6 @@ impl OwodClientHandle {
         Ok(Self {
             shutdown,
             state,
-            echo_suppressor,
             worker: Some(worker),
         })
     }
@@ -241,17 +245,6 @@ impl OwodClientHandle {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or(OwodClientState::Standalone)
-    }
-
-    /// Returns the shared [`EchoSuppressor`] so local `kqueue` watchers can register hashes.
-    #[must_use]
-    pub fn echo_suppressor(&self) -> Arc<Mutex<EchoSuppressor>> {
-        Arc::clone(&self.echo_suppressor)
-    }
-
-    /// Requests graceful shutdown of the background `owod.sock` client thread.
-    pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
     }
 }
 
@@ -265,20 +258,17 @@ impl Drop for OwodClientHandle {
 }
 
 /// Returns `true` when `UnixControlListener` should auto-spawn the background `owod.sock` client
-/// for `control_socket_path` (enabled for the canonical `owo/mux/control.sock` or when `$OWO_CTL_SOCK`
-/// is explicitly set, unless `OWO_MUX_DISABLE_OWOD_CLIENT=1`).
+/// for `control_socket_path` (enabled only for the exact `$HOME`-rooted canonical
+/// `~/Library/Application Support/owo/mux/control.sock`, unless `OWO_MUX_DISABLE_OWOD_CLIENT=1`).
 #[must_use]
 pub fn should_auto_connect_owod(control_socket_path: &Path) -> bool {
     if std::env::var(DISABLE_OWOD_CLIENT_ENV).ok().as_deref() == Some("1") {
         return false;
     }
-    if std::env::var("OWO_CTL_SOCK")
-        .ok()
-        .is_some_and(|val| !val.trim().is_empty())
-    {
-        return true;
-    }
-    control_socket_path.ends_with(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH)
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    control_socket_path == default_app_control_socket_path(Path::new(&home))
 }
 
 /// Builds and validates OwO Mux's typed `owo-ctl/v1` [`AbilityManifest`] directly from
@@ -422,7 +412,7 @@ fn compute_drain_reconnect_delay(
     let span = high.saturating_sub(low).saturating_add(1);
     let jittered = low.saturating_add(mixed % span);
     let effective = match hint_ms {
-        Some(hint) => hint.clamp(low, high).min(jittered.max(low)),
+        Some(hint) => hint.clamp(low, high).max(jittered.min(high)),
         None => jittered,
     };
     Duration::from_millis(effective.max(1))
@@ -456,6 +446,8 @@ fn run_client_loop(
                     let msg = format!("owod.sock path rejected: {err}");
                     eprintln!("owo-mux: owod client halted (fail-closed): {msg}");
                     set_state(&state, OwodClientState::SecurityHalted(msg));
+                } else {
+                    eprintln!("owo-mux: owod client disabled (cannot resolve socket path): {err}");
                 }
                 return;
             }
@@ -496,17 +488,14 @@ fn run_client_loop(
                             reconnect_after_ms,
                             &mut drain_rng,
                         );
-                        sleep_interruptible(delay, &shutdown, None);
+                        let mut no_watcher = None;
+                        sleep_interruptible(delay, &shutdown, &mut no_watcher);
                     }
                     SessionExit::Disconnected => {
                         set_state(&state, OwodClientState::Standalone);
                         let delay = reconnect.on_failure();
-                        wait_backoff_interruptible(
-                            delay,
-                            &shutdown,
-                            &mut dir_watcher,
-                            &mut reconnect,
-                        );
+                        sleep_interruptible(delay, &shutdown, &mut dir_watcher);
+                        reconnect.on_dir_event();
                     }
                 }
             }
@@ -524,7 +513,8 @@ fn run_client_loop(
                         .and_then(|parent| DirWatcher::new(parent).ok());
                 }
                 let delay = reconnect.on_failure();
-                wait_backoff_interruptible(delay, &shutdown, &mut dir_watcher, &mut reconnect);
+                sleep_interruptible(delay, &shutdown, &mut dir_watcher);
+                reconnect.on_dir_event();
             }
         }
     }
@@ -533,7 +523,7 @@ fn run_client_loop(
 fn sleep_interruptible(
     total: Duration,
     shutdown: &AtomicBool,
-    mut watcher: Option<&mut DirWatcher>,
+    dir_watcher: &mut Option<DirWatcher>,
 ) {
     let deadline = Instant::now() + total;
     while !shutdown.load(Ordering::SeqCst) {
@@ -542,39 +532,19 @@ fn sleep_interruptible(
             break;
         }
         let slice = (deadline - now).min(WATCHER_WAIT_SLICE);
-        if let Some(dir_watcher) = watcher.as_deref_mut() {
-            if matches!(dir_watcher.wait_change(slice), Ok(true)) {
-                break;
-            }
-        } else {
-            thread::sleep(slice);
-        }
-    }
-}
-
-fn wait_backoff_interruptible(
-    delay: Duration,
-    shutdown: &AtomicBool,
-    dir_watcher: &mut Option<DirWatcher>,
-    reconnect: &mut ReconnectMachine,
-) {
-    let deadline = Instant::now() + delay;
-    while !shutdown.load(Ordering::SeqCst) {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let slice = (deadline - now).min(WATCHER_WAIT_SLICE);
         if let Some(watcher) = dir_watcher.as_mut() {
-            if matches!(watcher.wait_change(slice), Ok(true)) {
-                reconnect.on_dir_event();
-                return;
+            match watcher.wait_change(slice) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(_) => {
+                    *dir_watcher = None;
+                    thread::sleep(slice);
+                }
             }
         } else {
             thread::sleep(slice);
         }
     }
-    reconnect.on_dir_event();
 }
 
 fn run_connected_session(
@@ -600,7 +570,10 @@ fn run_connected_session(
             pid,
             instance_id: format!("mux-{pid}"),
         },
-        capabilities: MUX_CAPABILITIES.iter().map(|s| (*s).to_owned()).collect(),
+        capabilities: MUX_ABILITY_CAPABILITIES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
     };
 
     let hello_res = match client.handshake(&hello) {
@@ -623,7 +596,10 @@ fn run_connected_session(
         version: version.clone(),
         pid,
         direct_socket_path: Some(config.direct_socket_path.clone()),
-        capabilities: MUX_CAPABILITIES.iter().map(|s| (*s).to_owned()).collect(),
+        capabilities: MUX_ABILITY_CAPABILITIES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
         abilities: abilities.clone(),
     };
     if register.validate().is_err() {
@@ -651,7 +627,7 @@ fn run_connected_session(
     let max_frame_bytes = client.max_frame_bytes();
     let mut stream = client.into_inner();
 
-    let mut last_health_status = current_service_health_status(&config.heartbeat);
+    let (mut last_health_status, _) = evaluate_service_health(&config.heartbeat);
     if send_health_report(
         &mut stream,
         max_frame_bytes,
@@ -667,7 +643,7 @@ fn run_connected_session(
 
     while !shutdown.load(Ordering::SeqCst) {
         let now = Instant::now();
-        let current_status = current_service_health_status(&config.heartbeat);
+        let (current_status, _) = evaluate_service_health(&config.heartbeat);
         if current_status != last_health_status
             || now.duration_since(last_health_push) >= config.heartbeat_interval
         {
@@ -792,8 +768,9 @@ fn handle_inbound_notify(
         "theme.set" => {
             if let Ok(parsed) = serde_json::from_value::<ThemeSetParams>(Value::Object(params))
                 && parsed.validate().is_ok()
+                && let Err(err) = apply_theme_set(&parsed, config)
             {
-                apply_theme_set(&parsed, config);
+                eprintln!("owo-mux: owod theme.set notify dispatch failed: {err}");
             }
             InboundAction::Continue
         }
@@ -856,7 +833,10 @@ fn handle_inbound_request(
                     version: version.to_owned(),
                     online: true,
                     pid: Some(pid),
-                    capabilities: MUX_CAPABILITIES.iter().map(|s| (*s).to_owned()).collect(),
+                    capabilities: MUX_ABILITY_CAPABILITIES
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect(),
                     abilities: abilities.clone(),
                 }],
             };
@@ -864,12 +844,17 @@ fn handle_inbound_request(
         }
         "theme.set" => match serde_json::from_value::<ThemeSetParams>(Value::Object(params)) {
             Ok(parsed) => match parsed.validate() {
-                Ok(()) => {
-                    apply_theme_set(&parsed, config);
-                    let mut out = Map::new();
-                    out.insert("applied".into(), Value::Bool(true));
-                    Envelope::ResOk { id, result: out }
-                }
+                Ok(()) => match apply_theme_set(&parsed, config) {
+                    Ok(applied) => {
+                        let mut out = Map::new();
+                        out.insert("applied".into(), Value::Bool(applied));
+                        Envelope::ResOk { id, result: out }
+                    }
+                    Err(err) => Envelope::ResErr {
+                        id,
+                        error: ErrorObject::new(ErrorCode::InternalError, err.to_string()),
+                    },
+                },
                 Err(err) => Envelope::ResErr {
                     id,
                     error: ErrorObject::new(ErrorCode::InvalidParams, err.to_string()),
@@ -910,21 +895,27 @@ fn handle_inbound_request(
                     Ok(()) => {
                         let deadline_ms = parsed.effective_deadline_ms().unwrap_or(5_000);
                         set_state(state, OwodClientState::Draining);
-                        let _ = send_update_readiness(
-                            stream,
-                            max_frame_bytes,
-                            ReadinessState::Draining,
-                        );
+                        if let Err(err) =
+                            send_update_readiness(stream, max_frame_bytes, ReadinessState::Draining)
+                        {
+                            eprintln!("owo-mux: owod update.readiness notify failed: {err}");
+                        }
                         let flushed = (config.on_drain)(deadline_ms);
                         let result = UpdateDrainResult {
-                            ready: true,
+                            ready: flushed,
                             flushed: Some(flushed),
-                            exiting: Some(true),
-                            busy_reason: None,
+                            exiting: Some(flushed),
+                            busy_reason: (!flushed).then(|| "sessions_flush_failed".into()),
                         };
                         let env = value_to_res_ok(id, serde_json::to_value(&result));
-                        let _ = write_frame(stream, &env, max_frame_bytes);
-                        return InboundAction::Exit(SessionExit::DrainedForUpdate);
+                        if let Err(err) = write_frame(stream, &env, max_frame_bytes) {
+                            eprintln!("owo-mux: owod update.drain reply failed: {err}");
+                        }
+                        if flushed {
+                            return InboundAction::Exit(SessionExit::DrainedForUpdate);
+                        }
+                        set_state(state, OwodClientState::Connected);
+                        return InboundAction::Continue;
                     }
                     Err(err) => Envelope::ResErr {
                         id,
@@ -955,24 +946,38 @@ fn handle_inbound_request(
     InboundAction::Continue
 }
 
-fn apply_theme_set(params: &ThemeSetParams, config: &OwodClientConfig) {
+fn apply_theme_set(
+    params: &ThemeSetParams,
+    config: &OwodClientConfig,
+) -> Result<bool, ControlError> {
     if let Some(ref blake3) = params.blake3 {
-        let should_apply = config
-            .echo_suppressor
-            .lock()
-            .map(|mut sup| sup.should_apply(ConfigFile::OwoToml, blake3))
-            .unwrap_or(true);
-        if !should_apply {
-            return;
+        let already_applied = config.echo_suppressor.lock().is_ok_and(|sup| {
+            sup.last_hashes
+                .get(&ConfigFile::OwoToml)
+                .map(String::as_str)
+                == Some(blake3.as_str())
+        });
+        if already_applied {
+            return Ok(false);
         }
     }
-    if let Some(preset) = map_ctl_theme_preset(params.preset) {
-        let _ = (config.dispatcher)(ControlCommand::SetTheme {
-            preset: Some(preset),
-            custom_palette_id: None,
-            overrides: ThemeOverrides::default(),
+    let Some(preset) = map_ctl_theme_preset(params.preset) else {
+        return Err(ControlError::InvalidParams {
+            tool: "set_theme".into(),
+            message: "unsupported theme preset".into(),
         });
+    };
+    (config.dispatcher)(ControlCommand::SetTheme {
+        preset: Some(preset),
+        custom_palette_id: None,
+        overrides: ThemeOverrides::default(),
+    })?;
+    if let Some(ref blake3) = params.blake3
+        && let Ok(mut sup) = config.echo_suppressor.lock()
+    {
+        sup.record_local_hash(ConfigFile::OwoToml, blake3.clone());
     }
+    Ok(true)
 }
 
 fn handle_command_invoke(
@@ -1102,7 +1107,8 @@ fn handle_command_invoke(
 
     let policy = (config.policy_provider)();
     let pty_snapshot = (config.pty_sessions)();
-    let peer_origin = classify_peer_origin_for_owod(peer_pid, pty_snapshot.as_ref());
+    let peer_origin =
+        classify_peer_origin_for_owod(peer_pid, pty_snapshot.as_ref(), &config.parent_pid_lookup);
     if policy.deny_pty_descendants
         && peer_origin.enforces_orchestrate_policy()
         && command.tier() == CapabilityTier::Orchestrate
@@ -1136,6 +1142,8 @@ fn handle_command_invoke(
                     token,
                     &parsed.command,
                     action,
+                    &command,
+                    &parsed.arguments,
                     &config.approvals,
                     config.approvals_dir.as_deref(),
                     consumed_tokens,
@@ -1157,9 +1165,46 @@ fn handle_command_invoke(
         }
     }
 
+    if let ControlCommand::GetApproval { approval_id } = command {
+        let found = match config.approvals.lock() {
+            Ok(mut queue) => queue.get_at(&approval_id, current_epoch_ms()),
+            Err(_) => {
+                return Envelope::ResErr {
+                    id,
+                    error: ErrorObject::new(
+                        ErrorCode::InternalError,
+                        "approval queue lock poisoned",
+                    ),
+                };
+            }
+        };
+        return match found {
+            Some(card) => {
+                let output = json_value_to_map(&card.to_status_payload()).unwrap_or_default();
+                serialize_command_result(id, &parsed.command, started, output)
+            }
+            None => Envelope::ResErr {
+                id,
+                error: ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    format!("approval card `{approval_id}` not found"),
+                ),
+            },
+        };
+    }
+
     match (config.dispatcher)(command) {
         Ok(payload) => {
             let output = json_value_to_map(&payload).unwrap_or_default();
+            if contains_secret_in_json(&Value::Object(output.clone())) {
+                return Envelope::ResErr {
+                    id,
+                    error: ErrorObject::new(
+                        ErrorCode::SecretRejected,
+                        "command output rejected by RULE-036 secret scanner",
+                    ),
+                };
+            }
             if action == "capture_screenshot"
                 && (output.contains_key("png_base64")
                     || output.contains_key("image_bytes")
@@ -1185,6 +1230,7 @@ fn handle_command_invoke(
 fn classify_peer_origin_for_owod(
     peer_pid: i32,
     pty_snapshot: Option<&owo_mux_core::ActivePtyPidSnapshot>,
+    parent_pid_lookup: &ParentPidLookup,
 ) -> ControlPeerOrigin {
     let Some(snapshot) = pty_snapshot else {
         return ControlPeerOrigin::Unverified;
@@ -1198,11 +1244,7 @@ fn classify_peer_origin_for_owod(
     let empty_tdev = HashMap::new();
     let (origin, _) =
         classify_peer_origin_with_session(pid_u32, None, snapshot, &empty_tdev, |pid| {
-            match owo_ctl::parent_pid(i32::try_from(pid).unwrap_or(-1)) {
-                Ok(Some(ppid)) => u32::try_from(ppid).ok(),
-                Ok(None) => Some(1),
-                Err(_) => None,
-            }
+            parent_pid_lookup(pid)
         });
     origin
 }
@@ -1250,10 +1292,13 @@ fn stage_approval_required_error(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_and_consume_approval_token(
     token: &str,
     full_command: &str,
     action: &str,
+    command: &ControlCommand,
+    raw_arguments: &Map<String, Value>,
     approvals: &Arc<Mutex<McpApprovalQueue>>,
     approvals_dir: Option<&Path>,
     consumed_tokens: &mut HashSet<String>,
@@ -1272,17 +1317,23 @@ fn verify_and_consume_approval_token(
     }
 
     let now_ms = current_epoch_ms();
+    let expected_args_preview = format_args_preview(&command.to_wire_params().to_json_string());
     if let Ok(mut queue) = approvals.lock()
         && let Some(card) = queue.get_at(token, now_ms)
         && card.status == ApprovalStatus::Approved
+        && card.expires_at_epoch_ms > now_ms
         && approval_matches_command(&card.tool, full_command, action)
+        && card
+            .diff_lines
+            .iter()
+            .any(|line| line == &expected_args_preview)
     {
         consumed_tokens.insert(token.to_owned());
         return Ok(());
     }
 
     if let Some(dir) = approvals_dir
-        && verify_on_disk_approval(dir, token, full_command, action, now_ms)?
+        && verify_on_disk_approval(dir, token, full_command, action, raw_arguments, now_ms)?
     {
         consumed_tokens.insert(token.to_owned());
         return Ok(());
@@ -1294,10 +1345,27 @@ fn verify_and_consume_approval_token(
     )))
 }
 
+fn format_args_preview(raw_json: &str) -> String {
+    let truncated: String = raw_json.chars().take(240).collect();
+    if raw_json.chars().count() > 240 {
+        format!("+ args: {truncated}…")
+    } else {
+        format!("+ args: {truncated}")
+    }
+}
+
 fn approval_matches_command(recorded_tool: &str, full_command: &str, action: &str) -> bool {
     recorded_tool == full_command
         || recorded_tool == action
         || recorded_tool.strip_prefix("owo_mux_") == Some(action)
+}
+
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid(2)` is thread-safe, takes no arguments, and always succeeds.
+    unsafe { geteuid() }
 }
 
 fn verify_on_disk_approval(
@@ -1305,23 +1373,40 @@ fn verify_on_disk_approval(
     token: &str,
     full_command: &str,
     action: &str,
+    raw_arguments: &Map<String, Value>,
     now_ms: u64,
 ) -> Result<bool, Box<ErrorObject>> {
     let path = approvals_dir.join(format!("{token}.json"));
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    opts.custom_flags(MACOS_O_NOFOLLOW | MACOS_O_NONBLOCK);
+    let file = match opts.open(&path) {
+        Ok(f) => f,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         Err(err) => {
             return Err(Box::new(ErrorObject::new(
                 ErrorCode::Unauthorized,
-                format!("cannot inspect approval record: {err}"),
+                format!("cannot open approval record safely: {err}"),
             )));
         }
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let meta = file.metadata().map_err(|err| {
+        Box::new(ErrorObject::new(
+            ErrorCode::Unauthorized,
+            format!("cannot fstat approval record: {err}"),
+        ))
+    })?;
+    if !meta.file_type().is_file() {
         return Err(Box::new(ErrorObject::new(
             ErrorCode::Unauthorized,
             "on-disk approval record must be a regular non-symlink file",
+        )));
+    }
+    if meta.uid() != current_euid() {
+        return Err(Box::new(ErrorObject::new(
+            ErrorCode::Unauthorized,
+            "on-disk approval record owner UID mismatch",
         )));
     }
     if (meta.permissions().mode() & 0o077) != 0 {
@@ -1336,13 +1421,22 @@ fn verify_on_disk_approval(
             "on-disk approval record exceeds maximum allowed size",
         )));
     }
-    let content = fs::read_to_string(&path).map_err(|err| {
-        Box::new(ErrorObject::new(
+    let mut buf = Vec::new();
+    file.take(MAX_ON_DISK_APPROVAL_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            Box::new(ErrorObject::new(
+                ErrorCode::Unauthorized,
+                format!("failed reading approval record: {err}"),
+            ))
+        })?;
+    if buf.len() as u64 > MAX_ON_DISK_APPROVAL_BYTES {
+        return Err(Box::new(ErrorObject::new(
             ErrorCode::Unauthorized,
-            format!("failed reading approval record: {err}"),
-        ))
-    })?;
-    let parsed: Value = serde_json::from_str(&content).map_err(|err| {
+            "on-disk approval record exceeds maximum allowed size",
+        )));
+    }
+    let parsed: Value = serde_json::from_slice(&buf).map_err(|err| {
         Box::new(ErrorObject::new(
             ErrorCode::Unauthorized,
             format!("malformed approval record JSON: {err}"),
@@ -1351,13 +1445,13 @@ fn verify_on_disk_approval(
     let Some(obj) = parsed.as_object() else {
         return Ok(false);
     };
-    let status = obj.get("status").and_then(Value::as_str);
-    if status != Some("approved") {
+    if obj.get("status").and_then(Value::as_str) != Some("approved") {
         return Ok(false);
     }
-    if let Some(exp) = obj.get("expires_at_epoch_ms").and_then(Value::as_u64)
-        && exp <= now_ms
-    {
+    let Some(exp) = obj.get("expires_at_epoch_ms").and_then(Value::as_u64) else {
+        return Ok(false);
+    };
+    if exp <= now_ms {
         return Ok(false);
     }
     let recorded_cmd = obj
@@ -1368,7 +1462,17 @@ fn verify_on_disk_approval(
     if !approval_matches_command(recorded_cmd, full_command, action) {
         return Ok(false);
     }
-    let _ = fs::remove_file(&path);
+    if let Some(recorded_args) = obj.get("arguments").and_then(Value::as_object)
+        && recorded_args != raw_arguments
+    {
+        return Ok(false);
+    }
+    fs::remove_file(&path).map_err(|err| {
+        Box::new(ErrorObject::new(
+            ErrorCode::Unauthorized,
+            format!("failed consuming single-use on-disk approval record: {err}"),
+        ))
+    })?;
     Ok(true)
 }
 
@@ -1397,19 +1501,20 @@ fn value_to_res_ok(id: u64, value: Result<Value, serde_json::Error>) -> Envelope
     }
 }
 
-fn current_service_health_status(heartbeat: &UiHeartbeat) -> ServiceHealthStatus {
-    let (status, _) = evaluate_ui_heartbeat(
+fn evaluate_service_health(heartbeat: &UiHeartbeat) -> (ServiceHealthStatus, Option<u64>) {
+    let (status, heartbeat_age_ms) = evaluate_ui_heartbeat(
         heartbeat.last_beat_epoch_ms(),
         current_epoch_ms(),
         DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
     );
-    match status {
+    let mapped = match status {
         HealthStatus::Ok => ServiceHealthStatus::Healthy,
         HealthStatus::UiStalled => ServiceHealthStatus::Degraded,
         HealthStatus::NotRunning | HealthStatus::Disabled | HealthStatus::Error => {
             ServiceHealthStatus::Error
         }
-    }
+    };
+    (mapped, heartbeat_age_ms)
 }
 
 fn send_health_report(
@@ -1419,18 +1524,7 @@ fn send_health_report(
     version: &str,
     started_at: Instant,
 ) -> Result<(), Box<CtlError>> {
-    let (raw_status, heartbeat_age_ms) = evaluate_ui_heartbeat(
-        heartbeat.last_beat_epoch_ms(),
-        current_epoch_ms(),
-        DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
-    );
-    let status = match raw_status {
-        HealthStatus::Ok => ServiceHealthStatus::Healthy,
-        HealthStatus::UiStalled => ServiceHealthStatus::Degraded,
-        HealthStatus::NotRunning | HealthStatus::Disabled | HealthStatus::Error => {
-            ServiceHealthStatus::Error
-        }
-    };
+    let (status, heartbeat_age_ms) = evaluate_service_health(heartbeat);
     let params = HealthReportParams {
         service_id: "mux".into(),
         status,

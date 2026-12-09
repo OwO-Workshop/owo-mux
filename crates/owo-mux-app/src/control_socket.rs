@@ -5008,7 +5008,13 @@ impl UnixControlListener {
                 on_card_staged.clone(),
                 Arc::clone(&dispatch_arc),
             );
-            OwodClientHandle::spawn(owod_config).ok()
+            match OwodClientHandle::spawn(owod_config) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    eprintln!("owo-mux: owod client disabled (standalone mode): {err}");
+                    None
+                }
+            }
         } else {
             None
         };

@@ -23,7 +23,7 @@ use owo_ctl::{
 use owo_mux_app::control_socket::UnixControlListener;
 use owo_mux_app::owod_client::{
     EchoSuppressor, OwodClientConfig, OwodClientHandle, OwodClientState, contains_secret_in_json,
-    is_data_plane_forbidden_action, mux_ability_manifest,
+    is_data_plane_forbidden_action, mux_ability_manifest, should_auto_connect_owod,
 };
 use owo_mux_core::{
     ActivePtyPidSnapshot, ApprovalDecision, ControlCommand, JsonValue, McpApprovalQueue, McpPolicy,
@@ -184,6 +184,7 @@ fn make_test_config(
         jitter_pct: 10,
     };
     cfg.drain_reconnect_ms = (40, 80);
+    cfg.parent_pid_lookup = Arc::new(|_pid| Some(1));
     cfg
 }
 
@@ -365,6 +366,34 @@ fn command_invoke_policy_approvals_secrets_and_data_plane() -> TestResult {
             .map_err(|err| format!("lock approvals: {err}"))?;
         let _ = queue.resolve_at(&approval_id, ApprovalDecision::Approve, current_epoch_ms())?;
     }
+
+    let mut wrong_theme_args = Map::new();
+    wrong_theme_args.insert("preset".into(), Value::String("gruvbox".into()));
+    let mismatch_res = send_req_and_await_res(
+        &mut stream,
+        9,
+        "command.invoke",
+        invoke_params("mux.set_theme", wrong_theme_args, Some(&approval_id))?,
+    )?;
+    match mismatch_res {
+        Envelope::ResErr { error, .. } => assert_eq!(error.code, ErrorCode::Unauthorized),
+        other => {
+            return Err(
+                format!("expected Unauthorized on argument mismatch, got {other:?}").into(),
+            );
+        }
+    }
+
+    let mut get_apr_args = Map::new();
+    get_apr_args.insert("approval_id".into(), Value::String(approval_id.clone()));
+    let get_apr_res = send_req_and_await_res(
+        &mut stream,
+        11,
+        "command.invoke",
+        invoke_params("mux.get_approval", get_apr_args, None)?,
+    )?;
+    assert!(matches!(get_apr_res, Envelope::ResOk { .. }));
+
     let approved_res = send_req_and_await_res(
         &mut stream,
         10,
@@ -722,6 +751,9 @@ fn security_halted_on_symlink_owod_sock_and_standalone_when_absent() -> TestResu
     assert!(sup.should_apply(ConfigFile::OwoToml, "abc"));
     assert!(!sup.should_apply(ConfigFile::OwoToml, "abc"));
     assert!(sup.should_apply(ConfigFile::OwoToml, "def"));
+    assert!(!should_auto_connect_owod(std::path::Path::new(
+        "/tmp/om-m-123/Library/Application Support/owo/mux/control.sock"
+    )));
     Ok(())
 }
 

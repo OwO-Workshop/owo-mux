@@ -9197,7 +9197,7 @@ fn handle_control_socket_line_inner(
             build_service_describe_result(
                 env!("CARGO_PKG_VERSION"),
                 std::process::id(),
-                "~/Library/Application Support/owo/mux/control.sock",
+                CANONICAL_DIRECT_SOCKET_DISPLAY,
             ),
         ),
         "health" => match health {
@@ -11132,6 +11132,21 @@ pub fn build_ability_manifest_json() -> JsonValue {
     JsonValue::Object(manifest)
 }
 
+/// Canonical display path of OwO Mux's direct standalone `control.sock` advertised in `service/describe` and `register`.
+pub const CANONICAL_DIRECT_SOCKET_DISPLAY: &str =
+    "~/Library/Application Support/owo/mux/control.sock";
+
+/// Canonical `owo-ctl/v1` capability list advertised by OwO Mux in `service/describe`, `hello`, and `register`.
+pub const MUX_ABILITY_CAPABILITIES: &[&str] = &[
+    "abilities",
+    "commands",
+    "health",
+    "theme",
+    "config",
+    "updates",
+    "events",
+];
+
 /// Builds the canonical `service/describe` response payload matching `owo-ctl/v1` `RegisterParams`
 /// so standalone `owo/mux/control.sock` fallback exposes the exact same `AbilityManifest`.
 pub fn build_service_describe_result(
@@ -11150,18 +11165,10 @@ pub fn build_service_describe_result(
     result.insert(
         "capabilities".into(),
         JsonValue::Array(
-            [
-                "abilities",
-                "commands",
-                "health",
-                "theme",
-                "config",
-                "updates",
-                "events",
-            ]
-            .into_iter()
-            .map(|cap| JsonValue::String(cap.into()))
-            .collect(),
+            MUX_ABILITY_CAPABILITIES
+                .iter()
+                .map(|cap| JsonValue::String((*cap).into()))
+                .collect(),
         ),
     );
     result.insert("abilities".into(), build_ability_manifest_json());
