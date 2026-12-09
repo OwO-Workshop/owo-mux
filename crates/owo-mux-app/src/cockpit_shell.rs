@@ -2692,6 +2692,45 @@ impl CockpitShell {
         self.sim_mode
     }
 
+    /// Attaches the native AppKit `TerminalDropObserver` onto `window`'s `GPUIView` in `sim_mode`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_attach_terminal_drop_observer(&mut self, window: &Window) -> bool {
+        self._terminal_drop_observer = macos_window::TerminalDropObserver::attach(
+            window,
+            Arc::clone(&self.terminal_drop_bridge),
+        );
+        self._terminal_drop_observer.is_some()
+    }
+
+    /// Drains queued AppKit drag-hover and drop events into `CockpitShell` in `sim_mode`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_drain_native_file_drops(&mut self, cx: &mut Context<Self>) {
+        self.drain_native_file_drops(cx);
+    }
+
+    /// Returns the shell's current native drag-hover target in `sim_mode`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub const fn sim_native_drag_hover_target(&self) -> Option<macos_window::TerminalDropTarget> {
+        self.native_drag_hover_target
+    }
+
+    /// Returns a handle to the shell's `TerminalDropBridge` in `sim_mode`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_terminal_drop_bridge(&self) -> Arc<macos_window::TerminalDropBridge> {
+        Arc::clone(&self.terminal_drop_bridge)
+    }
+
+    /// Returns bytes written to `session_id`'s simulated PTY input buffer in `sim_mode`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_written_input(&mut self, session_id: SessionId) -> Vec<u8> {
+        self.runtime
+            .session_backend_mut()
+            .as_sim_mut()
+            .and_then(|sim| sim.written_input(session_id))
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default()
+    }
+
     /// Registers a simulated non-headless External App Session in `sim_mode` and repaints the Sidebar.
     #[cfg(any(test, feature = "sim-harness"))]
     pub fn sim_register_external_app_session(

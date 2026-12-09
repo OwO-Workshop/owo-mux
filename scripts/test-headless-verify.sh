@@ -67,7 +67,7 @@ write_mock_owo_mux() {
 #!/usr/bin/env bash
 set -euo pipefail
 exec python3 -I - "__RECORD_FILE__" "$@" <<'PY'
-import json, os, signal, socket, stat, sys
+import json, os, signal, socket, stat, struct, sys, zlib
 
 record_file = sys.argv[1]
 args = sys.argv[2:]
@@ -120,12 +120,31 @@ def stop_handler(_sig, _frame):
 signal.signal(signal.SIGTERM, stop_handler)
 signal.signal(signal.SIGINT, stop_handler)
 
-PNG_BYTES = (
-    b"\x89PNG\r\n\x1a\n"
-    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
-    b"\x00\x00\x00\x0bIDATx\x9cc`\x00\x02\x00\x00\x05\x00\x01\r\n-\xb4"
-    b"\x00\x00\x00\x00IEND\xaeB`\x82"
-)
+def make_test_png(mode, frame_idx):
+    width, height = 16, 4
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)  # Filter None
+        for x in range(width):
+            if mode == "monochrome":
+                r, g, b = 12, 12, 12
+            elif mode == "frozen":
+                r, g, b = (x * 16) & 0xFF, (y * 60) & 0xFF, ((x + y) * 11) & 0xFF
+            else:
+                r = ((x * 15) + (frame_idx * 23)) & 0xFF
+                g = ((y * 55) + (frame_idx * 41)) & 0xFF
+                b = (((x + y) * 13) + (frame_idx * 17)) & 0xFF
+            raw.extend((r, g, b, 255))
+
+    def chunk(ctype, body):
+        crc = zlib.crc32(ctype + body) & 0xFFFFFFFF
+        return struct.pack(">I", len(body)) + ctype + body + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
+
+mock_png_mode = os.environ.get("MOCK_PNG_MODE", "diverse_diff")
+shot_counter = 0
 
 sessions = [{"session_id": 1, "host_id": "local", "title": "zsh", "active": True}]
 next_id = 2
@@ -175,9 +194,11 @@ while running:
             elif name == "capture_screenshot":
                 out_path = arguments["output"]
                 os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                png_bytes = make_test_png(mock_png_mode, shot_counter)
+                shot_counter += 1
                 with open(out_path, "wb") as fh:
-                    fh.write(PNG_BYTES)
-                payload = {"window": "main", "path": out_path, "bytes": len(PNG_BYTES), "width": 1280, "height": 800, "backend": "metal"}
+                    fh.write(png_bytes)
+                payload = {"window": "main", "path": out_path, "bytes": len(png_bytes), "width": 16, "height": 4, "backend": "metal"}
             elif name == "toggle_panel":
                 assert set(arguments.keys()) == {"slot"}, f"toggle_panel bad args: {arguments}"
                 payload = {"ok": True}
@@ -290,7 +311,13 @@ assert stdout_obj["status"] == "ok", stdout_obj
 assert len(report["screenshots"]) == 4, report["screenshots"]
 for shot in report["screenshots"]:
     assert shot["backend"] == "metal", shot
-    assert shot["width"] == 1280 and shot["height"] == 800, shot
+    assert shot["width"] == 16 and shot["height"] == 4, shot
+    assert shot["distinct_rgb_colors"] >= 16, shot
+
+assert len(report["frame_diffs"]) == 3, report["frame_diffs"]
+for diff in report["frame_diffs"]:
+    assert diff["diff_pixels"] > 0, diff
+    assert diff["diff_ratio"] > 0.0, diff
 
 leftovers = os.listdir(tmp_dir)
 assert leftovers == [], f"expected scratch dir cleaned up, found: {leftovers}"
@@ -351,6 +378,42 @@ test_rejects_overlong_socket_path() {
     assert_contains "${out}" "103-byte" "reports 103-byte sun_path limit"
 }
 
+test_rejects_monochrome_screenshot() {
+    local dir="$1"
+    local mock_bin="${dir}/mock-owo-mux"
+    local out_dir="${dir}/out"
+    local tmp_dir="${dir}/tmp"
+    mkdir -p "${tmp_dir}"
+    write_mock_owo_mux "${mock_bin}" "${dir}/record.json"
+
+    set +e
+    local out
+    out="$(MOCK_PNG_MODE=monochrome "${REPO_ROOT}/scripts/headless-verify.sh" \
+        --bin "${mock_bin}" --tmp-root "${tmp_dir}" --out-dir "${out_dir}" --timeout 10 2>&1)"
+    local rc=$?
+    set -e
+    assert_eq "${rc}" "1" "monochrome screenshot must fail with exit 1"
+    assert_contains "${out}" "color-diversity gate" "reports color-diversity failure"
+}
+
+test_rejects_frozen_identical_frames() {
+    local dir="$1"
+    local mock_bin="${dir}/mock-owo-mux"
+    local out_dir="${dir}/out"
+    local tmp_dir="${dir}/tmp"
+    mkdir -p "${tmp_dir}"
+    write_mock_owo_mux "${mock_bin}" "${dir}/record.json"
+
+    set +e
+    local out
+    out="$(MOCK_PNG_MODE=frozen "${REPO_ROOT}/scripts/headless-verify.sh" \
+        --bin "${mock_bin}" --tmp-root "${tmp_dir}" --out-dir "${out_dir}" --timeout 10 2>&1)"
+    local rc=$?
+    set -e
+    assert_eq "${rc}" "1" "identical frames must fail with exit 1"
+    assert_contains "${out}" "pixel-diff gate failed" "reports pixel-diff failure"
+}
+
 if [[ "${1:-}" == "--run-single" ]]; then
     shift
     test_name="$1"
@@ -366,6 +429,8 @@ run_test test_help_and_arg_validation
 run_test test_builtin_flow_isolation_and_cleanup
 run_test test_exec_mode_and_cleanup_on_failure
 run_test test_rejects_overlong_socket_path
+run_test test_rejects_monochrome_screenshot
+run_test test_rejects_frozen_identical_frames
 
 printf '\nSummary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
 [[ "${FAIL_COUNT}" -eq 0 ]]

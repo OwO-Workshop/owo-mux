@@ -1071,6 +1071,13 @@ impl TerminalDropBridge {
     }
 }
 
+/// Notifies retained `NSFilePromiseReceiver`s of drag completion in headless `sim-harness` tests
+/// where macOS `CoreDrag` is absent (`#617`).
+#[cfg(all(target_os = "macos", feature = "sim-harness"))]
+pub fn sim_notify_pending_file_promises_dragging_ended() {
+    macos_ffi::sim_notify_pending_file_promises_dragging_ended();
+}
+
 /// Extracts ready local file URLs from `NSPasteboard::generalPasteboard()` for `Cmd+V` paste.
 pub fn extract_general_pasteboard_file_url_paths() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
@@ -2217,6 +2224,35 @@ mod macos_ffi {
         }
     }
 
+    #[cfg(feature = "sim-harness")]
+    struct SimPendingReceivers(Retained<NSArray<NSFilePromiseReceiver>>);
+
+    #[cfg(feature = "sim-harness")]
+    unsafe impl Send for SimPendingReceivers {}
+
+    #[cfg(feature = "sim-harness")]
+    fn sim_pending_receivers_slot() -> &'static Mutex<Vec<SimPendingReceivers>> {
+        static SLOT: OnceLock<Mutex<Vec<SimPendingReceivers>>> = OnceLock::new();
+        SLOT.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    #[cfg(feature = "sim-harness")]
+    pub(super) fn sim_notify_pending_file_promises_dragging_ended() {
+        let batches = {
+            let mut guard = sim_pending_receivers_slot()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for batch in batches {
+            for receiver in batch.0.iter() {
+                let _: () = unsafe {
+                    msg_send![&*receiver, draggingEnded: ptr::null::<AnyObject>()]
+                };
+            }
+        }
+    }
+
     /// Priority 2: starts asynchronous `NSFilePromiseReceiver` materialization into a unique per-drop
     /// `0700` subdirectory, seeding `initial_paths` for mixed file-URL + promise drags and avoiding
     /// any main-thread `dataForType:` IPC calls before promises run.
@@ -2246,7 +2282,13 @@ mod macos_ffi {
 
         let expected_callbacks: usize = receivers
             .iter()
-            .map(|receiver| expected_promise_callbacks_for_file_names(receiver.fileNames().len()))
+            .map(|receiver| {
+                // AppKit may return `nil` from `-[NSFilePromiseReceiver fileNames]` before
+                // `receivePromisedFilesAtDestination:` runs; read as `Option` to avoid aborting.
+                let names: Option<Retained<NSArray<NSString>>> =
+                    unsafe { msg_send![&*receiver, fileNames] };
+                expected_promise_callbacks_for_file_names(names.map_or(0, |arr| arr.len()))
+            })
             .sum();
 
         let cache_dir = default_drop_cache_dir().map_err(|err| err.to_string())?;
@@ -2368,6 +2410,14 @@ mod macos_ffi {
                     reader: &*reader
                 ]
             };
+        }
+
+        #[cfg(feature = "sim-harness")]
+        {
+            let mut guard = sim_pending_receivers_slot()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.push(SimPendingReceivers(Retained::clone(&receivers)));
         }
 
         Ok(true)
