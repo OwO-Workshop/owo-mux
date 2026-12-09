@@ -58,7 +58,8 @@ use owo_mux_core::{
     UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UnixSpeakBridgeClient,
     UsageCacheState, WebViewBounds, WindowsStateSnapshot, add_remote_host_to_config_path_with_hook,
     apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    apply_restored_session_metadata, artifact_kind_wire_name, build_ambient_webview_snapshot,
+    apply_restored_session_metadata, artifact_kind_wire_name,
+    auto_session_title_from_working_directory, build_ambient_webview_snapshot,
     build_attach_pane_palette_item, build_daily_audit_nudge_prompt,
     build_reopen_session_palette_item, build_sidebar_app_menu_items, build_sidebar_menu_items,
     build_terminal_text_palette_items, build_ticket_dispatch_prompt,
@@ -72,7 +73,8 @@ use owo_mux_core::{
     execute_list_sessions, execute_read_terminal, execute_send_keys, expand_tilde_path,
     extract_logical_line_at, extract_word_at, file_url_to_html_path,
     find_matching_session_for_configured_app, format_dropped_paths, format_shell_path,
-    group_tickets, handle_removed_keep_alive_popover, is_safe_openable_url, is_ticket_sync_stale,
+    group_tickets, handle_removed_keep_alive_popover, is_bare_hostname_title,
+    is_custom_tmux_window_name, is_safe_openable_url, is_ticket_sync_stale,
     is_unsafe_paste, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
     load_default_configured_mux_apps, load_default_mcp_policy, load_session_history,
     load_sessions_state, load_theme_preset_from_config_dir, match_configured_repo_for_dir,
@@ -84,7 +86,8 @@ use owo_mux_core::{
     project_status_bar_folder_name, project_status_bar_for_agent, quota_provider_for_agent,
     record_dismissed_remote_pane, remove_remote_host_from_config_path_with_hook,
     resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
-    resolve_and_parse_ghostty_import, resolve_cmd_hover_link, resolve_launch_invocation,
+    resolve_and_parse_ghostty_import, resolve_cmd_hover_link, resolve_created_session_title,
+    resolve_launch_invocation,
     resolve_owo_cli_binary, resolve_relative_artifact_path, resolve_restored_working_directory,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
     resolve_target_session_id, sanitize_speak_terminal_insert_text,
@@ -6306,8 +6309,11 @@ impl CockpitShell {
                 }
                 let target_host = host_id.unwrap_or_else(|| self.runtime.local_host_id().clone());
                 let label_number = self.next_session_label_number;
-                let session_title =
-                    title.unwrap_or_else(|| format!("{target_host} #{label_number}"));
+                let (session_title, has_explicit_title) = resolve_created_session_title(
+                    title.as_deref(),
+                    working_directory.as_deref(),
+                    format!("{target_host} #{label_number}"),
+                );
                 let effective_args = match program.as_deref() {
                     Some(cmd) => {
                         let agents = &self.tickets.config.agents;
@@ -6338,6 +6344,11 @@ impl CockpitShell {
                     working_directory.clone(),
                 ) {
                     Ok(session_id) => {
+                        if has_explicit_title
+                            && let Err(err) = self.runtime.set_session_user_named(session_id, true)
+                        {
+                            return (Err(ControlError::Core(err)), true);
+                        }
                         if &target_host != self.runtime.local_host_id() {
                             self.saved_remote_roster_hosts.insert(target_host.clone());
                         }
@@ -6771,6 +6782,9 @@ impl CockpitShell {
             spawn_command.args,
             spawn_command.working_directory,
         )?;
+        if !plan.session_title.trim().is_empty() {
+            self.runtime.set_session_user_named(session_id, true)?;
+        }
         if let Some(canonical_profile_id) = self
             .tickets
             .config
@@ -15532,6 +15546,9 @@ impl CockpitShell {
                 args,
                 spec.cwd.clone(),
             )?;
+            if !spec.title.trim().is_empty() {
+                self.runtime.set_session_user_named(session_id, true)?;
+            }
             if &target_host_id != self.runtime.local_host_id() {
                 self.saved_remote_roster_hosts.insert(target_host_id);
             }
@@ -23450,22 +23467,96 @@ fn sort_discovered_panes_by_persisted_order(
 }
 
 /// Resolves the Sidebar title for an adopted `tmux` pane, honoring persisted titles and clean local window names.
+#[cfg(test)]
 fn resolve_adopted_pane_title(
     pane: &DiscoveredRemotePane,
     local_host_id: &HostId,
     matched_persisted: Option<&PersistedSession>,
 ) -> String {
+    resolve_adopted_pane_title_and_pin(pane, local_host_id, None, matched_persisted).0
+}
+
+/// Resolves `(title, should_pin_user_named)` for an adopted `tmux` pane, recovering clobbered
+/// non-`user_named` bare-hostname persisted titles, pinning custom `window_name` values, and falling
+/// back to working-directory basename when `window_name` is generic.
+fn resolve_adopted_pane_title_and_pin(
+    pane: &DiscoveredRemotePane,
+    local_host_id: &HostId,
+    host: Option<&Host>,
+    matched_persisted: Option<&PersistedSession>,
+) -> (String, bool) {
     if let Some(saved) = matched_persisted {
-        return saved.title.clone();
-    }
-    if &pane.host_id == local_host_id {
-        let window_name = pane.pane.window_name.trim();
-        if !window_name.is_empty() {
-            return window_name.to_string();
+        if saved.user_named {
+            return (saved.title.clone(), true);
         }
-        return default_shell_label();
+        if is_bare_hostname_title(&saved.title, host) {
+            if is_custom_tmux_window_name(&pane.pane.window_name, host) {
+                return unpersisted_adopted_pane_title_and_pin(pane, local_host_id, host);
+            }
+            if let Some(dir_title) = pane
+                .pane
+                .working_directory
+                .as_deref()
+                .and_then(auto_session_title_from_working_directory)
+                .or_else(|| {
+                    saved
+                        .working_directory
+                        .as_deref()
+                        .and_then(auto_session_title_from_working_directory)
+                })
+            {
+                return (dir_title, false);
+            }
+            return unpersisted_adopted_pane_title_and_pin(pane, local_host_id, host);
+        }
+        return (saved.title.clone(), false);
     }
-    pane.display_title()
+    unpersisted_adopted_pane_title_and_pin(pane, local_host_id, host)
+}
+
+fn unpersisted_adopted_pane_title_and_pin(
+    pane: &DiscoveredRemotePane,
+    local_host_id: &HostId,
+    host: Option<&Host>,
+) -> (String, bool) {
+    let is_local = &pane.host_id == local_host_id;
+    let window_name = pane.pane.window_name.trim();
+    if is_custom_tmux_window_name(window_name, host) {
+        let title = if is_local {
+            window_name.to_string()
+        } else {
+            pane.display_title()
+        };
+        return (title, true);
+    }
+    if let Some(dir_title) = pane
+        .pane
+        .working_directory
+        .as_deref()
+        .and_then(auto_session_title_from_working_directory)
+    {
+        return (dir_title, false);
+    }
+    let fallback = if is_local {
+        if !window_name.is_empty() && !is_bare_hostname_title(window_name, host) {
+            window_name.to_string()
+        } else {
+            default_shell_label()
+        }
+    } else {
+        let display = pane.display_title();
+        if !is_bare_hostname_title(&display, host) && !is_bare_hostname_title(window_name, host) {
+            display
+        } else {
+            let session_name = pane.pane.session_name.trim();
+            if !session_name.is_empty() && !is_bare_hostname_title(session_name, host) {
+                session_name.to_string()
+            } else {
+                default_shell_label()
+            }
+        }
+    };
+    (fallback, false)
 }
 
 /// Returns `true` once every configured persistent `tmux` Host has completed initial `list-panes` pane adoption.
@@ -23758,9 +23849,16 @@ fn reconcile_discovered_panes_into_runtime(
             continue;
         }
 
-        let title = resolve_adopted_pane_title(
+        let host = runtime
+            .controller()
+            .hosts()
+            .iter()
+            .find(|candidate| candidate.id == pane.host_id)
+            .cloned();
+        let (title, should_pin) = resolve_adopted_pane_title_and_pin(
             &pane,
             &local_host_id,
+            host.as_ref(),
             matched_persisted.as_ref().map(|(_, entry)| entry),
         );
         match runtime.adopt_session(&pane.host_id, title, pane.pane.working_directory.clone()) {
@@ -23792,10 +23890,17 @@ fn reconcile_discovered_panes_into_runtime(
                             &pane.pane.pane_id,
                         );
                     }
+                    if let Some(pane_title) = pane.pane.pane_title.as_deref() {
+                        runtime.seed_terminal_title_baseline(session_id, pane_title);
+                    }
+                    if should_pin
+                        && let Err(pin_err) = runtime.set_session_user_named(session_id, true)
+                    {
+                        eprintln!(
+                            "owo-mux failed to pin adopted session {session_id}: {pin_err}"
+                        );
+                    }
                     if let Some((saved_slot, saved)) = matched_persisted {
-                        if let Some(pane_title) = pane.pane.pane_title.as_deref() {
-                            runtime.seed_terminal_title_baseline(session_id, pane_title);
-                        }
                         if !user_reordered_sessions {
                             if let Some(target_index) = persisted_adoption_target_index(
                                 runtime.controller().sessions(),
@@ -23946,7 +24051,14 @@ fn attach_unadopted_remote_pane_in_runtime(
             )
         })?;
     let pane = unadopted_remote_panes.remove(position);
-    let title = pane.display_title();
+    let host = runtime
+        .controller()
+        .hosts()
+        .iter()
+        .find(|candidate| candidate.id == pane.host_id)
+        .cloned();
+    let (title, should_pin) =
+        resolve_adopted_pane_title_and_pin(&pane, runtime.local_host_id(), host.as_ref(), None);
     let session_id =
         match runtime.adopt_session(&pane.host_id, title, pane.pane.working_directory.clone()) {
             Ok(id) => id,
@@ -23967,6 +24079,12 @@ fn attach_unadopted_remote_pane_in_runtime(
         }
         unadopted_remote_panes.insert(position, pane);
         return Err(err);
+    }
+    if let Some(pane_title) = pane.pane.pane_title.as_deref() {
+        runtime.seed_terminal_title_baseline(session_id, pane_title);
+    }
+    if should_pin && let Err(pin_err) = runtime.set_session_user_named(session_id, true) {
+        eprintln!("owo-mux failed to pin attached remote session {session_id}: {pin_err}");
     }
     clear_dismissed_remote_pane(dismissed_remote_panes, host_id, pane_id);
     Ok(session_id)
@@ -33065,6 +33183,233 @@ command = "true"
                 .is_some_and(|msg| msg.contains("first error")),
             "expected first error, got {first_err:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_adopted_tmux_windows_pins_custom_names_seeds_pane_title_and_recovers_clobbered_hostnames()
+    -> Result<(), CoreError> {
+        let (transport, wire_tx, cmd_rx) = OneShotTestTransport::pair();
+        let local_id = HostId::new("local");
+        let mini_id = HostId::new("mini");
+        let remote_cfg = owo_mux_core::RemoteHostConfig::new(mini_id.clone(), "Mac mini", "mini")
+            .map_err(CoreError::from)?;
+        let remote_tmux = RemoteTmuxSessionBackend::with_transport(
+            remote_cfg.clone(),
+            transport,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )?;
+        let mut multi = MultiHostSessionBackend::new(
+            local_id.clone(),
+            crate::local_pty::LocalPtySessionBackend::new(),
+        );
+        multi.add_remote_host(mini_id.clone(), remote_tmux);
+
+        let size = TerminalSize::new(80, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(local_id, "Local"),
+            AppSessionBackend::live(multi),
+            size,
+            AppTerminalBackend::new_live,
+        );
+        runtime.register_host(remote_cfg.to_host())?;
+        let mut buddies = BuddiesSliverState::new();
+        let mut last_error = None;
+
+        // Seed sessions.json with two clobbered non-user_named bare-hostname entries (%1, %2)
+        // and leave %3 and %4 unpersisted (newly adopted) to verify both restore & fresh adoption.
+        let temp_path = std::env::temp_dir().join(format!(
+            "owo-mux-test-adopt-pin-recover-{}.json",
+            std::process::id()
+        ));
+        let _temp_guard = TempFileGuard(temp_path.clone());
+        let saved_state = PersistedSessionsState {
+            sessions: vec![
+                PersistedSession {
+                    host_id: mini_id.clone(),
+                    title: "constdealserrno.attlocal.net".into(),
+                    user_named: false,
+                    working_directory: Some("/Users/chris/owo-mux".into()),
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    custom_buddy_id: None,
+                    buddy_note: None,
+                    active: true,
+                    tmux_pane_id: Some("%1".into()),
+                    folder_id: None,
+                    agent_profile: None,
+                    webview: None,
+                    built_in_webview: None,
+                    is_helper: false,
+                },
+                PersistedSession {
+                    host_id: mini_id.clone(),
+                    title: "constdealserrno.attlocal.net".into(),
+                    user_named: false,
+                    working_directory: Some("/Users/chris/wsd".into()),
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    custom_buddy_id: None,
+                    buddy_note: None,
+                    active: false,
+                    tmux_pane_id: Some("%2".into()),
+                    folder_id: None,
+                    agent_profile: None,
+                    webview: None,
+                    built_in_webview: None,
+                    is_helper: false,
+                },
+            ],
+            folders: Vec::new(),
+            sidebar_mode: SidebarMode::Expanded,
+            dismissed_remote_panes: BTreeMap::new(),
+        };
+        save_sessions_state_atomic(&temp_path, &saved_state)
+            .map_err(|err| CoreError::backend("save adopt test sessions", err.to_string()))?;
+
+        let builtin_agents = AgentRegistry::builtin();
+        let mut restored = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            load_startup_sessions_state(Some(&temp_path)),
+            StartupRestoreOptions {
+                home_dir: Some("/tmp"),
+                default_sidebar_mode: SidebarMode::Expanded,
+                agents: &builtin_agents,
+                dangerously_skip_permissions: false,
+                helper_model: None,
+                helper_effort: None,
+            },
+            &mut last_error,
+        );
+        assert_eq!(last_error, None);
+        // Clear saved_remote_roster_hosts so %3 and %4 are auto-adopted as newly discovered panes
+        // on a first-time sync, while %1 and %2 match persisted clobbered entries.
+        restored.saved_remote_roster_hosts.clear();
+
+        send_test_wire(&wire_tx, "%begin 100 1 0\n%end 100 1 0\n")?;
+        let _ = cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("recv pause", err.to_string()))?;
+        send_test_wire(&wire_tx, "%begin 100 2 1\n%end 100 2 1\n")?;
+        let _ = cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("recv list", err.to_string()))?;
+
+        // %1: clobbered persisted + custom window_name "api" -> recovers to "owo-mux:api" and pins user_named=true.
+        // %2: clobbered persisted + generic window_name "zsh" -> recovers to CWD basename "wsd", user_named=false.
+        // %3: unpersisted + custom window_name "worker" + pane_title "Claude Code" -> pins user_named=true + seeds pane_title.
+        // %4: unpersisted + generic window_name "zsh" + CWD "/Users/chris/blog" + pane_title "Claude Code" -> "blog", user_named=false, seeds pane_title.
+        send_test_wire(
+            &wire_tx,
+            concat!(
+                "%begin 100 3 1\n",
+                "$0\towo-mux\t@1\tapi\t%1\t/Users/chris/owo-mux\t0\t\t\t1001\tclaude\t⠋ Claude Code\n",
+                "$0\towo-mux\t@2\tzsh\t%2\t/Users/chris/wsd\t0\t\t\t1002\tzsh\tconstdealserrno.attlocal.net\n",
+                "$0\towo-mux\t@3\tworker\t%3\t/Users/chris\t0\t\t\t1003\tclaude\tClaude Code\n",
+                "$0\towo-mux\t@4\tzsh\t%4\t/Users/chris/blog\t0\t\t\t1004\tclaude\tClaude Code\n",
+                "%end 100 3 1\n",
+            ),
+        )?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !runtime
+            .session_backend()
+            .synced_tmux_host_ids()
+            .contains(&mini_id)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut pruned_hosts = HashSet::new();
+        let mut unadopted = Vec::new();
+        let outcome = reconcile_discovered_panes_into_runtime(
+            &mut runtime,
+            &mut buddies.controller,
+            &mut restored.pending_remote_sessions,
+            &mut restored.live_saved_session_slots,
+            false,
+            false,
+            &mut pruned_hosts,
+            &mut restored.saved_remote_roster_hosts,
+            &mut restored.dismissed_remote_panes,
+            &mut unadopted,
+            &mut restored.startup_fallback_shell_pending,
+            &mut restored.next_session_label_number,
+        );
+        assert!(outcome.first_error.is_none());
+        assert!(outcome.adopted_any);
+
+        let by_pane = |pane_id: &str| {
+            runtime
+                .controller()
+                .sessions()
+                .iter()
+                .find(|s| {
+                    runtime.session_backend().session_tmux_pane_id(s.id).as_deref() == Some(pane_id)
+                })
+                .map(|s| (s.id, s.title.clone(), s.user_named))
+        };
+
+        let (s1, t1, p1) = by_pane("%1").ok_or_else(|| CoreError::backend("test", "missing %1"))?;
+        let (s2, t2, p2) = by_pane("%2").ok_or_else(|| CoreError::backend("test", "missing %2"))?;
+        let (s3, t3, p3) = by_pane("%3").ok_or_else(|| CoreError::backend("test", "missing %3"))?;
+        let (s4, t4, p4) = by_pane("%4").ok_or_else(|| CoreError::backend("test", "missing %4"))?;
+
+        assert_eq!((t1.as_str(), p1), ("owo-mux:api", true));
+        assert_eq!((t2.as_str(), p2), ("wsd", false));
+        assert_eq!((t3.as_str(), p3), ("owo-mux:worker", true));
+        assert_eq!((t4.as_str(), p4), ("blog", false));
+
+        // Pump events once: %4 had pane_title "Claude Code" seeded on adoption even without
+        // matched_persisted, so unchanged pane_title must NOT overwrite "blog", and %1/%3 stay pinned!
+        let poll = runtime.pump_events_detailed_at(2_000)?;
+        assert_eq!(
+            runtime.controller().session(s1).map(|s| s.title.as_str()),
+            Some("owo-mux:api")
+        );
+        assert_eq!(
+            runtime.controller().session(s2).map(|s| s.title.as_str()),
+            Some("wsd")
+        );
+        assert_eq!(
+            runtime.controller().session(s3).map(|s| s.title.as_str()),
+            Some("owo-mux:worker")
+        );
+        assert_eq!(
+            runtime.controller().session(s4).map(|s| s.title.as_str()),
+            Some("blog")
+        );
+        let _ = poll;
+
+        // Close %3 to move it into unadopted_remote_panes, then re-attach and verify custom
+        // window_name pinning and pane_title baseline seeding also hold on attach_unadopted_remote_pane_in_runtime.
+        let closed_info = runtime.session_backend().session_pane_info(s3);
+        runtime.close_session(s3)?;
+        record_closed_remote_pane(
+            runtime.local_host_id(),
+            closed_info,
+            &mut restored.dismissed_remote_panes,
+            &mut restored.saved_remote_roster_hosts,
+            &mut unadopted,
+        );
+        let reattached_s3 = attach_unadopted_remote_pane_in_runtime(
+            &mut runtime,
+            &mut unadopted,
+            &mut restored.dismissed_remote_panes,
+            &mini_id,
+            "%3",
+        )?;
+        let reattached = runtime
+            .controller()
+            .session(reattached_s3)
+            .ok_or_else(|| CoreError::backend("test", "missing reattached %3"))?;
+        assert_eq!(reattached.title, "owo-mux:worker");
+        assert!(reattached.user_named);
         Ok(())
     }
 }

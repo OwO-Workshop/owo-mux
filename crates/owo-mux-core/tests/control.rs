@@ -9216,3 +9216,169 @@ fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid
 
     Ok(())
 }
+
+#[test]
+fn create_session_launch_preset_and_dispatch_ticket_pin_explicit_titles_against_osc_and_pane_titles()
+-> TestResult {
+    use owo_mux_core::{WorkspacePreset, WorkspacePresetSession};
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let mini_id = HostId::new("mini");
+    sim.runtime_mut()
+        .register_host(Host::remote_ssh(mini_id.clone(), "Mac mini", "mini"))?;
+
+    // 1. CreateSession with explicit title sets user_named = true and resists OSC/pane_title overwrites.
+    let explicit_resp = sim.execute(ControlCommand::CreateSession {
+        host_id: None,
+        title: Some("  Build Watcher  ".into()),
+        working_directory: None,
+        program: None,
+        args: Vec::new(),
+        activate: false,
+    })?;
+    let explicit_id = SessionId::new(
+        explicit_resp
+            .get("session_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing explicit session_id")?,
+    );
+    let explicit_session = sim
+        .runtime()
+        .controller()
+        .session(explicit_id)
+        .ok_or("missing explicit session")?;
+    assert_eq!(explicit_session.title, "Build Watcher");
+    assert!(explicit_session.user_named);
+
+    // 2. CreateSession without title leaves user_named = false.
+    let default_resp = sim.execute(ControlCommand::CreateSession {
+        host_id: Some(mini_id),
+        title: None,
+        working_directory: None,
+        program: None,
+        args: Vec::new(),
+        activate: false,
+    })?;
+    let default_id = SessionId::new(
+        default_resp
+            .get("session_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing default session_id")?,
+    );
+    let default_session = sim
+        .runtime()
+        .controller()
+        .session(default_id)
+        .ok_or("missing default session")?;
+    assert_eq!(default_session.title, "mini session");
+    assert!(!default_session.user_named);
+
+    // 3. LaunchPreset pins user_named = true for spawned preset sessions.
+    sim.set_workspace_presets(vec![WorkspacePreset {
+        slug: "pinned-preset".into(),
+        schema_version: 1,
+        label: "Pinned".into(),
+        include: vec![],
+        sessions: vec![WorkspacePresetSession {
+            folder: None,
+            title: "Spec".into(),
+            host: "local".into(),
+            cwd: None,
+            agent: None,
+        }],
+    }]);
+    let launch_resp = sim.execute(ControlCommand::LaunchPreset {
+        slug: "pinned-preset".into(),
+    })?;
+    let preset_id = SessionId::new(
+        launch_resp
+            .get("created_sessions")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing preset created_session")?,
+    );
+    let preset_session = sim
+        .runtime()
+        .controller()
+        .session(preset_id)
+        .ok_or("missing preset session")?;
+    assert_eq!(preset_session.title, "Spec");
+    assert!(preset_session.user_named);
+
+    // 4. DispatchTicket pins user_named = true.
+    let ticket = sample_ticket(608, "Protect named sessions")?;
+    let ticket_id = ticket.id.clone();
+    sim.set_tickets(vec![ticket]);
+    let dispatch_resp = sim.execute(ControlCommand::DispatchTicket {
+        ticket_id,
+        host_id: None,
+        agent: None,
+    })?;
+    let dispatch_id = SessionId::new(
+        dispatch_resp
+            .get("session_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing dispatch session_id")?,
+    );
+    let dispatch_session = sim
+        .runtime()
+        .controller()
+        .session(dispatch_id)
+        .ok_or("missing dispatch session")?;
+    assert!(dispatch_session.user_named);
+    let dispatch_title = dispatch_session.title.clone();
+
+    // Verify OSC 0/2 and tmux pane_title cannot overwrite any of the three pinned sessions,
+    // while the unpinned default session still follows live terminal titles.
+    for (id, expected_pinned) in [
+        (explicit_id, "Build Watcher"),
+        (preset_id, "Spec"),
+        (dispatch_id, dispatch_title.as_str()),
+    ] {
+        sim.runtime_mut()
+            .session_backend_mut()
+            .push_output(id, b"\x1b]2;Agent Clobber\x07".to_vec())?;
+        sim.runtime_mut()
+            .session_backend_mut()
+            .set_pane_title(id, Some("constdealserrno.attlocal.net".into()))?;
+        sim.runtime_mut().pump_events_detailed_at(1_000)?;
+        assert_eq!(
+            sim.runtime().controller().session(id).map(|s| s.title.as_str()),
+            Some(expected_pinned)
+        );
+    }
+
+    sim.runtime_mut()
+        .session_backend_mut()
+        .push_output(default_id, b"\x1b]2;Live Agent\x07".to_vec())?;
+    sim.runtime_mut().pump_events_detailed_at(1_500)?;
+    assert_eq!(
+        sim.runtime()
+            .controller()
+            .session(default_id)
+            .map(|s| s.title.as_str()),
+        Some("Live Agent")
+    );
+
+    // Blank rename unpins explicit session back to auto-naming.
+    sim.execute(ControlCommand::RenameSession {
+        session_id: explicit_id,
+        title: "".into(),
+    })?;
+    assert_eq!(
+        sim.runtime().controller().session(explicit_id).map(|s| s.user_named),
+        Some(false)
+    );
+    sim.runtime_mut()
+        .session_backend_mut()
+        .push_output(explicit_id, b"\x1b]2;After Unpin\x07".to_vec())?;
+    sim.runtime_mut().pump_events_detailed_at(2_000)?;
+    assert_eq!(
+        sim.runtime()
+            .controller()
+            .session(explicit_id)
+            .map(|s| s.title.as_str()),
+        Some("After Unpin")
+    );
+    Ok(())
+}
