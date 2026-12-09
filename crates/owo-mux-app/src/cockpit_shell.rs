@@ -753,6 +753,7 @@ impl Render for TerminalPanelView {
             return div().into_any_element();
         };
         shell.update(cx, |shell, shell_cx| {
+            shell.sync_terminal_drop_bridge_acceptance();
             let is_focused =
                 shell.focus_handle.is_focused(window) && !shell.is_docked_helper_focused();
             shell
@@ -789,6 +790,7 @@ impl Render for RightDrawerPanelView {
             return div().into_any_element();
         };
         shell.update(cx, |shell, shell_cx| {
+            shell.sync_terminal_drop_bridge_acceptance();
             shell.render_right_drawer_panel_view(window, shell_cx)
         })
     }
@@ -6991,6 +6993,7 @@ impl CockpitShell {
         };
         self.helper_pane_focused = true;
         self.focus_handle.focus(window);
+        self.sync_terminal_drop_bridge_acceptance();
         self.notify_panels(
             PanelDirtyMask::RIGHT_DRAWER
                 .union(PanelDirtyMask::TERMINAL)
@@ -7069,6 +7072,7 @@ impl CockpitShell {
                 width: f32::from(bounds.size.width),
                 height: f32::from(bounds.size.height),
             });
+        self.sync_terminal_drop_bridge_acceptance();
         let Some(helper_id) = self.runtime.controller().helper_session_id() else {
             self.helper_cached_snapshot = None;
             self.helper_snapshot_dirty = false;
@@ -7611,10 +7615,11 @@ impl CockpitShell {
         self.helper_pane_focused = false;
         self.last_error = None;
         self.last_toasted_error = None;
+        let was_terminal = self.center_webview.is_terminal();
         let artifact_closed = self.center_webview.active_view().artifact_path().is_some()
             && self.center_webview.show_terminal();
         self.sync_center_stage_to_active_session();
-        if artifact_closed || !self.center_webview.is_terminal() {
+        if artifact_closed || !was_terminal || !self.center_webview.is_terminal() {
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
                     .union(PanelDirtyMask::TERMINAL)
@@ -7623,6 +7628,7 @@ impl CockpitShell {
             );
         }
         self.dismiss_transient_overlays();
+        self.sync_terminal_drop_bridge_acceptance();
         if active_changed
             && !is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient)
             && self.ambient_sliver.clear_preview()
@@ -7729,6 +7735,19 @@ impl CockpitShell {
             .update_window_and_frontmost(metrics, frontmost);
     }
 
+    /// Synchronizes `TerminalDropBridge` acceptance flags for center terminal and docked helper drops.
+    fn sync_terminal_drop_bridge_acceptance(&self) {
+        let controller = self.runtime.controller();
+        let active_session_id = controller.active_session_id();
+        sync_drop_bridge_acceptance(
+            &self.terminal_drop_bridge,
+            controller,
+            self.center_webview.is_terminal(),
+            self.is_docked_helper_visible(),
+            self.has_open_overlay(active_session_id),
+        );
+    }
+
     /// Records the center stage's GPUI window-local bounds into `stage_rect_hub` and `terminal_drop_bridge`.
     fn record_stage_local_bounds(&self, bounds: Bounds<Pixels>) {
         let local_bounds = macos_window::StageLocalBounds {
@@ -7739,6 +7758,7 @@ impl CockpitShell {
         };
         self.stage_rect_hub.update_stage_local_bounds(local_bounds);
         self.terminal_drop_bridge.set_terminal_bounds(local_bounds);
+        self.sync_terminal_drop_bridge_acceptance();
     }
 
     /// Safely activates/raises the external macOS application paired with `session_id` (no-op in `sim_mode`).
@@ -11361,6 +11381,7 @@ impl CockpitShell {
         self.artifacts_was_visible = artifacts_visible;
         let right_drawer_hidden = controller.active_right_drawer_tab().is_none();
         self.sync_modal_webview_occlusion();
+        self.sync_terminal_drop_bridge_acceptance();
         if right_drawer_hidden {
             self.dismiss_artifact_hover_preview_internal();
         }
@@ -16866,27 +16887,48 @@ impl CockpitShell {
             }
             return;
         };
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            let drop_target = if helper_id == Some(target_id) && active_id != Some(target_id) {
-                macos_window::TerminalDropTarget::HelperTerminal
-            } else {
-                macos_window::TerminalDropTarget::CenterTerminal
-            };
-            match macos_window::extract_general_pasteboard_drop_paths(&self.terminal_drop_bridge) {
-                Ok(paths) if !paths.is_empty() => {
-                    self.handle_terminal_file_drop_paths(drop_target, paths, false, cx);
-                }
-                Ok(_) => {
-                    if closed_menu {
+        let drop_target = if helper_id == Some(target_id) && active_id != Some(target_id) {
+            macos_window::TerminalDropTarget::HelperTerminal
+        } else {
+            macos_window::TerminalDropTarget::CenterTerminal
+        };
+        let file_url_paths = macos_window::extract_general_pasteboard_file_url_paths();
+        let plain_text = if file_url_paths.is_empty() {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        } else {
+            None
+        };
+        let text = match decide_clipboard_paste(file_url_paths, plain_text) {
+            ClipboardPasteDecision::FileUrls(paths) => {
+                self.handle_terminal_file_drop_paths(drop_target, paths, false, cx);
+                return;
+            }
+            ClipboardPasteDecision::PlainText(text) => text,
+            ClipboardPasteDecision::ImageFallback => {
+                match macos_window::extract_general_pasteboard_image_drop_paths(
+                    &self.terminal_drop_bridge,
+                ) {
+                    Ok(paths) if !paths.is_empty() => {
+                        self.handle_terminal_file_drop_paths(drop_target, paths, false, cx);
+                    }
+                    Ok(_) => {
+                        if closed_menu {
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        owo_mux_core::log_session_error(
+                            "dnd.clipboard_image",
+                            Some(target_id),
+                            None,
+                            &err,
+                        );
+                        self.last_error = Some(err);
                         cx.notify();
                     }
                 }
-                Err(err) => {
-                    self.last_error = Some(err);
-                    cx.notify();
-                }
+                return;
             }
-            return;
         };
         let bracketed = match self.runtime.session_terminal_modes(target_id) {
             Ok((bracketed, _)) => bracketed,
@@ -17935,6 +17977,12 @@ impl CockpitShell {
             }
         }
         for err in errors {
+            owo_mux_core::log_session_error(
+                "dnd.native_drop",
+                self.runtime.controller().active_session_id(),
+                None,
+                &err,
+            );
             self.last_error = Some(err);
             self.notify_panels(
                 PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME),
@@ -18029,20 +18077,35 @@ impl CockpitShell {
                     self.notify_panels(panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
                 }
                 Err(err) => {
-                    self.last_error = Some(err.to_string());
+                    let message = err.to_string();
+                    owo_mux_core::log_session_error(
+                        "dnd.local_format",
+                        Some(target_session_id),
+                        Some(host_snapshot.id.as_str()),
+                        &message,
+                    );
+                    self.last_error = Some(message);
                     self.notify_panels(panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
                 }
             },
             HostKind::RemoteSsh { alias } => {
                 let drop_seq = self.next_file_drop_sequence;
                 let Some(next_seq) = self.next_file_drop_sequence.checked_add(1) else {
-                    self.last_error = Some(CoreError::ArithmeticOverflow.to_string());
+                    let message = CoreError::ArithmeticOverflow.to_string();
+                    owo_mux_core::log_session_error(
+                        "dnd.remote_stage",
+                        Some(target_session_id),
+                        Some(host_snapshot.id.as_str()),
+                        &message,
+                    );
+                    self.last_error = Some(message);
                     self.notify_panels(panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
                     return;
                 };
                 self.next_file_drop_sequence = next_seq;
                 let drop_id = next_drop_id(drop_seq);
                 let host_label = host_snapshot.id.as_str().to_string();
+                let host_label_for_log = host_label.clone();
                 let remote_config = self.remote_host_configs.get(&host_snapshot.id).cloned();
 
                 self.in_flight_remote_drops
@@ -18091,7 +18154,14 @@ impl CockpitShell {
                                 shell.notify_panels(mask, cx);
                             }
                             Err(err) => {
-                                shell.last_error = Some(err.to_string());
+                                let message = err.to_string();
+                                owo_mux_core::log_session_error(
+                                    "dnd.remote_stage",
+                                    Some(target_session_id),
+                                    Some(&host_label_for_log),
+                                    &message,
+                                );
+                                shell.last_error = Some(message);
                                 shell.notify_panels(
                                     target_panel_mask.union(PanelDirtyMask::SHELL_CHROME),
                                     cx,
@@ -18133,7 +18203,14 @@ impl CockpitShell {
             }
             Err(CoreError::UnknownSession(_)) => {}
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                let message = err.to_string();
+                owo_mux_core::log_session_error(
+                    "dnd.deliver_paste",
+                    Some(target_session_id),
+                    None,
+                    &message,
+                );
+                self.last_error = Some(message);
             }
         }
     }
@@ -22708,19 +22785,7 @@ impl Render for CockpitShell {
         let viewport_size = window.viewport_size();
         let viewport_width_px = f32::from(viewport_size.width);
         let active_session_id = controller.active_session_id();
-        let has_open_overlay = self.has_open_overlay(active_session_id);
-        let can_accept_terminal_drop = self.center_webview.is_terminal()
-            && active_session_id
-                .and_then(|id| controller.session(id))
-                .is_some_and(|session| session.external_app.is_none() && !session.is_webview())
-            && !has_open_overlay;
-        let can_accept_helper_drop = self.is_docked_helper_visible()
-            && controller.helper_session_id().is_some()
-            && !has_open_overlay;
-        self.terminal_drop_bridge
-            .set_can_accept_terminal_drop(can_accept_terminal_drop);
-        self.terminal_drop_bridge
-            .set_can_accept_helper_drop(can_accept_helper_drop);
+        self.sync_terminal_drop_bridge_acceptance();
         let sidebar_context_menu =
             self.sidebar_context_menu
                 .clone()
@@ -23772,6 +23837,48 @@ const fn resolve_terminal_input_target(
         return Some(helper_id);
     }
     active_session_id
+}
+
+/// Computes and pushes center-terminal and docked-helper drop acceptance flags into `bridge`.
+fn sync_drop_bridge_acceptance(
+    bridge: &macos_window::TerminalDropBridge,
+    controller: &CockpitController,
+    center_is_terminal: bool,
+    docked_helper_visible: bool,
+    has_open_overlay: bool,
+) {
+    let active_session_id = controller.active_session_id();
+    let can_accept_terminal_drop = center_is_terminal
+        && active_session_id
+            .and_then(|id| controller.session(id))
+            .is_some_and(|session| session.external_app.is_none() && !session.is_webview())
+        && !has_open_overlay;
+    let can_accept_helper_drop =
+        docked_helper_visible && controller.helper_session_id().is_some() && !has_open_overlay;
+    bridge.set_can_accept_terminal_drop(can_accept_terminal_drop);
+    bridge.set_can_accept_helper_drop(can_accept_helper_drop);
+}
+
+/// Resolved clipboard paste priority: copied file URLs beat plain text (such as bare Finder/Photos
+/// filenames), and plain text beats raw clipboard image fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClipboardPasteDecision {
+    FileUrls(Vec<PathBuf>),
+    PlainText(String),
+    ImageFallback,
+}
+
+fn decide_clipboard_paste(
+    file_url_paths: Vec<PathBuf>,
+    plain_text: Option<String>,
+) -> ClipboardPasteDecision {
+    if !file_url_paths.is_empty() {
+        ClipboardPasteDecision::FileUrls(file_url_paths)
+    } else if let Some(text) = plain_text {
+        ClipboardPasteDecision::PlainText(text)
+    } else {
+        ClipboardPasteDecision::ImageFallback
+    }
 }
 
 /// Builds inline `--mcp-config` JSON wiring `owo mcp` for CLIs that accept inline MCP config flags (`claude`).
@@ -32022,5 +32129,76 @@ command = "true"
         );
         assert!(remote_spec.offer_configure_host);
         Ok(())
+    }
+
+    #[test]
+    fn sync_drop_bridge_acceptance_updates_terminal_and_helper_flags_without_shell_chrome_render()
+    -> Result<(), CoreError> {
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let bridge = macos_window::TerminalDropBridge::new(WakeupSignal::default());
+        bridge.set_terminal_bounds(macos_window::StageLocalBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        });
+        bridge.set_helper_bounds(macos_window::StageLocalBounds {
+            x: 800.0,
+            y: 0.0,
+            width: 400.0,
+            height: 600.0,
+        });
+        assert_eq!(bridge.acceptance_flags(), (false, false));
+
+        // Opening Helper with no center terminal session enables helper drops immediately.
+        let helper_id = controller.create_session(&HostId::new("local"), "OwO Helper".into(), None)?;
+        controller.set_session_helper(helper_id, true)?;
+        sync_drop_bridge_acceptance(&bridge, &controller, false, true, false);
+        assert_eq!(bridge.acceptance_flags(), (false, true));
+        assert_eq!(
+            bridge.hit_test_target(900.0, 200.0),
+            Some(macos_window::TerminalDropTarget::HelperTerminal)
+        );
+        assert_eq!(bridge.hit_test_target(200.0, 200.0), None);
+
+        // Focusing a center terminal session enables center terminal drops immediately.
+        let term_id = controller.create_session(&HostId::new("local"), "Shell".into(), None)?;
+        controller.focus_session(term_id)?;
+        sync_drop_bridge_acceptance(&bridge, &controller, true, true, false);
+        assert_eq!(bridge.acceptance_flags(), (true, true));
+        assert_eq!(
+            bridge.hit_test_target(200.0, 200.0),
+            Some(macos_window::TerminalDropTarget::CenterTerminal)
+        );
+
+        // An open modal overlay disables both drop targets.
+        sync_drop_bridge_acceptance(&bridge, &controller, true, true, true);
+        assert_eq!(bridge.acceptance_flags(), (false, false));
+
+        // Hiding the docked helper clears only helper drop acceptance.
+        sync_drop_bridge_acceptance(&bridge, &controller, true, false, false);
+        assert_eq!(bridge.acceptance_flags(), (true, false));
+
+        // Switching center stage to a non-terminal view clears only center drop acceptance.
+        sync_drop_bridge_acceptance(&bridge, &controller, false, true, false);
+        assert_eq!(bridge.acceptance_flags(), (false, true));
+        Ok(())
+    }
+
+    #[test]
+    fn decide_clipboard_paste_prioritizes_file_urls_over_plain_text_and_image_fallback() {
+        let photo = PathBuf::from("/Users/test/Pictures/screenshot.png");
+        assert_eq!(
+            decide_clipboard_paste(vec![photo.clone()], Some("screenshot.png".to_string())),
+            ClipboardPasteDecision::FileUrls(vec![photo])
+        );
+        assert_eq!(
+            decide_clipboard_paste(Vec::new(), Some("echo hi".to_string())),
+            ClipboardPasteDecision::PlainText("echo hi".to_string())
+        );
+        assert_eq!(
+            decide_clipboard_paste(Vec::new(), None),
+            ClipboardPasteDecision::ImageFallback
+        );
     }
 }
