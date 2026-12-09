@@ -27,7 +27,8 @@ fn create_stale_socket(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 use owo_mux_app::LocalPtySessionBackend;
 use owo_mux_app::control_socket::{
     CliCommand, CliError, UnixControlClient, UnixControlListener, parse_cli_args,
-    probe_control_socket_health, probe_control_socket_health_with_timeout, verify_peer_euid,
+    probe_control_socket_health, probe_control_socket_health_with_timeout,
+    resolve_launch_env_overrides, verify_peer_euid,
 };
 use owo_mux_core::{
     ActivePtyPidSnapshot, ControlCommand, ControlError, ControlServer, CycleDirection,
@@ -87,6 +88,7 @@ fn cli_argument_parser_handles_macos_psn_flags_and_rejects_retired_subcommands()
         parse_cli_args(["owo-mux".into()])?,
         CliCommand::LaunchApp {
             allow_orchestrate: false,
+            headless: false,
             socket_path: None,
         }
     );
@@ -94,6 +96,7 @@ fn cli_argument_parser_handles_macos_psn_flags_and_rejects_retired_subcommands()
         parse_cli_args(["owo-mux".into(), "-psn_0_123456".into()])?,
         CliCommand::LaunchApp {
             allow_orchestrate: false,
+            headless: false,
             socket_path: None,
         }
     );
@@ -101,10 +104,12 @@ fn cli_argument_parser_handles_macos_psn_flags_and_rejects_retired_subcommands()
         parse_cli_args([
             "owo-mux".into(),
             "--allow-orchestrate".into(),
+            "--headless".into(),
             "--socket=/tmp/cb.sock".into(),
         ])?,
         CliCommand::LaunchApp {
             allow_orchestrate: true,
+            headless: true,
             socket_path: Some(PathBuf::from("/tmp/cb.sock")),
         }
     );
@@ -112,8 +117,26 @@ fn cli_argument_parser_handles_macos_psn_flags_and_rejects_retired_subcommands()
         parse_cli_args(["owo-mux".into(), "--socket".into(), "/tmp/cb.sock".into(),])?,
         CliCommand::LaunchApp {
             allow_orchestrate: false,
+            headless: false,
             socket_path: Some(PathBuf::from("/tmp/cb.sock")),
         }
+    );
+    assert_eq!(
+        resolve_launch_env_overrides(None, false, Some(" /tmp/env.sock "), Some("1")),
+        (Some(PathBuf::from("/tmp/env.sock")), true)
+    );
+    assert_eq!(
+        resolve_launch_env_overrides(
+            Some(PathBuf::from("/tmp/cli.sock")),
+            true,
+            Some("/tmp/env.sock"),
+            Some("0"),
+        ),
+        (Some(PathBuf::from("/tmp/cli.sock")), true)
+    );
+    assert_eq!(
+        resolve_launch_env_overrides(None, false, Some("   "), Some("false")),
+        (None, false)
     );
     assert_eq!(
         parse_cli_args(["owo-mux".into(), "--help".into()])?,
@@ -145,6 +168,8 @@ fn cli_argument_parser_handles_macos_psn_flags_and_rejects_retired_subcommands()
     }
 
     let usage = owo_mux_app::control_socket::cli_usage_text();
+    assert!(usage.contains("--headless"), "{usage}");
+    assert!(usage.contains("OWO_MUX_SOCKET_PATH"), "{usage}");
     assert!(usage.contains("owo mux <action>"), "{usage}");
     assert!(usage.contains("owo health --service mux"), "{usage}");
     assert!(usage.contains("owo mcp --service mux"), "{usage}");

@@ -213,11 +213,13 @@ pub fn build_app_menus() -> Vec<Menu> {
     build_app_menus_with_workspaces(&[])
 }
 
-/// Runtime launch options controlling the desktop app's `0o600` Unix control socket.
+/// Runtime launch options controlling the desktop app's `0o600` Unix control socket and visibility.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchOptions {
     /// Explicitly opts into `orchestrate` MCP tools on the desktop app's control socket.
     pub allow_orchestrate: bool,
+    /// Launches hidden with `NSApplicationActivationPolicyProhibited` (no Dock icon or focus steal).
+    pub headless: bool,
     /// Optional override for the control Unix domain socket path.
     pub socket_path: Option<PathBuf>,
 }
@@ -258,7 +260,17 @@ pub fn launch_app() {
 pub fn launch_app_with_options(options: LaunchOptions) {
     let _ = owo_mux_core::init_default_file_logger();
     agent_shim::install_local_agent_shims();
-    Application::new().run(move |cx: &mut App| {
+    let headless = options.headless;
+    if headless && let Err(err) = macos_capture::set_headless_activation_policy() {
+        eprintln!("owo-mux failed to set headless activation policy: {err}");
+        return;
+    }
+    let app = if headless {
+        Application::headless()
+    } else {
+        Application::new()
+    };
+    app.run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", QuitApp, None),
@@ -280,14 +292,24 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             .unwrap_or_default();
         cx.set_menus(build_app_menus_with_workspaces(&initial_presets));
 
-        let bounds = Bounds::centered(
-            None,
-            size(
-                px(theme::DEFAULT_WINDOW_WIDTH_PX),
-                px(theme::DEFAULT_WINDOW_HEIGHT_PX),
-            ),
-            cx,
-        );
+        let bounds = if headless {
+            Bounds {
+                origin: gpui::point(px(0.0), px(0.0)),
+                size: size(
+                    px(theme::DEFAULT_WINDOW_WIDTH_PX),
+                    px(theme::DEFAULT_WINDOW_HEIGHT_PX),
+                ),
+            }
+        } else {
+            Bounds::centered(
+                None,
+                size(
+                    px(theme::DEFAULT_WINDOW_WIDTH_PX),
+                    px(theme::DEFAULT_WINDOW_HEIGHT_PX),
+                ),
+                cx,
+            )
+        };
 
         let mut cockpit_entity: Option<Entity<CockpitShell>> = None;
         let open_result = cx.open_window(
@@ -297,10 +319,14 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                     title: Some(APP_DISPLAY_NAME.into()),
                     ..Default::default()
                 }),
+                show: !headless,
+                focus: !headless,
                 ..Default::default()
             },
             |window, cx| {
-                cx.activate(true);
+                if !headless {
+                    cx.activate(true);
+                }
                 let entity =
                     cx.new(|cx| CockpitShell::new_with_options(options.clone(), window, cx));
                 cockpit_entity = Some(entity.clone());
