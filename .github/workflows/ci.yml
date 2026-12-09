@@ -106,6 +106,15 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
 
+      - name: Sim-harness clippy and headless tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy -p owo-mux-app --all-targets --features sim-harness --locked -- -D warnings
+          cargo test -p owo-mux-app --features sim-harness --no-run --locked
+          cargo test -p owo-mux-app --lib --features sim-harness --locked
+          cargo test -p owo-mux-app --features sim-harness --test owo_mux_smoke_e2e --locked -- smoke_binary_validates_cli_args_and_prints_help
+
       - name: Run packaging and workflow script tests
         shell: bash
         env:

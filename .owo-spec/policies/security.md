@@ -22,7 +22,7 @@ Across **The OwO Line**, **no Zone B1 runtime binary, daemon, XPC service, stati
 
 Configuration, sensitive vaults, and mutable harness workspaces are strictly separated into three zones:
 
-- **Zone 1 - Non-Secret Declarative Config (`~/.config/owo/`, dir `0700`, files `0600`):** Holds `owo.toml`, optional per-product overlays (`mux.toml`, `speak.toml`, `hardware.toml`, `macros.toml`, `print.toml`, `maker.toml`, `harness.toml`), and `mcp-policy.toml`, validated against `schemas/v1/*.schema.json`. Zero secrets, zero PII, zero printer Access Codes, zero personal dictation dictionaries or snippets (`speak.toml` permits non-secret `public_glossary` terms only).
+- **Zone 1 - Non-Secret Declarative Config (`~/.config/owo/`, dir `0700`, files `0600`):** Holds `owo.toml`, optional per-product overlays (`mux.toml`, `speak.toml`, `hardware.toml`, `macros.toml`, `print.toml`, `maker.toml`, `harness.toml`, `engine.toml`), and `mcp-policy.toml`, validated against `schemas/v1/*.schema.json`. Zero secrets, zero PII, zero printer Access Codes, zero personal dictation dictionaries or snippets (`speak.toml` permits non-secret `public_glossary` terms only).
 - **Zone 2 - Runtime State & Encrypted `.owoe` Vaults (`~/Library/Application Support/owo/`, dir `0700`, files `0600`):** Sensitive user data persisted to disk (`OwO Speak` meeting transcripts, personal `dictionary.owoe`, `snippets.owoe`, and any opt-in retained audio) MUST be encrypted at rest using the versioned **`.owoe`** authenticated envelope:
   - **Authenticated encryption:** **`AES-256-GCM`** (accelerated by ARMv8 hardware Crypto extensions on Apple Silicon) with a unique 96-bit CSPRNG nonce per record and explicit Associated Authenticated Data (AAD binding format version, record ID, and metadata) so tampering or record swapping fails closed.
   - **Hardware-backed key storage:** Store encryption keys exclusively in the **macOS Keychain / Secure Enclave** with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (zero iCloud Keychain sync, zero plaintext keys on disk, zero hardcoded fallback keys).
@@ -85,11 +85,18 @@ Configuration, sensitive vaults, and mutable harness workspaces are strictly sep
 
 ## 8. Language-Specific Safety Rules
 
-### Rust (`owo-control`, `owo-config-core`, `owo-mcp`, `owo-hw-broker`, `owo-mux`, `owo-speak`, `owo-print`, `owo-monitor`)
+### Rust (`owo-control`, `owo-config-core`, `owo-mcp`, `owo-hw-broker`, `owo-mux`, `owo-speak`, `owo-print`, `owo-monitor`, `owo-engine`)
 - Zero `.unwrap()`, `.expect()`, or `panic!()` on untrusted input or I/O (`RULE-025`). Propagate typed errors with context.
 - Enforce `cargo clippy --all-targets -- -D warnings` in CI; lint against `unwrap_used` / `expect_used` on production crates where practical.
 - Recover poisoned `Mutex` / `RwLock` locks explicitly or return errors rather than panicking.
 - Confine `unsafe` strictly to audited FFI (Metal, IOKit, Mach, `libghostty-vt`, `libowo_config.a`) and benchmark-gated `aarch64` SIMD/asm kernels, each with a `// SAFETY:` block proving every invariant.
+
+### OwO Engine (`OwO-Workshop/owo-engine`)
+- **Zone B1 zero-network host daemon:** `libexec/owo-engined` carries zero outbound network entitlements; `~/.config/owo/engine.toml` (`0600`, validated against `schemas/v1/engine.schema.json`) pins `local_only = true` and `telemetry.local_only = true` as hard `const` invariants (local opt-in JSONL telemetry only).
+- **Subprocess & path safety:** Invoke `blender`, `cargo`, and `wasm-opt` strictly via direct argv arrays (zero `sh -c` / `eval`) with bounded timeouts, rejecting `..` traversal, NUL bytes, and symlink escapes on all workspace and export paths.
+- **Control-plane vs. data-plane isolation:** Enforce `256 KiB` RPC frame caps, `4 KiB` event caps, and `30 s` `command.invoke` timeouts on `owod.sock` / `control.sock`; long jobs return a `job_id` immediately and write heavy mesh/texture/build artifacts to `0700` directories passed by ID/path only.
+- **Script & guest sandbox:** Rhai (`no_float`) enforces per-tick `max_operations`, `max_call_depth`, and string/array allocation caps with zero filesystem, network, or wall-clock bindings; Phase 3 `wasmi` guest plugins enforce strict fuel metering.
+- **Pillar 5 MCP governance:** `services.engine.mode` defaults to `read-only` in `mcp-policy.toml`; `owo_engine_baseline_update`, `owo_engine_build_publish_wasm`, and `owo_engine_config_write` always resolve to `prompt-user` (`allow_unapproved_* = false`) and stage a 1-click human Micro-Approval Card.
 
 ### Swift (`OwO Macros` — `OwO-Workshop/owo-macros`, `OwO Speak` Metal Pill)
 - Zero force unwraps (`!`), `try!`, or implicitly unwrapped optionals on untrusted config, IPC, or HID/USB input.
@@ -123,10 +130,16 @@ Configuration, sensitive vaults, and mutable harness workspaces are strictly sep
     ```text
     default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
     ```
-  - Interactive local WebViews (`owo ui <product>` over `owo-ui://` or ephemeral `127.0.0.1` + `X-OwO-Token`):
+  - Interactive local WebViews (`owo ui <product>` over `owo-ui://` or ephemeral `127.0.0.1` + `X-OwO-Token`), default-deny (no WASM):
     ```text
     default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
     ```
+  - **Scoped WASM CSP opt-in (`csp_opt_in: ["wasm-unsafe-eval"]`):** When a verified drop-in component manifest (`schemas/v1/component-manifest.schema.json`) explicitly declares `csp_opt_in: ["wasm-unsafe-eval"]` (for example `owo ui engine` rendering a WebGPU/WASM viewport), `owo-control` appends `'wasm-unsafe-eval'` to `script-src` strictly for that component's mounted surface:
+    ```text
+    default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
+    ```
+    JavaScript `'unsafe-eval'` and `'unsafe-inline'` remain **strictly forbidden** on every surface. Components omitting `csp_opt_in` (or setting `[]`) always receive the default-deny `script-src 'self'` policy.
+  - **Path B Mux Metal Stage isolation (`supports_mux_metal_stage: true`):** When a verified component declares `supports_mux_metal_stage: true` and runs docked inside `OwO Mux.app`, `OwO Mux` hosts the native `120 Hz` Metal viewport directly in a dedicated docked Metal stage alongside the `owo-ui://` `WKWebView` inspector chrome. Under Path B, the WebView executes zero WASM and requires **no `'wasm-unsafe-eval'` CSP opt-in** (retaining strict `script-src 'self'`), while control commands and read-only HUD state remain isolated across the `0600` `AF_UNIX` `getpeereid()` + `LOCAL_PEERTOKEN` boundary with zero network entitlements.
 - **Zero third-party runtime fetches:** Self-host all scripts, styles, icons, and subsetted OFL webfonts from `.owo-spec/ui-kit/` + `.owo-spec/themes/` (budget `< 30 kB` for `.woff2` fonts). No Google Fonts, analytics scripts, or remote CDNs.
 - **No silent telemetry:** WebSerial and WebHID permissions (`owo-hardware` `host/web/` static fallback) are requested only on explicit user click.
 
