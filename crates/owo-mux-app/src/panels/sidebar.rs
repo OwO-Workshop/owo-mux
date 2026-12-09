@@ -8,7 +8,7 @@ use gpui::{
     relative, rgb, rgba,
 };
 use owo_mux_core::{
-    CockpitController, ContextUsageLevel, Host, HostId, HostKind, PanelSlot, Session, SessionId,
+    CockpitController, ContextUsageLevel, HostId, HostKind, PanelSlot, Session, SessionId,
     SessionStatus, SidebarMenuItem, SidebarMenuTarget, SidebarMode, ThemeColors,
 };
 
@@ -595,8 +595,13 @@ pub(crate) enum SidebarDisplayItem {
     },
 }
 
+/// Counts non-helper Sessions visible in the Left Sessions Sidebar (`RULE-024`).
+pub(crate) fn count_sidebar_sessions(sessions: &[Session]) -> usize {
+    sessions.iter().filter(|session| !session.is_helper).count()
+}
+
 /// Aggregates child count, highest-priority status (`NeedsAttention` > `Error` > `Running` > `Stopped`),
-/// and unread-attention flag across all Sessions belonging to `folder_id` (`RULE-024`).
+/// and unread-attention flag across all non-helper Sessions belonging to `folder_id` (`RULE-024`).
 pub(crate) fn aggregate_folder_status(
     sessions: &[Session],
     folder_id: &str,
@@ -609,7 +614,7 @@ pub(crate) fn aggregate_folder_status(
     let mut has_unread_attention = false;
 
     for session in sessions {
-        if session.folder_id.as_deref() != Some(folder_id) {
+        if session.is_helper || session.folder_id.as_deref() != Some(folder_id) {
             continue;
         }
         count = count.saturating_add(1);
@@ -640,7 +645,7 @@ pub(crate) fn aggregate_folder_status(
     (count, aggregate, has_unread_attention)
 }
 
-/// Projects folders (with expanded children) followed by unfoldered root Sessions in display order (`RULE-024`, `RULE-027`).
+/// Projects folders (with expanded children) followed by unfoldered root non-helper Sessions in display order (`RULE-024`, `RULE-027`).
 pub(crate) fn build_sidebar_display_items(
     controller: &CockpitController,
 ) -> Vec<SidebarDisplayItem> {
@@ -661,7 +666,7 @@ pub(crate) fn build_sidebar_display_items(
         });
         if !folder.collapsed {
             for (session_index, session) in sessions.iter().enumerate() {
-                if session.folder_id.as_deref() == Some(folder.id.as_str()) {
+                if !session.is_helper && session.folder_id.as_deref() == Some(folder.id.as_str()) {
                     items.push(SidebarDisplayItem::SessionRow {
                         session_id: session.id,
                         session_index,
@@ -673,6 +678,9 @@ pub(crate) fn build_sidebar_display_items(
     }
 
     for (session_index, session) in sessions.iter().enumerate() {
+        if session.is_helper {
+            continue;
+        }
         let in_known_folder = session
             .folder_id
             .as_deref()
@@ -1071,46 +1079,6 @@ struct SidebarMetaSegment {
     text: SharedString,
     /// Theme RGB hex color for `text`.
     color: u32,
-}
-
-/// Pure view model for one launch pill inside the horizontally scrollable Sidebar Host carousel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct HostCarouselItem {
-    /// Target Host identifier spawned when this pill is clicked.
-    host_id: HostId,
-    /// Stable GPUI element identifier (`new-host-session-<host_id>`).
-    element_id: String,
-    /// Compact pill copy (`+ <host_id>`).
-    label: String,
-    /// Plain-English hover tooltip naming the target Host label and transport.
-    tooltip: String,
-}
-
-/// Projects all registered Hosts into the Sidebar Host carousel order: remote SSH Hosts first
-/// (in registration order), followed by all non-remote Hosts so every configured Host is one click away.
-fn build_host_carousel_items(hosts: &[Host]) -> Vec<HostCarouselItem> {
-    let to_item = |host: &Host| {
-        let tooltip = match &host.kind {
-            HostKind::Local => format!("New local Session on {}", host.label),
-            HostKind::RemoteSsh { .. } => format!("New SSH Session on {}", host.label),
-        };
-        HostCarouselItem {
-            host_id: host.id.clone(),
-            element_id: format!("new-host-session-{}", host.id),
-            label: format!("+ {}", host.id),
-            tooltip,
-        }
-    };
-    hosts
-        .iter()
-        .filter(|host| matches!(host.kind, HostKind::RemoteSsh { .. }))
-        .chain(
-            hosts
-                .iter()
-                .filter(|host| !matches!(host.kind, HostKind::RemoteSsh { .. })),
-        )
-        .map(to_item)
-        .collect()
 }
 
 /// Resolves the target Host for the static blue `+` button: the active Session's Host when registered,
@@ -2441,7 +2409,7 @@ fn render_condensed_sidebar_panel(
         cx.drop_image(evicted, Some(window));
     }
 
-    if sessions.is_empty() {
+    if count_sidebar_sessions(sessions) == 0 {
         session_list = session_list.child(
             div()
                 .id("condensed-empty-new-session")
@@ -2666,8 +2634,7 @@ pub(crate) fn render_sidebar_panel(
     } else {
         Vec::new()
     };
-    let hosts = controller.hosts();
-    let host_carousel_items = build_host_carousel_items(hosts);
+    let visible_session_count = count_sidebar_sessions(sessions);
     let default_spawn_host = resolve_default_spawn_host(controller);
     let quick_new_tooltip = format_quick_new_session_tooltip(
         default_spawn_host.as_ref(),
@@ -3395,7 +3362,7 @@ pub(crate) fn render_sidebar_panel(
         cx.drop_image(evicted, Some(window));
     }
 
-    if sessions.is_empty() {
+    if visible_session_count == 0 {
         session_list = session_list.child(
             div()
                 .p_3()
@@ -3421,92 +3388,6 @@ pub(crate) fn render_sidebar_panel(
             session_list = session_list.child(render_expanded_sidebar_menu_card(item, colors, cx));
         }
     }
-
-    let mut host_carousel_row = div()
-        .id("sidebar-host-carousel")
-        .flex_1()
-        .min_w_0()
-        .overflow_x_scroll()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1p5();
-    for item in host_carousel_items {
-        let host_id = item.host_id;
-        let element_id = SharedString::from(item.element_id);
-        host_carousel_row = host_carousel_row.child(
-            div()
-                .id(element_id)
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .bg(rgb(colors.bg_surface))
-                .hover(|style| {
-                    style
-                        .bg(rgb(colors.bg_surface_hover))
-                        .border_color(rgb(colors.border_accent))
-                })
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .tooltip(simple_tooltip_builder(item.tooltip, colors))
-                .cursor_pointer()
-                .text_xs()
-                .text_color(rgb(colors.text_primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.spawn_new_session_on_host(host_id.clone(), window, cx);
-                    }),
-                )
-                .child(item.label),
-        );
-    }
-
-    let host_launch_bar = div()
-        .flex_shrink_0()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .px_2p5()
-        .py_1p5()
-        .border_b_1()
-        .border_color(rgb(colors.border_subtle))
-        .child(
-            div()
-                .id("new-session-button")
-                .flex_shrink_0()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .bg(rgb(colors.accent_primary))
-                .border_1()
-                .border_color(rgb(colors.accent_primary))
-                .hover(|style| {
-                    style
-                        .bg(rgb(colors.accent_primary_hover))
-                        .border_color(rgb(colors.accent_primary_hover))
-                })
-                .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(accent_foreground))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.spawn_new_session_on_active_or_default_host(window, cx);
-                    }),
-                )
-                .child("+"),
-        )
-        .child(host_carousel_row);
 
     let expanded_body = div()
         .flex_1()
@@ -3540,7 +3421,6 @@ pub(crate) fn render_sidebar_panel(
                         .child(crate::APP_DISPLAY_NAME),
                 ),
         )
-        .child(host_launch_bar)
         .child(
             div()
                 .flex_shrink_0()
@@ -3555,7 +3435,7 @@ pub(crate) fn render_sidebar_panel(
                         .text_xs()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgb(colors.text_secondary))
-                        .child(format!("SESSIONS ({})", sessions.len())),
+                        .child(format!("SESSIONS ({visible_session_count})")),
                 )
                 .child(
                     div()
@@ -3585,6 +3465,37 @@ pub(crate) fn render_sidebar_panel(
                                     .child(format_unread_attention_label(unread_count)),
                             )
                         })
+                        .child(
+                            div()
+                                .id("new-session-button")
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(colors.accent_primary))
+                                .border_1()
+                                .border_color(rgb(colors.accent_primary))
+                                .hover(|style| {
+                                    style
+                                        .bg(rgb(colors.accent_primary_hover))
+                                        .border_color(rgb(colors.accent_primary_hover))
+                                })
+                                .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(accent_foreground))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.spawn_new_session_on_active_or_default_host(
+                                            window, cx,
+                                        );
+                                    }),
+                                )
+                                .child("+"),
+                        )
                         .child(
                             div()
                                 .id("sidebar-session-tracker-button")
@@ -3668,8 +3579,8 @@ mod tests {
         SIDEBAR_BUDDY_BUTTON_SIZE_PX, SessionDragReorderState, SessionItemPalette,
         ShortcutStripAction, SidebarDisplayGroup, SidebarDisplayItem, SidebarDragSource,
         SidebarDropTarget, SidebarItemSpan, SidebarSpanKind, aggregate_folder_status,
-        build_host_carousel_items, build_sidebar_display_items, build_sidebar_row_subtitle,
-        compute_sidebar_drop_target, compute_sidebar_folder_drop_target, drop_slot_to_target_index,
+        build_sidebar_display_items, build_sidebar_row_subtitle, compute_sidebar_drop_target,
+        compute_sidebar_folder_drop_target, count_sidebar_sessions, drop_slot_to_target_index,
         format_condensed_folder_tooltip, format_condensed_session_tooltip,
         format_quick_new_session_tooltip, format_sidebar_subagent_badge,
         format_unread_attention_label, group_sidebar_display_items, is_local_host_target,
@@ -3765,35 +3676,8 @@ mod tests {
     }
 
     #[test]
-    fn host_carousel_lists_all_registered_hosts_with_remote_first_and_resolves_default_spawn_host()
+    fn default_spawn_host_and_quick_new_session_tooltip_resolve_active_and_local_hosts()
     -> Result<(), owo_mux_core::CoreError> {
-        assert!(build_host_carousel_items(&[]).is_empty());
-
-        let local_only = vec![Host::local(HostId::new("local"), "Local")];
-        let local_items = build_host_carousel_items(&local_only);
-        assert_eq!(local_items.len(), 1);
-        assert_eq!(local_items[0].host_id, HostId::new("local"));
-        assert_eq!(local_items[0].label, "+ local");
-        assert_eq!(local_items[0].element_id, "new-host-session-local");
-        assert_eq!(local_items[0].tooltip, "New local Session on Local");
-
-        let multi_hosts = vec![
-            Host::local(HostId::new("local"), "Local"),
-            Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"),
-            Host::remote_ssh(HostId::new("gpu"), "GPU Box", "gpu"),
-        ];
-        let multi_items = build_host_carousel_items(&multi_hosts);
-        let labels: Vec<&str> = multi_items.iter().map(|item| item.label.as_str()).collect();
-        assert_eq!(labels, vec!["+ devbox", "+ gpu", "+ local"]);
-        assert_eq!(multi_items[0].tooltip, "New SSH Session on Dev Box");
-        assert_eq!(multi_items[1].tooltip, "New SSH Session on GPU Box");
-        assert_eq!(multi_items[2].tooltip, "New local Session on Local");
-        let unique_ids: HashSet<&str> = multi_items
-            .iter()
-            .map(|item| item.element_id.as_str())
-            .collect();
-        assert_eq!(unique_ids.len(), multi_items.len());
-
         let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
         controller.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
         let default_host = resolve_default_spawn_host(&controller);
@@ -5401,5 +5285,69 @@ mod tests {
 
         assert_eq!(super::HELPER_BADGE_LABEL, "HELPER");
         assert_eq!(super::helper_session_glow_shadow().len(), 1);
+    }
+
+    #[test]
+    fn sidebar_hides_helper_sessions_and_places_plus_in_sessions_header()
+    -> Result<(), owo_mux_core::CoreError> {
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let local_id = HostId::new("local");
+        let s1 = controller.create_session(&local_id, "alpha".into(), None)?;
+        let helper_root = controller.create_session(&local_id, "OwO Helper".into(), None)?;
+        controller.set_session_helper(helper_root, true)?;
+        let s2 = controller.create_session(&local_id, "beta".into(), None)?;
+        let helper_in_folder =
+            controller.create_session(&local_id, "OwO Helper Foldered".into(), None)?;
+        controller.set_session_helper(helper_in_folder, true)?;
+
+        let folder = controller.create_folder("Work")?;
+        controller.set_session_folder(s2, Some(&folder.id))?;
+        controller.set_session_folder(helper_in_folder, Some(&folder.id))?;
+
+        assert_eq!(count_sidebar_sessions(controller.sessions()), 2);
+        let (folder_count, _, _) = aggregate_folder_status(controller.sessions(), &folder.id);
+        assert_eq!(folder_count, 1);
+
+        let items = build_sidebar_display_items(&controller);
+        let rendered_ids: Vec<SessionId> = items
+            .iter()
+            .filter_map(|item| match item {
+                SidebarDisplayItem::SessionRow { session_id, .. } => Some(*session_id),
+                SidebarDisplayItem::FolderHeader { .. } => None,
+            })
+            .collect();
+        assert_eq!(rendered_ids, vec![s2, s1]);
+        assert!(!rendered_ids.contains(&helper_root));
+        assert!(!rendered_ids.contains(&helper_in_folder));
+
+        let sidebar_src = include_str!("sidebar.rs");
+        let sidebar_prod = sidebar_src
+            .split("#[cfg(test)]")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing prod section"))?;
+        assert!(!sidebar_prod.contains("host_launch_bar"));
+        assert!(!sidebar_prod.contains("sidebar-host-carousel"));
+        let sessions_header_idx = sidebar_prod
+            .find("SESSIONS ({visible_session_count})")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing SESSIONS header count")
+            })?;
+        let plus_idx = sidebar_prod[sessions_header_idx..]
+            .find("\"new-session-button\"")
+            .map(|offset| sessions_header_idx + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing new-session-button in header")
+            })?;
+        let history_idx = sidebar_prod[sessions_header_idx..]
+            .find("\"sidebar-session-tracker-button\"")
+            .map(|offset| sessions_header_idx + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing sidebar-session-tracker-button")
+            })?;
+        assert!(
+            plus_idx < history_idx,
+            "new-session-button must sit immediately to the left of sidebar-session-tracker-button"
+        );
+        Ok(())
     }
 }

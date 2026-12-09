@@ -96,6 +96,33 @@ fn session_keyboard_navigation_supports_one_based_jump_and_wrap_around() -> Resu
 }
 
 #[test]
+fn session_cycling_skips_helper_sessions_and_never_focuses_helper_only() -> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let helper_only = controller.create_session(&HostId::new("local"), "OwO Helper".into(), None)?;
+    controller.set_session_helper(helper_only, true)?;
+    assert_eq!(controller.focus_next_session(), None);
+    assert_eq!(controller.focus_previous_session(), None);
+
+    let mut controller = CockpitController::new(local_host());
+    let s1 = controller.create_session(&HostId::new("local"), "one".into(), None)?;
+    let helper = controller.create_session(&HostId::new("local"), "OwO Helper".into(), None)?;
+    controller.set_session_helper(helper, true)?;
+    let s2 = controller.create_session(&HostId::new("local"), "two".into(), None)?;
+
+    controller.focus_session(s1)?;
+    assert_eq!(controller.focus_next_session(), Some(s2));
+    assert_eq!(controller.focus_next_session(), Some(s1));
+    assert_eq!(controller.focus_previous_session(), Some(s2));
+    assert_eq!(controller.focus_previous_session(), Some(s1));
+
+    controller.focus_session(helper)?;
+    assert_eq!(controller.focus_next_session(), Some(s2));
+    controller.focus_session(helper)?;
+    assert_eq!(controller.focus_previous_session(), Some(s1));
+    Ok(())
+}
+
+#[test]
 fn close_session_updates_active_focus_and_removes_buddy() -> Result<(), CoreError> {
     let mut controller = CockpitController::new(local_host());
     let s1 = controller.create_session(&HostId::new("local"), "one".into(), None)?;
