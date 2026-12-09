@@ -1143,20 +1143,55 @@ fn is_local_host_target(controller: &CockpitController, default_host: Option<&Ho
     })
 }
 
+/// Maximum character count for a single-line truncated error summary shown in an expanded Sidebar row subtitle.
+const SIDEBAR_ERROR_SUMMARY_MAX_CHARS: usize = 72;
+
+/// Collapses whitespace in `message` and truncates to `SIDEBAR_ERROR_SUMMARY_MAX_CHARS` with `…` for Sidebar subtitles.
+fn truncate_sidebar_error_summary(message: &str) -> Option<String> {
+    let normalized = normalize_sidebar_note(message)?;
+    let mut chars = normalized.chars();
+    let head: String = chars.by_ref().take(SIDEBAR_ERROR_SUMMARY_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        let trimmed = head.trim_end();
+        Some(format!("{trimmed}…"))
+    } else {
+        Some(head)
+    }
+}
+
+/// Formats the hover tooltip for an errored Expanded Sidebar Session row so the full error message is readable without clicking.
+fn format_expanded_session_error_tooltip(
+    status: SessionStatus,
+    host_id: &str,
+    error_message: Option<&str>,
+) -> Option<String> {
+    if status != SessionStatus::Error {
+        return None;
+    }
+    let detail = error_message
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty())
+        .unwrap_or("Session exited with an error");
+    Some(format!("Error ({host_id})\n{detail}"))
+}
+
 /// Pure view model for the plain unbordered status, telemetry, and optional Buddy note beneath a Sidebar Session title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarRowSubtitle {
     /// Ordered status and `·`-separated inline telemetry segments (`working`, `42%`).
     segments: Vec<SidebarMetaSegment>,
-    /// Optional single-line pre-truncated Buddy status note rendered beneath `segments`.
+    /// Optional single-line pre-truncated Buddy status note or error summary rendered beneath `segments`.
     note: Option<String>,
+    /// True when `note` displays a Session error summary so it renders in `colors.status_error`.
+    note_is_error: bool,
 }
 
-/// Projects plain status text, context usage %, and a normalized pre-truncated Buddy note for one Sidebar Session row.
+/// Projects plain status text, context usage %, and a normalized Buddy note or truncated error summary for one Sidebar Session row.
 fn build_sidebar_row_subtitle(
     status: SessionStatus,
     context_used_percent: Option<u8>,
     buddy_note: Option<&str>,
+    error_message: Option<&str>,
     colors: ThemeColors,
 ) -> SidebarRowSubtitle {
     let mut segments = Vec::with_capacity(MAX_SIDEBAR_SUBTITLE_SEGMENTS);
@@ -1172,8 +1207,20 @@ fn build_sidebar_row_subtitle(
             color: context_usage_color(ContextUsageLevel::from_percent(percent), colors),
         });
     }
-    let note = buddy_note.and_then(normalize_sidebar_note);
-    SidebarRowSubtitle { segments, note }
+    let error_summary = if status == SessionStatus::Error {
+        error_message.and_then(truncate_sidebar_error_summary)
+    } else {
+        None
+    };
+    let (note, note_is_error) = match error_summary {
+        Some(summary) => (Some(summary), true),
+        None => (buddy_note.and_then(normalize_sidebar_note), false),
+    };
+    SidebarRowSubtitle {
+        segments,
+        note,
+        note_is_error,
+    }
 }
 
 /// Hover tooltip copy shown on the `⌘B` panel-cycle control while the Context Drawer is hidden (`0 px`).
@@ -1353,9 +1400,10 @@ fn format_condensed_session_tooltip(
     host_id: &str,
     context_used_percent: Option<u8>,
     active_subagents: Option<u16>,
+    error_message: Option<&str>,
     colors: ThemeColors,
 ) -> String {
-    let subtitle = build_sidebar_row_subtitle(status, context_used_percent, None, colors);
+    let subtitle = build_sidebar_row_subtitle(status, context_used_percent, None, None, colors);
     let subagent_badge = format_sidebar_subagent_badge(active_subagents);
     let mut parts: Vec<&str> = Vec::with_capacity(subtitle.segments.len() + 2);
     let mut segments = subtitle.segments.iter().map(|seg| seg.text.as_ref());
@@ -1370,7 +1418,14 @@ fn format_condensed_session_tooltip(
         parts.push(badge);
     }
     let separator = format!(" {SIDEBAR_META_SEPARATOR} ");
-    format!("{title}\n{}", parts.join(&separator))
+    let base = format!("{title}\n{}", parts.join(&separator));
+    if status == SessionStatus::Error
+        && let Some(detail) = error_message.map(str::trim).filter(|msg| !msg.is_empty())
+    {
+        format!("{base}\n{detail}")
+    } else {
+        base
+    }
 }
 
 /// Returns the hover tooltip for the interactive Left Sidebar right-edge toggle rail in `mode` (`RULE-027`).
@@ -1862,13 +1917,18 @@ fn render_sidebar_row_subtitle(subtitle: SidebarRowSubtitle, colors: ThemeColors
         container = container.child(status_row);
     }
     if let Some(note) = subtitle.note {
+        let note_color = if subtitle.note_is_error {
+            colors.status_error
+        } else {
+            colors.text_secondary
+        };
         container = container.child(
             div()
                 .w_full()
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_color(rgb(colors.text_secondary))
+                .text_color(rgb(note_color))
                 .child(note),
         );
     }
@@ -2435,6 +2495,7 @@ fn render_condensed_sidebar_panel(
             session.host_id.as_str(),
             session.telemetry.context_used_percent,
             session.telemetry.active_subagents,
+            session.error_message.as_deref(),
             colors,
         );
 
@@ -3180,7 +3241,13 @@ pub(crate) fn render_sidebar_panel(
             session.status,
             session.telemetry.context_used_percent,
             external_subtitle.or(buddy_note),
+            session.error_message.as_deref(),
             colors,
+        );
+        let expanded_error_tooltip = format_expanded_session_error_tooltip(
+            session.status,
+            session.host_id.as_str(),
+            session.error_message.as_deref(),
         );
         let row_rename = active_rename.filter(|state| state.session_id() == Some(session_id));
 
@@ -3247,6 +3314,9 @@ pub(crate) fn render_sidebar_panel(
             .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
             .when(!is_group_target, |el| {
                 el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+            })
+            .when_some(expanded_error_tooltip, |el, tip| {
+                el.tooltip(simple_tooltip_builder(tip, colors))
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -4012,7 +4082,8 @@ mod tests {
         build_sidebar_display_items, build_sidebar_row_subtitle, compute_sidebar_drop_target,
         compute_sidebar_folder_drop_target, count_sidebar_sessions, drop_slot_to_target_index,
         format_condensed_folder_tooltip, format_condensed_session_tooltip,
-        format_quick_new_session_tooltip, format_sidebar_subagent_badge,
+        format_expanded_session_error_tooltip, format_quick_new_session_tooltip,
+        format_sidebar_subagent_badge,
         group_sidebar_display_items, is_local_host_target, normalize_sidebar_note,
         resolve_default_spawn_host, resolve_session_item_palette, sidebar_edge_toggle_tooltip,
     };
@@ -4034,14 +4105,15 @@ mod tests {
     fn sidebar_row_subtitle_renders_plain_status_telemetry_and_note_without_lid_safe() {
         let colors = ThemeColors::from_preset(ThemePreset::Midnight);
 
-        let local_plain = build_sidebar_row_subtitle(SessionStatus::Running, None, None, colors);
+        let local_plain =
+            build_sidebar_row_subtitle(SessionStatus::Running, None, None, None, colors);
         assert_eq!(local_plain.segments.len(), 1);
         assert_eq!(local_plain.segments[0].text.as_ref(), "working");
         assert_eq!(local_plain.segments[0].color, colors.text_secondary);
         assert_eq!(local_plain.note, None);
 
         let attention_plain =
-            build_sidebar_row_subtitle(SessionStatus::NeedsAttention, None, None, colors);
+            build_sidebar_row_subtitle(SessionStatus::NeedsAttention, None, None, None, colors);
         assert!(attention_plain.segments.is_empty());
         assert_eq!(attention_plain.note, None);
 
@@ -4049,6 +4121,7 @@ mod tests {
             SessionStatus::NeedsAttention,
             Some(42),
             Some("  running tests \n now  "),
+            None,
             colors,
         );
         let texts: Vec<&str> = remote_full
@@ -4070,9 +4143,10 @@ mod tests {
         assert!(texts.iter().all(|seg| !seg.contains('⚡')));
         assert_eq!(remote_full.segments[0].color, colors.context_warn);
         assert_eq!(remote_full.note.as_deref(), Some("running tests now"));
+        assert!(!remote_full.note_is_error);
 
         let working_context =
-            build_sidebar_row_subtitle(SessionStatus::Running, Some(42), None, colors);
+            build_sidebar_row_subtitle(SessionStatus::Running, Some(42), None, None, colors);
         let working_texts: Vec<&str> = working_context
             .segments
             .iter()
@@ -4081,7 +4155,7 @@ mod tests {
         assert_eq!(working_texts, vec!["working", "42%"]);
 
         let low_context =
-            build_sidebar_row_subtitle(SessionStatus::Stopped, Some(15), None, colors);
+            build_sidebar_row_subtitle(SessionStatus::Stopped, Some(15), None, None, colors);
         let low_texts: Vec<&str> = low_context
             .segments
             .iter()
@@ -4091,8 +4165,13 @@ mod tests {
         assert_eq!(low_context.segments[0].color, colors.text_muted);
         assert_eq!(low_context.segments[1].color, colors.status_running);
 
-        let error_context =
-            build_sidebar_row_subtitle(SessionStatus::Error, Some(92), Some("   "), colors);
+        let error_context = build_sidebar_row_subtitle(
+            SessionStatus::Error,
+            Some(92),
+            Some("   "),
+            None,
+            colors,
+        );
         let error_texts: Vec<&str> = error_context
             .segments
             .iter()
@@ -4102,6 +4181,35 @@ mod tests {
         assert_eq!(error_context.segments[0].color, colors.status_error);
         assert_eq!(error_context.segments[1].color, colors.status_error);
         assert_eq!(error_context.note, None);
+        assert!(!error_context.note_is_error);
+
+        let long_err = "ssh: connect to host mini port 22: Operation timed out while attaching to tmux session owo-mux";
+        let errored_with_msg = build_sidebar_row_subtitle(
+            SessionStatus::Error,
+            None,
+            Some("stale buddy note"),
+            Some(long_err),
+            colors,
+        );
+        assert!(errored_with_msg.note_is_error);
+        let summary = errored_with_msg.note.as_deref().unwrap_or("");
+        assert!(summary.ends_with('…'));
+        assert!(summary.starts_with("ssh: connect to host mini port 22:"));
+        assert!(summary.chars().count() <= super::SIDEBAR_ERROR_SUMMARY_MAX_CHARS + 1);
+
+        assert_eq!(
+            format_expanded_session_error_tooltip(SessionStatus::Running, "mini", Some("ignored")),
+            None
+        );
+        assert_eq!(
+            format_expanded_session_error_tooltip(SessionStatus::Error, "mini", Some(long_err))
+                .as_deref(),
+            Some("Error (mini)\nssh: connect to host mini port 22: Operation timed out while attaching to tmux session owo-mux")
+        );
+        assert_eq!(
+            format_expanded_session_error_tooltip(SessionStatus::Error, "local", None).as_deref(),
+            Some("Error (local)\nSession exited with an error")
+        );
     }
 
     #[test]
@@ -4276,6 +4384,7 @@ mod tests {
                 "local",
                 None,
                 None,
+                None,
                 colors,
             ),
             "Backend API\nworking · local"
@@ -4286,6 +4395,7 @@ mod tests {
             "devbox",
             Some(42),
             Some(2),
+            None,
             colors,
         );
         assert_eq!(remote_attention, "Remote Fuzzer\ndevbox · 42% · ⚡ 2");
@@ -4295,6 +4405,7 @@ mod tests {
                 "Waiting Local",
                 SessionStatus::NeedsAttention,
                 "local",
+                None,
                 None,
                 None,
                 colors,
@@ -4308,6 +4419,7 @@ mod tests {
                 "local",
                 Some(15),
                 Some(0),
+                None,
                 colors,
             ),
             "Finished Build\nidle · local · 15%"
@@ -4318,10 +4430,25 @@ mod tests {
             "devbox",
             Some(95),
             None,
+            None,
             colors,
         );
         assert_eq!(broken_remote, "Broken Runner\nerror · devbox · 95%");
         assert!(!broken_remote.contains("lid-safe"));
+
+        let broken_with_detail = format_condensed_session_tooltip(
+            "Broken Runner",
+            SessionStatus::Error,
+            "devbox",
+            None,
+            None,
+            Some("Process exited with code 1"),
+            colors,
+        );
+        assert_eq!(
+            broken_with_detail,
+            "Broken Runner\nerror · devbox\nProcess exited with code 1"
+        );
     }
 
     #[test]

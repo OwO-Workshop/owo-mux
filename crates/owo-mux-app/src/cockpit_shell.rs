@@ -3003,8 +3003,19 @@ impl CockpitShell {
                 }
             }
             Err(err) => {
+                let err_message = err.to_string();
+                let active_session_id = self.runtime.controller().active_session_id();
+                let active_host_id = active_session_id
+                    .and_then(|id| self.runtime.controller().session(id))
+                    .map(|session| session.host_id.as_str().to_string());
+                owo_mux_core::log_session_error(
+                    "pump_runtime_and_side_effects",
+                    active_session_id,
+                    active_host_id.as_deref(),
+                    &err_message,
+                );
                 self.snapshot_dirty = true;
-                self.last_error = Some(err.to_string());
+                self.last_error = Some(err_message);
                 inputs.error_changed = true;
                 self.check_sessions_cwd_dirty(now_ms);
             }
@@ -6853,6 +6864,22 @@ impl CockpitShell {
                 self.spawn_new_session_on_host(host_id, window, cx);
             }
             _ => self.spawn_new_session(window, cx),
+        }
+    }
+
+    /// Closes an errored Session and spawns a replacement Session on the same Host.
+    pub(crate) fn retry_errored_session(
+        &mut self,
+        session_id: SessionId,
+        host_id: HostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_session_by_id(session_id, window, cx);
+        if host_id == *self.runtime.local_host_id() {
+            self.spawn_new_session(window, cx);
+        } else {
+            self.spawn_new_session_on_host(host_id, window, cx);
         }
     }
 
@@ -18838,6 +18865,14 @@ impl CockpitShell {
             .is_some_and(owo_mux_core::Session::is_webview);
         let has_active_terminal_session =
             has_active_session && active_external_app.is_none() && !active_is_webview;
+        let active_error_banner = has_active_terminal_session
+            .then(|| {
+                active_session_id
+                    .and_then(|id| self.runtime.controller().session(id))
+                    .and_then(build_terminal_error_banner_spec)
+            })
+            .flatten();
+        let has_active_error_banner = active_error_banner.is_some();
         let has_open_overlay = self.has_open_overlay(active_session_id);
         let native_drag_hover = self.native_drag_hover_active;
         let hovered_link = (!has_open_overlay)
@@ -18945,6 +18980,167 @@ impl CockpitShell {
             .on_scroll_wheel(cx.listener(|shell, event, _window, cx| {
                 shell.handle_scroll_wheel(event, cx);
             }))
+            .when_some(active_error_banner, |el, spec| {
+                let retry_session_id = spec.session_id;
+                let retry_host_id = spec.host_id.clone();
+                let copy_message = spec.message.clone();
+                let close_session_id = spec.session_id;
+                el.child(
+                    div()
+                        .id("terminal-session-error-banner")
+                        .flex_shrink_0()
+                        .mx_3()
+                        .mt(px(if ambient_visible {
+                            AMBIENT_TERMINAL_TOP_INSET_PX + 8.0
+                        } else {
+                            12.0
+                        }))
+                        .mb_2()
+                        .px_3()
+                        .py_2p5()
+                        .rounded_md()
+                        .bg(rgb(colors.bg_panel))
+                        .border_1()
+                        .border_color(rgb(colors.status_error))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.status_error))
+                                .child(format!("Session Error · Host: {}", spec.host_id)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(rgb(colors.text_primary))
+                                .child(spec.message),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("terminal-error-retry-button")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(rgb(colors.border_accent))
+                                        .bg(rgb(colors.bg_surface))
+                                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(colors.text_primary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |shell, _, window, cx| {
+                                                cx.stop_propagation();
+                                                shell.retry_errored_session(
+                                                    retry_session_id,
+                                                    retry_host_id.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child("Retry / Respawn"),
+                                )
+                                .child(
+                                    div()
+                                        .id("terminal-error-copy-button")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(rgb(colors.border_subtle))
+                                        .bg(rgb(colors.bg_surface))
+                                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(colors.text_primary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |shell, _, _, cx| {
+                                                cx.stop_propagation();
+                                                shell.clipboard_writer.write(copy_message.clone());
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Copy Error"),
+                                )
+                                .when(spec.offer_configure_host, |row| {
+                                    row.child(
+                                        div()
+                                            .id("terminal-error-configure-host-button")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .border_1()
+                                            .border_color(rgb(colors.border_subtle))
+                                            .bg(rgb(colors.bg_surface))
+                                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgb(colors.text_primary))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|shell, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    shell.open_mux_settings(Some(window), cx);
+                                                }),
+                                            )
+                                            .child("Configure Host"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("terminal-error-close-button")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(rgb(colors.status_error))
+                                        .bg(rgb(colors.bg_surface))
+                                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(colors.status_error))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |shell, _, window, cx| {
+                                                cx.stop_propagation();
+                                                shell.close_session_by_id(
+                                                    close_session_id,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child("Close Session"),
+                                ),
+                        ),
+                )
+            })
             .child(
                 if let Some((ext_session_id, ext_title, ext_status, ext_subtitle, ext_surface)) =
                     active_external_app
@@ -18984,7 +19180,7 @@ impl CockpitShell {
                         .flex_1()
                         .w_full()
                         .min_h_0()
-                        .when(ambient_visible, |el| {
+                        .when(ambient_visible && !has_active_error_banner, |el| {
                             el.pt(px(AMBIENT_TERMINAL_TOP_INSET_PX))
                         })
                         .flex()
@@ -19058,7 +19254,7 @@ impl CockpitShell {
                         .flex_1()
                         .w_full()
                         .min_h_0()
-                        .when(ambient_visible, |el| {
+                        .when(ambient_visible && !has_active_error_banner, |el| {
                             el.pt(px(AMBIENT_TERMINAL_TOP_INSET_PX))
                         })
                         .cursor(if mouse_hidden_while_typing {
@@ -26067,6 +26263,39 @@ fn poll_local_claude_hook_telemetry_from_home<S: SessionBackend, T: TerminalBack
     changed
 }
 
+/// Default error banner copy when an errored Session has no recorded `error_message`.
+const DEFAULT_TERMINAL_SESSION_ERROR_MESSAGE: &str = "Session exited with an error";
+
+/// Pure view model for the persistent terminal error banner shown when the active Session is in `SessionStatus::Error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TerminalErrorBannerSpec {
+    session_id: SessionId,
+    host_id: HostId,
+    message: String,
+    offer_configure_host: bool,
+}
+
+/// Builds the persistent terminal error banner spec for `session` when `session.status == SessionStatus::Error`.
+fn build_terminal_error_banner_spec(session: &owo_mux_core::Session) -> Option<TerminalErrorBannerSpec> {
+    if session.status != SessionStatus::Error {
+        return None;
+    }
+    let message = session
+        .error_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty())
+        .unwrap_or(DEFAULT_TERMINAL_SESSION_ERROR_MESSAGE)
+        .to_string();
+    let offer_configure_host = error_should_offer_configure_hosts(&message);
+    Some(TerminalErrorBannerSpec {
+        session_id: session.id,
+        host_id: session.host_id.clone(),
+        message,
+        offer_configure_host,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use owo_mux_core::{SimSessionBackend, SimTerminalBackend, save_sessions_state_atomic};
@@ -31598,5 +31827,50 @@ command = "true"
                 std::ffi::OsStr::new("OwO Speak"),
             ]
         );
+    }
+
+    #[test]
+    fn terminal_error_banner_spec_formats_host_message_fallback_and_configure_flag()
+    -> Result<(), CoreError> {
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        controller.register_host(Host::remote_ssh(
+            HostId::new("mini"),
+            "Mac mini",
+            "mini",
+        ))?;
+        let local_id = controller.create_session(&HostId::new("local"), "Local".into(), None)?;
+        let local_running = controller
+            .session(local_id)
+            .ok_or(CoreError::UnknownSession(local_id))?;
+        assert_eq!(build_terminal_error_banner_spec(local_running), None);
+
+        controller.set_session_status(local_id, SessionStatus::Error)?;
+        let local_fallback = controller
+            .session(local_id)
+            .ok_or(CoreError::UnknownSession(local_id))?;
+        let fallback_spec = build_terminal_error_banner_spec(local_fallback)
+            .ok_or_else(|| CoreError::backend("test", "expected error banner spec"))?;
+        assert_eq!(fallback_spec.host_id, HostId::new("local"));
+        assert_eq!(fallback_spec.message, "Session exited with an error");
+        assert!(!fallback_spec.offer_configure_host);
+
+        let remote_id = controller.create_session(&HostId::new("mini"), "Mini".into(), None)?;
+        controller.set_session_status(remote_id, SessionStatus::Error)?;
+        controller.set_session_error_message(
+            remote_id,
+            Some("ssh connect failed: Could not resolve hostname mini".into()),
+        )?;
+        let remote_err = controller
+            .session(remote_id)
+            .ok_or(CoreError::UnknownSession(remote_id))?;
+        let remote_spec = build_terminal_error_banner_spec(remote_err)
+            .ok_or_else(|| CoreError::backend("test", "expected remote error banner spec"))?;
+        assert_eq!(remote_spec.host_id, HostId::new("mini"));
+        assert_eq!(
+            remote_spec.message,
+            "ssh connect failed: Could not resolve hostname mini"
+        );
+        assert!(remote_spec.offer_configure_host);
+        Ok(())
     }
 }

@@ -256,6 +256,7 @@ pub fn launch_app() {
 /// `sessions.json` persistence, `tmux -C` client detach, remote artifact cache cleanup, and
 /// `control.sock` cleanup on app quit, and exits if window creation fails.
 pub fn launch_app_with_options(options: LaunchOptions) {
+    let _ = owo_mux_core::init_default_file_logger();
     agent_shim::install_local_agent_shims();
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([

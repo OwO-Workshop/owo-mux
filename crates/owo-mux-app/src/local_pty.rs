@@ -451,9 +451,16 @@ impl SessionBackend for LocalPtySessionBackend {
                 apply_thread_qos(ThreadQosClass::UserInteractive);
                 while let Ok(payload) = write_rx.recv() {
                     if let Err(err) = writer.write_all(&payload).and_then(|()| writer.flush()) {
+                        let message = format!("write local pty failed: {err}");
+                        owo_mux_core::log_session_error(
+                            "LocalPtySessionBackend",
+                            Some(session_id),
+                            Some("local"),
+                            &message,
+                        );
                         let _ = write_error_tx.send(SessionOutputEvent::Error {
                             session_id,
-                            message: format!("write local pty failed: {err}"),
+                            message,
                         });
                         if let Some(signal) = &writer_wakeup {
                             signal.signal();
@@ -510,9 +517,16 @@ impl SessionBackend for LocalPtySessionBackend {
                         Err(err) => {
                             // EIO on macOS PTY masters indicates the slave side closed cleanly.
                             if err.raw_os_error() != Some(POSIX_EIO_ERRNO) {
+                                let message = err.to_string();
+                                owo_mux_core::log_session_error(
+                                    "LocalPtySessionBackend",
+                                    Some(session_id),
+                                    Some("local"),
+                                    &message,
+                                );
                                 let _ = output_tx.send(SessionOutputEvent::Error {
                                     session_id,
-                                    message: err.to_string(),
+                                    message,
                                 });
                                 if let Some(signal) = &reader_wakeup {
                                     signal.signal();
@@ -533,9 +547,16 @@ impl SessionBackend for LocalPtySessionBackend {
                         });
                     }
                     Err(err) => {
+                        let message = format!("wait for child exit failed: {err}");
+                        owo_mux_core::log_session_error(
+                            "LocalPtySessionBackend",
+                            Some(session_id),
+                            Some("local"),
+                            &message,
+                        );
                         let _ = output_tx.send(SessionOutputEvent::Error {
                             session_id,
-                            message: format!("wait for child exit failed: {err}"),
+                            message,
                         });
                     }
                 }

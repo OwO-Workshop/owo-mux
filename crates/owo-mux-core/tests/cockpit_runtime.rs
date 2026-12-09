@@ -3033,6 +3033,48 @@ fn backend_error_retains_session_error_message_in_ctl_state_and_clears_on_recove
 }
 
 #[test]
+fn non_zero_exit_populates_error_message_and_preserves_specific_backend_error()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let exit_only_session = runtime.spawn_local_session("exit-only".into(), None)?;
+    runtime
+        .session_backend_mut()
+        .push_exit(exit_only_session, Some(127))?;
+    runtime.pump_events()?;
+
+    let exited = runtime
+        .controller()
+        .session(exit_only_session)
+        .ok_or(CoreError::UnknownSession(exit_only_session))?;
+    assert_eq!(exited.status, SessionStatus::Error);
+    assert_eq!(
+        exited.error_message.as_deref(),
+        Some("Process exited with code 127")
+    );
+
+    let specific_session = runtime.spawn_local_session("specific-error".into(), None)?;
+    runtime
+        .session_backend_mut()
+        .push_error(specific_session, "ssh handshake failed: permission denied")?;
+    let _ = runtime.pump_events();
+    runtime
+        .session_backend_mut()
+        .push_exit(specific_session, Some(255))?;
+    runtime.pump_events()?;
+
+    let preserved = runtime
+        .controller()
+        .session(specific_session)
+        .ok_or(CoreError::UnknownSession(specific_session))?;
+    assert_eq!(preserved.status, SessionStatus::Error);
+    assert_eq!(
+        preserved.error_message.as_deref(),
+        Some("ssh handshake failed: permission denied")
+    );
+    Ok(())
+}
+
+#[test]
 fn parse_rename_slash_command_handles_valid_whitespace_quotes_control_chars_and_clamping() {
     use owo_mux_core::parse_rename_slash_command;
 
