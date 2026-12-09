@@ -134,7 +134,6 @@ fn cli_argument_parser_handles_macos_psn_flags_and_rejects_retired_subcommands()
             argument: "--bogus".into(),
         })
     );
-    // Retired standalone user-facing subcommands must be rejected in favor of One-CLI (`owo mux` / `owo health` / `owo mcp`).
     for retired in ["ctl", "health", "mcp"] {
         assert_eq!(
             parse_cli_args(["owo-mux".into(), retired.into()]),

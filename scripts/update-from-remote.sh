@@ -379,7 +379,7 @@ echo "Snapshotted ${snapshot_count} session(s) to ${SNAPSHOT_FILE}"
 
 if is_app_running "${NEW_BIN}"; then
     echo "Stopping running OwO Mux cleanly..."
-    if ! rpc_control_sock "ctl/call" '{"command":"quit_app"}' >/dev/null 2>&1 \
+    if ! rpc_control_sock "ctl/call" '{"name":"quit","arguments":{}}' >/dev/null 2>&1 \
         && ! "${NEW_BIN}" ctl quit ${socket_args[@]+"${socket_args[@]}"} >/dev/null 2>&1; then
         target_pids="${pre_health_pid}"
         if [[ -z "${target_pids}" ]]; then

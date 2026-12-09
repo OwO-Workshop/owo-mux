@@ -44,7 +44,7 @@ const MAX_CONCURRENT_CONTROL_CLIENTS: usize = 16;
 const MAX_HEALTH_OVERFLOW_CLIENTS: usize = 4;
 /// Per-operation read/write timeout on `control.sock` streams so a stalled client never blocks cleanup.
 const CONTROL_SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
-/// Tight read/write timeout for `owo-mux health` probes so a wedged listener can never hang the CLI (`PROG-013`).
+/// Tight read/write timeout for `control.sock` health probes so a wedged listener can never hang callers (`PROG-013`).
 pub const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Single-request JSON-RPC identifier sent by `UnixControlClient` over each socket round-trip.
 const SOCKET_CLIENT_REQUEST_ID: i64 = 1;
@@ -216,7 +216,7 @@ pub type ApprovalStagedCallback = Arc<dyn Fn(&StagedApprovalCard) + Send + Sync>
 /// Running `0o600` Unix domain socket server hosted by the GPUI desktop app (and integration tests).
 ///
 /// Uses a blocking `UnixListener::accept` loop (zero idle battery wakeups), enforces server-side
-/// fail-closed `McpPolicy` checks on `"tools/call"` (MCP proxy), validates the local `owo-mux ctl`
+/// fail-closed `McpPolicy` checks on `"tools/call"` (MCP proxy), validates the local `"ctl/call"`
 /// allowlist on `"ctl/call"`, answers `"health"` without blocking on the UI thread, and cleanly
 /// unlinks its own socket file on `Drop` only when its `(dev, ino)` still matches.
 pub struct UnixControlListener {
@@ -1494,7 +1494,7 @@ impl UnixControlClient {
         if window_id.is_none() && window == ScreenshotWindow::Settings {
             if !open {
                 return Err(ControlError::ExecutionFailed(
-                    "Settings is not open; pass `--open` (or `open: true`) or run `owo-mux ctl ui settings open` first".into(),
+                    "Settings is not open; pass `--open` (or `open: true`) or open Settings via `owo mux navigate-ui` first".into(),
                 ));
             }
             let nav_payload = self.send_command_with(
