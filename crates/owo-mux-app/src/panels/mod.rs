@@ -58,8 +58,8 @@ pub(crate) use debug_hud::{render_debug_hud_left_overlay, render_debug_hud_right
 pub(crate) use sidebar::SidebarSpanKind;
 pub(crate) use sidebar::{
     DEFAULT_NEW_FOLDER_NAME, SessionDragReorderState, SidebarContextMenuTarget, SidebarDragSource,
-    SidebarDropTarget, SidebarItemSpan, drop_slot_to_target_index, render_sidebar_panel,
-    resolve_default_spawn_host,
+    SidebarDropTarget, SidebarItemSpan, count_sidebar_sessions, drop_slot_to_target_index,
+    render_sidebar_panel, resolve_default_spawn_host,
 };
 pub(crate) use status_bar::{STATUS_BAR_HEIGHT_PX, render_status_bar};
 pub(crate) use system_monitor::SystemMonitorState;

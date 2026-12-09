@@ -451,11 +451,25 @@ pub(crate) fn compute_sidebar_drop_target(
                 session_slot_index: *session_index,
                 target_folder_id: folder_id.clone(),
             },
-            SidebarSpanKind::FolderHeader { .. } => SidebarDropTarget::InsertBefore {
-                display_slot: first_index,
-                session_slot_index: 0,
-                target_folder_id: None,
-            },
+            SidebarSpanKind::FolderHeader { .. } => valid_spans
+                .iter()
+                .find_map(|&(display_index, span)| match &span.kind {
+                    SidebarSpanKind::SessionRow {
+                        session_index,
+                        folder_id: None,
+                        ..
+                    } => Some(SidebarDropTarget::InsertBefore {
+                        display_slot: display_index,
+                        session_slot_index: *session_index,
+                        target_folder_id: None,
+                    }),
+                    _ => None,
+                })
+                .unwrap_or(SidebarDropTarget::InsertBefore {
+                    display_slot: spans.len(),
+                    session_slot_index: session_count,
+                    target_folder_id: None,
+                }),
         });
     }
 
@@ -4749,6 +4763,46 @@ mod tests {
         assert_eq!(
             compute_sidebar_drop_target(SessionId::new(1), f32::NAN, &spans, 3),
             None
+        );
+
+        // Dragging above the top folder header aligns the drop bar with the first root session slot
+        // (below all folders) rather than painting a misleading bar above the folder section.
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(3), 10.0, &spans, 3),
+            Some(SidebarDropTarget::InsertBefore {
+                display_slot: 2,
+                session_slot_index: 1,
+                target_folder_id: None,
+            })
+        );
+
+        // When every session lives inside folders (no root sessions yet), dragging above the top
+        // folder header targets the bottom root-session slot below all folders.
+        let folders_only_spans = vec![
+            SidebarItemSpan {
+                kind: SidebarSpanKind::FolderHeader {
+                    folder_id: "folder-1".into(),
+                },
+                top_y_px: 40.0,
+                bottom_y_px: 70.0,
+            },
+            SidebarItemSpan {
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(1),
+                    session_index: 0,
+                    folder_id: Some("folder-1".into()),
+                },
+                top_y_px: 74.0,
+                bottom_y_px: 114.0,
+            },
+        ];
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(1), 10.0, &folders_only_spans, 1),
+            Some(SidebarDropTarget::InsertBefore {
+                display_slot: 2,
+                session_slot_index: 1,
+                target_folder_id: None,
+            })
         );
     }
 

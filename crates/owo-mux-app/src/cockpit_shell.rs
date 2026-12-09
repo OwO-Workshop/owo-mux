@@ -166,8 +166,8 @@ use crate::panels::{
     SessionSectionCollapseState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
     SidebarItemSpan, SpeakFilterTab, SystemMonitorState, TicketsPanelState, TranscriptsPanelState,
     active_builtin_icon_for_session, apply_buddy_picker_sprite, artifact_row_subtitle,
-    compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
-    drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
+    compute_artifact_preview_layout, count_sidebar_sessions, detect_completed_tickets,
+    detect_installed_agents, drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
     project_panel_tickets_status_bar, render_ambient_sliver, render_buddy_character_picker,
     render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
     render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
@@ -1254,6 +1254,12 @@ pub struct CockpitShell {
     /// Owned RAII handle retaining temporary local sample HTML artifacts for the lifetime of a simulated shell.
     #[cfg(any(test, feature = "sim-harness"))]
     _sim_artifact_temp_dir: Option<Arc<SimTempArtifactDir>>,
+    /// External-app activation calls recorded in `sim_mode` so headless GPUI tests verify deferral without raising OS apps.
+    #[cfg(any(test, feature = "sim-harness"))]
+    sim_activated_external_app_sessions: Vec<SessionId>,
+    /// Count of `SidebarPanelView::render` invocations in `sim_mode` so headless GPUI tests verify `AnyView::cached` repaints.
+    #[cfg(any(test, feature = "sim-harness"))]
+    sim_sidebar_render_count: usize,
     /// Parsed `[bridges]` and `[ui].hide_uninstalled_addons` configuration from `mux.toml`.
     bridges_config: BridgesConfig,
     /// Cached passive local detection flag for `OwO Speak` (re-probed on startup, `⌘R`, and 5 s background cadence).
@@ -2140,6 +2146,10 @@ impl CockpitShell {
             sim_epoch_ms: 0,
             #[cfg(any(test, feature = "sim-harness"))]
             _sim_artifact_temp_dir: None,
+            #[cfg(any(test, feature = "sim-harness"))]
+            sim_activated_external_app_sessions: Vec::new(),
+            #[cfg(any(test, feature = "sim-harness"))]
+            sim_sidebar_render_count: 0,
             speak_installed: {
                 let home = std::env::var("HOME").ok().map(PathBuf::from);
                 let current_exe = std::env::current_exe().ok();
@@ -2398,6 +2408,7 @@ impl CockpitShell {
             let is_active = window.is_window_active();
             shell.window_is_active = is_active;
             if !is_active {
+                shell.sidebar_drag = None;
                 shell.close_button_hold = None;
             }
             cx.notify();
@@ -2645,6 +2656,8 @@ impl CockpitShell {
             sim_system_metrics,
             sim_epoch_ms,
             _sim_artifact_temp_dir: artifact_temp_dir,
+            sim_activated_external_app_sessions: Vec::new(),
+            sim_sidebar_render_count: 0,
             bridges_config: BridgesConfig::default(),
             speak_installed: false,
             addons_state: AddonLifecycleState::default(),
@@ -2674,6 +2687,102 @@ impl CockpitShell {
     #[cfg(any(test, feature = "sim-harness"))]
     pub const fn sim_is_simulated(&self) -> bool {
         self.sim_mode
+    }
+
+    /// Registers a simulated non-headless External App Session in `sim_mode` and repaints the Sidebar.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_register_external_app_session(
+        &mut self,
+        title: String,
+        bundle_id: String,
+        cx: &mut Context<Self>,
+    ) -> Result<SessionId, CoreError> {
+        let target = ExternalAppTarget {
+            bundle_id: Some(bundle_id),
+            app_name: Some(title.clone()),
+            pid: None,
+            subtitle: None,
+            window_key: None,
+            surface: None,
+        };
+        let id = self
+            .runtime
+            .register_external_app_session(title, target, None)?;
+        self.notify_panels(
+            PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        Ok(id)
+    }
+
+    /// Returns the painted `(top_y_px, bottom_y_px)` spans of every Sidebar display item from the last frame.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_sidebar_item_spans(&self) -> Vec<(f32, f32)> {
+        self.sidebar_item_spans
+            .borrow()
+            .iter()
+            .map(|span| (span.top_y_px, span.bottom_y_px))
+            .collect()
+    }
+
+    /// Drains the list of External App Session IDs for which `activate_external_app_for_session` fired in `sim_mode`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_take_activated_external_app_sessions(&mut self) -> Vec<SessionId> {
+        std::mem::take(&mut self.sim_activated_external_app_sessions)
+    }
+
+    /// Forces `pending_scoped_shell_notify` for headless GPUI tests covering the cached-panel repaint race.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_set_pending_scoped_shell_notify(&mut self, pending: bool) {
+        self.pending_scoped_shell_notify = pending;
+    }
+
+    /// Returns the total number of `SidebarPanelView::render` frames painted so far.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub const fn sim_sidebar_render_count(&self) -> usize {
+        self.sim_sidebar_render_count
+    }
+
+    /// Returns `(armed, active_dragging)` for the current Sidebar drag interaction.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_sidebar_drag_state(&self) -> (bool, bool) {
+        self.sidebar_drag
+            .as_ref()
+            .map_or((false, false), |drag| (true, drag.is_dragging))
+    }
+
+    /// Drives `handle_sidebar_session_mouse_down` directly in `sim-harness` headless GPUI tests.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_sidebar_session_mouse_down(
+        &mut self,
+        session_id: SessionId,
+        source_index: usize,
+        press_y_px: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_sidebar_session_mouse_down(session_id, source_index, press_y_px, window, cx);
+    }
+
+    /// Drives `handle_sidebar_drag_mouse_move` directly in `sim-harness` headless GPUI tests.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_sidebar_drag_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.handle_sidebar_drag_mouse_move(event, cx)
+    }
+
+    /// Drives `handle_sidebar_drag_mouse_up` directly in `sim-harness` headless GPUI tests.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_sidebar_drag_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.handle_sidebar_drag_mouse_up(event, window, cx)
     }
 
     /// Drives any synchronous `UiNavigationTarget` directly in-process and returns the resulting `UiStateSnapshot`.
@@ -7693,6 +7802,17 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_session_by_id_with_activation(session_id, true, window, cx);
+    }
+
+    /// Focuses `session_id` with explicit control over whether an External App Session activates its macOS app immediately.
+    fn focus_session_by_id_with_activation(
+        &mut self,
+        session_id: SessionId,
+        activate_external_app: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Err(err) = self.runtime.focus_session(session_id) {
@@ -7720,7 +7840,12 @@ impl CockpitShell {
             }
         } else {
             let active_changed = previous_active != Some(session_id);
-            self.finish_session_focus_change(active_changed, Some(window), true, cx);
+            self.finish_session_focus_change(
+                active_changed,
+                Some(window),
+                activate_external_app,
+                cx,
+            );
             if !active_changed && let Err(err) = self.center_webview.reload_if_owo_ui_offline() {
                 self.last_error = Some(err.to_string());
             }
@@ -7777,9 +7902,6 @@ impl CockpitShell {
 
     /// Safely activates/raises the external macOS application paired with `session_id` (no-op in `sim_mode`).
     fn activate_external_app_for_session(&mut self, session_id: SessionId) {
-        if self.sim_mode {
-            return;
-        }
         let Some(target) = self
             .runtime
             .controller()
@@ -7789,6 +7911,11 @@ impl CockpitShell {
         else {
             return;
         };
+        if self.sim_mode {
+            #[cfg(any(test, feature = "sim-harness"))]
+            self.sim_activated_external_app_sessions.push(session_id);
+            return;
+        }
         if let Err(err) = macos_window::activate_external_app(&target) {
             self.last_error = Some(err);
         }
@@ -7943,6 +8070,9 @@ impl CockpitShell {
 
     /// Focuses `session_id` on single left mouse-down in the Left Sessions Sidebar (Expanded or Condensed)
     /// and arms a threshold-gated drag-reorder/drag-to-folder interaction when reordering or folders are available.
+    ///
+    /// External-app activation is deferred until sub-threshold mouse-up whenever drag is armed so raising
+    /// an external macOS app does not deactivate OwO Mux and cancel the drag before pointer movement starts.
     pub(crate) fn handle_sidebar_session_mouse_down(
         &mut self,
         session_id: SessionId,
@@ -7951,19 +8081,35 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_session_by_id(session_id, window, cx);
-        let controller = self.runtime.controller();
-        let sessions = controller.sessions();
-        let can_drag = sessions.len() > 1 || !controller.folders().is_empty();
-        if can_drag
-            && let Some(resolved_index) = sessions
-                .get(source_index)
-                .filter(|session| session.id == session_id)
-                .map(|_| source_index)
-                .or_else(|| sessions.iter().position(|session| session.id == session_id))
-        {
-            self.sidebar_drag =
-                SessionDragReorderState::begin(session_id, resolved_index, press_y_px);
+        let drag_candidate = {
+            let controller = self.runtime.controller();
+            let sessions = controller.sessions();
+            let can_drag =
+                count_sidebar_sessions(sessions) > 1 || !controller.folders().is_empty();
+            can_drag
+                .then(|| {
+                    sessions
+                        .get(source_index)
+                        .filter(|session| session.id == session_id && !session.is_helper)
+                        .map(|_| source_index)
+                        .or_else(|| {
+                            sessions
+                                .iter()
+                                .position(|session| session.id == session_id && !session.is_helper)
+                        })
+                        .and_then(|resolved_index| {
+                            SessionDragReorderState::begin(session_id, resolved_index, press_y_px)
+                        })
+                })
+                .flatten()
+        };
+        let activate_external_app = drag_candidate.is_none();
+        self.focus_session_by_id_with_activation(session_id, activate_external_app, window, cx);
+        if let Some(drag) = drag_candidate {
+            self.sidebar_drag = Some(drag);
+            // Explicitly notify `SidebarPanelView` so an earlier `pending_scoped_shell_notify`
+            // in the same tick cannot swallow the cached sidebar repaint.
+            self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
         }
     }
 
@@ -7997,7 +8143,10 @@ impl CockpitShell {
         {
             self.dismiss_transient_overlays();
             self.sidebar_drag = Some(drag);
-            cx.notify();
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
         } else {
             self.toggle_folder_collapsed(folder_id, cx);
         }
@@ -17243,7 +17392,10 @@ impl CockpitShell {
         };
         if event.pressed_button != Some(MouseButton::Left) {
             self.sidebar_drag = None;
-            cx.notify();
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
             return true;
         }
         let controller = self.runtime.controller();
@@ -17251,12 +17403,13 @@ impl CockpitShell {
             SidebarDragSource::Session(session_id) => {
                 let sessions = controller.sessions();
                 let session_count = sessions.len();
-                let can_drag = session_count > 1 || !controller.folders().is_empty();
+                let can_drag =
+                    count_sidebar_sessions(sessions) > 1 || !controller.folders().is_empty();
                 can_drag
                     .then(|| {
                         sessions
                             .iter()
-                            .position(|session| session.id == *session_id)
+                            .position(|session| session.id == *session_id && !session.is_helper)
                             .map(|index| (index, session_count))
                     })
                     .flatten()
@@ -17276,7 +17429,10 @@ impl CockpitShell {
         };
         let Some((current_source_index, item_count)) = resolved else {
             self.sidebar_drag = None;
-            cx.notify();
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
             return true;
         };
         drag.source_index = current_source_index;
@@ -17285,14 +17441,17 @@ impl CockpitShell {
         drop(spans);
         self.sidebar_drag = Some(drag);
         if visual_changed {
-            cx.notify();
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
         }
         true
     }
 
     /// Finalizes an armed or active Sidebar Session or Folder drag on left mouse-up, committing any reorder,
-    /// folder assignment, new-folder grouping, or sub-threshold folder collapse toggle and persisting `sessions.json`;
-    /// returns `true` when consumed.
+    /// folder assignment, new-folder grouping, sub-threshold folder collapse toggle, or deferred external-app
+    /// activation and persisting `sessions.json`; returns `true` when consumed.
     fn handle_sidebar_drag_mouse_up(
         &mut self,
         event: &MouseUpEvent,
@@ -17302,6 +17461,10 @@ impl CockpitShell {
         if event.button != MouseButton::Left || self.sidebar_drag.is_none() {
             return false;
         }
+        let deferred_external_activation = deferred_external_app_activation_on_mouse_up(
+            self.runtime.controller(),
+            self.sidebar_drag.as_ref(),
+        );
         match commit_sidebar_drag_drop(
             &mut self.sidebar_drag,
             &mut self.runtime,
@@ -17313,23 +17476,28 @@ impl CockpitShell {
                 self.persist_sessions_now();
                 if self.sidebar_mode == SidebarMode::Expanded {
                     self.start_folder_rename(&folder_id, window, cx);
-                    return true;
                 }
             }
             Ok(SidebarDragCommitOutcome::ToggleFolder(folder_id)) => {
                 self.toggle_folder_collapsed(&folder_id, cx);
-                return true;
             }
             Ok(SidebarDragCommitOutcome::Moved) => {
                 self.last_error = None;
                 self.persist_sessions_now();
             }
-            Ok(SidebarDragCommitOutcome::NoOp) => {}
+            Ok(SidebarDragCommitOutcome::NoOp) => {
+                if let Some(session_id) = deferred_external_activation {
+                    self.activate_external_app_for_session(session_id);
+                }
+            }
             Err(err) => {
                 self.last_error = Some(err.to_string());
             }
         }
-        cx.notify();
+        self.notify_panels(
+            PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
         true
     }
 
@@ -18250,7 +18418,10 @@ impl CockpitShell {
             to_key_modifiers(modifiers),
         ) {
             cx.stop_propagation();
-            cx.notify();
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
             return;
         }
 
@@ -22043,6 +22214,10 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(any(test, feature = "sim-harness"))]
+        {
+            self.sim_sidebar_render_count = self.sim_sidebar_render_count.saturating_add(1);
+        }
         let now_ms = if self.sim_mode {
             SIM_BREATHING_NOW_MS
         } else {
@@ -25929,12 +26104,37 @@ fn estimate_sidebar_context_menu_height(entries: &[SidebarContextMenuEntry]) -> 
 fn is_sidebar_drag_valid(controller: &CockpitController, drag: &SessionDragReorderState) -> bool {
     match &drag.source {
         SidebarDragSource::Session(session_id) => {
-            (controller.sessions().len() > 1 || !controller.folders().is_empty())
-                && controller.session(*session_id).is_some()
+            (count_sidebar_sessions(controller.sessions()) > 1 || !controller.folders().is_empty())
+                && controller
+                    .session(*session_id)
+                    .is_some_and(|session| !session.is_helper)
         }
         SidebarDragSource::Folder(folder_id) => {
             controller.folders().len() > 1 && controller.folder(folder_id).is_some()
         }
+    }
+}
+
+/// Resolves whether a sub-threshold Sidebar Session mouse-up should perform deferred external-app activation.
+fn deferred_external_app_activation_on_mouse_up(
+    controller: &CockpitController,
+    drag: Option<&SessionDragReorderState>,
+) -> Option<SessionId> {
+    let drag = drag?;
+    if drag.is_dragging {
+        return None;
+    }
+    let SidebarDragSource::Session(session_id) = drag.source else {
+        return None;
+    };
+    if controller.active_session_id() != Some(session_id) {
+        return None;
+    }
+    match resolve_focus_activation_action(controller, true) {
+        FocusActivationAction::ActivateExternalApp(active_id) if active_id == session_id => {
+            Some(active_id)
+        }
+        _ => None,
     }
 }
 
@@ -30093,6 +30293,138 @@ command = "true"
             None
         );
         assert!(runtime.controller().folders().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_external_app_activation_fires_only_on_sub_threshold_external_session_click()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut runtime = build_sim_runtime()?;
+        let term_id = runtime.spawn_local_session("Terminal".into(), None)?;
+        let ext_target = ExternalAppTarget {
+            bundle_id: Some("com.example.osrs".into()),
+            app_name: Some("OSRS".into()),
+            pid: None,
+            subtitle: None,
+            window_key: None,
+            surface: None,
+        };
+        let ext_id = runtime.register_external_app_session("OSRS".into(), ext_target, None)?;
+        let surface_target = ExternalAppTarget::from_surface(
+            ExternalAppTarget::parse_surface("print/jobs")?,
+            None,
+        )?;
+        let surface_id =
+            runtime.register_external_app_session("Bambu X1C".into(), surface_target, None)?;
+
+        let spans = vec![
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: term_id,
+                    session_index: 0,
+                    folder_id: None,
+                },
+                top_y_px: 100.0,
+                bottom_y_px: 140.0,
+            },
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: ext_id,
+                    session_index: 1,
+                    folder_id: None,
+                },
+                top_y_px: 144.0,
+                bottom_y_px: 184.0,
+            },
+        ];
+
+        // Sub-threshold click on a focused External App Session defers activation to mouse-up.
+        runtime.focus_session(ext_id)?;
+        let mut armed_ext_drag = SessionDragReorderState::begin(ext_id, 1, 160.0);
+        assert_eq!(
+            deferred_external_app_activation_on_mouse_up(
+                runtime.controller(),
+                armed_ext_drag.as_ref()
+            ),
+            Some(ext_id)
+        );
+
+        // Once pointer crosses the drag threshold, mouse-up commits the drag without activating.
+        assert!(
+            armed_ext_drag
+                .as_mut()
+                .is_some_and(|drag| drag.update_pointer(110.0, &spans, 3))
+        );
+        assert_eq!(
+            deferred_external_app_activation_on_mouse_up(
+                runtime.controller(),
+                armed_ext_drag.as_ref()
+            ),
+            None
+        );
+
+        // Terminal sessions, headless built-in surfaces, and folder drags never trigger external activation.
+        runtime.focus_session(term_id)?;
+        let armed_term_drag = SessionDragReorderState::begin(term_id, 0, 120.0);
+        assert_eq!(
+            deferred_external_app_activation_on_mouse_up(
+                runtime.controller(),
+                armed_term_drag.as_ref()
+            ),
+            None
+        );
+
+        runtime.focus_session(surface_id)?;
+        let armed_surface_drag = SessionDragReorderState::begin(surface_id, 2, 200.0);
+        assert_eq!(
+            deferred_external_app_activation_on_mouse_up(
+                runtime.controller(),
+                armed_surface_drag.as_ref()
+            ),
+            None
+        );
+
+        let folder = runtime.create_folder("Work")?;
+        let armed_folder_drag = SessionDragReorderState::begin_folder(&folder.id, 0, 80.0);
+        assert_eq!(
+            deferred_external_app_activation_on_mouse_up(
+                runtime.controller(),
+                armed_folder_drag.as_ref()
+            ),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn is_sidebar_drag_valid_excludes_hidden_helper_sessions_from_drag_eligibility()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut runtime = build_sim_runtime()?;
+        let s1 = runtime.spawn_local_session("Main".into(), None)?;
+        let helper = runtime.spawn_local_session("OwO Helper".into(), None)?;
+        runtime.set_session_helper(helper, true)?;
+
+        // 1 visible session + 1 hidden helper session + 0 folders => NOT draggable.
+        assert_eq!(runtime.controller().sessions().len(), 2);
+        assert_eq!(count_sidebar_sessions(runtime.controller().sessions()), 1);
+        let s1_drag = SessionDragReorderState::begin(s1, 0, 120.0)
+            .ok_or("expected valid drag state for s1")?;
+        let helper_drag = SessionDragReorderState::begin(helper, 1, 160.0)
+            .ok_or("expected valid drag state for helper")?;
+        assert!(!is_sidebar_drag_valid(runtime.controller(), &s1_drag));
+        assert!(!is_sidebar_drag_valid(runtime.controller(), &helper_drag));
+
+        // Adding a folder makes the single visible session draggable, but never the helper session.
+        let folder = runtime.create_folder("Alpha")?;
+        assert!(is_sidebar_drag_valid(runtime.controller(), &s1_drag));
+        assert!(!is_sidebar_drag_valid(runtime.controller(), &helper_drag));
+
+        // Removing the folder and adding a second visible session restores drag eligibility.
+        runtime.delete_folder(&folder.id)?;
+        let _s2 = runtime.spawn_local_session("Second".into(), None)?;
+        assert_eq!(count_sidebar_sessions(runtime.controller().sessions()), 2);
+        assert!(is_sidebar_drag_valid(runtime.controller(), &s1_drag));
+        assert!(!is_sidebar_drag_valid(runtime.controller(), &helper_drag));
         Ok(())
     }
 
