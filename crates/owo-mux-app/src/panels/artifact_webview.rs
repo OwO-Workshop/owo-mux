@@ -522,6 +522,8 @@ pub(crate) struct ArtifactListProps<'a> {
     pub(crate) preview: Option<ArtifactPreviewProps<'a>>,
     /// In-flight artifact share keys currently uploading a secret Gist (`#459`).
     pub(crate) sharing_keys: &'a HashSet<String>,
+    /// `true` while a discovered-artifacts refresh pulse or remote existence probe is active (`#598`).
+    pub(crate) is_refreshing: bool,
 }
 
 /// Lazily-mounted `wry` (`WKWebView`) host and loopback asset server manager shared by MCP commands and hover previews.
@@ -898,10 +900,7 @@ pub(crate) fn render_artifact_tab_content(
         })
         .child(render_discovered_items_scroll_region(
             controller,
-            list.items,
-            list.section_collapse,
-            list.local_host_id,
-            list.sharing_keys,
+            list,
             colors,
             cx,
         ))
@@ -1067,17 +1066,42 @@ const fn artifacts_empty_state_action(has_sessions: bool) -> ArtifactsEmptyState
     }
 }
 
+/// Resolved label, tooltip, and optional border override for the Artifacts empty-state Refresh button (`#598`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArtifactsRefreshButtonSpec {
+    label: &'static str,
+    tooltip: &'static str,
+    border_color: Option<u32>,
+}
+
+/// Resolves the Artifacts empty-state Refresh button copy and accent border from `is_refreshing`.
+const fn artifacts_refresh_button_spec(
+    is_refreshing: bool,
+    colors: ThemeColors,
+) -> ArtifactsRefreshButtonSpec {
+    if is_refreshing {
+        ArtifactsRefreshButtonSpec {
+            label: "Refreshing...",
+            tooltip: "Refreshing discovered artifacts...",
+            border_color: Some(colors.border_accent),
+        }
+    } else {
+        ArtifactsRefreshButtonSpec {
+            label: "Refresh",
+            tooltip: "Reload discovered artifacts",
+            border_color: None,
+        }
+    }
+}
+
 /// Renders the scrollable list of Global Context HTML artifacts grouped by open Session or a clean empty state.
 fn render_discovered_items_scroll_region(
     controller: &CockpitController,
-    items: &[DiscoveredArtifact],
-    section_collapse: &SessionSectionCollapseState,
-    local_host_id: &HostId,
-    sharing_keys: &HashSet<String>,
+    list: ArtifactListProps<'_>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let groups = group_artifacts_by_session(controller, items);
+    let groups = group_artifacts_by_session(controller, list.items);
     if groups.is_empty() {
         let heading = Some(SharedString::from(EMPTY_ARTIFACTS_HEADING));
         let body = SharedString::from(
@@ -1098,20 +1122,23 @@ fn render_discovered_items_scroll_region(
                 |shell, window, cx| shell.spawn_new_session(window, cx),
                 cx,
             ),
-            ArtifactsEmptyStateAction::Refresh => super::render_empty_state_panel(
-                super::EmptyStatePanelSpec {
-                    id: "artifact-discovered-full-scroll",
-                    heading,
-                    body,
-                    action_id: "artifact-empty-refresh-button",
-                    action_label: "Refresh",
-                    action_tooltip: "Reload discovered artifacts",
-                    action_border_color: None,
-                },
-                colors,
-                |shell, _window, cx| shell.refresh_discovered_artifacts(cx),
-                cx,
-            ),
+            ArtifactsEmptyStateAction::Refresh => {
+                let button = artifacts_refresh_button_spec(list.is_refreshing, colors);
+                super::render_empty_state_panel(
+                    super::EmptyStatePanelSpec {
+                        id: "artifact-discovered-full-scroll",
+                        heading,
+                        body,
+                        action_id: "artifact-empty-refresh-button",
+                        action_label: button.label,
+                        action_tooltip: button.tooltip,
+                        action_border_color: button.border_color,
+                    },
+                    colors,
+                    |shell, _window, cx| shell.refresh_discovered_artifacts(cx),
+                    cx,
+                )
+            }
         }
         .into_any_element();
     }
@@ -1120,7 +1147,7 @@ fn render_discovered_items_scroll_region(
     let mut row_index: usize = 0;
     for group in groups {
         let session_id = group.session_id;
-        let is_expanded = section_collapse.is_expanded(session_id, group.is_active);
+        let is_expanded = list.section_collapse.is_expanded(session_id, group.is_active);
         let header = render_session_section_header(
             SharedString::from(format!("artifact-session-header-{}", session_id.raw())),
             group.session_title,
@@ -1147,8 +1174,8 @@ fn render_discovered_items_scroll_region(
                 section = section.child(render_discovered_artifact_row(
                     row_index,
                     item,
-                    local_host_id,
-                    sharing_keys,
+                    list.local_host_id,
+                    list.sharing_keys,
                     colors,
                     cx,
                 ));
@@ -1966,5 +1993,19 @@ mod tests {
             super::artifacts_empty_state_action(true),
             super::ArtifactsEmptyStateAction::Refresh
         );
+    }
+
+    #[test]
+    fn artifacts_refresh_button_spec_switches_label_tooltip_and_border_while_refreshing() {
+        let colors = owo_mux_core::ThemeColors::from_preset(owo_mux_core::ThemePreset::Midnight);
+        let idle = super::artifacts_refresh_button_spec(false, colors);
+        assert_eq!(idle.label, "Refresh");
+        assert_eq!(idle.tooltip, "Reload discovered artifacts");
+        assert_eq!(idle.border_color, None);
+
+        let refreshing = super::artifacts_refresh_button_spec(true, colors);
+        assert_eq!(refreshing.label, "Refreshing...");
+        assert_eq!(refreshing.tooltip, "Refreshing discovered artifacts...");
+        assert_eq!(refreshing.border_color, Some(colors.border_accent));
     }
 }
