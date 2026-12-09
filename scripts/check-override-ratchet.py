@@ -20,7 +20,7 @@ import re
 import sys
 
 SWIZZLE_CALL_RE = re.compile(
-    r"(?<!\bfn\s)(?<![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_])"
     r"(?:method_setImplementation|method_exchangeImplementations|class_replaceMethod|class_addMethod)"
     r"\s*\("
 )
@@ -34,7 +34,7 @@ APPKIT_METAL_HOOK_RE = re.compile(
 )
 CFG_TEST_RE = re.compile(r"^#\[cfg\(test\)\]$")
 ATTR_RE = re.compile(r"^#\[.*\]$")
-MOD_TESTS_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+tests\b")
+MOD_TESTS_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+tests\s*\{")
 
 
 def is_ident_char(ch: str) -> bool:
@@ -48,7 +48,7 @@ def strip_rust_comments_and_strings(source: str) -> str:
     i = 0
     out: list[str] = []
 
-    if source.startswith("#!"):
+    if source.startswith("#!") and not source.startswith("#!["):
         newline = source.find("\n")
         if newline == -1:
             return ""
@@ -92,6 +92,8 @@ def strip_rust_comments_and_strings(source: str) -> str:
             out.append(" ")
             while i < n:
                 if source[i] == "\\":
+                    if i + 1 < n and source[i + 1] == "\n":
+                        out.append("\n")
                     i += 2
                     continue
                 if source[i] == "\n":
@@ -108,6 +110,8 @@ def strip_rust_comments_and_strings(source: str) -> str:
             out.append(" ")
             while i < n:
                 if source[i] == "\\":
+                    if i + 1 < n and source[i + 1] == "\n":
+                        out.append("\n")
                     i += 2
                     continue
                 if source[i] == "\n":
@@ -127,7 +131,7 @@ def strip_rust_comments_and_strings(source: str) -> str:
         ):
             quote_idx = i + 1 if ch == "b" else i
             if quote_idx + 2 < n and source[quote_idx + 1] == "\\":
-                k = quote_idx + 2
+                k = quote_idx + 3
                 while k < n and source[k] not in ("'", "\n"):
                     k += 1
                 if k < n and source[k] == "'":

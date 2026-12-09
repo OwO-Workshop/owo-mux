@@ -245,6 +245,8 @@ test_non_false_positive_comments_and_strings() {
 /// Doc comment: `RawWindowHandle::AppKit` and `objc_msgSend` and `unsafe`.
 /* Block comment with /* nested */ NSWindow and method_exchangeImplementations( */
 pub fn errors() -> &'static str {
+    let _esc_sq = ['\'', '"'];
+    let _esc_bsq = [b'\'', b'"'];
     let _quote = '"';
     let _bquote = b'"';
     let _raw = r#"NSWindow CAMetalLayer method_setImplementation( unsafe"#;
@@ -265,6 +267,22 @@ RS
     assert_contains "$(cat "${out_file}")" "override-ratchet ok:" "stdout"
 }
 
+test_escaped_quote_char_literal_does_not_mask_breach() {
+    local workdir="$1"
+    make_fixture "${workdir}"
+    cat > "${workdir}/crates/owo-mux-app/src/escaped_char.rs" <<'RS'
+pub fn f() {
+    let _ = ['\'', '"'];
+    let _: Option<&NSWindow> = None;
+}
+RS
+    local out_file="${workdir}/out.txt"
+    local rc=0
+    run_checker "${workdir}" "${out_file}" || rc=$?
+    assert_eq "${rc}" "1" "exit code"
+    assert_contains "$(cat "${out_file}")" "appkit-metal allowlist breach: crates/owo-mux-app/src/escaped_char.rs:3 uses [NSWindow]" "stderr"
+}
+
 test_cockpit_shell_mod_rs_support() {
     local workdir="$1"
     make_fixture "${workdir}"
@@ -276,6 +294,26 @@ test_cockpit_shell_mod_rs_support() {
     run_checker "${workdir}" "${out_file}" || rc=$?
     assert_eq "${rc}" "0" "exit code"
     assert_contains "$(cat "${out_file}")" "[crates/owo-mux-app/src/cockpit_shell/mod.rs]" "stdout"
+}
+
+test_cockpit_shell_mod_rs_external_tests_does_not_bypass_prod_loc() {
+    local workdir="$1"
+    make_fixture "${workdir}"
+    rm "${workdir}/crates/owo-mux-app/src/cockpit_shell.rs"
+    mkdir -p "${workdir}/crates/owo-mux-app/src/cockpit_shell"
+    cat > "${workdir}/crates/owo-mux-app/src/cockpit_shell/mod.rs" <<'RS'
+#![allow(dead_code)]
+#[cfg(test)]
+mod tests;
+pub fn a() {}
+pub fn b() {}
+pub fn c() {}
+RS
+    local out_file="${workdir}/out.txt"
+    local rc=0
+    run_checker "${workdir}" "${out_file}" || rc=$?
+    assert_eq "${rc}" "1" "exit code"
+    assert_contains "$(cat "${out_file}")" "cockpit-shell prod LOC breach" "stderr"
 }
 
 test_ratchet_down_hints() {
@@ -325,7 +363,9 @@ run_test breach_cockpit_total_loc
 run_test breach_cockpit_prod_loc
 run_test breach_appkit_metal_allowlist
 run_test non_false_positive_comments_and_strings
+run_test escaped_quote_char_literal_does_not_mask_breach
 run_test cockpit_shell_mod_rs_support
+run_test cockpit_shell_mod_rs_external_tests_does_not_bypass_prod_loc
 run_test ratchet_down_hints
 
 printf '\noverride-ratchet tests: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
