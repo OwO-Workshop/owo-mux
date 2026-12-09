@@ -7236,6 +7236,7 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
         app_name: Some("App".into()),
         pid: Some(2001),
         surface: None,
+        window_key: None,
         folder: None,
         adopt_session_id: Some(s2),
     };
@@ -7339,6 +7340,7 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
         app_name: Some("Own App".into()),
         pid: Some(2001),
         surface: None,
+        window_key: None,
         folder: None,
         adopt_session_id: Some(s1),
     };
@@ -8965,5 +8967,252 @@ fn service_describe_returns_canonical_ability_manifest() -> Result<(), Box<dyn s
         result.get("abilities"),
         Some(&owo_mux_core::build_ability_manifest_json())
     );
+    Ok(())
+}
+
+#[test]
+fn register_external_app_session_window_key_wire_parsing_and_ability_manifest()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut server = McpServer::new(McpPolicy::default(), SimControlServer::new_with_local_session()?);
+
+    // AbilityManifest advertises `window_key` on `mux.register_external_app_session`.
+    let manifest = owo_mux_core::build_ability_manifest_json();
+    let register_ability = manifest
+        .get("commands")
+        .and_then(JsonValue::as_array)
+        .and_then(|cmds| {
+            cmds.iter().find(|cmd| {
+                cmd.get("name").and_then(JsonValue::as_str)
+                    == Some("mux.register_external_app_session")
+            })
+        })
+        .ok_or("missing mux.register_external_app_session in ability manifest")?;
+    let window_key_prop = register_ability
+        .get("input_schema")
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.get("window_key"))
+        .ok_or("missing window_key property in ability manifest schema")?;
+    assert_eq!(
+        window_key_prop.get("type").and_then(JsonValue::as_str),
+        Some("string")
+    );
+
+    // Same PID with window_key None vs Some("consts-models:1") creates two distinct sessions.
+    let main_resp = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"RuneLite","pid":7777}}}"#,
+    )?)?;
+    let main_id = main_resp
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing main session_id")?;
+
+    let models_resp = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"consts-Models","pid":7777,"window_key":"consts-models:1"}}}"#,
+    )?)?;
+    let models_id = models_resp
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing models session_id")?;
+    assert_ne!(main_id, models_id);
+
+    // Repeating same window_key upserts in place and get_session_status exposes external_app.window_key.
+    let upsert_resp = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"consts-Models v2","pid":7777,"window_key":"consts-models:1"}}}"#,
+    )?)?;
+    assert_eq!(
+        upsert_resp.get("session_id").and_then(JsonValue::as_u64),
+        Some(models_id)
+    );
+
+    let status_resp = extract_tool_payload(&call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"get_session_status","arguments":{{"session_id":{models_id}}}}}}}"#
+        ),
+    )?)?;
+    assert_eq!(
+        status_resp
+            .get("external_app")
+            .and_then(|ext| ext.get("window_key"))
+            .and_then(JsonValue::as_str),
+        Some("consts-models:1")
+    );
+
+    // Invalid window_key and surface+window_key combinations are rejected with JSONRPC_INVALID_PARAMS.
+    for (id, line) in [
+        (
+            5,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Bad","pid":7777,"window_key":"bad/key"}}}"#,
+        ),
+        (
+            6,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Bad","surface":"print","window_key":"k1"}}}"#,
+        ),
+    ] {
+        let err = call_mcp(&mut server, line)?;
+        assert_eq!(
+            err.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(JSONRPC_INVALID_PARAMS),
+            "expected invalid params for id {id}, got {err:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid_ancestry()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_mux_core::{ExternalAppTarget, authorize_command_for_peer_with_target};
+
+    let s1 = SessionId::new(1);
+    let s2 = SessionId::new(2);
+    let s_models = SessionId::new(3);
+    // Process tree: pty root 1001 -> RuneLite JVM 2001 -> helper child 3001; sibling PTY 1002 -> 2002.
+    let parent_of = |pid: u32| match pid {
+        3001 => Some(2001),
+        2001 => Some(1001),
+        1001 => Some(500),
+        2002 => Some(1002),
+        1002 => Some(500),
+        500 => Some(1),
+        _ => None,
+    };
+
+    let models_target = ExternalAppTarget::new(None, Some("RuneLite".into()), Some(2001), None)?
+        .with_window_key(Some("consts-models:1".into()))?;
+    let no_key_target = ExternalAppTarget::new(None, Some("RuneLite".into()), Some(2001), None)?;
+    let other_pty_target =
+        ExternalAppTarget::new(None, Some("Other".into()), Some(2002), None)?
+            .with_window_key(Some("other:1".into()))?;
+
+    let release_models = ControlCommand::ReleaseExternalAppSession {
+        session_id: s_models,
+    };
+    let status_models = ControlCommand::SetSessionStatus {
+        session_id: s_models,
+        status: SessionStatus::NeedsAttention,
+        subtitle: Some("3D ready".into()),
+    };
+
+    // 1. Same-PID RuneLite peer inside PTY s1 can release and update status on its own secondary window_key session.
+    let jvm_origin = ControlPeerOrigin::InsidePty {
+        peer_pid: 2001,
+        pty_pid: 1001,
+    };
+    assert!(
+        authorize_command_for_peer_with_target(
+            &release_models,
+            jvm_origin,
+            Some(s1),
+            Some(&models_target),
+            parent_of,
+        )
+        .is_ok()
+    );
+    assert!(
+        authorize_command_for_peer_with_target(
+            &status_models,
+            jvm_origin,
+            Some(s1),
+            Some(&models_target),
+            parent_of,
+        )
+        .is_ok()
+    );
+
+    // 2. Child helper (3001) spawned by RuneLite (2001) inside PTY s1 can also release it via ancestry.
+    let child_origin = ControlPeerOrigin::InsidePty {
+        peer_pid: 3001,
+        pty_pid: 1001,
+    };
+    assert!(
+        authorize_command_for_peer_with_target(
+            &release_models,
+            child_origin,
+            Some(s1),
+            Some(&models_target),
+            parent_of,
+        )
+        .is_ok()
+    );
+
+    // 3. Sibling PTY s2 (peer_pid 2002, pty_pid 1002) is DENIED releasing s1's secondary window_key session.
+    let sibling_origin = ControlPeerOrigin::InsidePty {
+        peer_pid: 2002,
+        pty_pid: 1002,
+    };
+    assert!(matches!(
+        authorize_command_for_peer_with_target(
+            &release_models,
+            sibling_origin,
+            Some(s2),
+            Some(&models_target),
+            parent_of,
+        ),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+
+    // 4. PTY s1 is DENIED releasing a cross-session target that lacks a window_key or belongs to another PID.
+    assert!(matches!(
+        authorize_command_for_peer_with_target(
+            &release_models,
+            jvm_origin,
+            Some(s1),
+            Some(&no_key_target),
+            parent_of,
+        ),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        authorize_command_for_peer_with_target(
+            &release_models,
+            jvm_origin,
+            Some(s1),
+            Some(&other_pty_target),
+            parent_of,
+        ),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+
+    // 5. Cross-session adopt_session_id stays DENIED even if target has a matching window_key/pid.
+    let adopt_other = ControlCommand::RegisterExternalAppSession {
+        title: "Hijack".into(),
+        bundle_id: None,
+        app_name: Some("RuneLite".into()),
+        pid: Some(2001),
+        surface: None,
+        window_key: Some("consts-models:1".into()),
+        folder: None,
+        adopt_session_id: Some(s2),
+    };
+    assert!(matches!(
+        authorize_command_for_peer_with_target(
+            &adopt_other,
+            jvm_origin,
+            Some(s1),
+            Some(&models_target),
+            parent_of,
+        ),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+
+    // 6. Unverified peers remain strictly fail-closed.
+    assert!(matches!(
+        authorize_command_for_peer_with_target(
+            &release_models,
+            ControlPeerOrigin::Unverified,
+            None,
+            Some(&models_target),
+            parent_of,
+        ),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+
     Ok(())
 }

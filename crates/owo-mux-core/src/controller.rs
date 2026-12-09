@@ -698,11 +698,11 @@ impl CockpitController {
 
     /// Registers or idempotently updates a generic external desktop app or headless `owo ui` surface Session on `host_id`.
     ///
-    /// Upsert matching checks `pid` (when `Some`), else `bundle_id` (when `Some`), else `app_name`
-    /// (when `Some`), else `(surface, title)` (when `surface` is `Some`). Optional `folder` matches
-    /// an existing folder by ID or case-insensitive name, creating a new folder if none matches.
-    /// Preserves existing active focus when another Session is already active so background
-    /// registration never steals keyboard focus.
+    /// Upsert matching checks `(pid, window_key)` (when `pid` is `Some`), else `(bundle_id, window_key)`
+    /// (when `bundle_id` is `Some`), else `(app_name, window_key)` (when `app_name` is `Some`), else
+    /// `(surface, title)` (when `surface` is `Some`). Optional `folder` matches an existing folder by ID
+    /// or case-insensitive name, creating a new folder if none matches. Preserves existing active focus
+    /// when another Session is already active so background registration never steals keyboard focus.
     pub fn register_external_app_session(
         &mut self,
         host_id: &HostId,
@@ -940,7 +940,9 @@ impl CockpitController {
         Ok(())
     }
 
-    /// Finds an existing external app Session matching `pid` (if `Some`), else `bundle_id` (if `Some`), else `app_name` (if `Some`), else `(surface, title)` (if `surface` is `Some`).
+    /// Finds an existing external app Session matching `(pid, window_key)` (if `pid` is `Some`),
+    /// else `(bundle_id, window_key)` (if `bundle_id` is `Some`), else `(app_name, window_key)`
+    /// (if `app_name` is `Some`), else `(surface, title)` (if `surface` is `Some`).
     fn find_matching_external_app_session(
         &self,
         target: &ExternalAppTarget,
@@ -948,10 +950,9 @@ impl CockpitController {
     ) -> Option<usize> {
         if let Some(pid) = target.pid
             && let Some(idx) = self.sessions.iter().position(|session| {
-                session
-                    .external_app
-                    .as_ref()
-                    .is_some_and(|existing| existing.pid == Some(pid))
+                session.external_app.as_ref().is_some_and(|existing| {
+                    existing.pid == Some(pid) && existing.window_key == target.window_key
+                })
             })
         {
             return Some(idx);
@@ -959,10 +960,11 @@ impl CockpitController {
         if let Some(bundle_id) = target.bundle_id.as_deref()
             && let Some(idx) = self.sessions.iter().position(|session| {
                 session.external_app.as_ref().is_some_and(|existing| {
-                    existing
-                        .bundle_id
-                        .as_deref()
-                        .is_some_and(|existing_id| existing_id.eq_ignore_ascii_case(bundle_id))
+                    existing.window_key == target.window_key
+                        && existing
+                            .bundle_id
+                            .as_deref()
+                            .is_some_and(|existing_id| existing_id.eq_ignore_ascii_case(bundle_id))
                 })
             })
         {
@@ -971,10 +973,10 @@ impl CockpitController {
         if let Some(app_name) = target.app_name.as_deref()
             && let Some(idx) = self.sessions.iter().position(|session| {
                 session.external_app.as_ref().is_some_and(|existing| {
-                    existing
-                        .app_name
-                        .as_deref()
-                        .is_some_and(|existing_name| existing_name.eq_ignore_ascii_case(app_name))
+                    existing.window_key == target.window_key
+                        && existing.app_name.as_deref().is_some_and(|existing_name| {
+                            existing_name.eq_ignore_ascii_case(app_name)
+                        })
                 })
             })
         {
@@ -983,10 +985,10 @@ impl CockpitController {
         if let Some(surface) = target.surface.as_ref()
             && let Some(idx) = self.sessions.iter().position(|session| {
                 session.title.eq_ignore_ascii_case(title)
-                    && session
-                        .external_app
-                        .as_ref()
-                        .is_some_and(|existing| existing.surface.as_ref() == Some(surface))
+                    && session.external_app.as_ref().is_some_and(|existing| {
+                        existing.surface.as_ref() == Some(surface)
+                            && existing.window_key == target.window_key
+                    })
             })
         {
             return Some(idx);

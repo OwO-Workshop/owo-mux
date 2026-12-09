@@ -5511,12 +5511,15 @@ impl CockpitShell {
                 app_name,
                 pid,
                 surface,
+                window_key,
                 folder,
                 adopt_session_id,
             } => {
                 let target = match ExternalAppTarget::new_with_surface(
                     bundle_id, app_name, pid, surface, None,
-                ) {
+                )
+                .and_then(|target| target.with_window_key(window_key))
+                {
                     Ok(valid) => valid,
                     Err(err) => {
                         return (
@@ -30878,6 +30881,7 @@ command = "true"
             pid: None,
             surface: None,
             subtitle: None,
+            window_key: None,
         };
         let ext_id = runtime.register_external_app_session("OSRS".into(), ext_target, None)?;
 

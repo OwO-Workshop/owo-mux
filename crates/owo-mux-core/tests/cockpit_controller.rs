@@ -867,6 +867,7 @@ fn external_app_target_validation_rejects_empty_control_chars_and_shell_metachar
             pid: Some(4242),
             surface: None,
             subtitle: Some("idle · 60 fps".into()),
+            window_key: None,
         })
     );
 }
@@ -1376,5 +1377,124 @@ fn open_built_in_webview_session_is_singleton_per_surface_and_refocuses_existing
     );
     assert_eq!(controller.active_session_id(), Some(kanban_id));
     assert_eq!(controller.sessions().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn external_app_window_key_validation_and_surface_mutual_exclusion() -> Result<(), CoreError> {
+    let valid = ExternalAppTarget::new(
+        Some("net.runelite.launcher".into()),
+        Some("RuneLite".into()),
+        Some(4242),
+        None,
+    )?
+    .with_window_key(Some("  consts-models:1  ".into()))?;
+    assert_eq!(valid.window_key.as_deref(), Some("consts-models:1"));
+    assert_eq!(valid.validated()?.window_key.as_deref(), Some("consts-models:1"));
+
+    for bad in ["", "   ", "-leading", "has space", "bad/slash", "bad;cmd", "ctrl\nchar"] {
+        assert!(
+            ExternalAppTarget::new(None, None, Some(4242), None)?
+                .with_window_key(Some(bad.into()))
+                .is_err(),
+            "expected window_key `{bad}` to be rejected"
+        );
+    }
+
+    let surface = ExternalAppTarget::parse_surface("print/jobs")?;
+    assert!(
+        ExternalAppTarget::from_surface(surface, None)?
+            .with_window_key(Some("consts-models:1".into()))
+            .is_err(),
+        "surface target must reject window_key"
+    );
+    Ok(())
+}
+
+#[test]
+fn register_external_app_session_distinguishes_same_pid_windows_by_window_key()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let local = HostId::new("local");
+
+    let main_id = controller.register_external_app_session(
+        &local,
+        "RuneLite".into(),
+        ExternalAppTarget::new(
+            Some("net.runelite.launcher".into()),
+            Some("RuneLite".into()),
+            Some(9900),
+            None,
+        )?,
+        None,
+    )?;
+    let models_id = controller.register_external_app_session(
+        &local,
+        "consts-Models".into(),
+        ExternalAppTarget::new(
+            Some("net.runelite.launcher".into()),
+            Some("RuneLite".into()),
+            Some(9900),
+            None,
+        )?
+        .with_window_key(Some("consts-models:1".into()))?,
+        None,
+    )?;
+    let window_a = controller.register_external_app_session(
+        &local,
+        "Window A".into(),
+        ExternalAppTarget::new(None, None, Some(9900), None)?
+            .with_window_key(Some("a".into()))?,
+        None,
+    )?;
+    let window_b = controller.register_external_app_session(
+        &local,
+        "Window B".into(),
+        ExternalAppTarget::new(None, None, Some(9900), None)?
+            .with_window_key(Some("b".into()))?,
+        None,
+    )?;
+
+    assert_ne!(main_id, models_id);
+    assert_ne!(window_a, window_b);
+    assert_ne!(models_id, window_a);
+    assert_eq!(controller.sessions().len(), 4);
+
+    // Repeating the same window_key upserts in place; window_key: None still upserts main_id only.
+    let models_upsert = controller.register_external_app_session(
+        &local,
+        "consts-Models (Updated)".into(),
+        ExternalAppTarget::new(None, None, Some(9900), None)?
+            .with_window_key(Some("consts-models:1".into()))?,
+        None,
+    )?;
+    assert_eq!(models_upsert, models_id);
+    let main_upsert = controller.register_external_app_session(
+        &local,
+        "RuneLite Main".into(),
+        ExternalAppTarget::new(None, None, Some(9900), None)?,
+        None,
+    )?;
+    assert_eq!(main_upsert, main_id);
+    assert_eq!(controller.sessions().len(), 4);
+
+    assert_eq!(
+        controller
+            .session(main_id)
+            .and_then(|s| s.external_app.as_ref())
+            .and_then(|ext| ext.window_key.as_deref()),
+        None
+    );
+    assert_eq!(
+        controller
+            .session(models_id)
+            .and_then(|s| s.external_app.as_ref())
+            .and_then(|ext| ext.window_key.as_deref()),
+        Some("consts-models:1")
+    );
+    assert_eq!(
+        controller.session(models_id).map(|s| s.title.as_str()),
+        Some("consts-Models (Updated)")
+    );
     Ok(())
 }

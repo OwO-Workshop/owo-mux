@@ -449,6 +449,14 @@ impl StageRectHub {
         self.lock_state().subscribers.len()
     }
 
+    /// Returns a cloned copy of the tracked `ExternalAppTarget` for `session_id`, when present.
+    pub fn external_app_target(&self, session_id: SessionId) -> Option<ExternalAppTarget> {
+        self.lock_state()
+            .sessions
+            .get(&session_id)
+            .and_then(Clone::clone)
+    }
+
     /// Replaces the tracked session map and active session ID, notifying changed or closed watchers.
     pub fn update_sessions<I>(&self, active_session_id: Option<SessionId>, sessions: I)
     where
