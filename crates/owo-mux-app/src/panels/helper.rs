@@ -235,9 +235,16 @@ pub(crate) fn render_helper_context_panel(
             .child(terminal_surface)
             .into_any_element()
     } else {
-        let status_copy = match helper_status {
-            Some(SessionStatus::Error) => "OwO Helper exited with an error.",
-            _ => "Start OwO Helper to chat with your configured agent.",
+        let exited_with_error = controller
+            .sessions()
+            .iter()
+            .rev()
+            .find(|session| session.is_helper && session.pty_exited)
+            .is_some_and(|session| session.status == SessionStatus::Error);
+        let status_copy = if exited_with_error {
+            "OwO Helper exited with an error."
+        } else {
+            "Start OwO Helper to chat with your configured agent."
         };
         super::render_empty_state_panel(
             super::EmptyStatePanelSpec {

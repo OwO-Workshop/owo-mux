@@ -31,6 +31,7 @@ fn make_session(id: u64, title: &str, status: SessionStatus, unread_attention: b
         built_in_webview: None,
         user_named: false,
         is_helper: false,
+        pty_exited: false,
     }
 }
 

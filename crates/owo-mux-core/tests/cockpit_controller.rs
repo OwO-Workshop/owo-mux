@@ -1498,3 +1498,57 @@ fn register_external_app_session_distinguishes_same_pid_windows_by_window_key()
     );
     Ok(())
 }
+
+#[test]
+fn helper_liveness_ignores_stopped_status_and_tracks_pty_exit() -> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let helper = controller.create_session(&HostId::new("local"), "OwO Helper".into(), None)?;
+    controller.set_session_helper(helper, true)?;
+
+    // Idle at prompt (`SessionStatus::Stopped`) keeps the Helper live and docked.
+    controller.set_session_status(helper, SessionStatus::Stopped)?;
+    assert_eq!(controller.session(helper).map(|s| s.pty_exited), Some(false));
+    assert_eq!(controller.helper_session_id(), Some(helper));
+    assert!(controller.helper_session_ids().contains(&helper));
+
+    // Only a real PTY exit marks the Helper dead.
+    assert!(controller.mark_session_pty_exited(helper)?);
+    assert!(!controller.mark_session_pty_exited(helper)?);
+    assert_eq!(controller.session(helper).map(|s| s.pty_exited), Some(true));
+    assert_eq!(controller.helper_session_id(), None);
+    assert!(controller.helper_session_ids().is_empty());
+    Ok(())
+}
+
+#[test]
+fn close_session_skips_helper_sessions_when_picking_active_fallback() -> Result<(), CoreError> {
+    // [s1, s2, helper]: closing s2 must fall back to s1, never helper.
+    let mut controller = CockpitController::new(local_host());
+    let s1 = controller.create_session(&HostId::new("local"), "one".into(), None)?;
+    let s2 = controller.create_session(&HostId::new("local"), "two".into(), None)?;
+    let helper = controller.create_session(&HostId::new("local"), "OwO Helper".into(), None)?;
+    controller.set_session_helper(helper, true)?;
+    controller.focus_session(s2)?;
+
+    controller.close_session(s2)?;
+    assert_eq!(controller.active_session_id(), Some(s1));
+
+    // Closing the last non-helper session leaves active_session_id as None, never helper.
+    controller.close_session(s1)?;
+    assert_eq!(controller.active_session_id(), None);
+
+    // [s1, helper, s2]: closing s1 must skip helper and focus s2.
+    let mut controller = CockpitController::new(local_host());
+    let s1 = controller.create_session(&HostId::new("local"), "one".into(), None)?;
+    let helper = controller.create_session(&HostId::new("local"), "OwO Helper".into(), None)?;
+    controller.set_session_helper(helper, true)?;
+    let s2 = controller.create_session(&HostId::new("local"), "two".into(), None)?;
+    controller.focus_session(s1)?;
+
+    controller.close_session(s1)?;
+    assert_eq!(controller.active_session_id(), Some(s2));
+
+    controller.clear_active_session();
+    assert_eq!(controller.active_session_id(), None);
+    Ok(())
+}

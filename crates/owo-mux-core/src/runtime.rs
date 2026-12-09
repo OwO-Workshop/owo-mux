@@ -663,6 +663,11 @@ where
         self.controller.set_session_helper(session_id, is_helper)
     }
 
+    /// Clears the Center Stage active Session selection (`active_session_id = None`).
+    pub fn clear_active_session(&mut self) {
+        self.controller.clear_active_session();
+    }
+
     /// Creates a new expanded Sidebar folder with a validated name.
     pub fn create_folder(
         &mut self,
@@ -1465,9 +1470,16 @@ where
                     self.cancel_pending_prompt_edits_for_session(session_id);
                     let telemetry_result = self.clear_session_telemetry(session_id, now_ms);
                     let agent_result = self.reset_session_detected_agent(session_id);
+                    let pty_exited_result =
+                        match self.controller.mark_session_pty_exited(session_id) {
+                            Ok(changed) => Ok(changed),
+                            Err(CoreError::UnknownSession(_)) => Ok(false),
+                            Err(err) => Err(err),
+                        };
                     let status_result = self.sync_session_status(session_id, status);
                     if matches!(telemetry_result, Ok(true))
                         || matches!(agent_result, Ok(true))
+                        || matches!(pty_exited_result, Ok(true))
                         || matches!(status_result, Ok(true))
                     {
                         outcome.chrome_dirty = true;
@@ -1475,6 +1487,7 @@ where
                     if let Err(err) = telemetry_result
                         .map(|_| ())
                         .and(agent_result.map(|_| ()))
+                        .and(pty_exited_result.map(|_| ()))
                         .and(status_result.map(|_| ()))
                         && first_error.is_none()
                     {

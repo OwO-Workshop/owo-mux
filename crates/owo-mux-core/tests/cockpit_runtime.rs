@@ -3145,3 +3145,49 @@ fn runtime_terminal_rename_slash_command_renames_capable_agent_session_and_ignor
     assert_eq!(session_user_named(&runtime, shell_session), Some(false));
     Ok(())
 }
+
+#[test]
+fn helper_stays_docked_when_idle_and_marks_pty_exited_only_on_process_exit()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let helper_id = runtime.spawn_local_session("OwO Helper".into(), None)?;
+    runtime.set_session_helper(helper_id, true)?;
+
+    // Simulating an idle agent turn (`SessionStatus::Stopped`) must NOT mark `pty_exited`
+    // or remove the Helper from `helper_session_id()` / `helper_session_ids()`.
+    runtime.set_session_status_with_subtitle(helper_id, SessionStatus::Stopped, None)?;
+    assert_eq!(
+        runtime.controller().session(helper_id).map(|s| s.pty_exited),
+        Some(false)
+    );
+    assert_eq!(runtime.controller().helper_session_id(), Some(helper_id));
+    assert!(runtime.controller().helper_session_ids().contains(&helper_id));
+
+    // Actual PTY exit with code 0 marks `pty_exited = true`, marks chrome_dirty even though
+    // status was already `Stopped`, and clears `helper_session_id()` / `helper_session_ids()`.
+    runtime.session_backend_mut().push_exit(helper_id, Some(0))?;
+    let outcome = runtime.pump_events_detailed_at(2_000)?;
+    assert!(outcome.chrome_dirty);
+    assert_eq!(
+        runtime.controller().session(helper_id).map(|s| s.pty_exited),
+        Some(true)
+    );
+    assert_eq!(runtime.controller().helper_session_id(), None);
+    assert!(runtime.controller().helper_session_ids().is_empty());
+
+    // Non-zero PTY exit sets both `pty_exited = true` and `SessionStatus::Error`.
+    let helper2 = runtime.spawn_local_session("OwO Helper".into(), None)?;
+    runtime.set_session_helper(helper2, true)?;
+    runtime.session_backend_mut().push_exit(helper2, Some(1))?;
+    let outcome2 = runtime.pump_events_detailed_at(3_000)?;
+    assert!(outcome2.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(helper2)
+            .map(|s| (s.pty_exited, s.status)),
+        Some((true, SessionStatus::Error))
+    );
+    assert_eq!(runtime.controller().helper_session_id(), None);
+    Ok(())
+}
