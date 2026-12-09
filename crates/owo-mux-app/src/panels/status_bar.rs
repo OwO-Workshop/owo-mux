@@ -58,6 +58,45 @@ pub(crate) fn resolve_audit_pill_breathing_colors(
     }
 }
 
+/// Ordered child slots inside the left group (`status-bar-left-group`) of `#bottom-status-bar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatusBarLeftChild {
+    /// Optional breathing Daily Audit button (`status-bar-daily-audit-button`).
+    AuditPill,
+    /// Telemetry and plan-quota segments strip (`status-bar-segments`).
+    Segments,
+}
+
+/// Child slot inside the optional center group (`status-bar-center-group`) of `#bottom-status-bar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatusBarCenterChild {
+    /// Active Session folder basename (`status-bar-folder-name`).
+    FolderName,
+}
+
+/// Pure layout slot assignment for `#bottom-status-bar` left and center groups (`RULE-024`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatusBarLayoutSlots {
+    /// Ordered children of `status-bar-left-group` (`AuditPill` precedes `Segments` when present).
+    pub(crate) left: Vec<StatusBarLeftChild>,
+    /// Optional child of `status-bar-center-group` (present only when `folder_name` is `Some`).
+    pub(crate) center: Option<StatusBarCenterChild>,
+}
+
+/// Resolves the child slot layout for `#bottom-status-bar` left and center groups.
+pub(crate) fn status_bar_layout_slots(view: &StatusBarView) -> StatusBarLayoutSlots {
+    let mut left = Vec::with_capacity(2);
+    if view.audit_pill.is_some() {
+        left.push(StatusBarLeftChild::AuditPill);
+    }
+    left.push(StatusBarLeftChild::Segments);
+    let center = view
+        .folder_name
+        .is_some()
+        .then_some(StatusBarCenterChild::FolderName);
+    StatusBarLayoutSlots { left, center }
+}
+
 /// Maps a semantic `StatusBarTone` to its active `ThemeColors` 24-bit RGB hex value.
 pub(crate) const fn status_bar_tone_color(tone: StatusBarTone, colors: ThemeColors) -> u32 {
     match tone {
@@ -334,17 +373,44 @@ pub(crate) fn render_status_bar(
             .child(folder.clone())
     });
 
-    let center_group = (folder_label.is_some() || audit_pill.is_some()).then(|| {
-        div()
-            .id("status-bar-center-group")
-            .min_w_0()
-            .overflow_hidden()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .when_some(folder_label, |el, folder| el.child(folder))
-            .when_some(audit_pill, |el, pill| el.child(pill))
+    let slots = status_bar_layout_slots(view);
+    let mut left_strip = Some(left_strip);
+    let mut audit_pill = audit_pill;
+    let mut left_group = div()
+        .id("status-bar-left-group")
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5();
+    for slot in &slots.left {
+        match slot {
+            StatusBarLeftChild::AuditPill => {
+                if let Some(pill) = audit_pill.take() {
+                    left_group = left_group.child(pill);
+                }
+            }
+            StatusBarLeftChild::Segments => {
+                if let Some(strip) = left_strip.take() {
+                    left_group = left_group.child(strip);
+                }
+            }
+        }
+    }
+
+    let center_group = slots.center.and_then(|slot| match slot {
+        StatusBarCenterChild::FolderName => folder_label.map(|folder| {
+            div()
+                .id("status-bar-center-group")
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(folder)
+        }),
     });
 
     let right_group = div()
@@ -373,7 +439,7 @@ pub(crate) fn render_status_bar(
         .items_center()
         .justify_between()
         .gap_2()
-        .child(left_strip)
+        .child(left_group)
         .when_some(center_group, |el, center| el.child(center))
         .child(right_group)
 }
@@ -381,15 +447,76 @@ pub(crate) fn render_status_bar(
 #[cfg(test)]
 mod tests {
     use owo_mux_core::{
-        AuditUrgency, CpuMetrics, HostId, MemoryMetrics, SessionTelemetry, StatusBarInput,
-        StatusBarSegmentKind, StatusBarSettings, StatusBarTone, StorageVolume,
-        SystemMetricsSnapshot, ThemeColors, ThemePreset, UsageCacheState, project_status_bar,
+        AuditUrgency, CpuMetrics, HostId, MemoryMetrics, SessionTelemetry, StatusBarAuditPill,
+        StatusBarInput, StatusBarSegmentKind, StatusBarSettings, StatusBarTone, StatusBarView,
+        StorageVolume, SystemMetricsSnapshot, ThemeColors, ThemePreset, UsageCacheState,
+        project_status_bar,
     };
 
     use super::{
-        STATUS_BAR_HEIGHT_PX, resolve_audit_pill_breathing_colors, status_bar_debug_badge_label,
+        STATUS_BAR_HEIGHT_PX, StatusBarCenterChild, StatusBarLeftChild,
+        resolve_audit_pill_breathing_colors, status_bar_debug_badge_label, status_bar_layout_slots,
         status_bar_tone_color,
     };
+
+    #[test]
+    fn status_bar_layout_places_audit_pill_left_of_segments_and_center_only_for_folder() {
+        let sample_audit_pill = StatusBarAuditPill {
+            urgency: AuditUrgency::DueSoon,
+            days_overdue: Some(1),
+            recommended_audit: "clean-slate-audit".into(),
+            repo_label: "OwO-Workshop/owo-mux".into(),
+            last_audit_date: Some("2026-12-07".into()),
+            label: "Audit".into(),
+            tooltip: "Audit due".into(),
+        };
+
+        let with_audit_and_folder = StatusBarView {
+            segments: Vec::new(),
+            folder_name: Some("owo-mux".into()),
+            audit_pill: Some(sample_audit_pill.clone()),
+            system_pill: None,
+        };
+        let slots = status_bar_layout_slots(&with_audit_and_folder);
+        assert_eq!(
+            slots.left,
+            vec![StatusBarLeftChild::AuditPill, StatusBarLeftChild::Segments]
+        );
+        assert_eq!(slots.center, Some(StatusBarCenterChild::FolderName));
+
+        let with_audit_only = StatusBarView {
+            segments: Vec::new(),
+            folder_name: None,
+            audit_pill: Some(sample_audit_pill),
+            system_pill: None,
+        };
+        let slots = status_bar_layout_slots(&with_audit_only);
+        assert_eq!(
+            slots.left,
+            vec![StatusBarLeftChild::AuditPill, StatusBarLeftChild::Segments]
+        );
+        assert_eq!(slots.center, None);
+
+        let with_folder_only = StatusBarView {
+            segments: Vec::new(),
+            folder_name: Some("owo-mux".into()),
+            audit_pill: None,
+            system_pill: None,
+        };
+        let slots = status_bar_layout_slots(&with_folder_only);
+        assert_eq!(slots.left, vec![StatusBarLeftChild::Segments]);
+        assert_eq!(slots.center, Some(StatusBarCenterChild::FolderName));
+
+        let neither = StatusBarView {
+            segments: Vec::new(),
+            folder_name: None,
+            audit_pill: None,
+            system_pill: None,
+        };
+        let slots = status_bar_layout_slots(&neither);
+        assert_eq!(slots.left, vec![StatusBarLeftChild::Segments]);
+        assert_eq!(slots.center, None);
+    }
 
     #[test]
     fn audit_pill_breathing_colors_use_warn_yellow_and_error_red_and_pulse_smoothly() {
