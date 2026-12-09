@@ -34,6 +34,11 @@ harness = false
 name = "owo_mux_smoke_e2e"
 required-features = ["sim-harness"]
 
+[[test]]
+name = "sidebar_drag_headless"
+harness = false
+required-features = ["sim-harness"]
+
 [[bench]]
 name = "vt_pipeline"
 harness = false
