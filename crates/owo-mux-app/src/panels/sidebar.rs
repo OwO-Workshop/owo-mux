@@ -2565,6 +2565,11 @@ fn render_condensed_sidebar_panel(
         ))
 }
 
+/// Maps `CloseButtonHoldState::progress_at` (`0.5..=1.0`) to a full-tile `0.0..=1.0` sweep.
+fn normalize_session_close_hold_fill(progress: f32) -> f32 {
+    ((progress - 0.5) * 2.0).clamp(0.0, 1.0)
+}
+
 /// Renders the Left Sidebar Panel in either `Expanded` (`264 px`) or `Condensed` (`60 px` icon rail) mode.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_sidebar_panel(
@@ -2702,8 +2707,14 @@ pub(crate) fn render_sidebar_panel(
             session.unread_attention,
             session.status,
         );
+        let close_hold_progress = active_close_hold.as_ref().and_then(|(target, progress)| {
+            (*target == CloseHoldTarget::Session(session_id)).then_some(*progress)
+        });
+        let close_hold_tile_fill = close_hold_progress.map(normalize_session_close_hold_fill);
         let row_border_color = if is_group_target {
             colors.accent_primary
+        } else if close_hold_progress.is_some() {
+            colors.status_error
         } else {
             palette.border_color.unwrap_or(colors.bg_panel)
         };
@@ -2782,11 +2793,8 @@ pub(crate) fn render_sidebar_panel(
 
         let is_dragged_item =
             active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
-        let close_hold_progress = active_close_hold.as_ref().and_then(|(target, progress)| {
-            (*target == CloseHoldTarget::Session(session_id)).then_some(*progress)
-        });
-        let close_glyph_color = match close_hold_progress {
-            Some(progress) if progress >= 0.5 => {
+        let close_glyph_color = match close_hold_tile_fill {
+            Some(fill) if fill >= 0.85 => {
                 theme::contrasting_foreground_for_bg(colors.status_error)
             }
             Some(_) => colors.text_primary,
@@ -2858,8 +2866,24 @@ pub(crate) fn render_sidebar_panel(
                 },
                 Rc::clone(item_spans),
             ))
+            .when_some(close_hold_tile_fill, |el, tile_fill| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .overflow_hidden()
+                        .rounded_md()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(tile_fill))
+                                .bg(rgb(colors.status_error)),
+                        ),
+                )
+            })
             .child(
                 div()
+                    .relative()
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -2871,6 +2895,7 @@ pub(crate) fn render_sidebar_panel(
             )
             .child(
                 div()
+                    .relative()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -2919,9 +2944,6 @@ pub(crate) fn render_sidebar_panel(
                             .rounded_md()
                             .text_xs()
                             .text_color(rgb(close_glyph_color))
-                            .when(close_hold_progress.is_some(), |el| {
-                                el.bg(rgb(colors.bg_surface))
-                            })
                             .when(close_hold_progress.is_none(), |el| {
                                 el.hover(|style| {
                                     style
@@ -2969,18 +2991,6 @@ pub(crate) fn render_sidebar_panel(
                                     );
                                 }
                             }))
-                            .when_some(close_hold_progress, |el, progress| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .right_0()
-                                        .bottom_0()
-                                        .h(relative(progress))
-                                        .rounded_md()
-                                        .bg(rgb(colors.status_error)),
-                                )
-                            })
                             .child(div().relative().child("×")),
                     ),
             )
@@ -5322,6 +5332,66 @@ mod tests {
         );
         assert!(sidebar_prod[history_idx..].contains("\"Manage\""));
         assert!(sidebar_prod[history_idx..].contains("\"Manage Workspaces & History (⌘⇧S)\""));
+        Ok(())
+    }
+
+    #[test]
+    fn session_close_hold_fills_entire_tile_left_to_right() -> Result<(), owo_mux_core::CoreError> {
+        assert!((super::normalize_session_close_hold_fill(0.0) - 0.0).abs() < f32::EPSILON);
+        assert!((super::normalize_session_close_hold_fill(0.5) - 0.0).abs() < f32::EPSILON);
+        assert!((super::normalize_session_close_hold_fill(0.75) - 0.5).abs() < f32::EPSILON);
+        assert!((super::normalize_session_close_hold_fill(1.0) - 1.0).abs() < f32::EPSILON);
+        assert!((super::normalize_session_close_hold_fill(1.5) - 1.0).abs() < f32::EPSILON);
+
+        let sidebar_prod = include_str!("sidebar.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
+
+        let row_fn_idx = sidebar_prod
+            .find("let build_expanded_session_row =")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing build_expanded_session_row")
+            })?;
+        let row_fn_end = sidebar_prod[row_fn_idx..]
+            .find("for group in group_sidebar_display_items")
+            .map(|offset| row_fn_idx + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing end of build_expanded_session_row")
+            })?;
+        let row_fn = &sidebar_prod[row_fn_idx..row_fn_end];
+
+        let row_start_idx = row_fn.find("\"sidebar-session-{}\"").ok_or_else(|| {
+            owo_mux_core::CoreError::backend("test", "missing sidebar-session row")
+        })?;
+        let span_recorder_idx = row_fn[row_start_idx..]
+            .find("render_item_span_recorder")
+            .map(|offset| row_start_idx + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing render_item_span_recorder")
+            })?;
+        let row_header = &row_fn[row_start_idx..span_recorder_idx];
+        assert!(
+            !row_header.contains(".overflow_hidden()"),
+            "session row itself must not set .overflow_hidden() so drop insertion bars are not clipped"
+        );
+
+        let close_btn_idx = row_fn.find("\"close-session-{}\"").ok_or_else(|| {
+            owo_mux_core::CoreError::backend("test", "missing close-session button")
+        })?;
+        let before_close_btn = &row_fn[span_recorder_idx..close_btn_idx];
+        let close_btn_section = &row_fn[close_btn_idx..];
+
+        assert!(
+            before_close_btn.contains(".inset_0()")
+                && before_close_btn.contains(".overflow_hidden()")
+                && before_close_btn.contains(".w(relative("),
+            "build_expanded_session_row must mount a left-to-right .w(relative(...)) fill inside an .inset_0().overflow_hidden() clip layer on the session row"
+        );
+        assert!(
+            !close_btn_section.contains(".h(relative(progress))"),
+            "close-session-{{}} must not render the old bottom-to-top .h(relative(progress)) fill"
+        );
         Ok(())
     }
 }
