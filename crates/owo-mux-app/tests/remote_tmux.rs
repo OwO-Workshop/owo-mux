@@ -2837,7 +2837,7 @@ fn spawn_while_connecting_fails_with_disconnect_reason_when_connection_drops()
     let mut backend = RemoteTmuxSessionBackend::with_transport(
         make_test_host_config()?,
         transport,
-        Duration::from_secs(5),
+        Duration::from_millis(25),
         Duration::from_secs(30),
     )?;
 
@@ -2865,7 +2865,8 @@ fn spawn_while_connecting_fails_with_disconnect_reason_when_connection_drops()
         initial_size: TerminalSize::new(80, 24, 8, 16)?,
     })?;
 
-    // Signal EOF on server stream before handshake confirms.
+    // Signal EOF on server stream before handshake confirms; reconnect has no second connection
+    // so the re-queued deferred spawn fails with the reconnect error.
     conn.send_wire("");
     drop(conn);
 
@@ -2889,11 +2890,14 @@ fn spawn_while_connecting_fails_with_disconnect_reason_when_connection_drops()
         thread::sleep(Duration::from_millis(10));
     }
     let msg = error_message.ok_or_else(|| {
-        CoreError::backend("test", "expected SessionOutputEvent::Error on disconnect")
+        CoreError::backend(
+            "test",
+            "expected SessionOutputEvent::Error when reconnect fails after disconnect",
+        )
     })?;
     assert!(
-        msg.contains("EOF") || msg.contains("disconnected"),
-        "expected disconnect reason, got {msg:?}"
+        msg.contains("no more connections") || msg.contains("EOF") || msg.contains("disconnected"),
+        "expected reconnect/disconnect reason, got {msg:?}"
     );
     drop(backend);
     Ok(())
@@ -2985,6 +2989,452 @@ fn spawn_while_reconnecting_includes_last_error_reason() -> Result<(), CoreError
         err_str.contains(expected_reason),
         "expected spawn error to include Reconnecting last_error {expected_reason:?}, got {err_str:?}"
     );
+    drop(backend);
+    Ok(())
+}
+
+#[test]
+fn topology_burst_coalesces_list_panes_to_single_in_flight_and_one_followup()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        make_test_host_config()?,
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    conn.send_wire("%begin 100 1 0\n%end 100 1 0\n");
+    assert_eq!(
+        conn.recv_command(Duration::from_secs(2))?,
+        "refresh-client -f pause-after=5\n"
+    );
+    conn.send_wire("%begin 100 2 1\n%end 100 2 1\n");
+
+    let init_list = conn.recv_command(Duration::from_secs(2))?;
+    assert!(init_list.starts_with("list-panes -s -F "));
+    conn.send_wire("%begin 100 3 1\n%end 100 3 1\n");
+
+    // Flood 15 topology events while no reply has arrived yet.
+    let mut burst = String::new();
+    for idx in 1..=5 {
+        burst.push_str(&format!("%window-add @{idx}\n"));
+        burst.push_str(&format!("%window-renamed @{idx} win-{idx}\n"));
+        burst.push_str(&format!("%layout-change @{idx} abcd,80x24,0,0,{idx}\n"));
+    }
+    conn.send_wire(&burst);
+
+    // Exactly ONE list-panes should be sent while in flight.
+    let first_poll = conn.recv_command(Duration::from_secs(2))?;
+    assert!(
+        first_poll.starts_with("list-panes -s -F "),
+        "expected first coalesced list-panes, got {first_poll:?}"
+    );
+    assert!(
+        conn.recv_command(Duration::from_millis(150)).is_err(),
+        "must not send a second list-panes while the first is still in flight"
+    );
+
+    // Answering the first triggers at most ONE follow-up list-panes.
+    conn.send_wire("%begin 100 4 1\n%end 100 4 1\n");
+    let followup_poll = conn.recv_command(Duration::from_secs(2))?;
+    assert!(
+        followup_poll.starts_with("list-panes -s -F "),
+        "expected single follow-up list-panes after burst, got {followup_poll:?}"
+    );
+    assert!(
+        conn.recv_command(Duration::from_millis(150)).is_err(),
+        "must not send more than one follow-up list-panes"
+    );
+
+    // Answering the follow-up leaves the wire quiet.
+    conn.send_wire("%begin 100 5 1\n%end 100 5 1\n");
+    assert!(
+        conn.recv_command(Duration::from_millis(150)).is_err(),
+        "expected no further list-panes after follow-up completed"
+    );
+
+    let _ = backend.poll_events();
+    drop(backend);
+    Ok(())
+}
+
+#[test]
+fn deferred_spawns_requeue_across_disconnect_and_bind_on_reconnect() -> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn1 = transport.push_connection()?;
+    let conn2 = transport.push_connection()?;
+
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        make_test_host_config()?,
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    assert_eq!(
+        conn1.recv_command(Duration::from_secs(2))?,
+        "refresh-client -f pause-after=5\n"
+    );
+    assert!(
+        conn1
+            .recv_command(Duration::from_secs(2))?
+            .starts_with("list-panes -s -F ")
+    );
+    assert_eq!(
+        backend.connection_status(),
+        RemoteConnectionStatus::Connecting
+    );
+
+    let session_ids = [SessionId::new(21), SessionId::new(22), SessionId::new(23)];
+    for (idx, &sid) in session_ids.iter().enumerate() {
+        backend.spawn_session(owo_mux_core::SessionSpawnConfig {
+            session_id: sid,
+            host_id: HostId::new("devbox"),
+            title: Some(format!("requeued-{idx}")),
+            working_directory: None,
+            program: None,
+            args: Vec::new(),
+            initial_size: TerminalSize::new(80, 24, 8, 16)?,
+        })?;
+    }
+
+    // Drop conn1 before handshake confirms; unsent deferred spawns must NOT fail.
+    conn1.send_wire("");
+    drop(conn1);
+
+    // conn2 connects and confirms handshake.
+    assert_eq!(
+        conn2.recv_command(Duration::from_secs(2))?,
+        "refresh-client -f pause-after=5\n"
+    );
+    assert!(
+        conn2
+            .recv_command(Duration::from_secs(2))?
+            .starts_with("list-panes -s -F ")
+    );
+    conn2.send_wire("%begin 200 1 0\n%end 200 1 0\n");
+    conn2.send_wire("%begin 200 2 1\n%end 200 2 1\n");
+    conn2.send_wire("%begin 200 3 1\n%end 200 3 1\n");
+
+    // All 3 deferred spawns flush onto conn2 in FIFO order.
+    for idx in 1..=3 {
+        let new_win = conn2.recv_command(Duration::from_secs(2))?;
+        assert!(
+            new_win.starts_with("new-window -P -F "),
+            "expected re-queued new-window #{idx}, got {new_win:?}"
+        );
+    }
+    for idx in 1..=3 {
+        let cmd_no = 3 + idx;
+        conn2.send_wire(&format!(
+            "%begin 200 {cmd_no} 1\n$0\tdev\t@{idx}\trequeued\t%{idx}\t/home/dev\t0\t\t\t42{idx}\tzsh\thost\n%end 200 {cmd_no} 1\n"
+        ));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Error {
+                session_id,
+                message,
+            } = event
+            {
+                return Err(CoreError::backend(
+                    "test",
+                    format!("unexpected error for session {session_id:?}: {message}"),
+                ));
+            }
+        }
+        if session_ids
+            .iter()
+            .all(|&sid| backend.session_tmux_pane_id(sid).is_some())
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        backend.session_tmux_pane_id(session_ids[0]).as_deref(),
+        Some("%1")
+    );
+    assert_eq!(
+        backend.session_tmux_pane_id(session_ids[1]).as_deref(),
+        Some("%2")
+    );
+    assert_eq!(
+        backend.session_tmux_pane_id(session_ids[2]).as_deref(),
+        Some("%3")
+    );
+    drop(backend);
+    Ok(())
+}
+
+#[test]
+fn reconcile_panes_suppresses_discovery_while_spawning_and_polls_on_drain() -> Result<(), CoreError>
+{
+    let (transport2, _) = ScriptedTransport::new();
+    let conn2 = transport2.push_connection()?;
+    let mut host_config2 = make_test_host_config()?;
+    host_config2.adopt_existing_sessions = true;
+
+    let mut backend2 = RemoteTmuxSessionBackend::with_transport(
+        host_config2,
+        transport2,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    conn2.send_wire("%begin 400 1 0\n%end 400 1 0\n");
+    assert_eq!(
+        conn2.recv_command(Duration::from_secs(2))?,
+        "refresh-client -f pause-after=5\n"
+    );
+    conn2.send_wire("%begin 400 2 1\n%end 400 2 1\n");
+    assert!(
+        conn2
+            .recv_command(Duration::from_secs(2))?
+            .starts_with("list-panes -s -F ")
+    );
+    conn2.send_wire("%begin 400 3 1\n%end 400 3 1\n");
+
+    // Trigger a list-panes first so it sits ahead of new-window in pending_commands.
+    conn2.send_wire("%window-add @99\n");
+    assert!(
+        conn2
+            .recv_command(Duration::from_secs(2))?
+            .starts_with("list-panes -s -F ")
+    );
+
+    let sid2 = SessionId::new(32);
+    backend2.spawn_session(owo_mux_core::SessionSpawnConfig {
+        session_id: sid2,
+        host_id: HostId::new("devbox"),
+        title: Some("spawning-win-2".into()),
+        working_directory: None,
+        program: None,
+        args: Vec::new(),
+        initial_size: TerminalSize::new(80, 24, 8, 16)?,
+    })?;
+    assert!(
+        conn2
+            .recv_command(Duration::from_secs(2))?
+            .starts_with("new-window -P -F ")
+    );
+
+    // Answer the in-flight list-panes WHILE `spawning` is non-empty, listing both %1 and %99.
+    conn2.send_wire(concat!(
+        "%begin 400 4 1\n",
+        "$0\tdev\t@1\tspawning-win-2\t%1\t/home/dev\t0\t\t\t4201\tzsh\thost\n",
+        "$0\tdev\t@99\texisting\t%99\t/home/dev\t0\t\t\t4299\tzsh\thost\n",
+        "%end 400 4 1\n",
+    ));
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        backend2.drain_discovered_panes().is_empty(),
+        "must suppress discovered_tx announcements while spawning is non-empty"
+    );
+
+    // Now answer new-window with %1, draining `spawning`.
+    conn2.send_wire(
+        "%begin 400 5 1\n$0\tdev\t@1\tspawning-win-2\t%1\t/home/dev\t0\t\t\t4201\tzsh\thost\n%end 400 5 1\n",
+    );
+    assert_eq!(
+        conn2.recv_command(Duration::from_secs(2))?,
+        "set-option -p -t %1 remain-on-exit on\n"
+    );
+    conn2.send_wire("%begin 400 6 1\n%end 400 6 1\n");
+    assert_eq!(
+        conn2.recv_command(Duration::from_secs(2))?,
+        "refresh-client -C @1:80x24\n"
+    );
+    conn2.send_wire("%begin 400 7 1\n%end 400 7 1\n");
+
+    // Draining `spawning` must trigger a list-panes refresh.
+    let drain_list = conn2.recv_command(Duration::from_secs(2))?;
+    assert!(
+        drain_list.starts_with("list-panes -s -F "),
+        "expected list-panes after spawning drained, got {drain_list:?}"
+    );
+    conn2.send_wire(concat!(
+        "%begin 400 8 1\n",
+        "$0\tdev\t@1\tspawning-win-2\t%1\t/home/dev\t0\t\t\t4201\tzsh\thost\n",
+        "$0\tdev\t@99\texisting\t%99\t/home/dev\t0\t\t\t4299\tzsh\thost\n",
+        "%end 400 8 1\n",
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut discovered = Vec::new();
+    while Instant::now() < deadline {
+        discovered.extend(backend2.drain_discovered_panes());
+        if !discovered.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(discovered.len(), 1, "expected only %99 to be discovered");
+    assert_eq!(discovered[0].pane.pane_id, "%99");
+    assert_eq!(backend2.session_tmux_pane_id(sid2).as_deref(), Some("%1"));
+
+    drop(backend2);
+    Ok(())
+}
+
+#[test]
+fn real_tmux_integration_spawns_15_concurrent_sessions_and_binds_all_cleanly()
+-> Result<(), CoreError> {
+    let Some(tmux_bin) = find_tmux_binary() else {
+        return Ok(());
+    };
+    let Ok(home_raw) = std::env::var("HOME") else {
+        return Ok(());
+    };
+
+    let socket_name = format!("cb-int-burst15-{}", std::process::id());
+    let _ = Command::new(&tmux_bin)
+        .args(["-L", &socket_name, "kill-server"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let _cleanup_guard = TempTmuxServer {
+        tmux_bin: tmux_bin.clone(),
+        socket_name: socket_name.clone(),
+    };
+
+    let create_status = Command::new(&tmux_bin)
+        .args([
+            "-L",
+            &socket_name,
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "burst15-base",
+            "-c",
+            &home_raw,
+            "/bin/sh",
+        ])
+        .status()
+        .map_err(|err| CoreError::backend("pre-create burst15 tmux session", err.to_string()))?;
+    assert!(create_status.success());
+
+    let mut host_config = make_test_host_config()?;
+    host_config.adopt_existing_sessions = true;
+    let transport = LocalTmuxAdoptTransport {
+        tmux_bin: tmux_bin.clone(),
+        socket_name: socket_name.clone(),
+    };
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        host_config.clone(),
+        transport,
+        Duration::from_millis(50),
+        Duration::from_millis(200),
+    )?;
+
+    // Wait for initial handshake & bootstrap pane discovery so we test the live burst path.
+    let handshake_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < handshake_deadline {
+        if backend.connection_status() == RemoteConnectionStatus::Connected
+            && backend.has_completed_initial_sync()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(backend.connection_status(), RemoteConnectionStatus::Connected);
+    let _ = backend.drain_discovered_panes();
+
+    let remote_host = host_config.to_host();
+    let initial_size = TerminalSize::new(80, 24, 8, 16)?;
+    let mut session_ids = Vec::with_capacity(15);
+    for idx in 0..15 {
+        let sid = SessionId::new(100 + idx as u64);
+        let spawn_cmd = owo_mux_app::build_agent_spawn_command(
+            "sleep",
+            &["10".to_string()],
+            Some(home_raw.clone()),
+            &remote_host,
+            "/bin/zsh",
+        );
+        backend.spawn_session(owo_mux_core::SessionSpawnConfig {
+            session_id: sid,
+            host_id: host_config.id.clone(),
+            title: Some(format!("burst-{idx}")),
+            working_directory: spawn_cmd.working_directory,
+            program: spawn_cmd.program,
+            args: spawn_cmd.args,
+            initial_size,
+        })?;
+        session_ids.push(sid);
+    }
+
+    let bind_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < bind_deadline {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Error {
+                session_id,
+                message,
+            } = event
+            {
+                return Err(CoreError::backend(
+                    "burst15",
+                    format!("session {session_id:?} failed during 15-session burst: {message}"),
+                ));
+            }
+        }
+        if session_ids
+            .iter()
+            .all(|&sid| backend.session_tmux_pane_id(sid).is_some())
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut bound_panes = std::collections::HashSet::new();
+    for &sid in &session_ids {
+        let pane_id = backend.session_tmux_pane_id(sid).ok_or_else(|| {
+            CoreError::backend("burst15", format!("session {sid:?} did not bind a pane"))
+        })?;
+        assert!(
+            bound_panes.insert(pane_id.clone()),
+            "duplicate pane_id {pane_id} bound during 15-session burst"
+        );
+    }
+    assert_eq!(bound_panes.len(), 15);
+    // Verify `-m` job control causes tmux `#{pane_current_command}` to report `sleep` rather than `zsh`.
+    let fg_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < fg_deadline {
+        let _ = backend.poll_events();
+        if session_ids
+            .iter()
+            .all(|&sid| backend.session_foreground_command(sid).as_deref() == Some("sleep"))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    for &sid in &session_ids {
+        assert_eq!(
+            backend.session_foreground_command(sid).as_deref(),
+            Some("sleep"),
+            "expected -m job control to report foreground command `sleep` for {sid:?}"
+        );
+    }
+    // None of our 15 newly spawned panes should have been prematurely announced to discovered_tx.
+    let stray_discovered = backend.drain_discovered_panes();
+    for pane in &stray_discovered {
+        assert!(
+            !bound_panes.contains(&pane.pane.pane_id),
+            "spawned pane {} was prematurely announced to discovered_tx",
+            pane.pane.pane_id
+        );
+    }
+
     drop(backend);
     Ok(())
 }

@@ -308,8 +308,14 @@ pub fn build_agent_spawn_command(
                 let script =
                     format!("{path_bootstrap}; {agent_cmdline}; exec ${{SHELL:-/bin/zsh}} -l");
                 DispatchSpawnCommand {
-                    program: Some("/bin/zsh".to_string()),
-                    args: vec!["-l".to_string(), "-c".to_string(), script],
+                    program: None,
+                    args: vec![
+                        "-l".to_string(),
+                        "-i".to_string(),
+                        "-m".to_string(),
+                        "-c".to_string(),
+                        script,
+                    ],
                     working_directory,
                 }
             }

@@ -15254,7 +15254,14 @@ impl CockpitShell {
                         (spawn_cmd.program, spawn_cmd.args, Some(canonical_id))
                     } else {
                         let cmd = self.tickets.config.agents.resolve_command(agent_id);
-                        (Some(cmd), Vec::new(), Some(agent_id.to_string()))
+                        let spawn_cmd = build_agent_spawn_command(
+                            &cmd,
+                            &[],
+                            spec.cwd.clone(),
+                            &target_host,
+                            &login_shell,
+                        );
+                        (spawn_cmd.program, spawn_cmd.args, Some(agent_id.to_string()))
                     }
                 } else {
                     (None, Vec::new(), None)
@@ -29217,9 +29224,14 @@ skip_permissions_flag = "--yolo"
         )
         .ok_or_else(|| CoreError::backend("test", "expected mybot spawn command"))?;
         assert_eq!(skip_id, "mybot");
-        assert_eq!(skip_cmd.program.as_deref(), Some("/bin/zsh"));
-        assert!(skip_cmd.args[2].contains("'mybot' '--yolo'"));
-        assert!(skip_cmd.args[2].contains("exec ${SHELL:-/bin/zsh} -l"));
+        assert_eq!(skip_cmd.program, None);
+        assert_eq!(skip_cmd.args.len(), 5);
+        assert_eq!(skip_cmd.args[0], "-l");
+        assert_eq!(skip_cmd.args[1], "-i");
+        assert_eq!(skip_cmd.args[2], "-m");
+        assert_eq!(skip_cmd.args[3], "-c");
+        assert!(skip_cmd.args[4].contains("'mybot' '--yolo'"));
+        assert!(skip_cmd.args[4].contains("exec ${SHELL:-/bin/zsh} -l"));
 
         let (zsh_id, zsh_cmd) = resolve_agent_profile_spawn_command(
             &agents,
