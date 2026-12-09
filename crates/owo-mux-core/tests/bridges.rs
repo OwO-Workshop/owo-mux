@@ -13,17 +13,18 @@ use owo_mux_core::{
     OwOAddonId, OwOUiSurface, PanelSlot, RightDrawerTab, RightDrawerVisibility,
     SPEAK_ACTIVE_FINGERPRINT_POLL_MS, SPEAK_ACTIVE_FULL_POLL_MS, SPEAK_BG_FULL_POLL_MS,
     SPEAK_BG_PROBE_INTERVAL_MS, SPEAK_SOCKET_IO_TIMEOUT_MS, SimSpeakBridge, SpeakBridgeError,
-    SpeakBridgePort, SpeakRefreshDecision, SpeakSnippet, SpeakSpeaker, SpeakStatus, SpeakTabMode,
-    SpeakTranscriptDetail, SpeakTranscriptMode, SpeakTranscriptSegment, SpeakTranscriptSummary,
-    UnixSpeakBridgeClient, UsageCacheState, check_speak_peer_euid, default_speak_socket_candidates,
+    SpeakBridgePort, SpeakEventKind, SpeakEventUpdate, SpeakLiveEventState, SpeakRefreshDecision,
+    SpeakSnippet, SpeakSpeaker, SpeakStatus, SpeakTabMode, SpeakTranscriptDetail,
+    SpeakTranscriptMode, SpeakTranscriptSegment, SpeakTranscriptSummary, UnixSpeakBridgeClient,
+    UsageCacheState, check_speak_peer_euid, default_speak_socket_candidates,
     detect_layout_preset, detect_owo_control_installed_in, detect_owo_speak_installed_in,
-    evaluate_speak_refresh_tick, load_usage_cache_from_env, pace_state_token_hex,
-    parse_app_settings, parse_panel_slot, parse_right_drawer_tab_arg, parse_usage_tsv,
-    probe_speak_store_fingerprint, resolve_addon_handoff, resolve_addon_lifecycle_command,
-    resolve_owo_home_from_env, resolve_speak_tab_enabled, sanitize_speak_terminal_insert_text,
-    serialize_app_settings, should_probe_speak_bridge, show_addons_plus_button,
-    speak_next_deadline_ms, usage_cache_candidate_paths_with_env, validate_speak_transcript_id,
-    visible_right_drawer_tabs,
+    evaluate_speak_refresh_tick, evaluate_speak_refresh_tick_with_owod, load_usage_cache_from_env,
+    pace_state_token_hex, parse_app_settings, parse_panel_slot, parse_right_drawer_tab_arg,
+    parse_usage_tsv, probe_speak_store_fingerprint, resolve_addon_handoff,
+    resolve_addon_lifecycle_command, resolve_owo_home_from_env, resolve_speak_tab_enabled,
+    sanitize_speak_terminal_insert_text, serialize_app_settings, should_probe_speak_bridge,
+    show_addons_plus_button, speak_next_deadline_ms, speak_next_deadline_ms_with_owod,
+    usage_cache_candidate_paths_with_env, validate_speak_transcript_id, visible_right_drawer_tabs,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1098,6 +1099,128 @@ fn speak_refresh_cadence_schedule_respects_active_background_and_in_flight_bound
     assert_eq!(
         speak_next_deadline_ms(false, false, false, None, None, Some(1_000), 1_500),
         Some(1_000 + SPEAK_BG_PROBE_INTERVAL_MS)
+    );
+}
+
+#[test]
+fn speak_owod_event_driven_mode_suppresses_polling_and_falls_back_when_stopped() {
+    let mut live = SpeakLiveEventState::default();
+    assert!(!live.owod_subscribed);
+
+    // 1. Subscribing schedules a one-shot resync, then suppresses timer polls (0 wakeups).
+    live.set_owod_subscribed(true);
+    assert!(live.take_pending_refresh());
+    assert_eq!(
+        evaluate_speak_refresh_tick_with_owod(
+            live.owod_subscribed,
+            live.pending_refresh,
+            true,
+            true,
+            false,
+            Some(0),
+            Some(0),
+            60_000,
+        ),
+        SpeakRefreshDecision::None
+    );
+    assert_eq!(
+        speak_next_deadline_ms_with_owod(
+            live.owod_subscribed,
+            live.pending_refresh,
+            true,
+            true,
+            false,
+            Some(0),
+            Some(0),
+            Some(0),
+            60_000,
+        ),
+        None
+    );
+    // Passive install probe still runs when tab is disabled.
+    assert_eq!(
+        speak_next_deadline_ms_with_owod(
+            live.owod_subscribed,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            Some(1_000),
+            1_500,
+        ),
+        Some(1_000 + SPEAK_BG_PROBE_INTERVAL_MS)
+    );
+
+    // 2. Inbound speak.* event.emit updates metadata state and schedules immediate refresh.
+    live.apply_event(SpeakEventUpdate {
+        kind: SpeakEventKind::DictationCommitted,
+        dictating: Some(false),
+        meeting_active: None,
+        record_id: Some("rec_20261208_01".into()),
+        needs_refresh: true,
+    });
+    assert_eq!(live.events_received, 1);
+    assert_eq!(live.last_record_id.as_deref(), Some("rec_20261208_01"));
+    assert_eq!(
+        evaluate_speak_refresh_tick_with_owod(
+            live.owod_subscribed,
+            live.pending_refresh,
+            true,
+            true,
+            false,
+            Some(60_000),
+            Some(60_000),
+            60_010,
+        ),
+        SpeakRefreshDecision::FullRefresh
+    );
+    assert_eq!(
+        speak_next_deadline_ms_with_owod(
+            live.owod_subscribed,
+            live.pending_refresh,
+            true,
+            true,
+            false,
+            Some(60_000),
+            Some(60_000),
+            Some(60_000),
+            60_010,
+        ),
+        Some(60_010)
+    );
+    assert!(live.take_pending_refresh());
+    assert!(!live.pending_refresh);
+
+    // 3. When owod disconnects/stops, Pillar 1 fallback resumes bridges.rs timer polling.
+    live.set_owod_subscribed(false);
+    assert_eq!(
+        evaluate_speak_refresh_tick_with_owod(
+            live.owod_subscribed,
+            live.pending_refresh,
+            true,
+            true,
+            false,
+            Some(1_000),
+            Some(1_000),
+            1_000 + SPEAK_ACTIVE_FINGERPRINT_POLL_MS,
+        ),
+        SpeakRefreshDecision::CheckFingerprint
+    );
+    assert_eq!(
+        speak_next_deadline_ms_with_owod(
+            live.owod_subscribed,
+            live.pending_refresh,
+            true,
+            true,
+            false,
+            Some(1_000),
+            Some(1_000),
+            Some(1_000),
+            1_500,
+        ),
+        Some(1_000 + SPEAK_ACTIVE_FINGERPRINT_POLL_MS)
     );
 }
 

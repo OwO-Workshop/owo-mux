@@ -15,19 +15,23 @@ use std::time::{Duration, Instant};
 
 use owo_ctl::{
     AbilityManifest, BackoffConfig, CommandInvokeParams, ConfigChangedParams, ConfigFile,
-    CtlServerSession, CtlUnixListener, Envelope, ErrorCode, HealthReportParams, HelloSnapshot,
-    HubDrainingParams, HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, RegisterParams,
+    CtlServerSession, CtlUnixListener, Envelope, ErrorCode, EventEmitParams, EventSubscribeParams,
+    EventSubscribeResult, EventTopic, HealthReportParams, HelloSnapshot, HubDrainingParams,
+    HubDrainingReason, HubHandoffMode, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, RegisterParams,
     RegisterResult, ServerConfig, ThemePreset as CtlThemePreset, ThemeSetParams, UpdateDrainParams,
     UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, read_frame, write_frame,
 };
 use owo_mux_app::control_socket::UnixControlListener;
 use owo_mux_app::owod_client::{
-    EchoSuppressor, OwodClientConfig, OwodClientHandle, OwodClientState, contains_secret_in_json,
+    EchoSuppressor, MuxSessionAttentionEvent, OwodClientConfig, OwodClientHandle, OwodClientState,
+    SPEAK_EVENT_SUBSCRIPTION_TOPIC, build_mux_session_attention_event, contains_secret_in_json,
     is_data_plane_forbidden_action, mux_ability_manifest, should_auto_connect_owod,
 };
 use owo_mux_core::{
     ActivePtyPidSnapshot, ApprovalDecision, ControlCommand, JsonValue, McpApprovalQueue, McpPolicy,
-    McpPolicyTier, ThemePreset, UiHeartbeat, build_ability_manifest_json, current_epoch_ms,
+    McpPolicyTier, OwOUiSurface, OwOUiWebViewTarget, SpeakLiveEventState, SpeakRefreshDecision, ThemePreset,
+    UiHeartbeat, build_ability_manifest_json, current_epoch_ms,
+    evaluate_speak_refresh_tick_with_owod,
 };
 use serde_json::{Map, Value, json};
 
@@ -88,6 +92,31 @@ fn accept_and_register(
         &Envelope::ResOk {
             id: reg_id,
             result: res_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    let sub_env = read_frame(&mut stream, MAX_FRAME_BYTES)?;
+    let (sub_id, sub_params) = match sub_env {
+        Envelope::Req { id, method, params } => {
+            assert_eq!(method, "event.subscribe");
+            let parsed: EventSubscribeParams = serde_json::from_value(Value::Object(params))?;
+            assert_eq!(parsed.topics, vec![SPEAK_EVENT_SUBSCRIPTION_TOPIC]);
+            (id, parsed)
+        }
+        other => return Err(format!("expected event.subscribe Req, got {other:?}").into()),
+    };
+    let sub_res = EventSubscribeResult {
+        subscribed: sub_params.topics,
+    };
+    let Value::Object(sub_map) = serde_json::to_value(&sub_res)? else {
+        return Err("EventSubscribeResult did not serialize to object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::ResOk {
+            id: sub_id,
+            result: sub_map,
         },
         MAX_FRAME_BYTES,
     )?;
@@ -772,4 +801,268 @@ fn invoke_params(
         Value::Object(map) => Ok(map),
         other => Err(format!("failed to serialize CommandInvokeParams: {other:?}").into()),
     }
+}
+
+#[test]
+fn command_invoke_open_ui_surface_routes_surface_and_path_over_owod_sock() -> TestResult {
+    let tmp = TempDirGuard(temp_test_dir("open-ui-surface")?);
+    let owod_sock = tmp.0.join("owod.sock");
+    let approvals_dir = tmp.0.join("approvals");
+    let listener = CtlUnixListener::bind(&owod_sock)?;
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let policy = McpPolicy {
+        tier: McpPolicyTier::Allow,
+        ..McpPolicy::default()
+    };
+    let cfg = make_test_config(
+        owod_sock,
+        policy,
+        approvals_dir,
+        Arc::clone(&recorded),
+        HashSet::new(),
+    );
+    let handle = OwodClientHandle::spawn(cfg)?;
+    let (mut server_stream, _, _) = accept_and_register(&listener)?;
+    wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
+
+    // 1. Open surface with optional deep-link route path.
+    let mut args1 = Map::new();
+    args1.insert("surface".into(), json!("speak"));
+    args1.insert("path".into(), json!("settings"));
+    let res = send_req_and_await_res(
+        &mut server_stream,
+        2,
+        "command.invoke",
+        invoke_params("mux.open_ui_surface", args1, None)?,
+    )?;
+    assert!(matches!(res, Envelope::ResOk { id: 2, .. }));
+
+    // 2. Open surface without path.
+    let mut args2 = Map::new();
+    args2.insert("surface".into(), json!("config"));
+    let res2 = send_req_and_await_res(
+        &mut server_stream,
+        4,
+        "command.invoke",
+        invoke_params("mux.open_ui_surface", args2, None)?,
+    )?;
+    assert!(matches!(res2, Envelope::ResOk { id: 4, .. }));
+
+    let cmds = recorded
+        .lock()
+        .map_err(|_| "recorded lock poisoned")?
+        .clone();
+    assert!(cmds.contains(&ControlCommand::OpenUiSurface {
+        target: OwOUiWebViewTarget::new(OwOUiSurface::Speak, Some("settings"))?,
+    }));
+    assert!(cmds.contains(&ControlCommand::OpenUiSurface {
+        target: OwOUiWebViewTarget::new(OwOUiSurface::Config, None)?,
+    }));
+
+    drop(handle);
+    Ok(())
+}
+
+#[test]
+fn speak_event_subscription_drives_live_updates_and_falls_back_on_disconnect() -> TestResult {
+    let tmp = TempDirGuard(temp_test_dir("speak-events")?);
+    let owod_sock = tmp.0.join("owod.sock");
+    let approvals_dir = tmp.0.join("approvals");
+    let listener = CtlUnixListener::bind(&owod_sock)?;
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let live_state = Arc::new(Mutex::new(SpeakLiveEventState::default()));
+    let live_state_cb = Arc::clone(&live_state);
+
+    let mut cfg = make_test_config(
+        owod_sock,
+        McpPolicy::default(),
+        approvals_dir,
+        recorded,
+        HashSet::new(),
+    );
+    cfg.on_speak_event = Some(Arc::new(move |update| {
+        if let Ok(mut guard) = live_state_cb.lock() {
+            guard.apply_event(update.clone());
+        }
+    }));
+
+    let handle = OwodClientHandle::spawn(cfg)?;
+    let (mut server_stream, _, _) = accept_and_register(&listener)?;
+    wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
+    assert!(handle.is_speak_events_subscribed());
+
+    // While owod is connected and subscribed, timer polling is suppressed.
+    assert_eq!(
+        evaluate_speak_refresh_tick_with_owod(
+            handle.is_speak_events_subscribed(),
+            false,
+            true,
+            true,
+            false,
+            Some(0),
+            Some(0),
+            60_000,
+        ),
+        SpeakRefreshDecision::None
+    );
+
+    // Push speak.dictation.committed event.emit from owod.
+    let mut payload = Map::new();
+    payload.insert("dictating".into(), Value::Bool(false));
+    payload.insert("record_id".into(), Value::String("rec_live_001".into()));
+    let emit = EventEmitParams {
+        topic: EventTopic::SpeakDictationCommitted,
+        source_service: "speak".into(),
+        payload,
+    };
+    let Value::Object(emit_map) = serde_json::to_value(&emit)? else {
+        return Err("EventEmitParams did not serialize to object".into());
+    };
+    write_frame(
+        &mut server_stream,
+        &Envelope::Notify {
+            method: "event.emit".into(),
+            seq: Some(1),
+            ts_ms: Some(current_epoch_ms()),
+            params: emit_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(guard) = live_state.lock()
+            && guard.events_received >= 1
+        {
+            assert_eq!(guard.last_record_id.as_deref(), Some("rec_live_001"));
+            assert!(guard.pending_refresh);
+            assert_eq!(
+                evaluate_speak_refresh_tick_with_owod(
+                    handle.is_speak_events_subscribed(),
+                    guard.pending_refresh,
+                    true,
+                    true,
+                    false,
+                    Some(60_000),
+                    Some(60_000),
+                    60_010,
+                ),
+                SpeakRefreshDecision::FullRefresh
+            );
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for speak.* event.emit callback".into());
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // Stop owod server: client returns to Standalone, clears subscription, and Pillar 1 polling resumes.
+    drop(server_stream);
+    drop(listener);
+    wait_for_state(
+        &handle,
+        &OwodClientState::Standalone,
+        Duration::from_secs(3),
+    )?;
+    assert!(!handle.is_speak_events_subscribed());
+    assert_eq!(
+        evaluate_speak_refresh_tick_with_owod(
+            handle.is_speak_events_subscribed(),
+            false,
+            true,
+            true,
+            false,
+            Some(1_000),
+            Some(1_000),
+            5_000,
+        ),
+        SpeakRefreshDecision::FullRefresh
+    );
+
+    drop(handle);
+    Ok(())
+}
+
+#[test]
+fn mux_session_attention_event_enforces_4kib_limit_rejects_secrets_and_emits_over_owod_sock()
+-> TestResult {
+    // 1. Valid metadata-only payload (including host aliases like "desk-mini") is <= 4_096 B and
+    // contains zero PTY text or secrets.
+    let valid_event = MuxSessionAttentionEvent {
+        session_id: 42,
+        needs_attention: true,
+        host_id: "desk-mini".into(),
+        state: "needs_attention".into(),
+        agent: Some("claude".into()),
+        ts_ms: 1_700_000_000_000,
+    };
+    let built = build_mux_session_attention_event(&valid_event)?;
+    let encoded = serde_json::to_vec(&built.payload)?;
+    assert!(encoded.len() <= MAX_EVENT_PAYLOAD_BYTES);
+    assert!(!contains_secret_in_json(&Value::Object(built.payload)));
+
+    // 2. Oversized payload (> 4_096 B) fails closed.
+    let oversized_event = MuxSessionAttentionEvent {
+        session_id: 42,
+        needs_attention: true,
+        host_id: "h".repeat(MAX_EVENT_PAYLOAD_BYTES + 128),
+        state: "needs_attention".into(),
+        agent: None,
+        ts_ms: 1_700_000_000_000,
+    };
+    assert!(build_mux_session_attention_event(&oversized_event).is_err());
+
+    // 3. Secret material (RULE-036) in any metadata field fails closed.
+    let secret_event = MuxSessionAttentionEvent {
+        session_id: 42,
+        needs_attention: true,
+        host_id: "sk-live-secret-token-value".into(),
+        state: "needs_attention".into(),
+        agent: None,
+        ts_ms: 1_700_000_000_000,
+    };
+    assert!(build_mux_session_attention_event(&secret_event).is_err());
+
+    // 4. End-to-end emission over live owod.sock.
+    let tmp = TempDirGuard(temp_test_dir("attention-emit")?);
+    let owod_sock = tmp.0.join("owod.sock");
+    let approvals_dir = tmp.0.join("approvals");
+    let listener = CtlUnixListener::bind(&owod_sock)?;
+    let cfg = make_test_config(
+        owod_sock,
+        McpPolicy::default(),
+        approvals_dir,
+        Arc::new(Mutex::new(Vec::new())),
+        HashSet::new(),
+    );
+    let handle = OwodClientHandle::spawn(cfg)?;
+    let (mut server_stream, _, _) = accept_and_register(&listener)?;
+    wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
+
+    assert!(handle.emit_session_attention(&valid_event)?);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for mux.session.attention event.emit".into());
+        }
+        let env = read_frame(&mut server_stream, MAX_FRAME_BYTES)?;
+        if let Envelope::Notify { method, params, .. } = env
+            && method == "event.emit"
+        {
+            let parsed: EventEmitParams = serde_json::from_value(Value::Object(params))?;
+            assert_eq!(parsed.topic, EventTopic::MuxSessionAttention);
+            assert_eq!(parsed.source_service, "mux");
+            assert_eq!(parsed.payload.get("session_id"), Some(&json!(42)));
+            assert_eq!(parsed.payload.get("needs_attention"), Some(&json!(true)));
+            assert!(serde_json::to_vec(&parsed.payload)?.len() <= MAX_EVENT_PAYLOAD_BYTES);
+            break;
+        }
+    }
+
+    drop(handle);
+    Ok(())
 }

@@ -1141,6 +1141,172 @@ pub const fn speak_next_deadline_ms(
     }
 }
 
+/// Kind of metadata-only `speak.*` notification delivered over `owod.sock` (`SPEC.md` §6.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpeakEventKind {
+    /// `speak.state.changed` — dictation / engine state transition.
+    StateChanged,
+    /// `speak.dictation.committed` — a new dictation record was committed (opaque `record_id` only).
+    DictationCommitted,
+    /// `speak.meeting.state` — meeting recording state transition.
+    MeetingState,
+    /// `speak.meeting.detected` — local meeting app detected.
+    MeetingDetected,
+    /// `event.lagged` — `owod` dropped queued events; triggers a one-shot resync.
+    Lagged,
+}
+
+/// Metadata-only `speak.*` event projection (zero raw transcripts or secrets per `SPEC.md` §7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeakEventUpdate {
+    /// Topic kind delivered by `owod`.
+    pub kind: SpeakEventKind,
+    /// Updated dictation active flag when carried by the event.
+    pub dictating: Option<bool>,
+    /// Updated meeting active flag when carried by the event.
+    pub meeting_active: Option<bool>,
+    /// Validated opaque transcript `record_id` when carried by `speak.dictation.committed`.
+    pub record_id: Option<String>,
+    /// Whether this notification should trigger an immediate Dictation tab refresh.
+    pub needs_refresh: bool,
+}
+
+/// Live `OwO Speak` bridge coordination state driven by `owod` `speak.*` events with automatic
+/// Pillar 1 fallback to direct `speak/control.sock` polling when `owod` is absent or disconnected.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpeakLiveEventState {
+    /// True while `owod.sock` is connected and subscribed to `speak.*`.
+    pub owod_subscribed: bool,
+    /// Latest known dictation active flag from `speak.state.changed`.
+    pub dictating: bool,
+    /// Latest known meeting active flag from `speak.meeting.state`.
+    pub meeting_active: bool,
+    /// Most recently committed opaque `record_id` (validated; never raw transcript text).
+    pub last_record_id: Option<String>,
+    /// True when a live `speak.*` `event.emit` or `event.lagged` requires a Dictation refresh.
+    pub pending_refresh: bool,
+    /// Monotonic count of `speak.*` notifications processed while subscribed.
+    pub events_received: u64,
+}
+
+impl SpeakLiveEventState {
+    /// Updates live `owod` `speak.*` subscription status. Subscribing triggers a one-shot resync
+    /// for events missed prior to connect; disconnecting clears `pending_refresh` so Pillar 1
+    /// timer polling takes over immediately.
+    pub fn set_owod_subscribed(&mut self, subscribed: bool) {
+        let was_subscribed = self.owod_subscribed;
+        self.owod_subscribed = subscribed;
+        if subscribed && !was_subscribed {
+            self.pending_refresh = true;
+        } else if !subscribed {
+            self.pending_refresh = false;
+        }
+    }
+
+    /// Applies one metadata-only `speak.*` notification received from `owod`.
+    pub fn apply_event(&mut self, update: SpeakEventUpdate) {
+        self.events_received = self.events_received.saturating_add(1);
+        if let Some(dictating) = update.dictating {
+            self.dictating = dictating;
+        }
+        if let Some(meeting_active) = update.meeting_active {
+            self.meeting_active = meeting_active;
+        }
+        if let Some(record_id) = update.record_id
+            && validate_speak_transcript_id(&record_id).is_ok()
+        {
+            self.last_record_id = Some(record_id);
+        }
+        if update.needs_refresh {
+            self.pending_refresh = true;
+        }
+    }
+
+    /// Consumes and clears the event-driven refresh flag once a refresh starts.
+    pub fn take_pending_refresh(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_refresh, false)
+    }
+}
+
+/// Evaluates the Dictation refresh decision taking live `owod` `speak.*` subscription into account.
+///
+/// When `owod_subscribed` is `true`, background `speak/control.sock` timer polling is suppressed
+/// (`SpeakRefreshDecision::None`) and refreshes run strictly on live `event.emit` / `event.lagged`
+/// notifications (`pending_event_refresh`). When `owod` is absent or disconnected (`false`), falls
+/// back automatically to [`evaluate_speak_refresh_tick`] (Pillar 1).
+#[allow(clippy::too_many_arguments)]
+pub const fn evaluate_speak_refresh_tick_with_owod(
+    owod_subscribed: bool,
+    pending_event_refresh: bool,
+    tab_active: bool,
+    enabled: bool,
+    in_flight: bool,
+    last_fingerprint_check_ms: Option<u64>,
+    last_full_poll_ms: Option<u64>,
+    now_ms: u64,
+) -> SpeakRefreshDecision {
+    if !enabled || in_flight {
+        return SpeakRefreshDecision::None;
+    }
+    if owod_subscribed {
+        return if pending_event_refresh {
+            SpeakRefreshDecision::FullRefresh
+        } else {
+            SpeakRefreshDecision::None
+        };
+    }
+    evaluate_speak_refresh_tick(
+        tab_active,
+        enabled,
+        in_flight,
+        last_fingerprint_check_ms,
+        last_full_poll_ms,
+        now_ms,
+    )
+}
+
+/// Computes the next wake deadline taking live `owod` `speak.*` subscription into account.
+///
+/// While `owod_subscribed` is `true`, returns `Some(now_ms)` only when an event-driven refresh is
+/// pending and `None` otherwise (zero background timer wakeups). When `owod` is absent or
+/// disconnected (`false`), falls back to [`speak_next_deadline_ms`] (Pillar 1).
+#[allow(clippy::too_many_arguments)]
+pub const fn speak_next_deadline_ms_with_owod(
+    owod_subscribed: bool,
+    pending_event_refresh: bool,
+    tab_active: bool,
+    enabled: bool,
+    in_flight: bool,
+    last_fingerprint_check_ms: Option<u64>,
+    last_full_poll_ms: Option<u64>,
+    last_install_probe_ms: Option<u64>,
+    now_ms: u64,
+) -> Option<u64> {
+    if owod_subscribed {
+        if !enabled {
+            let install_deadline = match last_install_probe_ms {
+                Some(last) => last.saturating_add(SPEAK_BG_PROBE_INTERVAL_MS),
+                None => now_ms,
+            };
+            return Some(install_deadline);
+        }
+        return if !in_flight && pending_event_refresh {
+            Some(now_ms)
+        } else {
+            None
+        };
+    }
+    speak_next_deadline_ms(
+        tab_active,
+        enabled,
+        in_flight,
+        last_fingerprint_check_ms,
+        last_full_poll_ms,
+        last_install_probe_ms,
+        now_ms,
+    )
+}
+
 /// Sanitizes dictated or snippet text before pre-typing into an active terminal so embedded newlines or control bytes can never auto-execute a command.
 pub fn sanitize_speak_terminal_insert_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());

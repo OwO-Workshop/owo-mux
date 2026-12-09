@@ -14,7 +14,7 @@ use owo_mux_core::{
     CenterStageView, CoreError, OWO_UI_MAX_POST_BODY_BYTES, OWO_UI_STRICT_CSP, OpenCenterTabList,
     OwOUiSurface, OwOUiWebViewTarget, SessionId, SidebarMenuTarget, ThemeColors, ThemePreset,
     build_owo_artifact_uri, build_sidebar_menu_items, default_owo_ui_socket_path_from,
-    fetch_owo_ui_unix_socket, format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,
+    default_owo_ui_socket_path_with, fetch_owo_ui_unix_socket, format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,
     parse_owo_artifact_request_path, parse_owo_ui_http_response, parse_owo_ui_request_target,
     render_owo_ui_offline_fallback_html, resolve_owo_cli_binary_in, resolve_scoped_artifact_file,
     validate_owo_ui_route_path,
@@ -357,6 +357,72 @@ fn default_socket_path_uses_canonical_app_support_location() {
         Some(PathBuf::from(
             "/Users/tester/Library/Application Support/owo/ui.sock"
         ))
+    );
+}
+
+#[test]
+fn default_socket_path_follows_spec_2_1_order_and_darwin_temp_fallback() {
+    let runtime = Path::new("/Users/tester/.owo-run");
+    let short_home = Path::new("/Users/tester");
+    let darwin_tmp = Path::new("/var/folders/aa/bb/T");
+
+    // 1. $OWO_RUNTIME_DIR/ui.sock takes precedence when <= 103 bytes.
+    assert_eq!(
+        default_owo_ui_socket_path_with(Some(runtime), Some(short_home), Some(darwin_tmp), None),
+        Some(PathBuf::from("/Users/tester/.owo-run/ui.sock"))
+    );
+
+    // 2. ~/Library/Application Support/owo/ui.sock when $OWO_RUNTIME_DIR is absent and <= 103 B.
+    assert_eq!(
+        default_owo_ui_socket_path_with(None, Some(short_home), Some(darwin_tmp), None),
+        Some(PathBuf::from(
+            "/Users/tester/Library/Application Support/owo/ui.sock"
+        ))
+    );
+
+    // 3. Long $HOME (> 61 B -> SUN_LEN > 103) falls back to <confstr(_CS_DARWIN_USER_TEMP_DIR)>/owo/ui.sock.
+    let long_home = PathBuf::from(format!("/Users/{}", "a".repeat(70)));
+    assert!(
+        long_home
+            .join("Library/Application Support/owo/ui.sock")
+            .to_str()
+            .is_some_and(|s| s.len() > 103)
+    );
+    assert_eq!(
+        default_owo_ui_socket_path_with(None, Some(&long_home), Some(darwin_tmp), None),
+        Some(PathBuf::from("/var/folders/aa/bb/T/owo/ui.sock"))
+    );
+
+    // 4. Relative or > 103 B $OWO_RUNTIME_DIR falls through to step 2 ($HOME) before step 3.
+    assert_eq!(
+        default_owo_ui_socket_path_with(
+            Some(Path::new("relative/run")),
+            Some(short_home),
+            Some(darwin_tmp),
+            None
+        ),
+        Some(PathBuf::from(
+            "/Users/tester/Library/Application Support/owo/ui.sock"
+        ))
+    );
+
+    // 5. Rejects /tmp, //tmp, and /private/tmp fallbacks fail-closed.
+    assert_eq!(
+        default_owo_ui_socket_path_with(None, Some(&long_home), Some(Path::new("/tmp")), None),
+        None
+    );
+    assert_eq!(
+        default_owo_ui_socket_path_with(None, Some(&long_home), Some(Path::new("//tmp")), None),
+        None
+    );
+    assert_eq!(
+        default_owo_ui_socket_path_with(
+            None,
+            Some(&long_home),
+            Some(Path::new("/private/tmp")),
+            None
+        ),
+        None
     );
 }
 
