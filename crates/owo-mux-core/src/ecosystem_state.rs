@@ -273,26 +273,14 @@ impl EcosystemServiceState {
     /// title-cased form of `service_id`.
     #[must_use]
     pub fn display_label(&self) -> String {
-        if let Some(label) = self
-            .entries
+        self.entries
             .get(MUX_STATE_TABLE_KEY)
-            .and_then(|entry| entry.display_label.as_deref())
+            .into_iter()
+            .chain(self.entries.values())
+            .filter_map(|entry| entry.display_label.as_deref())
             .map(|raw| sanitize_single_line(raw, MAX_ECOSYSTEM_LABEL_CHARS))
-            .filter(|label| !label.is_empty())
-        {
-            return label;
-        }
-        for entry in self.entries.values() {
-            if let Some(label) = entry
-                .display_label
-                .as_deref()
-                .map(|raw| sanitize_single_line(raw, MAX_ECOSYSTEM_LABEL_CHARS))
-                .filter(|label| !label.is_empty())
-            {
-                return label;
-            }
-        }
-        format_service_display_label(&self.service_id)
+            .find(|label| !label.is_empty())
+            .unwrap_or_else(|| format_service_display_label(&self.service_id))
     }
 
     /// Returns the newest `updated_at_unix_ms` timestamp across this service's retained entries.

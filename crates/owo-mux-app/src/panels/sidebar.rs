@@ -2288,106 +2288,6 @@ fn render_condensed_sidebar_menu_button(
 /// Renders the compact 60 px Condensed icon-only Sessions rail with a clean header expand toggle,
 /// dedicated blue `+` launch strip, collapsible folder tiles, centered 44×44 Buddy tiles with rich hover tooltips, and stacked icon footer.
 #[allow(clippy::too_many_arguments)]
-/// Diameter in logical pixels of live ecosystem status dots in the sidebar strip.
-const ECOSYSTEM_STATUS_DOT_PX: f32 = 6.0;
-
-/// Renders the open-world live ecosystem status strip above the expanded sidebar shortcut strip.
-fn render_expanded_ecosystem_status_strip(
-    badges: &[EcosystemStatusBadge],
-    colors: ThemeColors,
-) -> impl IntoElement + use<> {
-    let mut strip = div()
-        .id("sidebar-ecosystem-status-strip")
-        .flex_shrink_0()
-        .w_full()
-        .px_2()
-        .py_1p5()
-        .border_t_1()
-        .border_color(rgb(colors.border_subtle))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_1();
-
-    for badge in badges {
-        let dot_color = parse_hex_rgb_color(badge.dot_color_hex).unwrap_or(colors.text_muted);
-        let id = SharedString::from(format!("sidebar-ecosystem-badge-{}", badge.service_id));
-        strip = strip.child(
-            div()
-                .id(id)
-                .flex_shrink_0()
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .tooltip(simple_tooltip_builder(badge.tooltip.clone(), colors))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(ECOSYSTEM_STATUS_DOT_PX))
-                        .h(px(ECOSYSTEM_STATUS_DOT_PX))
-                        .rounded_full()
-                        .bg(rgb(dot_color)),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_secondary))
-                        .child(badge.display_label.clone()),
-                ),
-        );
-    }
-
-    strip
-}
-
-/// Renders compact live ecosystem status dots above the condensed sidebar footer controls.
-fn render_condensed_ecosystem_status_strip(
-    badges: &[EcosystemStatusBadge],
-    colors: ThemeColors,
-) -> impl IntoElement + use<> {
-    let mut strip = div()
-        .id("sidebar-condensed-ecosystem-strip")
-        .flex_shrink_0()
-        .w_full()
-        .px_1()
-        .py_1()
-        .border_t_1()
-        .border_color(rgb(colors.border_subtle))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_center()
-        .gap_1();
-
-    for badge in badges.iter().take(6) {
-        let dot_color = parse_hex_rgb_color(badge.dot_color_hex).unwrap_or(colors.text_muted);
-        let id = SharedString::from(format!(
-            "sidebar-condensed-ecosystem-dot-{}",
-            badge.service_id
-        ));
-        strip = strip.child(
-            div()
-                .id(id)
-                .w(px(ECOSYSTEM_STATUS_DOT_PX))
-                .h(px(ECOSYSTEM_STATUS_DOT_PX))
-                .rounded_full()
-                .bg(rgb(dot_color))
-                .tooltip(simple_tooltip_builder(badge.tooltip.clone(), colors)),
-        );
-    }
-
-    strip
-}
-
-#[allow(clippy::too_many_arguments)]
 fn render_condensed_sidebar_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
@@ -2963,6 +2863,105 @@ fn render_condensed_sidebar_panel(
             colors,
             cx,
         ))
+}
+
+/// Diameter in logical pixels of live ecosystem status dots in the sidebar strip.
+const ECOSYSTEM_STATUS_DOT_PX: f32 = 6.0;
+
+/// Renders the open-world live ecosystem status strip above the expanded sidebar shortcut strip.
+fn render_expanded_ecosystem_status_strip(
+    badges: &[EcosystemStatusBadge],
+    colors: ThemeColors,
+) -> impl IntoElement + use<> {
+    let mut strip = div()
+        .id("sidebar-ecosystem-status-strip")
+        .flex_shrink_0()
+        .w_full()
+        .px_2()
+        .py_1p5()
+        .border_t_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1();
+
+    for badge in badges {
+        let dot_color = parse_hex_rgb_color(badge.dot_color_hex).unwrap_or(colors.text_muted);
+        let id = SharedString::from(format!("sidebar-ecosystem-badge-{}", badge.service_id));
+        strip = strip.child(
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(colors.bg_surface))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .tooltip(simple_tooltip_builder(badge.tooltip.clone(), colors))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(ECOSYSTEM_STATUS_DOT_PX))
+                        .h(px(ECOSYSTEM_STATUS_DOT_PX))
+                        .rounded_full()
+                        .bg(rgb(dot_color)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_secondary))
+                        .child(badge.display_label.clone()),
+                ),
+        );
+    }
+
+    strip
+}
+
+/// Renders compact live ecosystem status dots above the condensed sidebar footer controls.
+fn render_condensed_ecosystem_status_strip(
+    badges: &[EcosystemStatusBadge],
+    colors: ThemeColors,
+) -> impl IntoElement + use<> {
+    let mut strip = div()
+        .id("sidebar-condensed-ecosystem-strip")
+        .flex_shrink_0()
+        .w_full()
+        .px_1()
+        .py_1()
+        .border_t_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap_1();
+
+    for badge in badges.iter().take(6) {
+        let dot_color = parse_hex_rgb_color(badge.dot_color_hex).unwrap_or(colors.text_muted);
+        let id = SharedString::from(format!(
+            "sidebar-condensed-ecosystem-dot-{}",
+            badge.service_id
+        ));
+        strip = strip.child(
+            div()
+                .id(id)
+                .w(px(ECOSYSTEM_STATUS_DOT_PX))
+                .h(px(ECOSYSTEM_STATUS_DOT_PX))
+                .rounded_full()
+                .bg(rgb(dot_color))
+                .tooltip(simple_tooltip_builder(badge.tooltip.clone(), colors)),
+        );
+    }
+
+    strip
 }
 
 /// Maps `CloseButtonHoldState::progress_at` (`0.5..=1.0`) to a full-tile `0.0..=1.0` sweep.

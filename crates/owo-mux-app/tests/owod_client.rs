@@ -1277,9 +1277,9 @@ fn state_publish_fires_on_connect_transitions_reconnect_suppresses_duplicates_an
         recorded,
         HashSet::new(),
     );
-    cfg.initial_state_snapshot = Some(initial_snapshot.clone());
     cfg.drain_reconnect_ms = (20, 40);
     let handle = OwodClientHandle::spawn(cfg)?;
+    let _ = handle.publish_state(&initial_snapshot)?;
 
     let (mut stream1, _, _) = accept_and_register(&listener)?;
     wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;

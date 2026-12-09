@@ -521,6 +521,11 @@ impl UnixControlListener {
         Arc::clone(&self.approvals)
     }
 
+    /// Returns `true` when the optional background `owod.sock` client is active.
+    pub fn has_owod_client(&self) -> bool {
+        self.owod_client.is_some()
+    }
+
     /// Publishes a live [`owo_mux_core::MuxLiveStateSnapshot`] to `owod` `StateTable` when connected
     /// (no-op in Pillar 1 standalone mode).
     pub fn publish_mux_state(&self, snapshot: &owo_mux_core::MuxLiveStateSnapshot) {

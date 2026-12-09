@@ -93,8 +93,7 @@ pub type SpeakEventCallback = Arc<dyn Fn(&SpeakEventUpdate) + Send + Sync>;
 pub type EcosystemStateCallback = Arc<dyn Fn(&EcosystemStateCache) + Send + Sync>;
 
 /// Maps `owo-mux-core`'s 6-state [`OwOAvatarState`] onto `owo-ctl`'s [`SummaryState`].
-#[must_use]
-pub const fn map_avatar_to_summary_state(state: OwOAvatarState) -> SummaryState {
+const fn map_avatar_to_summary_state(state: OwOAvatarState) -> SummaryState {
     match state {
         OwOAvatarState::Idle => SummaryState::Idle,
         OwOAvatarState::Thinking => SummaryState::Thinking,
@@ -106,8 +105,7 @@ pub const fn map_avatar_to_summary_state(state: OwOAvatarState) -> SummaryState 
 }
 
 /// Maps `owo-ctl`'s [`SummaryState`] onto `owo-mux-core`'s [`OwOAvatarState`].
-#[must_use]
-pub const fn map_summary_to_avatar_state(state: SummaryState) -> Option<OwOAvatarState> {
+const fn map_summary_to_avatar_state(state: SummaryState) -> Option<OwOAvatarState> {
     match state {
         SummaryState::Idle => Some(OwOAvatarState::Idle),
         SummaryState::Thinking => Some(OwOAvatarState::Thinking),
@@ -266,8 +264,6 @@ pub struct OwodClientConfig {
     pub on_speak_event: Option<SpeakEventCallback>,
     /// Optional callback notified when `state.watch` / `state.delta` updates or clears [`EcosystemStateCache`].
     pub on_ecosystem_state: Option<EcosystemStateCallback>,
-    /// Optional initial live Mux snapshot published automatically upon `owod` connect/reconnect.
-    pub initial_state_snapshot: Option<MuxLiveStateSnapshot>,
     /// Provider answering `update.prepare` readiness probes.
     pub readiness_provider: UpdateReadinessProvider,
     /// Callback flushing `sessions.json` cleanly within `deadline_ms` on `update.drain`.
@@ -311,7 +307,6 @@ impl OwodClientConfig {
             on_config_changed: None,
             on_speak_event: None,
             on_ecosystem_state: None,
-            initial_state_snapshot: None,
             readiness_provider: Arc::new(|| UpdatePrepareResult {
                 ready: true,
                 busy_reason: None,
@@ -360,14 +355,7 @@ impl OwodClientHandle {
         let speak_events_subscribed = Arc::new(AtomicBool::new(false));
         let state_watch_subscribed = Arc::new(AtomicBool::new(false));
         let outbound_events = Arc::new(Mutex::new(VecDeque::new()));
-        let initial_publish = config
-            .initial_state_snapshot
-            .as_ref()
-            .and_then(|snap| build_mux_state_publish_params(snap).ok());
-        let state_publish = Arc::new(Mutex::new(StatePublishSlot {
-            latest: initial_publish,
-            last_sent: None,
-        }));
+        let state_publish = Arc::new(Mutex::new(StatePublishSlot::default()));
         let ecosystem_state = Arc::new(Mutex::new(EcosystemStateCache::new()));
 
         let thread_shutdown = Arc::clone(&shutdown);
@@ -433,7 +421,7 @@ impl OwodClientHandle {
     /// Returns a cloned snapshot of the live open-world [`EcosystemStateCache`].
     #[must_use]
     pub fn ecosystem_state_snapshot(&self) -> EcosystemStateCache {
-        lock_ecosystem_cache(&self.ecosystem_state).clone()
+        lock_unpoisoned(&self.ecosystem_state).clone()
     }
 
     /// Validates, deduplicates, and stages a live [`MuxLiveStateSnapshot`] for `state.publish`.
@@ -445,7 +433,7 @@ impl OwodClientHandle {
     pub fn publish_state(&self, snapshot: &MuxLiveStateSnapshot) -> Result<bool, Box<CtlError>> {
         let params = build_mux_state_publish_params(snapshot)?;
         let changed = {
-            let mut slot = lock_state_publish_slot(&self.state_publish);
+            let mut slot = lock_unpoisoned(&self.state_publish);
             if slot.latest.as_ref() == Some(&params) {
                 false
             } else {
@@ -722,7 +710,7 @@ fn run_client_loop(
                 state_watch_subscribed.store(false, Ordering::Release);
                 clear_outbound_events(&outbound_events);
                 let cleared_ecosystem = {
-                    let mut cache = lock_ecosystem_cache(&ecosystem_state);
+                    let mut cache = lock_unpoisoned(&ecosystem_state);
                     cache.clear()
                 };
                 if cleared_ecosystem && let Some(ref callback) = config.on_ecosystem_state {
@@ -924,7 +912,7 @@ fn run_connected_session(
                     Ok(parsed) if parsed.subscribed && parsed.validate().is_ok() => {
                         let entries = project_state_watch_entries(&parsed.snapshot);
                         let snapshot_clone = {
-                            let mut cache = lock_ecosystem_cache(ecosystem_state);
+                            let mut cache = lock_unpoisoned(ecosystem_state);
                             cache.apply_snapshot(entries);
                             cache.clone()
                         };
@@ -943,7 +931,7 @@ fn run_connected_session(
                     }
                 }
             }
-            Err(CtlError::Io { .. } | CtlError::Timeout(_)) => {
+            Err(CtlError::Io { .. } | CtlError::Timeout(_) | CtlError::InvalidFrame(_)) => {
                 return SessionExit::Disconnected;
             }
             Err(err) => {
@@ -955,7 +943,7 @@ fn run_connected_session(
     }
 
     {
-        let mut slot = lock_state_publish_slot(state_publish);
+        let mut slot = lock_unpoisoned(state_publish);
         slot.last_sent = None;
     }
 
@@ -1229,7 +1217,7 @@ fn handle_inbound_notify(
                     } else {
                         let delta = project_state_delta(&parsed);
                         let updated_snapshot = {
-                            let mut cache = lock_ecosystem_cache(ecosystem_state);
+                            let mut cache = lock_unpoisoned(ecosystem_state);
                             cache.apply_delta(delta).then(|| cache.clone())
                         };
                         if let Some(snapshot) = updated_snapshot
@@ -2169,19 +2157,8 @@ fn clear_outbound_events(outbound_events: &Arc<Mutex<VecDeque<EventEmitParams>>>
     queue.clear();
 }
 
-fn lock_state_publish_slot(
-    slot: &Arc<Mutex<StatePublishSlot>>,
-) -> std::sync::MutexGuard<'_, StatePublishSlot> {
-    match slot.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn lock_ecosystem_cache(
-    cache: &Arc<Mutex<EcosystemStateCache>>,
-) -> std::sync::MutexGuard<'_, EcosystemStateCache> {
-    match cache.lock() {
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
@@ -2194,7 +2171,7 @@ fn flush_state_publish(
     next_seq: &mut u64,
 ) -> Result<(), Box<CtlError>> {
     let pending = {
-        let slot = lock_state_publish_slot(state_publish);
+        let slot = lock_unpoisoned(state_publish);
         match (&slot.latest, &slot.last_sent) {
             (Some(latest), Some(last_sent)) if latest == last_sent => None,
             (Some(latest), _) => Some(latest.clone()),
@@ -2225,7 +2202,7 @@ fn flush_state_publish(
         max_frame_bytes,
     )
     .map_err(Box::new)?;
-    let mut slot = lock_state_publish_slot(state_publish);
+    let mut slot = lock_unpoisoned(state_publish);
     slot.last_sent = Some(params);
     Ok(())
 }

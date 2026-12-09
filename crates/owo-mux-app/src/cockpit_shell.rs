@@ -36,7 +36,7 @@ use owo_mux_core::{
     LocalBuddyPack, LocalBuddyPackAsset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS,
     MUX_CONFIG_FILE_NAME, McpConfig, McpPolicy, McpPolicyLoadOutcome, MuxBuiltInSurface,
-    NotificationSettingsUpdate, OWO_SHARED_CONFIG_FILE_NAME, OwOAddonId, OwOUiSurface,
+    MuxLiveStateSnapshot, NotificationSettingsUpdate, OWO_SHARED_CONFIG_FILE_NAME, OwOAddonId, OwOUiSurface,
     OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction, PaletteCategory,
     PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot,
     PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource, PtyThroughputTracker,
@@ -1148,6 +1148,8 @@ pub struct CockpitShell {
     ecosystem_state_rx: Option<mpsc::Receiver<Vec<EcosystemStatusBadge>>>,
     /// Cached live sibling OwO product badges rendered generically in sidebar and status bar.
     ecosystem_badges: Vec<EcosystemStatusBadge>,
+    /// Last `MuxLiveStateSnapshot` handed to `owod` `state.publish`, avoiding hot-path JSON/lock work on unchanged ticks.
+    last_owod_live_state: Option<MuxLiveStateSnapshot>,
     /// Owned Pillar 1 `QOS_CLASS_UTILITY` `kqueue` (`EVFILT_VNODE`) watcher on `~/.config/owo/`.
     _config_watcher: Option<ConfigDirWatcher>,
     /// Shared set of active OwO Helper `SessionId`s read by `control.sock` `LOCAL_PEERPID` ancestry verification.
@@ -2063,6 +2065,7 @@ impl CockpitShell {
             config_reload_rx: Some(config_reload_rx),
             ecosystem_state_rx: Some(ecosystem_state_rx),
             ecosystem_badges: Vec::new(),
+            last_owod_live_state: None,
             _config_watcher: config_watcher,
             helper_session_ids,
             stage_rect_hub,
@@ -2571,6 +2574,7 @@ impl CockpitShell {
             config_reload_rx: None,
             ecosystem_state_rx: None,
             ecosystem_badges: Vec::new(),
+            last_owod_live_state: None,
             _config_watcher: None,
             helper_session_ids: Arc::new(Mutex::new(HashSet::new())),
             stage_rect_hub: sim_stage_rect_hub,
@@ -3291,11 +3295,15 @@ impl CockpitShell {
         );
     }
 
-    /// Projects current `CockpitController` state and publishes it to `owod` `StateTable` when connected.
-    fn sync_owod_live_state(&self, now_ms: u64) {
-        let Some(listener) = self._control_listener.as_ref() else {
+    /// Projects current `CockpitController` state and publishes it to `owod` `StateTable` when changed.
+    fn sync_owod_live_state(&mut self, now_ms: u64) {
+        if !self
+            ._control_listener
+            .as_ref()
+            .is_some_and(UnixControlListener::has_owod_client)
+        {
             return;
-        };
+        }
         let active_phase = Some(self.runtime.active_session_running_phase(now_ms));
         let snapshot = project_mux_live_state_with_context(
             self.runtime.controller(),
@@ -3303,7 +3311,13 @@ impl CockpitShell {
             false,
             false,
         );
-        listener.publish_mux_state(&snapshot);
+        if self.last_owod_live_state.as_ref() == Some(&snapshot) {
+            return;
+        }
+        self.last_owod_live_state = Some(snapshot.clone());
+        if let Some(listener) = self._control_listener.as_ref() {
+            listener.publish_mux_state(&snapshot);
+        }
     }
 
     /// Re-arms `deadline_timer_task` only when a newly active timer deadline precedes the currently scheduled wakeup.
@@ -5591,6 +5605,7 @@ impl CockpitShell {
                     return (Err(ControlError::Core(err)), false);
                 }
                 self.sync_stage_rect_sessions();
+                self.sync_terminal_bridge(self.elapsed_ms());
                 self.reschedule_deadline_timer(cx);
                 let result = execute_get_session_status(
                     self.runtime.controller(),
@@ -6206,6 +6221,7 @@ impl CockpitShell {
                         self.last_error = None;
                         self.snapshot_dirty = true;
                         self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
                         let mut out = BTreeMap::new();
                         out.insert(
                             "session_id".into(),
@@ -8002,6 +8018,7 @@ impl CockpitShell {
             Ok(folder) => {
                 self.last_error = None;
                 self.persist_sessions_now();
+                self.sync_owod_live_state(self.elapsed_ms());
                 self.start_folder_rename(&folder.id, window, cx);
             }
             Err(err) => {
@@ -8034,6 +8051,7 @@ impl CockpitShell {
                 }
                 self.last_error = None;
                 self.persist_sessions_now();
+                self.sync_owod_live_state(self.elapsed_ms());
                 self.start_folder_rename(&folder.id, window, cx);
             }
             Err(err) => {
@@ -8082,6 +8100,7 @@ impl CockpitShell {
                 self.last_error = None;
                 if changed || expanded_changed {
                     self.persist_sessions_now();
+                    self.sync_owod_live_state(self.elapsed_ms());
                 }
             }
             Err(err) => {
@@ -8098,6 +8117,7 @@ impl CockpitShell {
             Ok(_) => {
                 self.last_error = None;
                 self.persist_sessions_now();
+                self.sync_owod_live_state(self.elapsed_ms());
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -11199,6 +11219,7 @@ impl CockpitShell {
                     Ok(()) => {
                         self.last_error = None;
                         self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
                         self.maybe_offer_agent_rename_sync_toast(session_id, cx);
                     }
                     Err(CoreError::EmptySessionTitle) => {}
@@ -11214,6 +11235,7 @@ impl CockpitShell {
                     Ok(()) => {
                         self.last_error = None;
                         self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
                     }
                     Err(CoreError::EmptyFolderName) => {}
                     Err(err) => {
@@ -15303,6 +15325,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.persist_sessions_now();
+            self.sync_terminal_bridge(self.elapsed_ms());
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
                     .union(PanelDirtyMask::TERMINAL)
