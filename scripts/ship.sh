@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# ship.sh: build owo-mux in release mode, publish play-kit/owo-mux + play-kit/VERSION,
-# and atomically update ~/.cargo/bin/owo-mux. Remote machines can pull via update-from-remote.sh.
+# ship.sh: build owo-mux in release mode and publish play-kit/owo-mux + play-kit/VERSION.
+# Remote machines can pull via update-from-remote.sh. Does not install a $PATH binary (One-CLI).
 set -euo pipefail
 
 usage() {
@@ -57,12 +57,6 @@ fi
 SCRIPT_PATH="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
 REPO_ROOT="${OWO_MUX_REPO_ROOT:-$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)}"
 PLAY_KIT_DIR="${OWO_MUX_PLAY_KIT_DIR:-${REPO_ROOT}/play-kit}"
-INSTALL_BIN="${OWO_MUX_INSTALL_BIN:-${HOME}/.cargo/bin/owo-mux}"
-
-if [[ -d "${INSTALL_BIN}" ]]; then
-    echo "error: install target is a directory: ${INSTALL_BIN}" >&2
-    exit 1
-fi
 
 # Portable Apple Silicon baseline (M1-M4): unlocks LSE atomics, crc32, dotprod, and FP16
 # without emitting M4-only ARMv9.2/SME instructions (`-C target-cpu=native` would SIGILL on older Apple Silicon Macs).
@@ -203,11 +197,10 @@ built_at=${built_at}
 VERSION
 chmod 0644 "${version_tmp}"
 
-mkdir -p "${PLAY_KIT_DIR}" "$(dirname "${INSTALL_BIN}")"
+mkdir -p "${PLAY_KIT_DIR}"
 # -L dereferences symlinks; --ignore-times forces rsync to stage a temp file and atomically rename(), never mutating a running binary in place.
 rsync -aL --ignore-times "${SRC_BIN}" "${PLAY_KIT_DIR}/owo-mux"
 rsync -a --ignore-times "${version_tmp}" "${PLAY_KIT_DIR}/VERSION"
-rsync -aL --ignore-times "${SRC_BIN}" "${INSTALL_BIN}"
 
-printf 'published %s (%s) to %s and %s\n' \
-    "${git_short_sha}" "${built_at}" "${PLAY_KIT_DIR}" "${INSTALL_BIN}"
+printf 'published %s (%s) to %s\n' \
+    "${git_short_sha}" "${built_at}" "${PLAY_KIT_DIR}"

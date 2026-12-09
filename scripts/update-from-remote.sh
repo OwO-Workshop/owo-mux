@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # update-from-remote.sh: pull-only updater from a remote build host.
-# Snapshots live sessions, pulls play-kit/ from --source via rsync, atomically updates PATH links,
+# Snapshots live sessions, pulls play-kit/ from --source via rsync into --dest (without creating $PATH symlinks),
 # cleanly restarts OwO Mux, waits for health, and restores any un-reattached sessions.
 set -euo pipefail
 
@@ -13,7 +13,7 @@ Options:
   --source <src>        Required rsync source (or set OWO_MUX_PULL_SOURCE), e.g. devbox:~/projects/owo-mux/play-kit/
   --dest <dir>          Install destination (default: ~/.local/share/owo-mux)
   --restore             Fail loudly if session restore cannot run via \`owo-mux ctl\`
-  --no-restart          Pull and update binary links without quitting or relaunching OwO Mux
+  --no-restart          Pull into --dest without quitting or relaunching OwO Mux
   --allow-orchestrate   Relaunch OwO Mux with --allow-orchestrate enabled
   --socket <path>       Override OwO Mux Unix control socket path
   -h, --help            Print this help message
@@ -34,8 +34,6 @@ SCRIPT_DIR="$(dirname "${SCRIPT_PATH}")"
 RESTORE_SCRIPT="${SCRIPT_DIR}/restore-sessions.sh"
 PULL_SOURCE="${OWO_MUX_PULL_SOURCE:-}"
 DEST_DIR="${OWO_MUX_DEST_DIR:-${HOME}/.local/share/owo-mux}"
-LOCAL_BIN="${OWO_MUX_LOCAL_BIN:-${HOME}/.local/bin/owo-mux}"
-CARGO_BIN_LINK="${OWO_MUX_CARGO_BIN_LINK:-${HOME}/.cargo/bin/owo-mux}"
 APP_SUPPORT_DIR="${HOME}/Library/Application Support/owo/mux"
 SNAPSHOT_FILE="${OWO_MUX_SNAPSHOT_FILE:-${APP_SUPPORT_DIR}/last-update-sessions.json}"
 LAUNCH_LOG="${OWO_MUX_LAUNCH_LOG:-${HOME}/Library/Logs/owo-mux-update.log}"
@@ -127,28 +125,39 @@ if [[ -n "${SOCKET_PATH}" ]]; then
     socket_args=(--socket "${SOCKET_PATH}")
 fi
 
-atomic_symlink() {
-    local target="$1"
-    local link_path="$2"
-    if [[ -d "${link_path}" && ! -L "${link_path}" ]]; then
-        echo "error: refusing to overwrite directory with symlink: ${link_path}" >&2
-        return 1
-    fi
-    local abs_target abs_link
-    abs_target="$(python3 -I -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${target}")"
-    abs_link="$(python3 -I -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${link_path}")"
-    if [[ "${abs_target}" == "${abs_link}" ]]; then
-        return 0
-    fi
-    local parent
-    parent="$(dirname "${abs_link}")"
-    mkdir -p "${parent}"
-    local tmp_link="${parent}/.owo-mux-link.$$.$RANDOM"
-    ln -s "${abs_target}" "${tmp_link}"
-    if ! mv -fh "${tmp_link}" "${abs_link}"; then
-        rm -f "${tmp_link}"
-        return 1
-    fi
+# Query the local OwO Mux control.sock directly via JSON-RPC 2.0 (One-CLI compatible, no $PATH owo-mux CLI needed).
+rpc_control_sock() {
+    local method="$1"
+    local params_json="${2:-null}"
+    python3 -I - "${SOCKET_PATH}" "${method}" "${params_json}" <<'PY'
+import json, os, socket, sys
+
+sock_path = sys.argv[1] or os.path.expanduser("~/Library/Application Support/owo/mux/control.sock")
+if not os.path.exists(sock_path):
+    sys.exit(2)
+req = {"jsonrpc": "2.0", "id": 1, "method": sys.argv[2]}
+if sys.argv[3] != "null":
+    req["params"] = json.loads(sys.argv[3])
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.0)
+try:
+    s.connect(sock_path)
+    s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+finally:
+    s.close()
+if not buf:
+    sys.exit(1)
+resp = json.loads(buf.splitlines()[0].decode("utf-8"))
+if "error" in resp:
+    sys.exit(1)
+print(json.dumps(resp.get("result", {})))
+PY
 }
 
 # List only desktop GUI `owo-mux` PIDs, excluding `owo-mux mcp`, `health`, and `ctl` child bridges.
@@ -192,6 +201,11 @@ PY
 
 probe_health_json() {
     local bin="$1"
+    local sock_json=""
+    if sock_json="$(rpc_control_sock "health" 2>/dev/null)" && [[ -n "${sock_json}" ]]; then
+        printf '%s\n' "${sock_json}"
+        return 0
+    fi
     if [[ -f "${bin}" && -x "${bin}" ]]; then
         "${bin}" health ${socket_args[@]+"${socket_args[@]}"} 2>/dev/null || true
     fi
@@ -217,6 +231,10 @@ PY
 
 is_app_running() {
     local bin="$1"
+    local sock_json=""
+    if sock_json="$(rpc_control_sock "health" 2>/dev/null)" && [[ "$(health_field "${sock_json}" status)" == "ok" ]]; then
+        return 0
+    fi
     if [[ -f "${bin}" && -x "${bin}" ]]; then
         if "${bin}" health ${socket_args[@]+"${socket_args[@]}"} >/dev/null 2>&1; then
             return 0
@@ -230,8 +248,6 @@ is_app_running() {
 pre_bin=""
 if [[ -f "${DEST_DIR}/owo-mux" && -x "${DEST_DIR}/owo-mux" ]]; then
     pre_bin="${DEST_DIR}/owo-mux"
-elif [[ -f "${LOCAL_BIN}" && -x "${LOCAL_BIN}" ]]; then
-    pre_bin="${LOCAL_BIN}"
 elif [[ -n "${OWO_MUX_BIN:-}" && -f "${OWO_MUX_BIN}" && -x "${OWO_MUX_BIN}" ]]; then
     pre_bin="${OWO_MUX_BIN}"
 fi
@@ -325,11 +341,6 @@ if [[ ! -f "${NEW_BIN}" || ! -x "${NEW_BIN}" ]]; then
     exit 1
 fi
 
-atomic_symlink "${NEW_BIN}" "${LOCAL_BIN}"
-if [[ -e "${CARGO_BIN_LINK}" || -L "${CARGO_BIN_LINK}" ]]; then
-    atomic_symlink "${NEW_BIN}" "${CARGO_BIN_LINK}"
-fi
-
 version_note="unknown"
 if [[ -f "${ABS_DEST_DIR}/VERSION" ]]; then
     version_note="$(tr '\n' ' ' < "${ABS_DEST_DIR}/VERSION" | sed 's/[[:space:]]*$//')"
@@ -368,7 +379,8 @@ echo "Snapshotted ${snapshot_count} session(s) to ${SNAPSHOT_FILE}"
 
 if is_app_running "${NEW_BIN}"; then
     echo "Stopping running OwO Mux cleanly..."
-    if ! "${NEW_BIN}" ctl quit ${socket_args[@]+"${socket_args[@]}"} >/dev/null 2>&1; then
+    if ! rpc_control_sock "ctl/call" '{"command":"quit_app"}' >/dev/null 2>&1 \
+        && ! "${NEW_BIN}" ctl quit ${socket_args[@]+"${socket_args[@]}"} >/dev/null 2>&1; then
         target_pids="${pre_health_pid}"
         if [[ -z "${target_pids}" ]]; then
             target_pids="$(running_gui_pids)"
@@ -405,7 +417,8 @@ nohup "${NEW_BIN}" ${launch_args[@]+"${launch_args[@]}"} >> "${LAUNCH_LOG}" 2>&1
 health_deadline=$((SECONDS + 10#${HEALTH_TIMEOUT_SECS}))
 healthy=0
 while (( SECONDS <= health_deadline )); do
-    if "${NEW_BIN}" health ${socket_args[@]+"${socket_args[@]}"} >/dev/null 2>&1; then
+    health_json="$(probe_health_json "${NEW_BIN}")"
+    if [[ "$(health_field "${health_json}" status)" == "ok" ]]; then
         healthy=1
         break
     fi
