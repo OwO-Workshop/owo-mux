@@ -59,14 +59,26 @@ const MAX_INPUT_LINE_BUFFER_BYTES: usize = 1024;
 /// Transient braille spinner frames and Claude Code's idle `✳` prefix stripped from the start of live terminal titles (`PROG-051`).
 const TRANSIENT_TITLE_BRAILLE_SPINNERS: [char; 11] =
     ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '✳'];
-/// Lowercase DNS/mDNS hostname suffixes treated as bare default `tmux #{pane_title}` hostnames (`PROG-051`).
-const BARE_HOSTNAME_SUFFIXES: [&str; 6] = [
+/// Lowercase DNS/mDNS hostname suffixes treated as bare default `tmux #{pane_title}` / OSC hostnames (`PROG-051`).
+const BARE_HOSTNAME_SUFFIXES: [&str; 13] = [
     ".local",
     ".localdomain",
     ".lan",
     ".internal",
     ".home.arpa",
     ".ts.net",
+    ".attlocal.net",
+    ".home",
+    ".fios-router.home",
+    ".fritz.box",
+    ".localnet",
+    ".home.local",
+    ".corp",
+];
+/// Generic shell/default window or Session titles that should auto-name from CWD and not be pinned on tmux adoption (`PROG-051`).
+const GENERIC_SHELL_TITLES: [&str; 12] = [
+    "zsh", "bash", "sh", "fish", "tcsh", "dash", "ksh", "csh", "tmux", "login", "shell",
+    "terminal",
 ];
 
 /// Factory function creating a `TerminalBackend` sized to the current viewport.
@@ -772,6 +784,66 @@ where
             self.seed_terminal_title_baseline(session_id, &pane_title);
         }
         Ok(())
+    }
+
+    /// Sets whether `session_id` is pinned by an explicit user-chosen title (`user_named = true`) or open to auto-naming (`false`).
+    pub fn set_session_user_named(
+        &mut self,
+        session_id: SessionId,
+        user_named: bool,
+    ) -> Result<(), CoreError> {
+        self.controller
+            .set_session_user_named(session_id, user_named)
+    }
+
+    /// Recovers a persisted non-`user_named` Session title that was previously clobbered to a bare hostname
+    /// using the Session's or persisted `working_directory` basename, or `"shell"` when no usable CWD exists.
+    pub fn recover_clobbered_persisted_session_title(
+        &mut self,
+        session_id: SessionId,
+        persisted_title: &str,
+        persisted_working_directory: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let Some(session) = self.controller.session(session_id) else {
+            return Ok(false);
+        };
+        if session.user_named
+            || session.is_external_app()
+            || session.is_webview()
+            || session.is_helper
+        {
+            return Ok(false);
+        }
+        let host = self
+            .controller
+            .hosts()
+            .iter()
+            .find(|candidate| candidate.id == session.host_id);
+        let current_is_bare = is_bare_hostname_title(&session.title, host);
+        let persisted_is_bare = is_bare_hostname_title(persisted_title, host);
+        if !current_is_bare
+            && (!persisted_is_bare || !is_generic_placeholder_title(&session.title, host))
+        {
+            return Ok(false);
+        }
+        let recovered = session
+            .working_directory
+            .as_deref()
+            .and_then(auto_session_title_from_working_directory)
+            .or_else(|| {
+                persisted_working_directory.and_then(auto_session_title_from_working_directory)
+            });
+        if let Some(dir_name) = recovered {
+            return self
+                .controller
+                .apply_auto_session_title(session_id, dir_name);
+        }
+        if current_is_bare {
+            return self
+                .controller
+                .apply_auto_session_title(session_id, "shell".to_string());
+        }
+        Ok(false)
     }
 
     /// Seeds the last normalized terminal title baseline for `session_id` without changing its current Sidebar title.
@@ -2580,7 +2652,8 @@ where
         self.sync_session_working_directory(session_id, normalized)
     }
 
-    /// Writes `normalized` working directory into `CockpitController` if it differs from the stored path; returns `true` when updated.
+    /// Writes `normalized` working directory into `CockpitController` if it differs from the stored path;
+    /// auto-names unnamed generic/bare-hostname Sessions from the directory basename, returning `true` when updated.
     fn sync_session_working_directory(
         &mut self,
         session_id: SessionId,
@@ -2596,8 +2669,32 @@ where
         }
         ignore_unknown_session(
             self.controller
-                .set_session_working_directory(session_id, normalized),
+                .set_session_working_directory(session_id, normalized.clone()),
         )?;
+        let Some(session) = self.controller.session(session_id) else {
+            return Ok(false);
+        };
+        if !session.user_named
+            && !session.is_external_app()
+            && !session.is_webview()
+            && !session.is_helper
+        {
+            let host = self
+                .controller
+                .hosts()
+                .iter()
+                .find(|candidate| candidate.id == session.host_id);
+            if is_generic_placeholder_title(&session.title, host)
+                && let Some(dir_name) = auto_session_title_from_working_directory(&normalized)
+                && session.title != dir_name
+            {
+                ignore_unknown_session(
+                    self.controller
+                        .apply_auto_session_title(session_id, dir_name)
+                        .map(|_| ()),
+                )?;
+            }
+        }
         Ok(self.controller.session(session_id).is_some())
     }
 
@@ -3200,7 +3297,7 @@ where
                     let agent_changed =
                         self.sync_session_detected_agent(session_id, detected_agent)?;
                     let title_changed =
-                        self.sync_session_title_from_terminal(session_id, &title, false)?;
+                        self.sync_session_title_from_terminal(session_id, &title, true)?;
                     Ok(agent_changed || title_changed)
                 }
                 TerminalEvent::Bell
@@ -3285,6 +3382,140 @@ pub fn normalize_terminal_session_title(raw: &str) -> Option<String> {
     } else {
         Some(normalized.to_string())
     }
+}
+
+/// Returns `true` when `raw` looks like a bare default hostname for `host` rather than a live session title.
+pub fn is_bare_hostname_title(raw: &str, host: Option<&Host>) -> bool {
+    is_bare_hostname_pane_title(raw.trim(), host)
+}
+
+/// Returns `true` when `title` is a generic shell/default label, generated `host #N` / `host session` placeholder,
+/// `tmux %N` fallback, remote `<session>:<shell>` default, or bare hostname.
+pub fn is_generic_placeholder_title(title: &str, host: Option<&Host>) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || is_bare_hostname_pane_title(trimmed, host) {
+        return true;
+    }
+    if is_generic_shell_title(trimmed) {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("tmux %")
+        && !rest.is_empty()
+        && rest.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(prefix) = trimmed.strip_suffix(" session")
+        && matches_generic_placeholder_prefix(prefix, host)
+    {
+        return true;
+    }
+    if let Some((prefix, num)) = trimmed.rsplit_once(" #")
+        && !num.is_empty()
+        && num.bytes().all(|byte| byte.is_ascii_digit())
+        && matches_generic_placeholder_prefix(prefix, host)
+    {
+        return true;
+    }
+    if let Some((session_part, window_part)) = trimmed.rsplit_once(':')
+        && !session_part.is_empty()
+        && !session_part.chars().any(char::is_whitespace)
+        && is_generic_shell_title(window_part.trim())
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when a tmux `window_name` is an intentional custom name rather than empty, generic,
+/// generated `host #N` placeholder, or bare hostname.
+pub fn is_custom_tmux_window_name(window_name: &str, host: Option<&Host>) -> bool {
+    let trimmed = window_name.trim();
+    !trimmed.is_empty() && !is_generic_placeholder_title(trimmed, host)
+}
+
+/// Extracts a safe auto-generated Session title from `raw_dir`'s basename, skipping `/` and `$HOME`
+/// directories (including `/Users/<name>`, `/home/<name>`, `/root`, and `~`).
+pub fn auto_session_title_from_working_directory(raw_dir: &str) -> Option<String> {
+    let home = std::env::var("HOME").ok();
+    auto_session_title_from_working_directory_with_home(raw_dir, home.as_deref())
+}
+
+/// Pure variant of `auto_session_title_from_working_directory` accepting an explicit `home_dir` for deterministic testing.
+pub fn auto_session_title_from_working_directory_with_home(
+    raw_dir: &str,
+    home_dir: Option<&str>,
+) -> Option<String> {
+    let normalized = decode_working_directory_path(raw_dir)?;
+    if is_root_or_home_directory(&normalized, home_dir) {
+        return None;
+    }
+    let basename = normalized.rsplit('/').next().unwrap_or(&normalized).trim();
+    if basename.is_empty() || basename == "." || basename == ".." {
+        return None;
+    }
+    normalize_terminal_session_title(basename)
+}
+
+/// Resolves `(session_title, user_named)` for `CreateSession`, pinning explicit non-blank titles
+/// and otherwise falling back to `working_directory` basename or `default_title`.
+pub fn resolve_created_session_title(
+    explicit_title: Option<&str>,
+    working_directory: Option<&str>,
+    default_title: String,
+) -> (String, bool) {
+    if let Some(trimmed) = explicit_title.map(str::trim).filter(|t| !t.is_empty()) {
+        return (trimmed.to_string(), true);
+    }
+    if let Some(dir_title) = working_directory.and_then(auto_session_title_from_working_directory) {
+        return (dir_title, false);
+    }
+    (default_title, false)
+}
+
+fn is_generic_shell_title(candidate: &str) -> bool {
+    GENERIC_SHELL_TITLES
+        .iter()
+        .any(|shell| candidate.eq_ignore_ascii_case(shell))
+}
+
+fn matches_generic_placeholder_prefix(prefix: &str, host: Option<&Host>) -> bool {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_generic_shell_title(trimmed)
+        || trimmed.eq_ignore_ascii_case("local")
+        || is_bare_hostname_pane_title(trimmed, host)
+    {
+        return true;
+    }
+    host.is_some_and(|candidate| {
+        trimmed.eq_ignore_ascii_case(candidate.id.as_str())
+            || trimmed.eq_ignore_ascii_case(&candidate.label)
+    })
+}
+
+fn is_root_or_home_directory(normalized: &str, home_dir: Option<&str>) -> bool {
+    if normalized == "/" || normalized == "~" || normalized == "/root" {
+        return true;
+    }
+    if let Some(home) = home_dir.and_then(decode_working_directory_path)
+        && normalized == home
+    {
+        return true;
+    }
+    if let Some(rest) = normalized.strip_prefix('/') {
+        let mut segments = rest.split('/');
+        if let (Some(parent), Some(user), None) =
+            (segments.next(), segments.next(), segments.next())
+            && matches!(parent, "Users" | "home")
+            && !user.is_empty()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns `true` when `normalized` looks like a bare default `tmux` hostname for `host` rather than a live session title.

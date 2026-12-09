@@ -3233,3 +3233,264 @@ fn helper_stays_docked_when_idle_and_marks_pty_exited_only_on_process_exit()
     assert_eq!(runtime.controller().helper_session_id(), None);
     Ok(())
 }
+
+#[test]
+fn runtime_filters_isp_bare_hostnames_on_both_osc_and_tmux_pane_titles() -> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("zsh".into(), None)?;
+
+    let bare_hostnames = [
+        "workstation.attlocal.net",
+        "macmini.home",
+        "gateway.fios-router.home",
+        "nas.fritz.box",
+        "worker.localnet",
+        "printer.home.local",
+        "devbox.corp",
+    ];
+
+    for (idx, hostname) in bare_hostnames.iter().enumerate() {
+        let osc = format!("\x1b]2;{hostname}\x07");
+        runtime
+            .session_backend_mut()
+            .push_output(session_id, osc.into_bytes())?;
+        let osc_poll = runtime.pump_events_detailed_at(500 + (idx as u64) * 100)?;
+        assert!(
+            !osc_poll.chrome_dirty,
+            "OSC title `{hostname}` must be filtered as bare hostname"
+        );
+        assert_eq!(session_title(&runtime, session_id).as_deref(), Some("zsh"));
+
+        runtime
+            .session_backend_mut()
+            .set_pane_title(session_id, Some((*hostname).into()))?;
+        let pane_poll = runtime.pump_events_detailed_at(2_000 + (idx as u64) * 500)?;
+        assert!(
+            !pane_poll.chrome_dirty,
+            "tmux pane_title `{hostname}` must be filtered as bare hostname"
+        );
+        assert_eq!(session_title(&runtime, session_id).as_deref(), Some("zsh"));
+    }
+
+    // Real non-hostname OSC title still applies when unnamed.
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]2;Auth Refactor\x07".to_vec())?;
+    let real_poll = runtime.pump_events_detailed_at(10_000)?;
+    assert!(real_poll.chrome_dirty);
+    assert_eq!(
+        session_title(&runtime, session_id).as_deref(),
+        Some("Auth Refactor")
+    );
+
+    // Subsequent bare-hostname OSC 0/2 cannot clobber the real title either.
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]0;workstation.attlocal.net\x07".to_vec())?;
+    let clobber_poll = runtime.pump_events_detailed_at(10_500)?;
+    assert!(!clobber_poll.chrome_dirty);
+    assert_eq!(
+        session_title(&runtime, session_id).as_deref(),
+        Some("Auth Refactor")
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_auto_names_unnamed_generic_sessions_from_working_directory_and_skips_home_and_root()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let mini_id = HostId::new("mini");
+    runtime.register_host(Host::remote_ssh(mini_id.clone(), "Mac mini", "mini"))?;
+
+    let zsh_session = runtime.spawn_local_session("zsh".into(), None)?;
+    let zsh_num_session = runtime.spawn_local_session("zsh #2".into(), None)?;
+    let mini_num_session =
+        runtime.spawn_session(&mini_id, "mini #2".into(), None, Vec::new(), None)?;
+    let local_num_session = runtime.spawn_local_session("Local #3".into(), None)?;
+    let terminal_session = runtime.spawn_local_session("Terminal".into(), None)?;
+    let bare_host_session =
+        runtime.spawn_local_session("workstation.attlocal.net".into(), None)?;
+    let pinned_session = runtime.spawn_local_session("zsh".into(), None)?;
+    runtime.rename_session(pinned_session, "Pinned Tab".into())?;
+    let custom_unpinned_session = runtime.spawn_local_session("codex".into(), None)?;
+
+    // Root and $HOME-like directories must be skipped for auto-naming.
+    for (at_ms, osc7) in [
+        (500, b"\x1b]7;file://local/\x07".to_vec()),
+        (600, b"\x1b]7;file://local/Users/tester\x07".to_vec()),
+        (700, b"\x1b]7;file://local/home/ubuntu\x07".to_vec()),
+    ] {
+        runtime
+            .session_backend_mut()
+            .push_output(zsh_session, osc7)?;
+        runtime.pump_events_detailed_at(at_ms)?;
+        assert_eq!(
+            session_title(&runtime, zsh_session).as_deref(),
+            Some("zsh")
+        );
+    }
+
+    // Real project CWD auto-names generic placeholder sessions while keeping user_named = false.
+    runtime.session_backend_mut().push_output(
+        zsh_session,
+        b"\x1b]7;file://local/Volumes/Data/workspace/owo-mux\x07".to_vec(),
+    )?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(zsh_num_session, Some("/Users/tester/projects/api".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(mini_num_session, Some("/home/ubuntu/wsd".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(local_num_session, Some("/workspace/blog".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(terminal_session, Some("/workspace/snake".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(bare_host_session, Some("/workspace/dnd".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(pinned_session, Some("/workspace/ignored".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(custom_unpinned_session, Some("/workspace/ignored".into()))?;
+
+    let outcome = runtime.pump_events_detailed_at(2_000)?;
+    assert!(outcome.chrome_dirty);
+
+    assert_eq!(
+        session_title(&runtime, zsh_session).as_deref(),
+        Some("owo-mux")
+    );
+    assert_eq!(session_user_named(&runtime, zsh_session), Some(false));
+    assert_eq!(
+        session_title(&runtime, zsh_num_session).as_deref(),
+        Some("api")
+    );
+    assert_eq!(session_user_named(&runtime, zsh_num_session), Some(false));
+    assert_eq!(
+        session_title(&runtime, mini_num_session).as_deref(),
+        Some("wsd")
+    );
+    assert_eq!(session_user_named(&runtime, mini_num_session), Some(false));
+    assert_eq!(
+        session_title(&runtime, local_num_session).as_deref(),
+        Some("blog")
+    );
+    assert_eq!(session_title(&runtime, terminal_session).as_deref(), Some("snake"));
+    assert_eq!(session_title(&runtime, bare_host_session).as_deref(), Some("dnd"));
+    assert_eq!(
+        session_title(&runtime, pinned_session).as_deref(),
+        Some("Pinned Tab")
+    );
+    assert_eq!(
+        session_title(&runtime, custom_unpinned_session).as_deref(),
+        Some("codex")
+    );
+
+    // Unnamed CWD-derived session can still be renamed by an agent OSC title later.
+    runtime
+        .session_backend_mut()
+        .push_output(zsh_session, b"\x1b]2;Claude Code\x07".to_vec())?;
+    runtime.pump_events_detailed_at(2_500)?;
+    assert_eq!(
+        session_title(&runtime, zsh_session).as_deref(),
+        Some("Claude Code")
+    );
+    assert_eq!(session_user_named(&runtime, zsh_session), Some(false));
+    Ok(())
+}
+
+#[test]
+fn title_helpers_classify_custom_tmux_windows_generic_placeholders_and_cwd_basenames() {
+    use owo_mux_core::{
+        auto_session_title_from_working_directory_with_home, is_bare_hostname_title,
+        is_custom_tmux_window_name, is_generic_placeholder_title, resolve_created_session_title,
+    };
+
+    let local_host = Host::local(HostId::new("local"), "Local");
+    let mini_host = Host::remote_ssh(HostId::new("mini"), "Mac mini", "mini");
+
+    for generic_shell in ["zsh", "bash", "sh", "fish", "tcsh", "dash", "tmux", "login"] {
+        assert!(
+            !is_custom_tmux_window_name(generic_shell, Some(&local_host)),
+            "{generic_shell} must not be treated as custom window_name"
+        );
+    }
+    assert!(!is_custom_tmux_window_name("", Some(&local_host)));
+    assert!(!is_custom_tmux_window_name("   ", Some(&local_host)));
+    assert!(!is_custom_tmux_window_name("mini #2", Some(&mini_host)));
+    assert!(!is_custom_tmux_window_name("Local #3", Some(&local_host)));
+    assert!(!is_custom_tmux_window_name(
+        "workstation.attlocal.net",
+        Some(&local_host)
+    ));
+    assert!(!is_custom_tmux_window_name("mini", Some(&mini_host)));
+
+    assert!(is_custom_tmux_window_name("api", Some(&local_host)));
+    assert!(is_custom_tmux_window_name("Auth Refactor", Some(&mini_host)));
+    assert!(is_custom_tmux_window_name("Issue #608", Some(&local_host)));
+
+    assert!(is_generic_placeholder_title("zsh #2", Some(&local_host)));
+    assert!(is_generic_placeholder_title("mini #4", Some(&mini_host)));
+    assert!(is_generic_placeholder_title("Local #1", Some(&local_host)));
+    assert!(is_generic_placeholder_title("Terminal", Some(&local_host)));
+    assert!(is_generic_placeholder_title("owo-mux:zsh", Some(&mini_host)));
+    assert!(!is_generic_placeholder_title("owo-mux", Some(&local_host)));
+
+    assert!(is_bare_hostname_title(
+        "workstation.attlocal.net",
+        Some(&local_host)
+    ));
+    assert!(is_bare_hostname_title("router.fios-router.home", None));
+    assert!(is_bare_hostname_title("nas.fritz.box", None));
+    assert!(is_bare_hostname_title("box.localnet", None));
+    assert!(is_bare_hostname_title("printer.home.local", None));
+    assert!(is_bare_hostname_title("laptop.corp", None));
+    assert!(is_bare_hostname_title("node.home", None));
+
+    assert_eq!(
+        auto_session_title_from_working_directory_with_home("/", Some("/var/home/dev")),
+        None
+    );
+    assert_eq!(
+        auto_session_title_from_working_directory_with_home("/var/home/dev", Some("/var/home/dev")),
+        None
+    );
+    assert_eq!(
+        auto_session_title_from_working_directory_with_home("/Users/example", Some("/var/home/dev")),
+        None
+    );
+    assert_eq!(
+        auto_session_title_from_working_directory_with_home("/home/ubuntu", Some("/var/home/dev")),
+        None
+    );
+    assert_eq!(
+        auto_session_title_from_working_directory_with_home(
+            "/Users/example/projects/owo-mux/",
+            Some("/Users/example")
+        )
+        .as_deref(),
+        Some("owo-mux")
+    );
+
+    assert_eq!(
+        resolve_created_session_title(Some("  Worker  "), Some("/tmp/repo"), "mini #2".into()),
+        ("Worker".into(), true)
+    );
+    assert_eq!(
+        resolve_created_session_title(Some("   "), None, "mini #2".into()),
+        ("mini #2".into(), false)
+    );
+    assert_eq!(
+        resolve_created_session_title(None, Some("/Users/example/owo-mux"), "mini #2".into()),
+        ("owo-mux".into(), false)
+    );
+    assert_eq!(
+        resolve_created_session_title(None, Some("/Users/example"), "mini #2".into()),
+        ("mini #2".into(), false)
+    );
+}

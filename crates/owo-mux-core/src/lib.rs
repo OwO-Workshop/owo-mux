@@ -384,8 +384,10 @@ pub use prompt_edit::{
 };
 pub use runtime::{
     CockpitRuntime, MAX_SESSION_TITLE_CHARS, PumpOutcome, TerminalFactory,
-    WORKING_DIRECTORY_POLL_INTERVAL_MS, normalize_terminal_session_title,
-    parse_rename_slash_command,
+    WORKING_DIRECTORY_POLL_INTERVAL_MS, auto_session_title_from_working_directory,
+    auto_session_title_from_working_directory_with_home, is_bare_hostname_title,
+    is_custom_tmux_window_name, is_generic_placeholder_title, normalize_terminal_session_title,
+    parse_rename_slash_command, resolve_created_session_title,
 };
 pub use selection::{
     AnchoredSelection, SmartCopyTarget, TerminalCellPoint, TerminalGridGeometry,

@@ -1806,3 +1806,72 @@ fn session_persistence_round_trips_is_helper_and_defaults_missing_field_to_false
 
     Ok(())
 }
+
+#[test]
+fn apply_restored_session_metadata_recovers_clobbered_bare_hostname_title_from_working_directory()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut runtime = build_sim_runtime()?;
+    let mut buddies = BuddyStateController::new();
+
+    let s_with_cwd = runtime.spawn_local_session(
+        "workstation.attlocal.net".into(),
+        Some("/Users/tester/owo-mux".into()),
+    )?;
+    let persisted_with_cwd = PersistedSession {
+        host_id: HostId::new("local"),
+        title: "workstation.attlocal.net".into(),
+        user_named: false,
+        working_directory: Some("/Users/tester/owo-mux".into()),
+        linked_ticket_id: None,
+        buddy_species: None,
+        buddy_icon: None,
+        custom_buddy_id: None,
+        buddy_note: None,
+        active: true,
+        tmux_pane_id: None,
+        folder_id: None,
+        agent_profile: None,
+        webview: None,
+        built_in_webview: None,
+        is_helper: false,
+    };
+    apply_restored_session_metadata(&mut runtime, &mut buddies, s_with_cwd, &persisted_with_cwd)?;
+    let restored_with_cwd = runtime
+        .controller()
+        .session(s_with_cwd)
+        .ok_or("missing restored session")?;
+    assert_eq!(restored_with_cwd.title, "owo-mux");
+    assert!(!restored_with_cwd.user_named);
+
+    let s_home_only = runtime.spawn_local_session(
+        "workstation.attlocal.net".into(),
+        Some("/Users/tester".into()),
+    )?;
+    let persisted_home_only = PersistedSession {
+        host_id: HostId::new("local"),
+        title: "workstation.attlocal.net".into(),
+        user_named: false,
+        working_directory: Some("/Users/tester".into()),
+        linked_ticket_id: None,
+        buddy_species: None,
+        buddy_icon: None,
+        custom_buddy_id: None,
+        buddy_note: None,
+        active: false,
+        tmux_pane_id: None,
+        folder_id: None,
+        agent_profile: None,
+        webview: None,
+        built_in_webview: None,
+        is_helper: false,
+    };
+    apply_restored_session_metadata(&mut runtime, &mut buddies, s_home_only, &persisted_home_only)?;
+    let restored_home_only = runtime
+        .controller()
+        .session(s_home_only)
+        .ok_or("missing home-only restored session")?;
+    assert_ne!(restored_home_only.title, "workstation.attlocal.net");
+    assert!(!restored_home_only.user_named);
+
+    Ok(())
+}

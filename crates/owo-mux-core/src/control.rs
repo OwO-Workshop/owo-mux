@@ -71,6 +71,8 @@ use crate::presets::{
     plan_preset_launch, resolve_workspace_preset_sessions_in_memory, snapshot_workspace_preset,
 };
 use crate::runtime::CockpitRuntime;
+#[cfg(any(test, feature = "sim"))]
+use crate::runtime::resolve_created_session_title;
 use crate::session_backend::SessionBackend;
 #[cfg(any(test, feature = "sim"))]
 use crate::session_backend::SimSessionBackend;
@@ -12121,6 +12123,9 @@ impl SimControlServer {
             effective_args,
             Some(plan.worktree_path.clone()),
         )?;
+        if !plan.session_title.trim().is_empty() {
+            self.runtime.set_session_user_named(session_id, true)?;
+        }
         if let Err(err) = self.runtime.link_session_to_ticket(
             session_id,
             plan.ticket_id.clone(),
@@ -13392,6 +13397,9 @@ impl ControlServer for SimControlServer {
                         Vec::new(),
                         spec.cwd.clone(),
                     )?;
+                    if !spec.title.trim().is_empty() {
+                        self.runtime.set_session_user_named(session_id, true)?;
+                    }
                     if let Some(folder_name) = spec.folder.as_deref()
                         && let Some(folder_id) = folder_id_by_name.get(folder_name)
                     {
@@ -13646,7 +13654,11 @@ impl ControlServer for SimControlServer {
             } => {
                 let target_host = host_id
                     .unwrap_or_else(|| HostId::new(crate::host_config::DEFAULT_LOCAL_HOST_ID));
-                let session_title = title.unwrap_or_else(|| format!("{target_host} session"));
+                let (session_title, has_explicit_title) = resolve_created_session_title(
+                    title.as_deref(),
+                    working_directory.as_deref(),
+                    format!("{target_host} session"),
+                );
                 let effective_args = match program.as_deref() {
                     Some(cmd) => self.agent_registry.apply_skip_permissions_flag(
                         cmd,
@@ -13662,6 +13674,9 @@ impl ControlServer for SimControlServer {
                     effective_args,
                     working_directory.clone(),
                 )?;
+                if has_explicit_title {
+                    self.runtime.set_session_user_named(session_id, true)?;
+                }
                 if activate {
                     // saturating_add - clamp sim activation telemetry counter at u64::MAX (`PROG-072`).
                     self.window_activations = self.window_activations.saturating_add(1);
