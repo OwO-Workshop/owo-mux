@@ -5854,6 +5854,7 @@ mod tests {
             webview: None,
             built_in_webview: None,
             is_helper: false,
+            pty_exited: false,
         }
     }
 

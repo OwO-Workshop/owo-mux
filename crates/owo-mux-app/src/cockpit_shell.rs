@@ -6914,42 +6914,7 @@ impl CockpitShell {
             spawn_command.args,
             spawn_command.working_directory,
         )?;
-        let stale_helper_ids: Vec<SessionId> = self
-            .runtime
-            .controller()
-            .sessions()
-            .iter()
-            .filter(|s| s.is_helper && s.id != session_id && s.status == SessionStatus::Stopped)
-            .map(|s| s.id)
-            .collect();
-        for stale_id in stale_helper_ids {
-            if let Err(err) = self.runtime.set_session_helper(stale_id, false) {
-                eprintln!("owo-mux failed to clear stopped OwO Helper flag: {err}");
-            }
-        }
-        if let Err(err) = self.runtime.set_session_helper(session_id, true) {
-            eprintln!("owo-mux failed to mark OwO Helper session: {err}");
-        }
-        if let Err(err) = self
-            .runtime
-            .rename_session(session_id, "OwO Helper".to_string())
-        {
-            eprintln!("owo-mux failed to lock OwO Helper session title: {err}");
-        }
-        if let Some(canonical_profile_id) = profile_id
-            && let Err(err) = self
-                .runtime
-                .set_session_agent_profile(session_id, Some(canonical_profile_id))
-        {
-            eprintln!("owo-mux failed to record agent profile for OwO Helper session: {err}");
-        }
-        if let Some(prev_id) = previous_active
-            && prev_id != session_id
-            && self.runtime.controller().session(prev_id).is_some()
-            && let Err(err) = self.runtime.focus_session(prev_id)
-        {
-            eprintln!("owo-mux failed to preserve center-stage session after Helper spawn: {err}");
-        }
+        finalize_docked_helper_spawn(&mut self.runtime, session_id, profile_id, previous_active);
         self.sync_helper_session_ids();
         self.helper_cached_snapshot = None;
         self.helper_snapshot_dirty = true;
@@ -23749,14 +23714,16 @@ fn restore_startup_sessions(
             match spawn_result {
                 Ok(session_id) => {
                     live_saved_session_slots.insert(session_id, saved_slot);
-                    if let Some(next_count) = restored_local_count.checked_add(1) {
-                        restored_local_count = next_count;
-                    }
-                    if first_restored_local.is_none() {
-                        first_restored_local = Some(session_id);
-                    }
-                    if entry.active {
-                        active_restored_local = Some(session_id);
+                    if !entry.is_helper {
+                        if let Some(next_count) = restored_local_count.checked_add(1) {
+                            restored_local_count = next_count;
+                        }
+                        if first_restored_local.is_none() {
+                            first_restored_local = Some(session_id);
+                        }
+                        if entry.active {
+                            active_restored_local = Some(session_id);
+                        }
                     }
                     if let Err(err) = apply_restored_session_metadata(
                         runtime,
@@ -23784,11 +23751,19 @@ fn restore_startup_sessions(
             }
         }
 
-        if let Some(target_focus) = active_restored_local.or(first_restored_local)
-            && let Err(err) = runtime.focus_session(target_focus)
-            && last_error.is_none()
+        if let Some(target_focus) = active_restored_local.or(first_restored_local) {
+            if let Err(err) = runtime.focus_session(target_focus)
+                && last_error.is_none()
+            {
+                *last_error = Some(err.to_string());
+            }
+        } else if runtime
+            .controller()
+            .active_session_id()
+            .and_then(|id| runtime.controller().session(id))
+            .is_some_and(|session| session.is_helper)
         {
-            *last_error = Some(err.to_string());
+            runtime.clear_active_session();
         }
     }
 
@@ -23856,6 +23831,50 @@ fn restore_startup_sessions(
         saved_remote_roster_hosts,
         startup_fallback_shell_pending,
         restored_custom_buddies,
+    }
+}
+
+/// Finalizes a freshly spawned docked OwO Helper session: closes any prior `is_helper` sessions
+/// (never demoting them into the sidebar), marks the new session as Helper with locked title/profile,
+/// and restores `previous_active` (clearing Center Stage active focus if `previous_active` was `None`).
+fn finalize_docked_helper_spawn(
+    runtime: &mut AppRuntime,
+    session_id: SessionId,
+    profile_id: Option<String>,
+    previous_active: Option<SessionId>,
+) {
+    let stale_helper_ids: Vec<SessionId> = runtime
+        .controller()
+        .sessions()
+        .iter()
+        .filter(|s| s.is_helper && s.id != session_id)
+        .map(|s| s.id)
+        .collect();
+    for stale_id in stale_helper_ids {
+        if let Err(err) = runtime.close_session(stale_id) {
+            eprintln!("owo-mux failed to close stale OwO Helper session {stale_id}: {err}");
+        }
+    }
+    if let Err(err) = runtime.set_session_helper(session_id, true) {
+        eprintln!("owo-mux failed to mark OwO Helper session: {err}");
+    }
+    if let Err(err) = runtime.rename_session(session_id, "OwO Helper".to_string()) {
+        eprintln!("owo-mux failed to lock OwO Helper session title: {err}");
+    }
+    if let Some(canonical_profile_id) = profile_id
+        && let Err(err) = runtime.set_session_agent_profile(session_id, Some(canonical_profile_id))
+    {
+        eprintln!("owo-mux failed to record agent profile for OwO Helper session: {err}");
+    }
+    if let Some(prev_id) = previous_active
+        && prev_id != session_id
+        && runtime.controller().session(prev_id).is_some()
+    {
+        if let Err(err) = runtime.focus_session(prev_id) {
+            eprintln!("owo-mux failed to preserve center-stage session after Helper spawn: {err}");
+        }
+    } else if runtime.controller().active_session_id() == Some(session_id) {
+        runtime.clear_active_session();
     }
 }
 
@@ -31212,6 +31231,152 @@ command = "true"
             joined.contains("--effort") && joined.contains("medium"),
             "restored helper must forward configured helper_effort: {joined}"
         );
+        // Helper-only saved state must NOT count toward `restored_local_count` or remain
+        // Center Stage active — startup must spawn and focus a regular default local shell.
+        let active_id = runtime
+            .controller()
+            .active_session_id()
+            .ok_or("expected regular fallback local session focused on startup")?;
+        assert_ne!(active_id, helper_id);
+        assert!(
+            runtime
+                .controller()
+                .session(active_id)
+                .is_some_and(|session| !session.is_helper)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_docked_helper_spawn_closes_stale_helpers_and_never_steals_center_stage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local_id = HostId::new("local");
+        let size = TerminalSize::new(80, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(local_id, "Local"),
+            AppSessionBackend::sim(BTreeMap::new()),
+            size,
+            AppTerminalBackend::new_live,
+        );
+
+        // 1. Spawning Helper when Center Stage has no active session (`previous_active == None`)
+        // must clear `active_session_id` so Helper never becomes Center Stage active.
+        let helper_one = runtime.spawn_local_session("OwO Helper".into(), None)?;
+        finalize_docked_helper_spawn(&mut runtime, helper_one, None, None);
+        assert_eq!(runtime.controller().helper_session_id(), Some(helper_one));
+        assert_eq!(runtime.controller().active_session_id(), None);
+
+        // 2. Relaunching Helper after the first Helper exits (or is idle) closes the stale Helper
+        // instead of demoting `is_helper = false` into the sidebar.
+        runtime
+            .session_backend_mut()
+            .as_sim_mut()
+            .ok_or("expected sim backend")?
+            .push_exit(helper_one, Some(0))?;
+        let _ = runtime.pump_events_detailed_at(1_000)?;
+        assert_eq!(runtime.controller().helper_session_id(), None);
+
+        let helper_two = runtime.spawn_local_session("OwO Helper".into(), None)?;
+        finalize_docked_helper_spawn(&mut runtime, helper_two, None, None);
+        assert!(
+            runtime.controller().session(helper_one).is_none(),
+            "stale Helper session must be closed, never demoted into sidebar"
+        );
+        assert_eq!(runtime.controller().sessions().len(), 1);
+        assert_eq!(runtime.controller().helper_session_id(), Some(helper_two));
+        assert_eq!(runtime.controller().active_session_id(), None);
+
+        // 3. Spawning Helper while a regular session is active restores that regular session.
+        let regular = runtime.spawn_local_session("Main".into(), None)?;
+        runtime.focus_session(regular)?;
+        let helper_three = runtime.spawn_local_session("OwO Helper".into(), None)?;
+        finalize_docked_helper_spawn(&mut runtime, helper_three, None, Some(regular));
+        assert!(runtime.controller().session(helper_two).is_none());
+        assert_eq!(runtime.controller().helper_session_id(), Some(helper_three));
+        assert_eq!(runtime.controller().active_session_id(), Some(regular));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_startup_sessions_skips_helper_for_active_focus()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local_id = HostId::new("local");
+        let size = TerminalSize::new(80, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(local_id.clone(), "Local"),
+            AppSessionBackend::sim(BTreeMap::new()),
+            size,
+            AppTerminalBackend::new_live,
+        );
+        let mut buddies = BuddiesSliverState::new();
+        let agents = AgentRegistry::builtin();
+        let mut last_error = None;
+        let saved_state = PersistedSessionsState {
+            sessions: vec![
+                PersistedSession {
+                    host_id: local_id.clone(),
+                    title: "OwO Helper".into(),
+                    user_named: true,
+                    working_directory: Some("/tmp".into()),
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    custom_buddy_id: None,
+                    buddy_note: None,
+                    active: true,
+                    tmux_pane_id: None,
+                    folder_id: None,
+                    agent_profile: None,
+                    webview: None,
+                    built_in_webview: None,
+                    is_helper: true,
+                },
+                PersistedSession {
+                    host_id: local_id,
+                    title: "Work".into(),
+                    user_named: true,
+                    working_directory: Some("/tmp".into()),
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    custom_buddy_id: None,
+                    buddy_note: None,
+                    active: false,
+                    tmux_pane_id: None,
+                    folder_id: None,
+                    agent_profile: None,
+                    webview: None,
+                    built_in_webview: None,
+                    is_helper: false,
+                },
+            ],
+            folders: Vec::new(),
+            sidebar_mode: SidebarMode::Expanded,
+            dismissed_remote_panes: BTreeMap::new(),
+        };
+
+        let _restored = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            Some(saved_state),
+            StartupRestoreOptions {
+                home_dir: Some("/tmp"),
+                default_sidebar_mode: SidebarMode::Expanded,
+                agents: &agents,
+                dangerously_skip_permissions: false,
+                helper_model: None,
+                helper_effort: None,
+            },
+            &mut last_error,
+        );
+        assert_eq!(last_error, None);
+        let active_session = runtime
+            .controller()
+            .active_session_id()
+            .and_then(|id| runtime.controller().session(id))
+            .ok_or("expected regular session focused on startup")?;
+        assert!(!active_session.is_helper);
+        assert_eq!(active_session.title, "Work");
         Ok(())
     }
 

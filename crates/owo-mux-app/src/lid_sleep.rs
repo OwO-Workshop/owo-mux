@@ -516,6 +516,7 @@ mod tests {
             built_in_webview: None,
             user_named: false,
             is_helper: false,
+            pty_exited: false,
         };
         let sessions = [
             session(1, "local", SessionStatus::Running),

@@ -557,3 +557,19 @@ fn agent_session_id_is_backward_compatible_captured_on_close_and_searchable()
 
     Ok(())
 }
+
+#[test]
+fn capture_closed_session_history_entry_skips_helper_sessions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let local = HostId::new("local");
+    let mut controller = CockpitController::new(Host::local(local.clone(), "Local"));
+    let buddies = BuddyStateController::new();
+    let helper_id = controller.create_session(&local, "OwO Helper".into(), None)?;
+    controller.set_session_helper(helper_id, true)?;
+
+    assert_eq!(
+        capture_closed_session_history_entry(&controller, &buddies, helper_id, 1_700_000_000_000, |_| None),
+        None
+    );
+    Ok(())
+}

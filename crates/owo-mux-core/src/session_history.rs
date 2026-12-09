@@ -345,8 +345,8 @@ where
 {
     let session = controller.session(session_id)?;
     let title = session.title.trim();
-    // Reopening from history spawns a PTY, which a webview Session never had.
-    if title.is_empty() || session.is_webview() {
+    // Reopening from history spawns a regular PTY, so skip webviews and docked OwO Helper sessions.
+    if title.is_empty() || session.is_webview() || session.is_helper {
         return None;
     }
     let buddy_icon = buddies.icon_override(session_id);

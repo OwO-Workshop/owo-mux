@@ -632,6 +632,7 @@ impl CockpitController {
             built_in_webview: None,
             user_named: false,
             is_helper: false,
+            pty_exited: false,
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -799,6 +800,7 @@ impl CockpitController {
             built_in_webview: None,
             user_named: false,
             is_helper: false,
+            pty_exited: false,
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -1044,12 +1046,16 @@ impl CockpitController {
         }
 
         if self.active_session_id == Some(session_id) {
-            self.active_session_id = if self.sessions.is_empty() {
-                None
-            } else {
-                let next_index = position.min(self.sessions.len() - 1);
-                Some(self.sessions[next_index].id)
-            };
+            self.active_session_id = self.sessions[position..]
+                .iter()
+                .find(|session| !session.is_helper)
+                .or_else(|| {
+                    self.sessions[..position]
+                        .iter()
+                        .rev()
+                        .find(|session| !session.is_helper)
+                })
+                .map(|session| session.id);
         }
 
         self.prune_empty_folders();
@@ -1377,19 +1383,38 @@ impl CockpitController {
         Ok(())
     }
 
-    /// Returns the first non-stopped OwO Helper Session identifier, if one is currently active.
+    /// Marks `session_id`'s underlying PTY process as exited, returning `Ok(true)` if the flag changed.
+    pub fn mark_session_pty_exited(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        if session.pty_exited {
+            return Ok(false);
+        }
+        session.pty_exited = true;
+        Ok(true)
+    }
+
+    /// Clears the Center Stage active Session selection (`active_session_id = None`).
+    pub fn clear_active_session(&mut self) {
+        self.active_session_id = None;
+    }
+
+    /// Returns the first live (non-exited PTY) OwO Helper Session identifier, if one is currently running.
     pub fn helper_session_id(&self) -> Option<SessionId> {
         self.sessions
             .iter()
-            .find(|session| session.is_helper && session.status != SessionStatus::Stopped)
+            .find(|session| session.is_helper && !session.pty_exited)
             .map(|session| session.id)
     }
 
-    /// Returns the set of all non-stopped OwO Helper Session identifiers for `LOCAL_PEERPID` peer authorization.
+    /// Returns the set of all live (non-exited PTY) OwO Helper Session identifiers for `LOCAL_PEERPID` peer authorization.
     pub fn helper_session_ids(&self) -> HashSet<SessionId> {
         self.sessions
             .iter()
-            .filter(|session| session.is_helper && session.status != SessionStatus::Stopped)
+            .filter(|session| session.is_helper && !session.pty_exited)
             .map(|session| session.id)
             .collect()
     }

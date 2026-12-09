@@ -627,6 +627,8 @@ pub struct Session {
     pub built_in_webview: Option<MuxBuiltInSurface>,
     /// True when this Session is the dedicated OwO Helper session with purple chrome and trusted MCP routing.
     pub is_helper: bool,
+    /// True only once the underlying PTY process has actually exited (`SessionOutputEvent::Exited`).
+    pub pty_exited: bool,
 }
 
 impl Session {
