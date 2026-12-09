@@ -463,7 +463,8 @@ pub use system_metrics::{
     parse_collected_usage_output, parse_cpu_ticks, parse_df_storage, parse_gemini_cli_chat_usage,
     parse_grok_session_files, parse_linux_meminfo, parse_macos_memory, parse_macos_swap_usage,
     parse_owo_mux_session_id_env, parse_ps_memory_by_process, parse_rfc3339_utc_epoch,
-    parse_top_cpu_usage, parse_usage_tsv, project_status_bar, project_status_bar_folder_name,
+    parse_top_cpu_usage, parse_usage_toml_section, parse_usage_tsv, project_status_bar,
+    project_status_bar_folder_name,
     project_status_bar_for_agent, project_status_bar_with_context,
     project_status_bar_with_context_and_pool, quota_provider_for_agent,
     remove_claude_hook_telemetry_from_home, resolve_agy_conversation_id_from_map,
@@ -471,6 +472,7 @@ pub use system_metrics::{
     save_claude_hook_telemetry_to_home, select_agy_quota_pool_for_model,
     update_claude_hook_telemetry_in_home, usage_cache_candidate_paths,
     usage_cache_candidate_paths_with_env, usage_percent,
+    usage_toml_cache_candidate_paths_with_env, usage_toml_section_for_provider,
 };
 pub use telemetry::{
     FOOTER_TELEMETRY_TAIL_ROWS, FooterScanResult, TELEMETRY_POLL_INTERVAL_MS,

@@ -553,6 +553,7 @@ mod tests {
             seven_day_reset: "4d".into(),
             pace_percent: -10,
             five_hour_disabled: true,
+            five_hour_unavailable: false,
         });
 
         let shell_view = project_status_bar_for_agent(

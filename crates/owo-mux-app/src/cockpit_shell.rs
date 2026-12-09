@@ -2950,8 +2950,14 @@ impl CockpitShell {
             self.clipboard_writer.write(clipboard_text);
         }
 
-        if self.sync_active_session_repo_if_cwd_changed(cx) {
+        let repo_synced = self.sync_active_session_repo_if_cwd_changed(cx);
+        if repo_synced {
             inputs.repo_sync_changed = true;
+        } else if should_sync_status_bar_usage_poll_after_repo_check(
+            repo_synced,
+            inputs.chrome_dirty,
+        ) {
+            self.sync_status_bar_usage_poll_task(cx);
         }
 
         if self.toasts.sync_session_attention_transitions(
@@ -10118,22 +10124,21 @@ impl CockpitShell {
         target_host_id: &HostId,
         provider: QuotaProvider,
     ) -> bool {
-        if !self.bridges_config.usage_pill_enabled
-            || !self.app_settings.status_bar.needs_usage_cache()
-        {
-            return false;
-        }
-        match provider {
-            QuotaProvider::Claude => {
-                if target_host_id == self.runtime.local_host_id() {
-                    local_usage_cache_file_present(self.bridges_config.usage_tsv_path.as_deref())
-                } else {
-                    true
-                }
-            }
-            QuotaProvider::Antigravity | QuotaProvider::Codex => true,
-            QuotaProvider::None => false,
-        }
+        let is_local_host = target_host_id == self.runtime.local_host_id();
+        let local_cache_present = is_local_host
+            && provider == QuotaProvider::Claude
+            && local_usage_cache_file_present(self.bridges_config.usage_tsv_path.as_deref());
+        let has_active_structured_target = is_local_host
+            && provider == QuotaProvider::Claude
+            && self.active_structured_context_target().is_some();
+        should_poll_plan_usage_for_provider(
+            self.bridges_config.usage_pill_enabled,
+            self.app_settings.status_bar.needs_usage_cache(),
+            is_local_host,
+            provider,
+            local_cache_present,
+            has_active_structured_target,
+        )
     }
 
     /// Returns `true` while the `⌘S` System Monitor WebView Session is actively polling `host_id` at 1 Hz.
@@ -10255,8 +10260,10 @@ impl CockpitShell {
         let session_id = self.runtime.controller().active_session_id()?;
         let (_, probe) = self.agent_probe_target_for_session(session_id)?;
         let wants_probe = self.app_settings.status_bar.show_context_window
-            || (probe.agent == DetectedAgentKind::Codex
-                && self.bridges_config.usage_pill_enabled
+            || (matches!(
+                probe.agent,
+                DetectedAgentKind::Codex | DetectedAgentKind::ClaudeCode
+            ) && self.bridges_config.usage_pill_enabled
                 && self.app_settings.status_bar.needs_usage_cache());
         wants_probe.then_some((session_id, probe))
     }
@@ -25488,6 +25495,42 @@ fn reconcile_local_session_artifacts<S: SessionBackend, T: TerminalBackend>(
     outcome
 }
 
+/// Returns `true` when `pump_runtime_and_side_effects` should sync the status bar usage poller
+/// after an in-place chrome change (such as `Shell -> agent` detection) without a `cwd` change.
+const fn should_sync_status_bar_usage_poll_after_repo_check(
+    repo_synced: bool,
+    chrome_dirty: bool,
+) -> bool {
+    !repo_synced && chrome_dirty
+}
+
+/// Returns `true` when the Bottom Status Bar should poll plan quota for `(is_local_host, provider)`.
+/// Local Claude polls when either a usage cache file (`usage.toml`/`usage.txt`) exists or an active
+/// structured/hook target is present (so `statusLine` hook `rate_limits` still populate `5h`/`7d`).
+const fn should_poll_plan_usage_for_provider(
+    usage_pill_enabled: bool,
+    needs_usage_cache: bool,
+    is_local_host: bool,
+    provider: QuotaProvider,
+    local_cache_present: bool,
+    has_active_structured_target: bool,
+) -> bool {
+    if !usage_pill_enabled || !needs_usage_cache {
+        return false;
+    }
+    match provider {
+        QuotaProvider::Claude => {
+            if is_local_host {
+                local_cache_present || has_active_structured_target
+            } else {
+                true
+            }
+        }
+        QuotaProvider::Antigravity | QuotaProvider::Codex => true,
+        QuotaProvider::None => false,
+    }
+}
+
 /// Selects up to `max_per_tick` unfocused local agent Sessions whose structured context has never
 /// been probed or is older than `refresh_interval`, ordered unpolled/oldest-first (`RULE-024`).
 fn select_due_unfocused_local_agent_targets(
@@ -29666,6 +29709,7 @@ command = "true"
             seven_day_reset: "6d8h".into(),
             pace_percent: 4,
             five_hour_disabled: false,
+            five_hour_unavailable: false,
         });
 
         assert!(CachedHostUsage::record_success(
@@ -29800,6 +29844,71 @@ command = "true"
     }
 
     #[test]
+    fn in_place_agent_detection_and_local_claude_hook_polling_guards() {
+        // In-place Shell -> agent transition sets chrome_dirty without changing cwd (repo_synced == false).
+        assert!(should_sync_status_bar_usage_poll_after_repo_check(
+            false, true
+        ));
+        assert!(!should_sync_status_bar_usage_poll_after_repo_check(
+            true, true
+        ));
+        assert!(!should_sync_status_bar_usage_poll_after_repo_check(
+            false, false
+        ));
+
+        // Local Claude polls plan usage when hook/structured target is present even without usage.txt/usage.toml.
+        assert!(should_poll_plan_usage_for_provider(
+            true,
+            true,
+            true,
+            QuotaProvider::Claude,
+            false,
+            true
+        ));
+        assert!(should_poll_plan_usage_for_provider(
+            true,
+            true,
+            true,
+            QuotaProvider::Claude,
+            true,
+            false
+        ));
+        assert!(!should_poll_plan_usage_for_provider(
+            true,
+            true,
+            true,
+            QuotaProvider::Claude,
+            false,
+            false
+        ));
+        // Remote Claude, Antigravity, and Codex continue to poll normally; None never polls.
+        assert!(should_poll_plan_usage_for_provider(
+            true,
+            true,
+            false,
+            QuotaProvider::Claude,
+            false,
+            false
+        ));
+        assert!(should_poll_plan_usage_for_provider(
+            true,
+            true,
+            true,
+            QuotaProvider::Antigravity,
+            false,
+            false
+        ));
+        assert!(!should_poll_plan_usage_for_provider(
+            true,
+            true,
+            true,
+            QuotaProvider::None,
+            true,
+            true
+        ));
+    }
+
+    #[test]
     fn status_bar_quota_cache_isolates_providers_and_selects_active_agy_model_pool() {
         use owo_mux_core::{AgentUsageMetrics, AgyQuotaPool, AgyQuotaPoolKind, QuotaWindowState};
 
@@ -29815,6 +29924,7 @@ command = "true"
             seven_day_reset: "5d".into(),
             pace_percent: 8,
             five_hour_disabled: false,
+            five_hour_unavailable: false,
         };
         let gem_usage = AgentUsageMetrics {
             epoch_secs: 1_000,
@@ -29824,6 +29934,7 @@ command = "true"
             seven_day_reset: "3d".into(),
             pace_percent: -52,
             five_hour_disabled: true,
+            five_hour_unavailable: false,
         };
         let third_party_usage = AgentUsageMetrics {
             epoch_secs: 1_000,
@@ -29833,6 +29944,7 @@ command = "true"
             seven_day_reset: "6d".into(),
             pace_percent: 12,
             five_hour_disabled: false,
+            five_hour_unavailable: false,
         };
         let agy_snapshot = AgyQuotaSnapshot {
             epoch_secs: 1_000,
