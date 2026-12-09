@@ -1474,3 +1474,109 @@ fn runtime_lists_each_claude_ai_artifact_once_newest_first_with_block_title()
     assert_eq!(runtime.all_discovered_artifacts().len(), 3);
     Ok(())
 }
+
+#[test]
+fn auto_discovers_antigravity_brain_markdown_artifacts_and_ignores_generic_markdown()
+-> Result<(), CoreError> {
+    let mut scanner = ArtifactStreamScanner::new();
+    let mut found = Vec::new();
+
+    scanner.feed(
+        concat!(
+            "Done researching the unified config design.\n",
+            "Saved the research report to ~/.gemini/antigravity-cli/brain/4e6a6349-48c0-47fc-9fd8-29820a42ef40/unified-state-config-research.md.\n",
+            "Let me know if you want me to proceed.\n",
+        )
+        .as_bytes(),
+        &mut found,
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].kind, DiscoveredArtifactKind::Markdown);
+    assert_eq!(found[0].kind.badge_label(), "MD");
+    assert_eq!(found[0].kind.wire_name(), "markdown");
+    assert_eq!(
+        found[0].target,
+        DiscoveredArtifactTarget::FilePath(
+            "~/.gemini/antigravity-cli/brain/4e6a6349-48c0-47fc-9fd8-29820a42ef40/unified-state-config-research.md"
+                .into()
+        )
+    );
+
+    found.clear();
+    scanner.feed(
+        concat!(
+            "Updated README.md and /repo/docs/notes.md.\n",
+            "Traversal ~/.gemini/antigravity-cli/brain/../../README.md should be ignored.\n",
+            "Plan: /Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/plan.md\n",
+            "Walkthrough: $HOME/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/walkthrough.md\n",
+            "File URL: file:///Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/report.md\n",
+        )
+        .as_bytes(),
+        &mut found,
+    );
+    let rows: Vec<(DiscoveredArtifactKind, DiscoveredArtifactSource, String)> = found
+        .iter()
+        .map(|candidate| {
+            (
+                candidate.kind,
+                candidate.source,
+                candidate.target.display_target(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                DiscoveredArtifactKind::Markdown,
+                DiscoveredArtifactSource::Text,
+                "/Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/plan.md"
+                    .to_string(),
+            ),
+            (
+                DiscoveredArtifactKind::Markdown,
+                DiscoveredArtifactSource::Text,
+                "~/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/walkthrough.md"
+                    .to_string(),
+            ),
+            (
+                DiscoveredArtifactKind::Markdown,
+                DiscoveredArtifactSource::Text,
+                "/Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/report.md"
+                    .to_string(),
+            ),
+        ]
+    );
+
+    let mut runtime = build_sim_runtime(80, 24)?;
+    let s1 = runtime.spawn_local_session("agent-md".into(), None)?;
+    runtime.focus_session(s1)?;
+    runtime.session_backend_mut().push_output(
+        s1,
+        b"Link: \x1b]8;;file:///Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/osc8-notes.md\x1b\\notes\x1b]8;;\x1b\\\n"
+            .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+    let items = runtime.session_artifacts(s1);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind, DiscoveredArtifactKind::Markdown);
+    assert_eq!(items[0].source, DiscoveredArtifactSource::Osc8);
+    assert_eq!(
+        items[0].target,
+        DiscoveredArtifactTarget::FilePath(
+            "/Users/foo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/osc8-notes.md"
+                .into()
+        )
+    );
+
+    assert!(!owo_mux_core::line_may_contain_artifact(
+        b"README.md updated cleanly"
+    ));
+    assert!(!owo_mux_core::line_may_contain_artifact(
+        b"See /repo/docs/notes.md for details"
+    ));
+    assert!(owo_mux_core::line_may_contain_artifact(
+        b"Wrote ~/.gemini/antigravity-cli/brain/uuid/plan.md."
+    ));
+    Ok(())
+}

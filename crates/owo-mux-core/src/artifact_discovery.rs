@@ -67,6 +67,8 @@ pub enum DiscoveredArtifactKind {
     Image,
     /// Renderable `.pdf` document file path.
     Pdf,
+    /// Native Antigravity brain `.md` document file path.
+    Markdown,
     /// Remote-Host `artifact pull <host>` target emitted by `artifact.sh`.
     RemotePull,
 }
@@ -80,6 +82,7 @@ impl DiscoveredArtifactKind {
             Self::Svg => RenderableFileCategory::Svg.badge_label(),
             Self::Image => RenderableFileCategory::Image.badge_label(),
             Self::Pdf => RenderableFileCategory::Pdf.badge_label(),
+            Self::Markdown => RenderableFileCategory::Markdown.badge_label(),
             Self::RemotePull => "PULL",
         }
     }
@@ -92,6 +95,7 @@ impl DiscoveredArtifactKind {
             Self::Svg => "svg",
             Self::Image => "image",
             Self::Pdf => "pdf",
+            Self::Markdown => "markdown",
             Self::RemotePull => "remote_pull",
         }
     }
@@ -869,7 +873,7 @@ fn process_completed_line(
     }
 }
 
-/// Zero-allocation NEON-gated pre-filter rejecting terminal lines that cannot contain HTML artifacts, claude.ai artifact URLs, or `artifact.sh` blocks.
+/// Zero-allocation NEON-gated pre-filter rejecting terminal lines that cannot contain HTML artifacts, Antigravity brain Markdown artifacts, claude.ai artifact URLs, or `artifact.sh` blocks.
 pub fn line_may_contain_artifact(line: &[u8]) -> bool {
     if !simd::contains_artifact_hint(line) {
         return false;
@@ -879,9 +883,11 @@ pub fn line_may_contain_artifact(line: &[u8]) -> bool {
         || contains_ascii_ignore_case(line, b"artifact.sh pull")
         || contains_ascii_ignore_case(line, b"claude.ai/artifact/")
         || contains_html_extension_hint(line)
+        || (contains_ascii_ignore_case(line, b".gemini/antigravity-cli/brain/")
+            && contains_md_extension_hint(line))
 }
 
-/// Parses an OSC 8 hyperlink URI into a `RawArtifactCandidate`, accepting only HTML `file://` and claude.ai artifact targets.
+/// Parses an OSC 8 hyperlink URI into a `RawArtifactCandidate`, accepting HTML or Antigravity brain Markdown `file://` targets and claude.ai artifact URLs.
 pub(crate) fn parse_osc8_artifact_candidate(uri: &str) -> Option<RawArtifactCandidate> {
     let trimmed = uri.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_ARTIFACT_TARGET_BYTES {
@@ -895,9 +901,9 @@ pub(crate) fn parse_osc8_artifact_candidate(uri: &str) -> Option<RawArtifactCand
             target: DiscoveredArtifactTarget::Url(url),
         });
     }
-    let path = file_url_to_html_path(trimmed)?;
+    let (path, kind) = file_url_to_auto_discovered_artifact_path(trimmed)?;
     Some(RawArtifactCandidate {
-        kind: DiscoveredArtifactKind::Html,
+        kind,
         source: DiscoveredArtifactSource::Osc8,
         title: None,
         target: DiscoveredArtifactTarget::FilePath(path),
@@ -1008,15 +1014,8 @@ pub fn normalize_renderable_artifact_path(raw_path: &str) -> Option<String> {
 
 /// Normalizes an HTML-only auto-discovered artifact file path, rejecting non-HTML extensions, host/port prefixes, `git diff` `a/`/`b/` pseudo-paths, and bogus single-segment root fragments (`RULE-027`).
 pub fn normalize_html_artifact_path(raw_path: &str) -> Option<String> {
-    let normalized = normalize_renderable_artifact_path(raw_path)?;
-    if !is_html_artifact_file(Path::new(&normalized))
-        || has_host_or_scheme_colon_prefix(&normalized)
-        || is_git_diff_pseudo_path(&normalized)
-        || is_single_segment_root_path(&normalized)
-    {
-        return None;
-    }
-    Some(normalized)
+    normalize_auto_discovered_artifact_path(raw_path)
+        .and_then(|(path, kind)| (kind == DiscoveredArtifactKind::Html).then_some(path))
 }
 
 /// Converts a `file://` URL into a local filesystem path when it targets a renderable artifact extension (`RULE-027`).
@@ -1036,13 +1035,61 @@ pub fn file_url_to_renderable_path(uri: &str) -> Option<String> {
     normalize_renderable_artifact_path(&decoded)
 }
 
-/// Converts a `file://` URL into a local filesystem path when it targets an HTML artifact file (`RULE-027`).
-pub fn file_url_to_html_path(uri: &str) -> Option<String> {
-    let path = file_url_to_renderable_path(uri)?;
-    if !is_html_artifact_file(Path::new(&path)) || is_single_segment_root_path(&path) {
+/// Returns `true` when `path` is a `.md` file under an Antigravity brain directory (`/.gemini/antigravity-cli/brain/`) without `..` traversal segments (`RULE-027`).
+fn is_brain_markdown_artifact_path(path: &str) -> bool {
+    let is_md = Path::new(path)
+        .extension()
+        .and_then(|val| val.to_str())
+        .is_some_and(|ext| {
+            classify_renderable_extension(ext) == Some(RenderableFileCategory::Markdown)
+        });
+    is_md
+        && contains_ascii_ignore_case(path.as_bytes(), b"/.gemini/antigravity-cli/brain/")
+        && !path.split(['/', '\\']).any(|segment| segment == "..")
+}
+
+/// Classifies a normalized path eligible for automatic discovery (`Html` or Antigravity brain `Markdown`).
+fn classify_auto_discovered_file_path(path: &str) -> Option<DiscoveredArtifactKind> {
+    if is_html_artifact_file(Path::new(path)) {
+        Some(DiscoveredArtifactKind::Html)
+    } else if is_brain_markdown_artifact_path(path) {
+        Some(DiscoveredArtifactKind::Markdown)
+    } else {
+        None
+    }
+}
+
+/// Normalizes an auto-discovered HTML or Antigravity brain Markdown file path along with its `DiscoveredArtifactKind`.
+fn normalize_auto_discovered_artifact_path(
+    raw_path: &str,
+) -> Option<(String, DiscoveredArtifactKind)> {
+    let normalized = normalize_renderable_artifact_path(raw_path)?;
+    let kind = classify_auto_discovered_file_path(&normalized)?;
+    if has_host_or_scheme_colon_prefix(&normalized)
+        || is_git_diff_pseudo_path(&normalized)
+        || is_single_segment_root_path(&normalized)
+    {
         return None;
     }
-    Some(path)
+    Some((normalized, kind))
+}
+
+/// Converts a `file://` URL into a local filesystem path and kind when it targets an auto-discovered HTML or Antigravity brain Markdown artifact.
+fn file_url_to_auto_discovered_artifact_path(
+    uri: &str,
+) -> Option<(String, DiscoveredArtifactKind)> {
+    let path = file_url_to_renderable_path(uri)?;
+    let kind = classify_auto_discovered_file_path(&path)?;
+    if is_single_segment_root_path(&path) {
+        return None;
+    }
+    Some((path, kind))
+}
+
+/// Converts a `file://` URL into a local filesystem path when it targets an HTML artifact file (`RULE-027`).
+pub fn file_url_to_html_path(uri: &str) -> Option<String> {
+    file_url_to_auto_discovered_artifact_path(uri)
+        .and_then(|(path, kind)| (kind == DiscoveredArtifactKind::Html).then_some(path))
 }
 
 /// Resolves a relative artifact path against `working_directory` without disk I/O, preserving absolute, `~/`, and `$HOME/`/`${HOME}/` paths.
@@ -1210,11 +1257,11 @@ fn parse_artifact_block_target(trimmed: &str, title: &str) -> Option<RawArtifact
     }
 
     if let Some(open_arg) = strip_opener_command(cleaned)
-        && let Some(path) =
-            file_url_to_html_path(open_arg).or_else(|| parse_opener_html_path_argument(open_arg))
+        && let Some((path, kind)) = file_url_to_auto_discovered_artifact_path(open_arg)
+            .or_else(|| parse_opener_artifact_path_argument(open_arg))
     {
         return Some(RawArtifactCandidate {
-            kind: DiscoveredArtifactKind::Html,
+            kind,
             source: DiscoveredArtifactSource::ArtifactBlock,
             title: Some(title.to_string()),
             target: DiscoveredArtifactTarget::FilePath(path),
@@ -1247,8 +1294,8 @@ fn strip_opener_command(text: &str) -> Option<&str> {
     None
 }
 
-/// Parses a quoted or unquoted HTML path or `file://` argument following `open` / `xdg-open` inside an Artifact block.
-fn parse_opener_html_path_argument(raw: &str) -> Option<String> {
+/// Parses a quoted or unquoted auto-discovered artifact path or `file://` argument following `open` / `xdg-open` inside an Artifact block.
+fn parse_opener_artifact_path_argument(raw: &str) -> Option<(String, DiscoveredArtifactKind)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1263,7 +1310,8 @@ fn parse_opener_html_path_argument(raw: &str) -> Option<String> {
             .next()?
             .trim_end_matches(['`', '"', '\'', ',', ';'])
     };
-    file_url_to_html_path(candidate).or_else(|| normalize_html_artifact_path(candidate))
+    file_url_to_auto_discovered_artifact_path(candidate)
+        .or_else(|| normalize_auto_discovered_artifact_path(candidate))
 }
 
 /// Parses `artifact pull <host>` or `artifact.sh pull <host>` (including backticked snippets), rejecting placeholder hosts like `<host>`.
@@ -1389,9 +1437,9 @@ fn extract_quoted_or_inline_segment(inner: &str, out: &mut Vec<RawArtifactCandid
     {
         return;
     }
-    if let Some(path) = file_url_to_html_path(trimmed) {
+    if let Some((path, kind)) = file_url_to_auto_discovered_artifact_path(trimmed) {
         out.push(RawArtifactCandidate {
-            kind: DiscoveredArtifactKind::Html,
+            kind,
             source: DiscoveredArtifactSource::Text,
             title: None,
             target: DiscoveredArtifactTarget::FilePath(path),
@@ -1405,10 +1453,10 @@ fn extract_quoted_or_inline_segment(inner: &str, out: &mut Vec<RawArtifactCandid
             return;
         }
         if has_explicit_path_prefix(trimmed)
-            && let Some(path) = normalize_html_artifact_path(trimmed)
+            && let Some((path, kind)) = normalize_auto_discovered_artifact_path(trimmed)
         {
             out.push(RawArtifactCandidate {
-                kind: DiscoveredArtifactKind::Html,
+                kind,
                 source: DiscoveredArtifactSource::Text,
                 title: None,
                 target: DiscoveredArtifactTarget::FilePath(path),
@@ -1452,9 +1500,9 @@ fn extract_html_from_unquoted_token(token: &str, out: &mut Vec<RawArtifactCandid
         extract_file_urls_from_token(token, out);
         return;
     }
-    if let Some(path) = extract_html_path_from_token(token) {
+    if let Some((path, kind)) = extract_html_path_from_token(token) {
         out.push(RawArtifactCandidate {
-            kind: DiscoveredArtifactKind::Html,
+            kind,
             source: DiscoveredArtifactSource::Text,
             title: None,
             target: DiscoveredArtifactTarget::FilePath(path),
@@ -1482,10 +1530,10 @@ fn extract_file_urls_from_token(token: &str, out: &mut Vec<RawArtifactCandidate>
             let trimmed_url = trim_trailing_url_punctuation(raw_candidate);
             if !trimmed_url.is_empty()
                 && trimmed_url.len() <= MAX_ARTIFACT_TARGET_BYTES
-                && let Some(path) = file_url_to_html_path(trimmed_url)
+                && let Some((path, kind)) = file_url_to_auto_discovered_artifact_path(trimmed_url)
             {
                 out.push(RawArtifactCandidate {
-                    kind: DiscoveredArtifactKind::Html,
+                    kind,
                     source: DiscoveredArtifactSource::Text,
                     title: None,
                     target: DiscoveredArtifactTarget::FilePath(path),
@@ -1513,8 +1561,8 @@ fn claude_artifact_url(url: &str) -> Option<String> {
         .then(|| format!("{CLAUDE_ARTIFACT_URL_PREFIX}{id}"))
 }
 
-/// Extracts an HTML artifact file path from `token` (including Markdown `[label](path)` links and `$HOME/` paths), reusing `selection.rs` helpers (`RULE-027`).
-fn extract_html_path_from_token(token: &str) -> Option<String> {
+/// Extracts an auto-discovered HTML or Antigravity brain Markdown artifact file path from `token` (including Markdown `[label](path)` links and `$HOME/` paths), reusing `selection.rs` helpers (`RULE-027`).
+fn extract_html_path_from_token(token: &str) -> Option<(String, DiscoveredArtifactKind)> {
     let raw_slice = if let Some((_, markdown_target)) = token.rsplit_once("](") {
         markdown_target
     } else if let Some((lhs, rhs)) = token.split_once('=')
@@ -1529,7 +1577,7 @@ fn extract_html_path_from_token(token: &str) -> Option<String> {
     if !is_likely_file_path(home_normalized.as_ref()) {
         return None;
     }
-    normalize_html_artifact_path(home_normalized.as_ref())
+    normalize_auto_discovered_artifact_path(home_normalized.as_ref())
 }
 
 /// Computes the stored filename stem for a `📄 Artifact - <title>` block matching `~/context/harness/tools/artifact/artifact.sh` `safe_name()` (`RULE-027`).
@@ -1689,6 +1737,23 @@ fn contains_html_extension_hint(line: &[u8]) -> bool {
             if after.is_none_or(|byte| !byte.is_ascii_alphanumeric()) {
                 return true;
             }
+        }
+        cursor = ext_start;
+    }
+    false
+}
+
+/// Allocation-free NEON pre-filter scanning for `.md` extensions (case-insensitive).
+fn contains_md_extension_hint(line: &[u8]) -> bool {
+    let mut cursor = 0usize;
+    while let Some(rel_dot) = simd::find_byte(&line[cursor..], b'.') {
+        let ext_start = cursor + rel_dot + 1;
+        let tail = &line[ext_start..];
+        if tail.len() >= 2
+            && tail[..2].eq_ignore_ascii_case(b"md")
+            && tail.get(2).is_none_or(|byte| !byte.is_ascii_alphanumeric())
+        {
+            return true;
         }
         cursor = ext_start;
     }

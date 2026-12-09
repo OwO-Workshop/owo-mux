@@ -490,6 +490,7 @@ fn resolves_single_file_renderable_images_svg_and_pdf_with_strict_confinement()
         ("hero.webp", "image/webp", "IMG"),
         ("anim.gif", "image/gif", "IMG"),
         ("spec.pdf", "application/pdf", "PDF"),
+        ("notes.md", "text/plain; charset=utf-8", "MD"),
     ];
 
     for (filename, expected_mime, expected_badge) in cases {
@@ -511,7 +512,7 @@ fn resolves_single_file_renderable_images_svg_and_pdf_with_strict_confinement()
         );
     }
 
-    for rejected in ["notes.md", "main.rs", "data.json"] {
+    for rejected in ["main.rs", "data.json"] {
         let path = fixture.write_file(rejected, b"nope")?;
         let canonical = fs::canonicalize(&path)?;
         assert_eq!(
