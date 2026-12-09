@@ -2950,13 +2950,9 @@ impl CockpitShell {
             self.clipboard_writer.write(clipboard_text);
         }
 
-        let repo_synced = self.sync_active_session_repo_if_cwd_changed(cx);
-        if repo_synced {
+        if self.sync_active_session_repo_if_cwd_changed(cx) {
             inputs.repo_sync_changed = true;
-        } else if should_sync_status_bar_usage_poll_after_repo_check(
-            repo_synced,
-            inputs.chrome_dirty,
-        ) {
+        } else if inputs.chrome_dirty && self.status_bar_usage_poll_target_changed() {
             self.sync_status_bar_usage_poll_task(cx);
         }
 
@@ -10118,12 +10114,48 @@ impl CockpitShell {
             .unwrap_or(QuotaProvider::None)
     }
 
+    /// Returns `true` when the active status-bar poll target (`host`, `provider`, `session`) or
+    /// polling eligibility changed since `status_bar_usage_poll_task` was last synced, preventing
+    /// frequent `chrome_dirty` ticks (e.g. spinner OSC titles) from cancelling in-flight probes.
+    fn status_bar_usage_poll_target_changed(&self) -> bool {
+        let needs_polling = self.status_bar_needs_usage_polling();
+        let current = (
+            self.status_bar_usage_poll_host_id.as_ref(),
+            self.status_bar_usage_poll_provider,
+            self.status_bar_usage_poll_session_id,
+        );
+        if !needs_polling {
+            return status_bar_poll_target_changed(
+                false,
+                self.status_bar_usage_poll_task.is_some(),
+                current,
+                None,
+            );
+        }
+        let target_host_id = self.active_status_bar_host_id();
+        let target_provider = self.active_status_bar_quota_provider();
+        let active_structured_session_id = self
+            .active_structured_context_target()
+            .map(|(session_id, _)| session_id);
+        status_bar_poll_target_changed(
+            true,
+            self.status_bar_usage_poll_task.is_some(),
+            current,
+            Some((&target_host_id, target_provider, active_structured_session_id)),
+        )
+    }
+
     /// Returns `true` when the Bottom Status Bar should refresh plan usage for `(target_host_id, provider)`.
     fn status_bar_needs_plan_usage_polling(
         &self,
         target_host_id: &HostId,
         provider: QuotaProvider,
     ) -> bool {
+        if !self.bridges_config.usage_pill_enabled
+            || !self.app_settings.status_bar.needs_usage_cache()
+        {
+            return false;
+        }
         let is_local_host = target_host_id == self.runtime.local_host_id();
         let local_cache_present = is_local_host
             && provider == QuotaProvider::Claude
@@ -10132,8 +10164,8 @@ impl CockpitShell {
             && provider == QuotaProvider::Claude
             && self.active_structured_context_target().is_some();
         should_poll_plan_usage_for_provider(
-            self.bridges_config.usage_pill_enabled,
-            self.app_settings.status_bar.needs_usage_cache(),
+            true,
+            true,
             is_local_host,
             provider,
             local_cache_present,
@@ -25495,13 +25527,26 @@ fn reconcile_local_session_artifacts<S: SessionBackend, T: TerminalBackend>(
     outcome
 }
 
-/// Returns `true` when `pump_runtime_and_side_effects` should sync the status bar usage poller
-/// after an in-place chrome change (such as `Shell -> agent` detection) without a `cwd` change.
-const fn should_sync_status_bar_usage_poll_after_repo_check(
-    repo_synced: bool,
-    chrome_dirty: bool,
+/// Returns `true` when `sync_status_bar_usage_poll_task` must run on a `chrome_dirty` tick:
+/// either polling eligibility flipped, no task is running yet, or `(host, provider, session)` changed.
+fn status_bar_poll_target_changed(
+    needs_polling: bool,
+    task_running: bool,
+    current: (Option<&HostId>, Option<QuotaProvider>, Option<SessionId>),
+    next: Option<(&HostId, QuotaProvider, Option<SessionId>)>,
 ) -> bool {
-    !repo_synced && chrome_dirty
+    if !needs_polling {
+        return task_running;
+    }
+    if !task_running {
+        return true;
+    }
+    let Some((next_host, next_provider, next_session)) = next else {
+        return true;
+    };
+    current.0 != Some(next_host)
+        || current.1 != Some(next_provider)
+        || current.2 != next_session
 }
 
 /// Returns `true` when the Bottom Status Bar should poll plan quota for `(is_local_host, provider)`.
@@ -29845,15 +29890,42 @@ command = "true"
 
     #[test]
     fn in_place_agent_detection_and_local_claude_hook_polling_guards() {
-        // In-place Shell -> agent transition sets chrome_dirty without changing cwd (repo_synced == false).
-        assert!(should_sync_status_bar_usage_poll_after_repo_check(
-            false, true
+        let host = HostId::new("local");
+        let sid = SessionId::new(1);
+
+        // In-place Shell -> agent transition without cwd change: task not yet running -> must sync.
+        assert!(status_bar_poll_target_changed(
+            true,
+            false,
+            (None, None, None),
+            Some((&host, QuotaProvider::Claude, Some(sid))),
         ));
-        assert!(!should_sync_status_bar_usage_poll_after_repo_check(
-            true, true
+        // Running task with Shell (None, None) transitions in-place to Claude -> target changed -> must sync.
+        assert!(status_bar_poll_target_changed(
+            true,
+            true,
+            (Some(&host), Some(QuotaProvider::None), None),
+            Some((&host, QuotaProvider::Claude, Some(sid))),
         ));
-        assert!(!should_sync_status_bar_usage_poll_after_repo_check(
-            false, false
+        // Subsequent chrome_dirty ticks (e.g. spinner OSC titles) with unchanged target -> must NOT cancel in-flight probe.
+        assert!(!status_bar_poll_target_changed(
+            true,
+            true,
+            (Some(&host), Some(QuotaProvider::Claude), Some(sid)),
+            Some((&host, QuotaProvider::Claude, Some(sid))),
+        ));
+        // Polling no longer needed while task is running -> must sync to stop task.
+        assert!(status_bar_poll_target_changed(
+            false,
+            true,
+            (Some(&host), Some(QuotaProvider::Claude), Some(sid)),
+            None,
+        ));
+        assert!(!status_bar_poll_target_changed(
+            false,
+            false,
+            (None, None, None),
+            None,
         ));
 
         // Local Claude polls plan usage when hook/structured target is present even without usage.txt/usage.toml.

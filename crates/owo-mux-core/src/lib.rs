@@ -471,8 +471,7 @@ pub use system_metrics::{
     resolve_agy_conversation_ids_from_map, resolve_owo_home_from_env,
     save_claude_hook_telemetry_to_home, select_agy_quota_pool_for_model,
     update_claude_hook_telemetry_in_home, usage_cache_candidate_paths,
-    usage_cache_candidate_paths_with_env, usage_percent,
-    usage_toml_cache_candidate_paths_with_env, usage_toml_section_for_provider,
+    usage_cache_candidate_paths_with_env, usage_percent, usage_toml_cache_candidate_paths_with_env,
 };
 pub use telemetry::{
     FOOTER_TELEMETRY_TAIL_ROWS, FooterScanResult, TELEMETRY_POLL_INTERVAL_MS,

@@ -647,16 +647,6 @@ pub fn resolve_owo_home_from_env(owo_home_env: Option<&str>, home_dir: &Path) ->
     canonical
 }
 
-/// Returns the canonical `usage.toml` section name for `provider`, or `None` when the provider has no quota cache.
-pub const fn usage_toml_section_for_provider(provider: QuotaProvider) -> Option<&'static str> {
-    match provider {
-        QuotaProvider::Claude => Some("claude"),
-        QuotaProvider::Antigravity => Some("agy"),
-        QuotaProvider::Codex => Some("codex"),
-        QuotaProvider::None => None,
-    }
-}
-
 /// Resolves ordered unified per-agent `usage.toml` candidate paths honoring `$OWO_HOME`, `~/.owo`, and `~/context`.
 ///
 /// When `explicit_override` is `Some`, returns only that configured path so a misconfigured or unsafe
@@ -2096,17 +2086,18 @@ pub fn project_status_bar_for_agent(
 }
 
 /// Shared POSIX shell fragment emitting `===USAGE===` from `$OWO_HOME`, `~/.owo`, `~/context`
-/// (`usage.toml` preferred before legacy `usage.txt`), and optionally emitting `===AGY_USAGE===`
-/// via `agy usage --json` when the cache is missing, unreadable, or stale (`> USAGE_STALE_THRESHOLD_SECS`) (`RULE-027`).
+/// (`usage.toml` containing `[claude]` preferred before legacy `usage.txt`), and optionally emitting
+/// `===AGY_USAGE===` via `agy usage --json` when the cache is missing, unreadable, or stale (`> USAGE_STALE_THRESHOLD_SECS`) (`RULE-027`).
 fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String {
+    let toml_has_claude = "grep -Eq '^[[:space:]]*\\[claude\\][[:space:]]*(#.*)?\\r?$'";
     if !include_agy_usage_fallback {
         return format!(
             "echo '{REMOTE_METRICS_SECTION_USAGE}'; \
-            if [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ]; then \
+            if [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ] && {toml_has_claude} \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; then \
                 cat \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; \
-            elif [ -s \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ]; then \
+            elif [ -s \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ] && {toml_has_claude} \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; then \
                 cat \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; \
-            elif [ -s \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" ]; then \
+            elif [ -s \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" ] && {toml_has_claude} \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" 2>/dev/null; then \
                 cat \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
             elif [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
                 cat \"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\" 2>/dev/null; \
@@ -2116,7 +2107,7 @@ fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String 
                 cat \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
             elif [ -s \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
                 cat \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
-            elif [ -e \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ] || [ -e \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+            elif [ -e \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
                 true; \
             else \
                 echo '{REMOTE_USAGE_MISSING_SENTINEL}'; \
@@ -2127,13 +2118,13 @@ fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String 
     format!(
         "echo '{REMOTE_METRICS_SECTION_USAGE}'; \
         USAGE_FILE=''; \
-        if [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ]; then \
+        if [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ] && {toml_has_claude} \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; then \
             USAGE_FILE=\"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\"; \
             cat \"$USAGE_FILE\" 2>/dev/null; \
-        elif [ -s \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ]; then \
+        elif [ -s \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ] && {toml_has_claude} \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; then \
             USAGE_FILE=\"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\"; \
             cat \"$USAGE_FILE\" 2>/dev/null; \
-        elif [ -s \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" ]; then \
+        elif [ -s \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" ] && {toml_has_claude} \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" 2>/dev/null; then \
             USAGE_FILE=\"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\"; \
             cat \"$USAGE_FILE\" 2>/dev/null; \
         elif [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
@@ -2148,7 +2139,7 @@ fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String 
         elif [ -s \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
             USAGE_FILE=\"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\"; \
             cat \"$USAGE_FILE\" 2>/dev/null; \
-        elif [ -e \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ] || [ -e \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+        elif [ -e \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
             true; \
         else \
             echo '{REMOTE_USAGE_MISSING_SENTINEL}'; \
@@ -2156,7 +2147,7 @@ fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String 
         NEED_AGY_USAGE=1; \
         if [ -n \"$USAGE_FILE\" ]; then \
             case \"$USAGE_FILE\" in \
-                *.toml) U_EPOCH=$(awk '/^\\[claude\\]$/ {{in_c=1; next}} /^\\[/ {{in_c=0}} in_c && /^epoch_secs[[:space:]]*=/ {{sub(/^[^=]*=[[:space:]]*/, \"\"); sub(/[^0-9].*/, \"\"); if ($0 ~ /^[0-9]+$/) {{print; exit}}}}' \"$USAGE_FILE\" 2>/dev/null) ;; \
+                *.toml) U_EPOCH=$(awk '{{gsub(/\\r/, \"\")}} /^[[:space:]]*\\[claude\\][[:space:]]*(#.*)?$/ {{in_c=1; next}} /^[[:space:]]*\\[/ {{in_c=0}} in_c && /^[[:space:]]*epoch_secs[[:space:]]*=/ {{sub(/^[^=]*=[[:space:]]*/, \"\"); sub(/[^0-9].*/, \"\"); if ($0 ~ /^[0-9]+$/) {{print; exit}}}}' \"$USAGE_FILE\" 2>/dev/null) ;; \
                 *) USAGE_LINE=$(awk 'NF {{print; exit}}' \"$USAGE_FILE\" 2>/dev/null); U_EPOCH=$(printf '%s' \"$USAGE_LINE\" | awk -F '\\t' 'NF >= 6 && $1 ~ /^[0-9]+$/ && ($2 != \"\" || $4 != \"\") && $6 != \"\" {{print $1; exit}}') ;; \
             esac; \
             if [ -n \"$U_EPOCH\" ]; then \
@@ -2884,6 +2875,13 @@ fn parse_usage_cache_section(sections: &BTreeMap<&str, String>) -> UsageCacheSta
         UsageCacheState::Missing
     } else if let Some(parsed) = parse_usage_cache_text(usage_raw, "claude") {
         UsageCacheState::Available(parsed)
+    } else if !toml_has_section(usage_raw, "claude")
+        && usage_raw.lines().any(|line| {
+            let s = strip_toml_comment(line).trim();
+            s.starts_with('[') && s.ends_with(']')
+        })
+    {
+        UsageCacheState::Missing
     } else {
         UsageCacheState::Unreadable
     }

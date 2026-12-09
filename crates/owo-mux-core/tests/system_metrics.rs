@@ -12,7 +12,7 @@ use owo_mux_core::{
     parse_collected_metrics_output, parse_cpu_ticks, parse_df_storage, parse_linux_meminfo,
     parse_macos_memory, parse_macos_swap_usage, parse_ps_memory_by_process, parse_top_cpu_usage,
     parse_usage_toml_section, parse_usage_tsv, serialize_app_settings,
-    usage_cache_candidate_paths, usage_percent, usage_toml_section_for_provider,
+    usage_cache_candidate_paths, usage_percent,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -4230,7 +4230,7 @@ fn parse_usage_tsv_accepts_blank_5h_with_valid_7d_and_reflexive_eq() -> TestResu
 
 #[test]
 fn usage_toml_per_agent_parsing_isolation_and_usage_txt_fallback() -> TestResult {
-    use owo_mux_core::{QuotaProvider, QuotaWindowState};
+    use owo_mux_core::QuotaWindowState;
     let full_toml = r#"
 [claude]
 epoch_secs = 1796437887
@@ -4254,19 +4254,6 @@ seven_day_percent = 30.0
 seven_day_reset = "4d1h"
 pace_percent = 4
 "#;
-    assert_eq!(
-        usage_toml_section_for_provider(QuotaProvider::Claude),
-        Some("claude")
-    );
-    assert_eq!(
-        usage_toml_section_for_provider(QuotaProvider::Codex),
-        Some("codex")
-    );
-    assert_eq!(
-        usage_toml_section_for_provider(QuotaProvider::Antigravity),
-        Some("agy")
-    );
-    assert_eq!(usage_toml_section_for_provider(QuotaProvider::None), None);
 
     let claude = parse_usage_toml_section(full_toml, "claude")
         .ok_or("expected [claude] section to parse")?;
@@ -4339,10 +4326,15 @@ pace_percent = 10
         UsageCacheState::Available(claude.clone())
     );
 
-    // Remote ===USAGE=== parser also parses TOML [claude].
+    // Remote ===USAGE=== parser also parses TOML [claude] and treats non-Claude TOML as Missing.
     let remote_out = format!("===EPOCH===\n1796437900\n===USAGE===\n{full_toml}");
     let (remote_state, _) = owo_mux_core::parse_collected_usage_output(&remote_out, 1_796_437_900);
     assert_eq!(remote_state, UsageCacheState::Available(claude));
+    let remote_codex_only =
+        "===EPOCH===\n1796437900\n===USAGE===\n[codex]\nepoch_secs = 9999\nseven_day_percent = 99\n";
+    let (remote_codex_state, _) =
+        owo_mux_core::parse_collected_usage_output(remote_codex_only, 1_796_437_900);
+    assert_eq!(remote_codex_state, UsageCacheState::Missing);
 
     let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())
