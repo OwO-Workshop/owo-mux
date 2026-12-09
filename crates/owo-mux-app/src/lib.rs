@@ -89,11 +89,11 @@ pub use sim_fixture::{
 };
 pub use wakeup::{WakeupReceiver, WakeupSignal, wakeup_channel};
 pub use worktree_dispatch::{
-    DispatchSpawnCommand, PreparedWorktree, build_dispatch_spawn_command,
-    build_remote_git_probe_command, build_remote_git_probe_ssh_args, build_remote_worktree_script,
-    classify_remote_git_probe_output, decode_working_directory_path, discover_git_repo_from_dir,
-    discover_remote_git_repo_from_dir, prepare_worktree_for_host, resolve_worktree_setup_hook,
-    shell_single_quote,
+    DispatchSpawnCommand, PreparedWorktree, build_agent_spawn_command,
+    build_dispatch_spawn_command, build_remote_git_probe_command, build_remote_git_probe_ssh_args,
+    build_remote_worktree_script, classify_remote_git_probe_output, decode_working_directory_path,
+    discover_git_repo_from_dir, discover_remote_git_repo_from_dir, prepare_worktree_for_host,
+    resolve_worktree_setup_hook, shell_single_quote,
 };
 
 actions!(

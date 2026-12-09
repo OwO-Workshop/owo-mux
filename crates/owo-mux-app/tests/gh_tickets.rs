@@ -484,10 +484,12 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
 
     let remote_host = Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox");
     let remote_spawn = build_dispatch_spawn_command(&plan, &remote_host, "/bin/zsh");
-    assert_eq!(remote_spawn.program.as_deref(), Some("/bin/zsh"));
+    assert_eq!(remote_spawn.program, None);
     assert_eq!(remote_spawn.args[0], "-l");
-    assert_eq!(remote_spawn.args[1], "-c");
-    assert!(remote_spawn.args[2].contains("agy"));
+    assert_eq!(remote_spawn.args[1], "-i");
+    assert_eq!(remote_spawn.args[2], "-m");
+    assert_eq!(remote_spawn.args[3], "-c");
+    assert!(remote_spawn.args[4].contains("agy"));
     assert_eq!(
         remote_spawn.working_directory.as_deref(),
         Some(plan.worktree_path.as_str())
@@ -527,10 +529,12 @@ prompt_args = []
 
     let custom_remote_spawn =
         build_dispatch_spawn_command(&custom_empty_plan, &remote_host, "/bin/zsh");
-    assert_eq!(custom_remote_spawn.program.as_deref(), Some("/bin/zsh"));
-    assert_eq!(custom_remote_spawn.args.len(), 3);
-    assert!(custom_remote_spawn.args[2].contains("'mybot'"));
-    assert!(!custom_remote_spawn.args[2].contains("'mybot' '-l'"));
+    assert_eq!(custom_remote_spawn.program, None);
+    assert_eq!(custom_remote_spawn.args.len(), 5);
+    assert_eq!(custom_remote_spawn.args[1], "-i");
+    assert_eq!(custom_remote_spawn.args[2], "-m");
+    assert!(custom_remote_spawn.args[4].contains("'mybot'"));
+    assert!(!custom_remote_spawn.args[4].contains("'mybot' '-l'"));
 
     let _ = fs::remove_dir_all(&sandbox_root);
     Ok(())
