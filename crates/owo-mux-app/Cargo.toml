@@ -31,6 +31,11 @@ name = "macos_dnd_headless"
 harness = false
 
 [[test]]
+name = "macos_dnd_gpui_headless"
+harness = false
+required-features = ["sim-harness"]
+
+[[test]]
 name = "owo_mux_smoke_e2e"
 required-features = ["sim-harness"]
 
@@ -101,6 +106,9 @@ objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["WKN
 
 [dev-dependencies]
 owo-mux-core = { path = "../owo-mux-core", features = ["sim"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSFilePromiseProvider"] }
 
 [lints]
 workspace = true

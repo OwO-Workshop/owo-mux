@@ -328,11 +328,12 @@ fi
 
 # Default built-in verification: drive MCP tools/call flows and validate Metal PNG screenshots.
 python3 -I - "${SOCKET_PATH}" "${SHOT_DIR}" <<'PY'
-import json, os, socket, sys
+import json, os, socket, struct, sys, zlib
 
 sock_path = sys.argv[1]
 shot_dir = sys.argv[2]
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MIN_DISTINCT_RGB_COLORS = 16
 req_id = 10
 
 def rpc(method, params):
@@ -369,32 +370,162 @@ def call_tool(name, arguments=None):
                 return json.loads(item["text"])
     return res
 
+def paeth_predictor(a, b, c):
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+def decode_png_rgb_rows(path):
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if len(data) < 33 or data[:8] != PNG_MAGIC:
+        raise RuntimeError(f"invalid PNG magic in {path}")
+    pos = 8
+    width = height = bit_depth = color_type = interlace = None
+    idat_parts = []
+    while pos + 8 <= len(data):
+        length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
+        pos += 8
+        chunk = data[pos:pos + length]
+        pos += length + 4
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", chunk)
+        elif ctype == b"IDAT":
+            idat_parts.append(chunk)
+        elif ctype == b"IEND":
+            break
+    if not width or not height or bit_depth != 8 or interlace != 0:
+        raise RuntimeError(
+            f"unsupported PNG header in {path}: {width}x{height} depth={bit_depth} color={color_type} interlace={interlace}"
+        )
+    bpp_map = {0: 1, 2: 3, 4: 2, 6: 4}
+    if color_type not in bpp_map:
+        raise RuntimeError(f"unsupported PNG color_type={color_type} in {path}")
+    bpp = bpp_map[color_type]
+    stride = width * bpp
+    raw = zlib.decompress(b"".join(idat_parts))
+    expected_len = (stride + 1) * height
+    if len(raw) < expected_len:
+        raise RuntimeError(f"truncated PNG IDAT in {path}: got {len(raw)}, need {expected_len}")
+
+    rows = []
+    prev = bytes(stride)
+    offset = 0
+    for _ in range(height):
+        filt = raw[offset]
+        offset += 1
+        scan = raw[offset:offset + stride]
+        offset += stride
+        if filt == 0:
+            cur = bytes(scan)
+        elif filt == 1:
+            buf = bytearray(scan)
+            for i in range(bpp, stride):
+                buf[i] = (buf[i] + buf[i - bpp]) & 0xFF
+            cur = bytes(buf)
+        elif filt == 2:
+            buf = bytearray(stride)
+            for i in range(stride):
+                buf[i] = (scan[i] + prev[i]) & 0xFF
+            cur = bytes(buf)
+        elif filt == 3:
+            buf = bytearray(stride)
+            for i in range(stride):
+                left = buf[i - bpp] if i >= bpp else 0
+                buf[i] = (scan[i] + ((left + prev[i]) >> 1)) & 0xFF
+            cur = bytes(buf)
+        elif filt == 4:
+            buf = bytearray(stride)
+            for i in range(stride):
+                left = buf[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                buf[i] = (scan[i] + paeth_predictor(left, up, up_left)) & 0xFF
+            cur = bytes(buf)
+        else:
+            raise RuntimeError(f"unknown PNG filter {filt} in {path}")
+        rows.append(cur)
+        prev = cur
+    return width, height, bpp, rows
+
+def count_distinct_rgb_colors(width, height, bpp, rows):
+    colors = set()
+    # Sample evenly across large frames to stay sub-second in pure stdlib Python while remaining exact on small frames.
+    step_y = max(1, height // 256)
+    step_x = max(1, width // 256)
+    for y in range(0, height, step_y):
+        row = rows[y]
+        for x in range(0, width, step_x):
+            idx = x * bpp
+            if bpp >= 3:
+                colors.add((row[idx], row[idx + 1], row[idx + 2]))
+            else:
+                v = row[idx]
+                colors.add((v, v, v))
+    return len(colors)
+
+def diff_png_frames(frame_a, frame_b):
+    wa, ha, bpp_a, rows_a = frame_a
+    wb, hb, bpp_b, rows_b = frame_b
+    if (wa, ha, bpp_a) != (wb, hb, bpp_b):
+        return max(wa * ha, wb * hb), 1.0
+    diff_pixels = 0
+    for row_a, row_b in zip(rows_a, rows_b):
+        if row_a == row_b:
+            continue
+        for idx in range(0, len(row_a), bpp_a):
+            if bpp_a >= 3:
+                if row_a[idx:idx + 3] != row_b[idx:idx + 3]:
+                    diff_pixels += 1
+            elif row_a[idx] != row_b[idx]:
+                diff_pixels += 1
+    total_pixels = wa * ha
+    return diff_pixels, (diff_pixels / total_pixels) if total_pixels else 0.0
+
 def capture_and_verify(filename):
     out_path = os.path.join(shot_dir, filename)
     res = call_tool("capture_screenshot", {"window": "main", "output": out_path})
     if not os.path.isfile(out_path):
         raise RuntimeError(f"screenshot file missing: {out_path}")
-    with open(out_path, "rb") as fh:
-        header = fh.read(8)
-    if header != PNG_MAGIC:
-        raise RuntimeError(f"invalid PNG magic in {out_path}: {header!r}")
     size_bytes = os.path.getsize(out_path)
     width = res.get("width", 0)
     height = res.get("height", 0)
     if size_bytes <= 8 or width <= 0 or height <= 0:
         raise RuntimeError(f"invalid screenshot metadata for {out_path}: {res}")
-    return {
+    decoded = decode_png_rgb_rows(out_path)
+    distinct_colors = count_distinct_rgb_colors(*decoded)
+    if distinct_colors < MIN_DISTINCT_RGB_COLORS:
+        raise RuntimeError(
+            f"screenshot {filename} failed color-diversity gate: {distinct_colors} distinct RGB colors < {MIN_DISTINCT_RGB_COLORS}"
+        )
+    meta = {
         "file": filename,
         "path": out_path,
         "bytes": size_bytes,
         "width": width,
         "height": height,
         "backend": res.get("backend", "unknown"),
+        "distinct_rgb_colors": distinct_colors,
     }
+    return meta, decoded
 
 health = rpc("health", {})
 state = call_tool("get_state")
-shots = [capture_and_verify("01-initial.png")]
+shots = []
+decoded_frames = []
+
+def record_shot(filename):
+    meta, decoded = capture_and_verify(filename)
+    shots.append(meta)
+    decoded_frames.append((filename, decoded))
+
+record_shot("01-initial.png")
 
 created = call_tool("create_session", {"host_id": "local", "title": "headless-verify"})
 created_id = created.get("session_id")
@@ -404,16 +535,30 @@ sessions_res = call_tool("list_sessions")
 sessions = sessions_res.get("sessions", sessions_res) if isinstance(sessions_res, dict) else sessions_res
 if not any(isinstance(s, dict) and s.get("session_id") == created_id for s in sessions):
     raise RuntimeError(f"created session {created_id} missing from list_sessions: {sessions_res}")
-shots.append(capture_and_verify("02-session-created.png"))
+record_shot("02-session-created.png")
 
 call_tool("toggle_panel", {"slot": "artifact"})
-shots.append(capture_and_verify("03-panel-toggled.png"))
+record_shot("03-panel-toggled.png")
 
 call_tool("send_toast", {"title": "Headless Verify", "body": "In-process Metal capture gate", "kind": "info"})
-shots.append(capture_and_verify("04-toast.png"))
+record_shot("04-toast.png")
 call_tool("dismiss_toasts")
 
 call_tool("close_session", {"session_id": created_id})
+
+frame_diffs = []
+for (name_a, frame_a), (name_b, frame_b) in zip(decoded_frames, decoded_frames[1:]):
+    diff_pixels, diff_ratio = diff_png_frames(frame_a, frame_b)
+    if diff_pixels <= 0:
+        raise RuntimeError(
+            f"frame-to-frame pixel-diff gate failed: {name_a} and {name_b} are pixel-identical (diff_pixels=0)"
+        )
+    frame_diffs.append({
+        "from": name_a,
+        "to": name_b,
+        "diff_pixels": diff_pixels,
+        "diff_ratio": round(diff_ratio, 6),
+    })
 
 report = {
     "status": "ok",
@@ -421,6 +566,7 @@ report = {
     "initial_session_count": len(state.get("sessions", [])) if isinstance(state, dict) else 0,
     "created_session_id": created_id,
     "screenshots": shots,
+    "frame_diffs": frame_diffs,
 }
 report_path = os.path.join(shot_dir, "report.json")
 with open(report_path, "w", encoding="utf-8") as fh:
