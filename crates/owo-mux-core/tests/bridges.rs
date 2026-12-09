@@ -1107,8 +1107,9 @@ fn speak_owod_event_driven_mode_suppresses_polling_and_falls_back_when_stopped()
     let mut live = SpeakLiveEventState::default();
     assert!(!live.owod_subscribed);
 
-    // 1. With owod connected & subscribed to speak.*, timer polls are suppressed (0 wakeups).
+    // 1. Subscribing schedules a one-shot resync, then suppresses timer polls (0 wakeups).
     live.set_owod_subscribed(true);
+    assert!(live.take_pending_refresh());
     assert_eq!(
         evaluate_speak_refresh_tick_with_owod(
             live.owod_subscribed,
@@ -1135,6 +1136,21 @@ fn speak_owod_event_driven_mode_suppresses_polling_and_falls_back_when_stopped()
             60_000,
         ),
         None
+    );
+    // Passive install probe still runs when tab is disabled.
+    assert_eq!(
+        speak_next_deadline_ms_with_owod(
+            live.owod_subscribed,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            Some(1_000),
+            1_500,
+        ),
+        Some(1_000 + SPEAK_BG_PROBE_INTERVAL_MS)
     );
 
     // 2. Inbound speak.* event.emit updates metadata state and schedules immediate refresh.

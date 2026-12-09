@@ -1190,11 +1190,15 @@ pub struct SpeakLiveEventState {
 }
 
 impl SpeakLiveEventState {
-    /// Updates live `owod` `speak.*` subscription status. Disconnecting clears `pending_refresh`
-    /// so Pillar 1 timer polling takes over immediately without dropping updates.
+    /// Updates live `owod` `speak.*` subscription status. Subscribing triggers a one-shot resync
+    /// for events missed prior to connect; disconnecting clears `pending_refresh` so Pillar 1
+    /// timer polling takes over immediately.
     pub fn set_owod_subscribed(&mut self, subscribed: bool) {
+        let was_subscribed = self.owod_subscribed;
         self.owod_subscribed = subscribed;
-        if !subscribed {
+        if subscribed && !was_subscribed {
+            self.pending_refresh = true;
+        } else if !subscribed {
             self.pending_refresh = false;
         }
     }
@@ -1279,7 +1283,14 @@ pub const fn speak_next_deadline_ms_with_owod(
     now_ms: u64,
 ) -> Option<u64> {
     if owod_subscribed {
-        return if enabled && !in_flight && pending_event_refresh {
+        if !enabled {
+            let install_deadline = match last_install_probe_ms {
+                Some(last) => last.saturating_add(SPEAK_BG_PROBE_INTERVAL_MS),
+                None => now_ms,
+            };
+            return Some(install_deadline);
+        }
+        return if !in_flight && pending_event_refresh {
             Some(now_ms)
         } else {
             None

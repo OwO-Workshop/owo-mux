@@ -989,11 +989,12 @@ fn speak_event_subscription_drives_live_updates_and_falls_back_on_disconnect() -
 #[test]
 fn mux_session_attention_event_enforces_4kib_limit_rejects_secrets_and_emits_over_owod_sock()
 -> TestResult {
-    // 1. Valid metadata-only payload is <= 4_096 B and contains zero PTY text or secrets.
+    // 1. Valid metadata-only payload (including host aliases like "desk-mini") is <= 4_096 B and
+    // contains zero PTY text or secrets.
     let valid_event = MuxSessionAttentionEvent {
         session_id: 42,
         needs_attention: true,
-        host_id: "local".into(),
+        host_id: "desk-mini".into(),
         state: "needs_attention".into(),
         agent: Some("claude".into()),
         ts_ms: 1_700_000_000_000,

@@ -17,12 +17,13 @@ use owo_ctl::{
     AbilitiesGetResult, AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams,
     CommandInvokeResult, ConfigChangedParams, ConfigFile, CtlClient, CtlError, DirWatcher,
     Envelope, ErrorCode, ErrorObject, EventEmitParams, EventLaggedParams, EventSubscribeParams,
-    EventTopic, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams,
-    MAX_FRAME_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, PollInterest,
-    ProductAbilitiesRecord, ReadinessState, ReconnectMachine, RegisterParams, ServiceHealthStatus,
-    SubsystemHealth, ThemePreset as CtlThemePreset, ThemeSetParams, UpdateDrainParams,
-    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
-    is_valid_approval_id, read_frame, resolve_socket_path, wait_ready, write_frame,
+    EventSubscribeResult, EventTopic, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams,
+    HubDrainingParams, MAX_FRAME_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PeerRole, PollInterest, ProductAbilitiesRecord, ReadinessState, ReconnectMachine,
+    RegisterParams, ServiceHealthStatus, SubsystemHealth, ThemePreset as CtlThemePreset,
+    ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
+    UpdateReadinessParams, is_valid_approval_id, read_frame, resolve_socket_path, wait_ready,
+    write_frame,
 };
 use owo_mux_core::{
     ApprovalStatus, CANONICAL_DIRECT_SOCKET_DISPLAY, CapabilityTier, ControlCommand, ControlError,
@@ -31,6 +32,7 @@ use owo_mux_core::{
     SpeakEventKind, SpeakEventUpdate, StagedApprovalCard, ThemeOverrides, ThemePreset, UiHeartbeat,
     build_ability_manifest_json, classify_peer_origin_with_session, current_epoch_ms,
     default_app_control_socket_path, evaluate_ui_heartbeat, parse_json,
+    validate_speak_transcript_id,
 };
 use serde_json::{Map, Value};
 
@@ -440,10 +442,13 @@ pub fn contains_secret_in_json(value: &Value) -> bool {
 
     match value {
         Value::String(s) => {
-            SECRET_VALUE_PREFIXES
-                .iter()
-                .any(|prefix| s.contains(prefix))
-                || s.starts_with("Bearer ")
+            SECRET_VALUE_PREFIXES.iter().any(|prefix| {
+                if *prefix == "sk-" {
+                    contains_token_prefixed_by(s, prefix)
+                } else {
+                    s.contains(prefix)
+                }
+            }) || s.starts_with("Bearer ")
         }
         Value::Array(items) => items.iter().any(contains_secret_in_json),
         Value::Object(map) => map.iter().any(|(key, val)| {
@@ -584,6 +589,7 @@ fn run_client_loop(
                     &mut reconnect,
                 );
                 speak_events_subscribed.store(false, Ordering::Release);
+                clear_outbound_events(&outbound_events);
                 match outcome {
                     SessionExit::Shutdown | SessionExit::DrainedForUpdate => {
                         return;
@@ -732,11 +738,42 @@ fn run_connected_session(
     };
     if subscribe.validate().is_ok()
         && let Ok(Value::Object(sub_params)) = serde_json::to_value(&subscribe)
-        && client.call("event.subscribe", sub_params).is_ok()
     {
-        speak_events_subscribed.store(true, Ordering::Release);
+        match client.call("event.subscribe", sub_params) {
+            Ok(res_map) => {
+                match serde_json::from_value::<EventSubscribeResult>(Value::Object(res_map)) {
+                    Ok(parsed)
+                        if parsed
+                            .subscribed
+                            .iter()
+                            .any(|t| t == SPEAK_EVENT_SUBSCRIPTION_TOPIC) =>
+                    {
+                        speak_events_subscribed.store(true, Ordering::Release);
+                    }
+                    Ok(_) => {
+                        eprintln!(
+                            "owo-mux: owod event.subscribe response omitted {SPEAK_EVENT_SUBSCRIPTION_TOPIC}; keeping Pillar 1 fallback"
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "owo-mux: owod event.subscribe response malformed ({err}); keeping Pillar 1 fallback"
+                        );
+                    }
+                }
+            }
+            Err(CtlError::Io { .. } | CtlError::Timeout(_)) => {
+                return SessionExit::Disconnected;
+            }
+            Err(err) => {
+                eprintln!(
+                    "owo-mux: owod event.subscribe failed ({err}); keeping Pillar 1 fallback"
+                );
+            }
+        }
     }
 
+    clear_outbound_events(outbound_events);
     reconnect.on_handshake_complete();
     set_state(state, OwodClientState::Connected);
 
@@ -922,27 +959,42 @@ fn handle_inbound_notify(
             InboundAction::Continue
         }
         "event.emit" => {
-            if let Ok(parsed) = serde_json::from_value::<EventEmitParams>(Value::Object(params))
-                && parsed.validate().is_ok()
-                && !contains_secret_in_json(&Value::Object(parsed.payload.clone()))
-                && let Some(update) = project_speak_event_update(&parsed)
-                && let Some(ref callback) = config.on_speak_event
-            {
-                callback(&update);
+            match serde_json::from_value::<EventEmitParams>(Value::Object(params)) {
+                Ok(parsed) => {
+                    if let Err(err) = parsed.validate() {
+                        eprintln!("owo-mux: dropped invalid owod event.emit ({err})");
+                    } else if contains_secret_in_json(&Value::Object(parsed.payload.clone())) {
+                        eprintln!(
+                            "owo-mux: dropped owod event.emit rejected by RULE-036 secret scanner"
+                        );
+                    } else if let Some(update) = project_speak_event_update(&parsed)
+                        && let Some(ref callback) = config.on_speak_event
+                    {
+                        callback(&update);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("owo-mux: dropped malformed owod event.emit ({err})");
+                }
             }
             InboundAction::Continue
         }
         "event.lagged" => {
-            if serde_json::from_value::<EventLaggedParams>(Value::Object(params)).is_ok()
-                && let Some(ref callback) = config.on_speak_event
-            {
-                callback(&SpeakEventUpdate {
-                    kind: SpeakEventKind::Lagged,
-                    dictating: None,
-                    meeting_active: None,
-                    record_id: None,
-                    needs_refresh: true,
-                });
+            match serde_json::from_value::<EventLaggedParams>(Value::Object(params)) {
+                Ok(_) => {
+                    if let Some(ref callback) = config.on_speak_event {
+                        callback(&SpeakEventUpdate {
+                            kind: SpeakEventKind::Lagged,
+                            dictating: None,
+                            meeting_active: None,
+                            record_id: None,
+                            needs_refresh: true,
+                        });
+                    }
+                }
+                Err(err) => {
+                    eprintln!("owo-mux: dropped malformed owod event.lagged ({err})");
+                }
             }
             InboundAction::Continue
         }
@@ -1839,6 +1891,7 @@ fn project_speak_event_update(event: &EventEmitParams) -> Option<SpeakEventUpdat
         .payload
         .get("record_id")
         .and_then(Value::as_str)
+        .filter(|id| validate_speak_transcript_id(id).is_ok())
         .map(str::to_owned);
     Some(SpeakEventUpdate {
         kind,
@@ -1847,4 +1900,27 @@ fn project_speak_event_update(event: &EventEmitParams) -> Option<SpeakEventUpdat
         record_id,
         needs_refresh: true,
     })
+}
+
+fn contains_token_prefixed_by(haystack: &str, prefix: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].find(prefix) {
+        let abs = offset + pos;
+        let at_boundary = abs == 0
+            || !bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'_';
+        if at_boundary {
+            return true;
+        }
+        offset = abs + 1;
+    }
+    false
+}
+
+fn clear_outbound_events(outbound_events: &Arc<Mutex<VecDeque<EventEmitParams>>>) {
+    let mut queue = match outbound_events.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    queue.clear();
 }

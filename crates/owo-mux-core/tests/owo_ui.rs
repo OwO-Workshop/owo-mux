@@ -393,9 +393,26 @@ fn default_socket_path_follows_spec_2_1_order_and_darwin_temp_fallback() {
         Some(PathBuf::from("/var/folders/aa/bb/T/owo/ui.sock"))
     );
 
-    // 4. Rejects /tmp and /private/tmp fallbacks fail-closed.
+    // 4. Relative or > 103 B $OWO_RUNTIME_DIR falls through to step 2 ($HOME) before step 3.
+    assert_eq!(
+        default_owo_ui_socket_path_with(
+            Some(Path::new("relative/run")),
+            Some(short_home),
+            Some(darwin_tmp),
+            None
+        ),
+        Some(PathBuf::from(
+            "/Users/tester/Library/Application Support/owo/ui.sock"
+        ))
+    );
+
+    // 5. Rejects /tmp, //tmp, and /private/tmp fallbacks fail-closed.
     assert_eq!(
         default_owo_ui_socket_path_with(None, Some(&long_home), Some(Path::new("/tmp")), None),
+        None
+    );
+    assert_eq!(
+        default_owo_ui_socket_path_with(None, Some(&long_home), Some(Path::new("//tmp")), None),
         None
     );
     assert_eq!(

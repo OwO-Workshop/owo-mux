@@ -1121,28 +1121,25 @@ fn darwin_user_temp_dir() -> Option<PathBuf> {
     None
 }
 
-/// Returns `true` when `path` fits within `MAX_UNIX_SOCKET_PATH_BYTES` (`103` B), has no `..` or
-/// control bytes, and does not live under shared `/tmp` or `/private/tmp`.
+/// Returns `true` when `path` is absolute, fits within `MAX_UNIX_SOCKET_PATH_BYTES` (`103` B),
+/// has no `..` or control bytes, and does not live under shared `/tmp` or `/private/tmp`.
 fn is_valid_resolved_ui_socket_path(path: &Path) -> bool {
     let Some(raw) = path.to_str() else {
         return false;
     };
-    let trimmed = raw.trim_end_matches('/');
     !raw.is_empty()
+        && path.is_absolute()
         && raw.len() <= MAX_UNIX_SOCKET_PATH_BYTES
         && !raw.bytes().any(|b| b.is_ascii_control())
         && !path
             .components()
             .any(|component| matches!(component, Component::ParentDir))
-        && !(trimmed == "/tmp"
-            || trimmed.starts_with("/tmp/")
-            || trimmed == "/private/tmp"
-            || trimmed.starts_with("/private/tmp/"))
+        && !is_forbidden_system_tmp_path_components(path)
 }
 
 /// Resolves `ui.sock` in deterministic `SPEC.md` §2.1 order:
-/// 1. `$OWO_RUNTIME_DIR/ui.sock` (when set, non-empty, and `<= 103` B)
-/// 2. `~/Library/Application Support/owo/ui.sock` (when `<= 103` B)
+/// 1. `$OWO_RUNTIME_DIR/ui.sock` (when set, non-empty, absolute, and `<= 103` B)
+/// 2. `~/Library/Application Support/owo/ui.sock` (when absolute and `<= 103` B)
 /// 3. `<confstr(_CS_DARWIN_USER_TEMP_DIR)>/owo/ui.sock` fallback on macOS when `SUN_LEN > 103`
 ///    (never `/tmp` or `$TMPDIR`).
 pub fn default_owo_ui_socket_path() -> Option<PathBuf> {
@@ -1165,9 +1162,14 @@ pub fn default_owo_ui_socket_path_with(
     darwin_user_temp_dir: Option<&Path>,
     xdg_runtime_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    let primary = if let Some(runtime) = owo_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
-        Some(runtime.join("ui.sock"))
-    } else {
+    if let Some(runtime) = owo_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let candidate = runtime.join("ui.sock");
+        if is_valid_resolved_ui_socket_path(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    let default_candidate = {
         #[cfg(target_os = "macos")]
         {
             let _ = xdg_runtime_dir;
@@ -1182,11 +1184,10 @@ pub fn default_owo_ui_socket_path_with(
             }
         }
     };
-
-    if let Some(ref candidate) = primary
-        && is_valid_resolved_ui_socket_path(candidate)
+    if let Some(candidate) = default_candidate
+        && is_valid_resolved_ui_socket_path(&candidate)
     {
-        return Some(candidate.clone());
+        return Some(candidate);
     }
 
     if let Some(tmp_dir) = darwin_user_temp_dir.filter(|p| !p.as_os_str().is_empty()) {
@@ -1255,13 +1256,24 @@ fn is_executable_regular_file(path: &Path) -> bool {
     }
 }
 
+/// Returns `true` when `path` targets shared `/tmp` or `/private/tmp` via normalized components
+/// (defeats `//tmp/...` and `/private//tmp/...` slash-padding, `RULE-036`).
+fn is_forbidden_system_tmp_path_components(path: &Path) -> bool {
+    let mut normals = path.components().filter_map(|component| match component {
+        Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+        _ => None,
+    });
+    match normals.next().as_deref() {
+        Some("tmp") => true,
+        Some("private") => normals.next().as_deref() == Some("tmp"),
+        _ => false,
+    }
+}
+
 /// Returns `true` when `trimmed` targets shared `/tmp` or `/private/tmp` (`RULE-036`).
 #[cfg(unix)]
 fn is_forbidden_system_tmp_path(trimmed: &str) -> bool {
-    trimmed == "/tmp"
-        || trimmed.starts_with("/tmp/")
-        || trimmed == "/private/tmp"
-        || trimmed.starts_with("/private/tmp/")
+    is_forbidden_system_tmp_path_components(Path::new(trimmed))
 }
 
 /// Verifies `socket_path` (`lstat` non-symlink, Unix socket, owner UID, exact `0600`) and its `0700` non-symlink parent dir.
