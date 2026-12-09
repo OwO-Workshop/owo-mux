@@ -60,7 +60,9 @@ fn icon_pack_registry_covers_both_packs_unique_dense_indices_and_wire_id_round_t
     );
     assert_eq!(
         IconPackId::parse(concat!("code", "-buddy")),
-        Err(BuddyError::UnknownIconPack(concat!("code", "-buddy").into()))
+        Err(BuddyError::UnknownIconPack(
+            concat!("code", "-buddy").into()
+        ))
     );
     assert_eq!(IconPackId::parse("standard"), Ok(IconPackId::OwOStandard));
     assert_eq!(

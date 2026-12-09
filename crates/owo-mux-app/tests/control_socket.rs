@@ -6944,8 +6944,7 @@ fn ctl_session_register_app_surface_parses_and_enforces_mutual_exclusion() -> Te
 }
 
 #[test]
-fn control_socket_enforces_0700_owo_and_mux_dirs_0600_socket_and_rejects_symlinks()
--> TestResult {
+fn control_socket_enforces_0700_owo_and_mux_dirs_0600_socket_and_rejects_symlinks() -> TestResult {
     use owo_mux_app::control_socket::probe_control_socket_health;
     use owo_mux_core::{HealthStatus, default_app_control_socket_path};
 
@@ -7250,10 +7249,7 @@ fn control_socket_helper_pty_stages_approval_while_normal_pty_remains_blocked()
             .and_then(JsonValue::as_str),
         Some("prompt_user_required")
     );
-    assert_eq!(
-        staged_ids.lock().map_err(|_| "poisoned")?.len(),
-        1
-    );
+    assert_eq!(staged_ids.lock().map_err(|_| "poisoned")?.len(), 1);
 
     // 2. As the verified OwO Helper PTY, UnixControlClient::probe_server_stages_orchestrate()
     //    returns true so `owo-mux mcp` stdio advertises orchestrate tools and stages approvals.

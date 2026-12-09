@@ -3908,11 +3908,11 @@ fn parse_ctl_toast_args(
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
 ) -> Result<CliCommand, CliError> {
-    let action =
-        match consume_subcommand_token("owo-mux ctl toast", &mut cursor, &mut socket_path)? {
-            SubcommandScan::Help => return Ok(CliCommand::Help),
-            SubcommandScan::Token(token) => token,
-        };
+    let action = match consume_subcommand_token("owo-mux ctl toast", &mut cursor, &mut socket_path)?
+    {
+        SubcommandScan::Help => return Ok(CliCommand::Help),
+        SubcommandScan::Token(token) => token,
+    };
     match action.as_str() {
         "send" => parse_ctl_toast_send(cursor, socket_path),
         "dismiss" => parse_ctl_toast_dismiss(cursor, socket_path),
@@ -6750,9 +6750,7 @@ pub fn run_watch_stage_cli(
 }
 
 /// Resolves `control.sock` from an explicit CLI `--socket` override or `[mcp]` config defaults.
-fn resolve_cli_socket_path(
-    socket_path_override: Option<PathBuf>,
-) -> Result<PathBuf, ControlError> {
+fn resolve_cli_socket_path(socket_path_override: Option<PathBuf>) -> Result<PathBuf, ControlError> {
     match socket_path_override {
         Some(override_path) => McpConfig::default().resolve_socket_path(Some(&override_path)),
         None => {

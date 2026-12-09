@@ -804,9 +804,7 @@ fn tighten_owned_config_file_permissions(path: &Path) {
 fn tighten_owned_config_file_permissions(_path: &Path) {}
 
 /// Reads `path`, returning `Ok(None)` when absent or `Err((path, io_err))` on any other I/O failure (`RULE-027`).
-pub fn read_default_config_file(
-    path: &Path,
-) -> Result<Option<String>, (PathBuf, std::io::Error)> {
+pub fn read_default_config_file(path: &Path) -> Result<Option<String>, (PathBuf, std::io::Error)> {
     match std::fs::read_to_string(path) {
         Ok(content) => {
             tighten_owned_config_file_permissions(path);

@@ -1245,8 +1245,8 @@ fn gh_ticket_source_handles_no_remote_auth_and_cached_remote_404_boundaries()
 }
 
 #[test]
-fn worktree_setup_hook_runs_canonical_owo_mux_hook_and_ignores_legacy_path()
--> Result<(), CoreError> {
+fn worktree_setup_hook_runs_canonical_owo_mux_hook_and_ignores_legacy_path() -> Result<(), CoreError>
+{
     assert_eq!(DEFAULT_TERM_PROGRAM, "OwOMux");
 
     let unique = SystemTime::now()
@@ -1329,7 +1329,11 @@ fn worktree_setup_hook_runs_canonical_owo_mux_hook_and_ignores_legacy_path()
 
     let cfg_dir = sandbox_root.join("cfg");
     let primary_cfg = cfg_dir.join("owo/mux.toml");
-    assert!(load_tickets_config_from_path(&primary_cfg)?.watched_repos.is_empty());
+    assert!(
+        load_tickets_config_from_path(&primary_cfg)?
+            .watched_repos
+            .is_empty()
+    );
 
     fs::create_dir_all(cfg_dir.join("owo"))
         .map_err(|err| CoreError::backend("create primary cfg dir", err.to_string()))?;

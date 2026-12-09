@@ -754,14 +754,17 @@ watched_repos = ["owo-workshop/owo-mux"]
 }
 
 #[test]
-fn config_loader_reads_canonical_owo_mux_toml_only()
--> Result<(), Box<dyn std::error::Error>> {
+fn config_loader_reads_canonical_owo_mux_toml_only() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempConfigDir::new("canonical")?;
     let primary = dir.path.join("owo/mux.toml");
 
     let empty_cfg = OwoMuxConfig::load_from_path(&primary)?;
     assert!(empty_cfg.hosts.is_empty());
-    assert!(read_default_config_file(&primary).map_err(|(p, err)| format!("{}: {err}", p.display()))?.is_none());
+    assert!(
+        read_default_config_file(&primary)
+            .map_err(|(p, err)| format!("{}: {err}", p.display()))?
+            .is_none()
+    );
     assert!(!McpConfig::load_from_path(&primary)?.allow_orchestrate);
 
     fs::create_dir_all(dir.path.join("owo"))?;
