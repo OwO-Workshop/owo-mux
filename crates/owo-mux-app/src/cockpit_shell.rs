@@ -107,8 +107,8 @@ use owo_mux_core::{
     SessionTrackerWebViewAction, SystemMonitorHostSummary, SystemMonitorSnapshotInput,
     SystemMonitorWebViewAction, build_kanban_webview_snapshot,
     build_session_tracker_webview_snapshot, build_system_monitor_webview_snapshot,
-    built_in_surface_session_ids, default_workspace_presets_dir, is_built_in_surface_active,
-    list_workspace_presets, mux_settings_session_ids, mux_settings_ui_state, plan_mux_settings_open,
+    built_in_surface_session_ids, default_workspace_presets_dir, delete_workspace_preset,
+    is_built_in_surface_active, list_workspace_presets, mux_settings_session_ids, mux_settings_ui_state, plan_mux_settings_open,
     plan_preset_launch, resolve_workspace_preset_sessions, save_workspace_preset,
     snapshot_workspace_preset, WorkspacePreset,
 };
@@ -5603,10 +5603,14 @@ impl CockpitShell {
             }
             ControlCommand::SavePreset { slug, label } => {
                 match self.save_current_workspace_preset(&slug, label.as_deref()) {
-                    Ok((preset, path)) => (
-                        Ok(serialize_save_preset_payload(&preset, Some(&path))),
-                        false,
-                    ),
+                    Ok((preset, path)) => {
+                        self.refresh_app_menus(cx);
+                        self.refresh_open_session_tracker();
+                        (
+                            Ok(serialize_save_preset_payload(&preset, Some(&path))),
+                            false,
+                        )
+                    }
                     Err(err) => (Err(err), false),
                 }
             }
@@ -14283,6 +14287,9 @@ impl CockpitShell {
                 .iter()
                 .map(|folder| (folder.id.clone(), folder.name.clone()))
                 .collect();
+            let workspaces = default_workspace_presets_dir()
+                .and_then(|dir| list_workspace_presets(&dir).ok())
+                .unwrap_or_default();
             return build_session_tracker_webview_snapshot(&SessionTrackerSnapshotInput {
                 theme: self.theme_preset.as_str(),
                 sessions: controller.sessions(),
@@ -14291,6 +14298,7 @@ impl CockpitShell {
                 unattached_panes: &unattached,
                 history_entries: self.session_history.entries(),
                 live_sessions_by_pane: &live_sessions,
+                workspaces: &workspaces,
                 now_epoch_ms,
             });
         }
@@ -15033,6 +15041,113 @@ impl CockpitShell {
         let path = save_workspace_preset(&dir, slug, &preset)
             .map_err(|err| ControlError::ExecutionFailed(err.to_string()))?;
         Ok((preset, path))
+    }
+
+    /// Refreshes the native macOS application menu bar with current saved workspace presets.
+    pub(crate) fn refresh_app_menus(&self, cx: &mut Context<Self>) {
+        let presets = default_workspace_presets_dir()
+            .and_then(|dir| list_workspace_presets(&dir).ok())
+            .unwrap_or_default();
+        cx.set_menus(crate::build_app_menus_with_workspaces(&presets));
+    }
+
+    /// Launches a workspace preset by slug, showing a summary/error toast and refreshing the Manage view.
+    pub(crate) fn launch_workspace_preset_with_toast(&mut self, slug: &str, cx: &mut Context<Self>) {
+        match self.launch_workspace_preset(slug, cx) {
+            Ok((created_folders, created_sessions, skipped_sessions)) => {
+                let body = format!(
+                    "Created {} folder(s), {} session(s) ({} already open)",
+                    created_folders.len(),
+                    created_sessions.len(),
+                    skipped_sessions
+                );
+                let request = ToastRequest::new(
+                    ToastKind::Info,
+                    format!("Launched Workspace: {slug}"),
+                )
+                .with_body(body);
+                let _ = self.push_toast(request, cx);
+                self.refresh_open_session_tracker();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                let request = ToastRequest::new(
+                    ToastKind::Error,
+                    format!("Workspace preset `{slug}` failed"),
+                )
+                .with_body(err.to_string());
+                let _ = self.push_toast(request, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Saves the current open Sessions to `<slug>.toml`, refreshes the app menu & Manage view, and shows a toast.
+    pub(crate) fn save_workspace_preset_with_toast(
+        &mut self,
+        slug: &str,
+        label: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        match self.save_current_workspace_preset(slug, label) {
+            Ok((preset, path)) => {
+                self.refresh_app_menus(cx);
+                self.refresh_open_session_tracker();
+                let request = ToastRequest::new(
+                    ToastKind::Info,
+                    format!("Saved Workspace Preset: {}", preset.slug),
+                )
+                .with_body(format!(
+                    "Saved {} session(s) to {}",
+                    preset.sessions.len(),
+                    path.display()
+                ));
+                let _ = self.push_toast(request, cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                let request = ToastRequest::new(
+                    ToastKind::Error,
+                    "Couldn't save workspace preset",
+                )
+                .with_body(err.to_string());
+                let _ = self.push_toast(request, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Safely deletes `<slug>.toml`, refreshes the app menu & Manage view, and shows a toast.
+    fn delete_workspace_preset_with_toast(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let result = match default_workspace_presets_dir() {
+            Some(dir) => delete_workspace_preset(&dir, slug)
+                .map_err(|err| ControlError::ExecutionFailed(err.to_string())),
+            None => Err(ControlError::ExecutionFailed(
+                "cannot resolve ~/.config/owo/workspaces directory".into(),
+            )),
+        };
+        match result {
+            Ok(path) => {
+                self.refresh_app_menus(cx);
+                self.refresh_open_session_tracker();
+                let request = ToastRequest::new(
+                    ToastKind::Info,
+                    format!("Deleted Workspace Preset: {slug}"),
+                )
+                .with_body(format!("Removed {}", path.display()));
+                let _ = self.push_toast(request, cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                let request = ToastRequest::new(
+                    ToastKind::Error,
+                    format!("Couldn't delete workspace preset `{slug}`"),
+                )
+                .with_body(err.to_string());
+                let _ = self.push_toast(request, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Switches Center Stage back to the active Terminal session while keeping open sidebar artifact tabs.
@@ -20606,58 +20721,10 @@ impl CockpitShell {
                     cx.notify();
                 }
                 PaletteActionKind::LaunchWorkspacePreset { slug } => {
-                    match self.launch_workspace_preset(&slug, cx) {
-                        Ok((created_folders, created_sessions, skipped_sessions)) => {
-                            let body = format!(
-                                "Created {} folder(s), {} session(s) ({} already open)",
-                                created_folders.len(),
-                                created_sessions.len(),
-                                skipped_sessions
-                            );
-                            let request = ToastRequest::new(
-                                ToastKind::Info,
-                                format!("Launched Workspace: {slug}"),
-                            )
-                            .with_body(body);
-                            let _ = self.push_toast(request, cx);
-                        }
-                        Err(err) => {
-                            self.last_error = Some(err.to_string());
-                            let request = ToastRequest::new(
-                                ToastKind::Error,
-                                format!("Workspace preset `{slug}` failed"),
-                            )
-                            .with_body(err.to_string());
-                            let _ = self.push_toast(request, cx);
-                        }
-                    }
-                    cx.notify();
+                    self.launch_workspace_preset_with_toast(&slug, cx);
                 }
                 PaletteActionKind::SaveWorkspacePreset => {
-                    match self.save_current_workspace_preset("default", Some("Default Workspace")) {
-                        Ok((preset, path)) => {
-                            let request = ToastRequest::new(
-                                ToastKind::Info,
-                                "Saved Workspace Preset: default",
-                            )
-                            .with_body(format!(
-                                "Saved {} session(s) to {}",
-                                preset.sessions.len(),
-                                path.display()
-                            ));
-                            let _ = self.push_toast(request, cx);
-                        }
-                        Err(err) => {
-                            self.last_error = Some(err.to_string());
-                            let request = ToastRequest::new(
-                                ToastKind::Error,
-                                "Couldn't save workspace preset",
-                            )
-                            .with_body(err.to_string());
-                            let _ = self.push_toast(request, cx);
-                        }
-                    }
-                    cx.notify();
+                    self.save_workspace_preset_with_toast("default", Some("Default Workspace"), cx);
                 }
             },
         }
@@ -20780,6 +20847,18 @@ impl CockpitShell {
             }
             SessionTrackerWebViewAction::ClearHistory => {
                 self.clear_session_history(cx);
+                true
+            }
+            SessionTrackerWebViewAction::LaunchWorkspacePreset { slug } => {
+                self.launch_workspace_preset_with_toast(&slug, cx);
+                true
+            }
+            SessionTrackerWebViewAction::SaveWorkspacePreset { slug, label } => {
+                self.save_workspace_preset_with_toast(&slug, label.as_deref(), cx);
+                true
+            }
+            SessionTrackerWebViewAction::DeleteWorkspacePreset { slug } => {
+                self.delete_workspace_preset_with_toast(&slug, cx);
                 true
             }
         }
