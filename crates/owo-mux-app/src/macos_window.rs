@@ -737,7 +737,7 @@ struct TerminalDropBridgeState {
     can_accept_terminal_drop: bool,
     /// Latest center-stage terminal bounds in GPUI window-local top-left coordinates.
     terminal_bounds: StageLocalBounds,
-    /// `true` while a non-Finder AppKit drag is hovering over the terminal drop target.
+    /// `true` while an AppKit drag is hovering over the terminal drop target.
     drag_hover_active: bool,
     /// Resolved local file paths queued by the AppKit drop bridge for `CockpitShell`.
     pending_drops: Vec<Vec<PathBuf>>,
@@ -747,9 +747,9 @@ struct TerminalDropBridgeState {
     next_image_sequence: u64,
 }
 
-/// Shared state bridging AppKit `NSDraggingDestination` events for modern drops (`public.file-url`,
-/// `NSFilePromiseReceiver`, `public.png`, `public.tiff`, `public.jpeg`, `public.heic`,
-/// `public.image`) into `CockpitShell` without polling.
+/// Shared state bridging AppKit `NSDraggingDestination` events for terminal drops
+/// (`NSFilenamesPboardType`, `public.file-url`, `NSFilePromiseReceiver`, `public.png`,
+/// `public.tiff`, `public.jpeg`, `public.heic`, `public.image`) into `CockpitShell` without polling.
 pub struct TerminalDropBridge {
     state: Mutex<TerminalDropBridgeState>,
     wakeup: WakeupSignal,
@@ -830,7 +830,7 @@ impl TerminalDropBridge {
             .can_accept_terminal_drop
     }
 
-    /// Evaluates a modern AppKit drag event (`draggingEntered:` when `is_entry` is `true`,
+    /// Evaluates an AppKit drag event (`draggingEntered:` when `is_entry` is `true`,
     /// `draggingUpdated:` when `false`), updating the hover highlight from `point_hits_terminal`
     /// and returning whether AppKit should receive `NSDragOperation::Copy`.
     ///
@@ -933,6 +933,16 @@ enum PromiseBatchStep {
     Overflow,
 }
 
+/// Computes the expected callback count for one `NSFilePromiseReceiver`.
+///
+/// `NSFilePromiseReceiver.fileTypes()` lists the UTIs a single promised file conforms to
+/// (e.g. `["public.png", "public.image"]`), not the number of files, so only `fileNames()`
+/// counts promised files (defaulting to `1` when `fileNames()` is empty).
+#[cfg(any(target_os = "macos", test))]
+fn expected_promise_callbacks_for_file_names(file_names_len: usize) -> usize {
+    file_names_len.max(1)
+}
+
 /// Retains async file-promise resources (`NSOperationQueue` and `NSFilePromiseReceiver`s)
 /// until every expected promise callback has finished, then drops them exactly once.
 #[cfg(any(target_os = "macos", test))]
@@ -983,16 +993,16 @@ impl<T> InFlightPromiseRetainer<T> {
     }
 }
 
-/// RAII handle owning the AppKit `NSWindow` modern drag-and-drop bridge registration.
+/// RAII handle owning the AppKit `NSWindow` terminal drag-and-drop bridge registration.
 pub struct TerminalDropObserver {
     #[cfg(target_os = "macos")]
     _inner: macos_ffi::MacosTerminalDropObserver,
 }
 
 impl TerminalDropObserver {
-    /// Registers modern dragged types (`public.file-url`, `NSFilePromiseReceiver`, `public.png`,
-    /// `public.tiff`, `public.jpeg`, `public.heic`, `public.image`, preserving
-    /// `NSFilenamesPboardType`) on the GPUI `NSWindow` and bridges non-Finder drops into `bridge`.
+    /// Registers dragged types (`NSFilenamesPboardType`, `public.file-url`,
+    /// `NSFilePromiseReceiver`, `public.png`, `public.tiff`, `public.jpeg`, `public.heic`,
+    /// `public.image`) on the GPUI `NSWindow` and bridges terminal drops into `bridge`.
     pub fn attach(window: &Window, bridge: Arc<TerminalDropBridge>) -> Option<Self> {
         #[cfg(target_os = "macos")]
         {
@@ -1033,7 +1043,8 @@ mod macos_ffi {
         NSApplication, NSApplicationActivationOptions, NSApplicationPresentationOptions,
         NSBitmapImageFileType, NSBitmapImageRep, NSDragOperation, NSFilePromiseReceiver,
         NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF,
-        NSRunningApplication, NSScreen, NSView, NSWindow, NSWindowButton,
+        NSPasteboardURLReadingFileURLsOnlyKey, NSRunningApplication, NSScreen, NSView, NSWindow,
+        NSWindowButton,
         NSWindowDidChangeScreenNotification, NSWindowDidDeminiaturizeNotification,
         NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
         NSWindowDidMiniaturizeNotification, NSWindowDidMoveNotification,
@@ -1044,8 +1055,8 @@ mod macos_ffi {
     };
     use objc2_foundation::{
         MainThreadMarker, NSArray, NSData, NSDictionary, NSError, NSNotification,
-        NSNotificationCenter, NSNotificationName, NSObjectProtocol, NSOperationQueue, NSPoint,
-        NSRect, NSSize, NSString, NSURL,
+        NSNotificationCenter, NSNotificationName, NSNumber, NSObjectProtocol, NSOperationQueue,
+        NSPoint, NSRect, NSSize, NSString, NSURL,
     };
     use owo_mux_core::ExternalAppTarget;
 
@@ -1056,7 +1067,7 @@ mod macos_ffi {
     use super::{
         BorderlessFullScreenState, CocoaRect, FrontmostAppInfo, InFlightPromiseRetainer,
         PromiseBatchStep, StageRectHub, TerminalDropBridge, WindowStageMetrics,
-        validate_cg_window_id,
+        expected_promise_callbacks_for_file_names, validate_cg_window_id,
     };
 
     #[link(name = "objc")]
@@ -1560,25 +1571,10 @@ mod macos_ffi {
         unsafe { msg_send![dragging_info, draggingPasteboard] }
     }
 
-    /// Returns `true` when the pasteboard carries a non-empty legacy `NSFilenamesPboardType` array (Finder drags).
-    fn pasteboard_has_legacy_filenames(pasteboard: &NSPasteboard) -> bool {
-        let legacy_type = NSString::from_str("NSFilenamesPboardType");
-        let Some(plist) = pasteboard.propertyListForType(&legacy_type) else {
-            return false;
-        };
-        let is_array: Bool = unsafe {
-            msg_send![&*plist, isKindOfClass: NSArray::<AnyObject>::class()]
-        };
-        if !is_array.as_bool() {
-            return false;
-        }
-        let count: usize = unsafe { msg_send![&*plist, count] };
-        count > 0
-    }
-
-    /// Builds the list of non-Finder pasteboard types accepted by the modern drop bridge.
-    pub(super) fn modern_drag_types() -> Retained<NSArray<NSString>> {
+    /// Builds the list of pasteboard types accepted by the unified terminal drop bridge.
+    pub(super) fn supported_drag_types() -> Retained<NSArray<NSString>> {
         let mut types: Vec<Retained<NSString>> = Vec::new();
+        types.push(NSString::from_str("NSFilenamesPboardType"));
         unsafe {
             types.push(Retained::from(NSPasteboardTypeFileURL));
             types.push(Retained::from(NSPasteboardTypePNG));
@@ -1594,9 +1590,9 @@ mod macos_ffi {
         NSArray::from_retained_slice(&types)
     }
 
-    /// Returns `true` when the pasteboard advertises at least one modern file/promise/image type.
-    fn pasteboard_has_modern_payload(pasteboard: &NSPasteboard) -> bool {
-        let types = modern_drag_types();
+    /// Returns `true` when the pasteboard advertises at least one supported file/promise/image type.
+    pub(super) fn pasteboard_has_supported_payload(pasteboard: &NSPasteboard) -> bool {
+        let types = supported_drag_types();
         pasteboard.availableTypeFromArray(&types).is_some()
     }
 
@@ -1615,25 +1611,88 @@ mod macos_ffi {
         (!path_str.is_empty()).then(|| PathBuf::from(path_str))
     }
 
-    /// Priority 1: extracts local filesystem paths from `public.file-url` (`NSPasteboardTypeFileURL`) items.
-    fn extract_file_url_paths(pasteboard: &NSPasteboard) -> Vec<PathBuf> {
-        let Some(items) = pasteboard.pasteboardItems() else {
-            return Vec::new();
+    /// Priority 1: extracts local filesystem paths via AppKit's canonical `NSURL` reading
+    /// (`NSPasteboardURLReadingFileURLsOnlyKey: YES`), falling back to `pasteboardItems`
+    /// `NSPasteboardTypeFileURL` strings and the legacy `NSFilenamesPboardType` string array.
+    pub(super) fn extract_file_url_paths(pasteboard: &NSPasteboard) -> Vec<PathBuf> {
+        let classes: Retained<NSArray<AnyClass>> = unsafe {
+            let cls_obj: *const AnyClass = NSURL::class();
+            msg_send![NSArray::<AnyClass>::class(), arrayWithObject: cls_obj]
         };
-        let file_url_type = unsafe { NSPasteboardTypeFileURL };
-        let mut paths = Vec::new();
-        for item in items.iter() {
-            let Some(url_str) = item.stringForType(file_url_type) else {
-                continue;
-            };
-            let Some(url) = NSURL::URLWithString(&url_str) else {
-                continue;
-            };
-            if let Some(path) = resolve_local_file_url_path(&url) {
-                paths.push(path);
+        let file_urls_only_key = unsafe { NSPasteboardURLReadingFileURLsOnlyKey };
+        let yes = NSNumber::new_bool(true);
+        let options: Retained<NSDictionary<NSString, AnyObject>> = unsafe {
+            msg_send![
+                NSDictionary::<NSString, AnyObject>::class(),
+                dictionaryWithObject: &*yes,
+                forKey: file_urls_only_key
+            ]
+        };
+        let urls: Option<Retained<NSArray<NSURL>>> = unsafe {
+            msg_send![
+                pasteboard,
+                readObjectsForClasses: &*classes,
+                options: &*options
+            ]
+        };
+        if let Some(urls) = urls {
+            let paths: Vec<PathBuf> = urls
+                .iter()
+                .filter_map(|url| resolve_local_file_url_path(&url))
+                .collect();
+            if !paths.is_empty() {
+                return paths;
             }
         }
-        paths
+
+        if let Some(items) = pasteboard.pasteboardItems() {
+            let file_url_type = unsafe { NSPasteboardTypeFileURL };
+            let mut paths = Vec::new();
+            for item in items.iter() {
+                let Some(url_str) = item.stringForType(file_url_type) else {
+                    continue;
+                };
+                let Some(url) = NSURL::URLWithString(&url_str) else {
+                    continue;
+                };
+                if let Some(path) = resolve_local_file_url_path(&url) {
+                    paths.push(path);
+                }
+            }
+            if !paths.is_empty() {
+                return paths;
+            }
+        }
+
+        let legacy_type = NSString::from_str("NSFilenamesPboardType");
+        if let Some(plist) = pasteboard.propertyListForType(&legacy_type) {
+            let is_array: Bool =
+                unsafe { msg_send![&*plist, isKindOfClass: NSArray::<AnyObject>::class()] };
+            if is_array.as_bool() {
+                let count: usize = unsafe { msg_send![&*plist, count] };
+                let mut legacy_paths = Vec::with_capacity(count);
+                for index in 0..count {
+                    let item: *mut AnyObject = unsafe { msg_send![&*plist, objectAtIndex: index] };
+                    if item.is_null() {
+                        continue;
+                    }
+                    let is_string: Bool =
+                        unsafe { msg_send![item, isKindOfClass: NSString::class()] };
+                    if !is_string.as_bool() {
+                        continue;
+                    }
+                    let path_str = unsafe { &*item.cast::<NSString>() }.to_string();
+                    if !path_str.is_empty() {
+                        legacy_paths.push(PathBuf::from(path_str));
+                    }
+                }
+                if !legacy_paths.is_empty() {
+                    return legacy_paths;
+                }
+            }
+        }
+
+        Vec::new()
     }
 
     /// Priority 2: starts asynchronous `NSFilePromiseReceiver` materialization into the `0700` drop cache.
@@ -1661,13 +1720,7 @@ mod macos_ffi {
 
         let expected_callbacks: usize = receivers
             .iter()
-            .map(|receiver| {
-                receiver
-                    .fileNames()
-                    .len()
-                    .max(receiver.fileTypes().len())
-                    .max(1)
-            })
+            .map(|receiver| expected_promise_callbacks_for_file_names(receiver.fileNames().len()))
             .sum();
 
         let cache_dir = default_drop_cache_dir().map_err(|err| err.to_string())?;
@@ -1817,7 +1870,7 @@ mod macos_ffi {
     }
 
     /// Handles `draggingEntered:` (`is_entry == true`) / `draggingUpdated:` (`is_entry == false`)
-    /// for non-Finder drags; returns `None` when the drag should fall through to GPUI's original IMP.
+    /// through `TerminalDropBridge`; returns `None` only when no bridge or pasteboard is attached.
     unsafe fn handle_modern_drag_hover(
         this: *mut AnyObject,
         dragging_info: *mut AnyObject,
@@ -1825,10 +1878,7 @@ mod macos_ffi {
     ) -> Option<NSDragOperation> {
         let bridge = lookup_bridge(this)?;
         let pasteboard = unsafe { dragging_pasteboard(dragging_info)? };
-        if pasteboard_has_legacy_filenames(&pasteboard) {
-            return None;
-        }
-        let has_payload = pasteboard_has_modern_payload(&pasteboard);
+        let has_payload = pasteboard_has_supported_payload(&pasteboard);
         let location = unsafe { drag_location_in_window_top_left(this, dragging_info) };
         let accepted = bridge.evaluate_modern_drag(is_entry, has_payload, location);
         Some(if accepted {
@@ -1888,7 +1938,6 @@ mod macos_ffi {
     ) -> Bool {
         if let Some(bridge) = lookup_bridge(this)
             && let Some(pasteboard) = unsafe { dragging_pasteboard(dragging_info) }
-            && !pasteboard_has_legacy_filenames(&pasteboard)
         {
             bridge.set_drag_hover(false);
             let inside = unsafe { drag_location_in_window_top_left(this, dragging_info) }
@@ -1967,12 +2016,7 @@ mod macos_ffi {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(window_key, Arc::clone(&bridge));
 
-            let mut all_types: Vec<Retained<NSString>> = Vec::new();
-            all_types.push(NSString::from_str("NSFilenamesPboardType"));
-            for ty in modern_drag_types().iter() {
-                all_types.push(Retained::from(&*ty));
-            }
-            let registered = NSArray::from_retained_slice(&all_types);
+            let registered = supported_drag_types();
             ns_window.registerForDraggedTypes(&registered);
 
             Some(Self { window_key, bridge })
@@ -2002,7 +2046,7 @@ mod tests {
         CocoaRect, FrontmostAppInfo, InFlightPromiseRetainer, PromiseBatchStep, StageLocalBounds,
         StageRectHub, TerminalDropBridge, TopLeftScreenRect, WindowStageMetrics,
         cocoa_window_and_stage_to_top_left_screen_rect, compute_mux_frontmost,
-        validate_cg_window_id,
+        expected_promise_callbacks_for_file_names, validate_cg_window_id,
     };
 
     #[test]
@@ -2474,14 +2518,37 @@ mod tests {
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn promise_expected_callbacks_ignores_multiple_file_types_and_completes_on_first_callback() {
+        // Multi-UTI NSFilePromiseReceiver (e.g. fileTypes = ["public.png", "public.image"])
+        // with empty or single fileNames must expect exactly 1 callback and complete immediately.
+        for file_names_len in [0usize, 1usize] {
+            let expected = expected_promise_callbacks_for_file_names(file_names_len);
+            assert_eq!(expected, 1);
+            let retainer = InFlightPromiseRetainer::new(expected, ());
+            assert_eq!(retainer.finish_one(), PromiseBatchStep::Completed);
+            assert!(!retainer.is_retained());
+        }
+
+        // Multiple promised files expect one callback per file name.
+        let expected_multi = expected_promise_callbacks_for_file_names(3);
+        assert_eq!(expected_multi, 3);
+        let retainer = InFlightPromiseRetainer::new(expected_multi, ());
+        assert_eq!(retainer.finish_one(), PromiseBatchStep::Pending);
+        assert_eq!(retainer.finish_one(), PromiseBatchStep::Pending);
+        assert_eq!(retainer.finish_one(), PromiseBatchStep::Completed);
+        assert!(!retainer.is_retained());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn modern_drag_types_includes_image_utis() {
-        let types: Vec<String> = super::macos_ffi::modern_drag_types()
+    fn supported_drag_types_includes_legacy_filenames_and_image_utis() {
+        let types: Vec<String> = super::macos_ffi::supported_drag_types()
             .iter()
             .map(|ty| ty.to_string())
             .collect();
         for expected in [
+            "NSFilenamesPboardType",
             "public.file-url",
             "public.png",
             "public.tiff",
@@ -2491,8 +2558,52 @@ mod tests {
         ] {
             assert!(
                 types.iter().any(|ty| ty == expected),
-                "modern_drag_types missing {expected}; got {types:?}"
+                "supported_drag_types missing {expected}; got {types:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pasteboard_accepts_legacy_filenames_and_extracts_file_paths() {
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
+        use objc2_foundation::{NSArray, NSString};
+
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let legacy_type = NSString::from_str("NSFilenamesPboardType");
+        let declared = NSArray::from_retained_slice(&[Retained::clone(&legacy_type)]);
+        let _ = unsafe { pb.declareTypes_owner(&declared, None) };
+        let filename_list = NSArray::from_retained_slice(&[
+            NSString::from_str("/tmp/finder-one.txt"),
+            NSString::from_str("/tmp/finder two.png"),
+        ]);
+        let plist_obj: &AnyObject = filename_list.as_ref();
+        assert!(unsafe { pb.setPropertyList_forType(plist_obj, &legacy_type) });
+
+        assert!(super::macos_ffi::pasteboard_has_supported_payload(&pb));
+        assert_eq!(
+            super::macos_ffi::extract_file_url_paths(&pb),
+            vec![
+                PathBuf::from("/tmp/finder-one.txt"),
+                PathBuf::from("/tmp/finder two.png"),
+            ]
+        );
+        let _: () = unsafe { objc2::msg_send![&*pb, releaseGlobally] };
+
+        let pb_url = NSPasteboard::pasteboardWithUniqueName();
+        let file_url_type = unsafe { NSPasteboardTypeFileURL };
+        let declared_url = NSArray::from_retained_slice(&[Retained::from(file_url_type)]);
+        let _ = unsafe { pb_url.declareTypes_owner(&declared_url, None) };
+        let url_str = NSString::from_str("file:///tmp/screenshot%201.png");
+        assert!(pb_url.setString_forType(&url_str, file_url_type));
+
+        assert!(super::macos_ffi::pasteboard_has_supported_payload(&pb_url));
+        assert_eq!(
+            super::macos_ffi::extract_file_url_paths(&pb_url),
+            vec![PathBuf::from("/tmp/screenshot 1.png")]
+        );
+        let _: () = unsafe { objc2::msg_send![&*pb_url, releaseGlobally] };
     }
 }
