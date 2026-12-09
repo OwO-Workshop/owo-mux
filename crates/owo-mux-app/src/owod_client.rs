@@ -1,7 +1,7 @@
 //! Background `QOS_CLASS_UTILITY` `owo-ctl/v1` client connecting optionally to `owod.sock`
 //! (Pillar 1 Standalone-First: never auto-spawns `owod`, 0% idle CPU via `DirWatcher`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::fd::AsRawFd;
@@ -16,21 +16,21 @@ use std::time::{Duration, Instant};
 use owo_ctl::{
     AbilitiesGetResult, AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams,
     CommandInvokeResult, ConfigChangedParams, ConfigFile, CtlClient, CtlError, DirWatcher,
-    Envelope, ErrorCode, ErrorObject, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams,
-    HubDrainingParams, MAX_FRAME_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PeerRole, PollInterest, ProductAbilitiesRecord, ReadinessState, ReconnectMachine,
-    RegisterParams, ServiceHealthStatus, SubsystemHealth, ThemePreset as CtlThemePreset,
-    ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
-    UpdateReadinessParams, is_valid_approval_id, read_frame, resolve_socket_path, wait_ready,
-    write_frame,
+    Envelope, ErrorCode, ErrorObject, EventEmitParams, EventLaggedParams, EventSubscribeParams,
+    EventTopic, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams,
+    MAX_FRAME_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, PollInterest,
+    ProductAbilitiesRecord, ReadinessState, ReconnectMachine, RegisterParams, ServiceHealthStatus,
+    SubsystemHealth, ThemePreset as CtlThemePreset, ThemeSetParams, UpdateDrainParams,
+    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
+    is_valid_approval_id, read_frame, resolve_socket_path, wait_ready, write_frame,
 };
 use owo_mux_core::{
     ApprovalStatus, CANONICAL_DIRECT_SOCKET_DISPLAY, CapabilityTier, ControlCommand, ControlError,
     ControlPeerOrigin, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, HealthReport, HealthStatus,
     JsonValue, MUX_ABILITY_CAPABILITIES, McpApprovalQueue, McpPolicy, McpPolicyDecision,
-    StagedApprovalCard, ThemeOverrides, ThemePreset, UiHeartbeat, build_ability_manifest_json,
-    classify_peer_origin_with_session, current_epoch_ms, default_app_control_socket_path,
-    evaluate_ui_heartbeat, parse_json,
+    SpeakEventKind, SpeakEventUpdate, StagedApprovalCard, ThemeOverrides, ThemePreset, UiHeartbeat,
+    build_ability_manifest_json, classify_peer_origin_with_session, current_epoch_ms,
+    default_app_control_socket_path, evaluate_ui_heartbeat, parse_json,
 };
 use serde_json::{Map, Value};
 
@@ -54,8 +54,14 @@ const MACOS_O_NOFOLLOW: i32 = 0x0000_0100;
 #[cfg(target_os = "macos")]
 const MACOS_O_NONBLOCK: i32 = 0x0000_0004;
 
-/// Poll tick slice used while connected so `Drop`/shutdown wakes promptly without busy-waiting.
-const CONNECTED_POLL_SLICE: Duration = Duration::from_millis(200);
+/// Poll tick slice used while connected so `Drop`/shutdown and outbound events wake promptly.
+const CONNECTED_POLL_SLICE: Duration = Duration::from_millis(50);
+
+/// Maximum queued outbound `event.emit` notifications retained while connected (`SPEC.md` §8).
+const MAX_OUTBOUND_EVENTS: usize = 64;
+
+/// Default topic pattern subscribed on `owod.sock` for event-driven Dictation tab updates.
+pub const SPEAK_EVENT_SUBSCRIPTION_TOPIC: &str = "speak.*";
 
 /// Maximum `DirWatcher` wait slice so `Drop`/shutdown joins promptly when `owod.sock` is absent.
 const WATCHER_WAIT_SLICE: Duration = Duration::from_millis(250);
@@ -75,6 +81,61 @@ pub enum OwodClientState {
 
 /// Callback invoked when a non-echo `config.changed` notification arrives from `owod`.
 pub type ConfigChangedCallback = Arc<dyn Fn(&ConfigChangedParams) + Send + Sync>;
+
+/// Callback invoked when a metadata-only `speak.*` `event.emit` or `event.lagged` arrives from `owod`.
+pub type SpeakEventCallback = Arc<dyn Fn(&SpeakEventUpdate) + Send + Sync>;
+
+/// Metadata-only `mux.session.attention` event input (`SPEC.md` §6.7 & §7: `<= 4_096` B, zero PTY text/secrets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxSessionAttentionEvent {
+    /// OwO Mux Session identifier whose attention state transitioned.
+    pub session_id: u64,
+    /// `true` when the Session entered `needs_attention`; `false` when cleared.
+    pub needs_attention: bool,
+    /// Owning host identifier (e.g. `"local"` or SSH host alias).
+    pub host_id: String,
+    /// Coarse lifecycle state slug (e.g. `"needs_attention"`, `"running"`, `"idle"`).
+    pub state: String,
+    /// Optional detected agent kind slug (e.g. `"claude"`, `"codex"`).
+    pub agent: Option<String>,
+    /// Unix epoch milliseconds when the transition occurred.
+    pub ts_ms: u64,
+}
+
+/// Builds and fail-closed validates a metadata-only `mux.session.attention` `event.emit` payload
+/// (`<= 4_096` bytes, zero PTY content, zero `RULE-036` secrets).
+pub fn build_mux_session_attention_event(
+    event: &MuxSessionAttentionEvent,
+) -> Result<EventEmitParams, Box<CtlError>> {
+    if event.session_id == 0 {
+        return Err(Box::new(CtlError::InvalidParams(
+            "mux.session.attention requires a positive session_id".into(),
+        )));
+    }
+    let mut payload = Map::new();
+    payload.insert("session_id".into(), Value::Number(event.session_id.into()));
+    payload.insert("needs_attention".into(), Value::Bool(event.needs_attention));
+    payload.insert("host_id".into(), Value::String(event.host_id.clone()));
+    payload.insert("state".into(), Value::String(event.state.clone()));
+    if let Some(ref agent) = event.agent {
+        payload.insert("agent".into(), Value::String(agent.clone()));
+    }
+    payload.insert("ts_ms".into(), Value::Number(event.ts_ms.into()));
+
+    if contains_secret_in_json(&Value::Object(payload.clone())) {
+        return Err(Box::new(CtlError::InvalidParams(
+            "mux.session.attention payload rejected by RULE-036 secret scanner".into(),
+        )));
+    }
+
+    let params = EventEmitParams {
+        topic: EventTopic::MuxSessionAttention,
+        source_service: "mux".into(),
+        payload,
+    };
+    params.validate().map_err(Box::new)?;
+    Ok(params)
+}
 
 /// Callback returning current `update.prepare` readiness.
 pub type UpdateReadinessProvider = Arc<dyn Fn() -> UpdatePrepareResult + Send + Sync>;
@@ -142,6 +203,8 @@ pub struct OwodClientConfig {
     pub echo_suppressor: Arc<Mutex<EchoSuppressor>>,
     /// Optional callback notified on non-echo `config.changed` notifications.
     pub on_config_changed: Option<ConfigChangedCallback>,
+    /// Optional callback notified on live `speak.*` `event.emit` and `event.lagged` notifications.
+    pub on_speak_event: Option<SpeakEventCallback>,
     /// Provider answering `update.prepare` readiness probes.
     pub readiness_provider: UpdateReadinessProvider,
     /// Callback flushing `sessions.json` cleanly within `deadline_ms` on `update.drain`.
@@ -183,6 +246,7 @@ impl OwodClientConfig {
             dispatcher,
             echo_suppressor: Arc::new(Mutex::new(EchoSuppressor::new())),
             on_config_changed: None,
+            on_speak_event: None,
             readiness_provider: Arc::new(|| UpdatePrepareResult {
                 ready: true,
                 busy_reason: None,
@@ -209,6 +273,8 @@ fn default_parent_pid_lookup(pid: u32) -> Option<u32> {
 pub struct OwodClientHandle {
     shutdown: Arc<AtomicBool>,
     state: Arc<Mutex<OwodClientState>>,
+    speak_events_subscribed: Arc<AtomicBool>,
+    outbound_events: Arc<Mutex<VecDeque<EventEmitParams>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -217,14 +283,24 @@ impl OwodClientHandle {
     pub fn spawn(config: OwodClientConfig) -> Result<Self, ControlError> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(OwodClientState::Standalone));
+        let speak_events_subscribed = Arc::new(AtomicBool::new(false));
+        let outbound_events = Arc::new(Mutex::new(VecDeque::new()));
 
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_state = Arc::clone(&state);
+        let thread_speak_sub = Arc::clone(&speak_events_subscribed);
+        let thread_outbound = Arc::clone(&outbound_events);
         let worker = thread::Builder::new()
             .name("owo-mux-owod-ctl".into())
             .spawn(move || {
                 apply_thread_qos(ThreadQosClass::Utility);
-                run_client_loop(config, thread_shutdown, thread_state);
+                run_client_loop(
+                    config,
+                    thread_shutdown,
+                    thread_state,
+                    thread_speak_sub,
+                    thread_outbound,
+                );
             })
             .map_err(|err| ControlError::Io {
                 context: "spawn owod.sock client thread".into(),
@@ -234,6 +310,8 @@ impl OwodClientHandle {
         Ok(Self {
             shutdown,
             state,
+            speak_events_subscribed,
+            outbound_events,
             worker: Some(worker),
         })
     }
@@ -245,6 +323,35 @@ impl OwodClientHandle {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or(OwodClientState::Standalone)
+    }
+
+    /// Returns `true` when connected to `owod.sock` with an active `speak.*` subscription.
+    #[must_use]
+    pub fn is_speak_events_subscribed(&self) -> bool {
+        self.speak_events_subscribed.load(Ordering::Acquire)
+    }
+
+    /// Validates and enqueues a metadata-only `mux.session.attention` event for `owod.sock`.
+    ///
+    /// Always enforces `<= 4_096` B and `RULE-036` secret checks. Returns `Ok(true)` when queued
+    /// for a live `owod` connection, or `Ok(false)` in Pillar 1 standalone mode.
+    pub fn emit_session_attention(
+        &self,
+        event: &MuxSessionAttentionEvent,
+    ) -> Result<bool, Box<CtlError>> {
+        let params = build_mux_session_attention_event(event)?;
+        if self.state() != OwodClientState::Connected {
+            return Ok(false);
+        }
+        let mut queue = match self.outbound_events.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if queue.len() >= MAX_OUTBOUND_EVENTS {
+            queue.pop_front();
+        }
+        queue.push_back(params);
+        Ok(true)
     }
 }
 
@@ -431,6 +538,8 @@ fn run_client_loop(
     config: OwodClientConfig,
     shutdown: Arc<AtomicBool>,
     state: Arc<Mutex<OwodClientState>>,
+    speak_events_subscribed: Arc<AtomicBool>,
+    outbound_events: Arc<Mutex<VecDeque<EventEmitParams>>>,
 ) {
     let started_at = Instant::now();
     let mut reconnect = ReconnectMachine::new(config.backoff_config, config.rng_seed);
@@ -468,10 +577,13 @@ fn run_client_loop(
                     &config,
                     &shutdown,
                     &state,
+                    &speak_events_subscribed,
+                    &outbound_events,
                     started_at,
                     &mut consumed_tokens,
                     &mut reconnect,
                 );
+                speak_events_subscribed.store(false, Ordering::Release);
                 match outcome {
                     SessionExit::Shutdown | SessionExit::DrainedForUpdate => {
                         return;
@@ -547,11 +659,14 @@ fn sleep_interruptible(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_connected_session(
     mut client: CtlClient<UnixStream>,
     config: &OwodClientConfig,
     shutdown: &AtomicBool,
     state: &Arc<Mutex<OwodClientState>>,
+    speak_events_subscribed: &AtomicBool,
+    outbound_events: &Arc<Mutex<VecDeque<EventEmitParams>>>,
     started_at: Instant,
     consumed_tokens: &mut HashSet<String>,
     reconnect: &mut ReconnectMachine,
@@ -612,6 +727,16 @@ fn run_connected_session(
         return SessionExit::Disconnected;
     }
 
+    let subscribe = EventSubscribeParams {
+        topics: vec![SPEAK_EVENT_SUBSCRIPTION_TOPIC.into()],
+    };
+    if subscribe.validate().is_ok()
+        && let Ok(Value::Object(sub_params)) = serde_json::to_value(&subscribe)
+        && client.call("event.subscribe", sub_params).is_ok()
+    {
+        speak_events_subscribed.store(true, Ordering::Release);
+    }
+
     reconnect.on_handshake_complete();
     set_state(state, OwodClientState::Connected);
 
@@ -640,8 +765,15 @@ fn run_connected_session(
         return SessionExit::Disconnected;
     }
     let mut last_health_push = Instant::now();
+    let mut outbound_seq: u64 = 1;
 
     while !shutdown.load(Ordering::SeqCst) {
+        if flush_outbound_events(&mut stream, max_frame_bytes, outbound_events, &mut outbound_seq)
+            .is_err()
+        {
+            return SessionExit::Disconnected;
+        }
+
         let now = Instant::now();
         let (current_status, _) = evaluate_service_health(&config.heartbeat);
         if current_status != last_health_status
@@ -786,6 +918,31 @@ fn handle_inbound_notify(
                 if should_reload && let Some(ref callback) = config.on_config_changed {
                     callback(&parsed);
                 }
+            }
+            InboundAction::Continue
+        }
+        "event.emit" => {
+            if let Ok(parsed) = serde_json::from_value::<EventEmitParams>(Value::Object(params))
+                && parsed.validate().is_ok()
+                && !contains_secret_in_json(&Value::Object(parsed.payload.clone()))
+                && let Some(update) = project_speak_event_update(&parsed)
+                && let Some(ref callback) = config.on_speak_event
+            {
+                callback(&update);
+            }
+            InboundAction::Continue
+        }
+        "event.lagged" => {
+            if serde_json::from_value::<EventLaggedParams>(Value::Object(params)).is_ok()
+                && let Some(ref callback) = config.on_speak_event
+            {
+                callback(&SpeakEventUpdate {
+                    kind: SpeakEventKind::Lagged,
+                    dictating: None,
+                    meeting_active: None,
+                    record_id: None,
+                    needs_refresh: true,
+                });
             }
             InboundAction::Continue
         }
@@ -1606,4 +1763,88 @@ fn json_value_to_map(value: &JsonValue) -> Option<Map<String, Value>> {
 fn serde_value_to_core_json(value: &Value) -> Result<JsonValue, String> {
     let raw = serde_json::to_string(value).map_err(|err| err.to_string())?;
     parse_json(&raw).map_err(|err| err.to_string())
+}
+
+fn flush_outbound_events(
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    outbound_events: &Arc<Mutex<VecDeque<EventEmitParams>>>,
+    next_seq: &mut u64,
+) -> Result<(), Box<CtlError>> {
+    let batch: Vec<EventEmitParams> = {
+        let mut queue = match outbound_events.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        queue.drain(..).collect()
+    };
+    for event in batch {
+        let Value::Object(map) = serde_json::to_value(&event).map_err(|err| {
+            Box::new(CtlError::InvalidFrame(format!(
+                "serialize event.emit: {err}"
+            )))
+        })?
+        else {
+            continue;
+        };
+        let seq = *next_seq;
+        *next_seq = next_seq.saturating_add(1);
+        write_frame(
+            stream,
+            &Envelope::Notify {
+                method: "event.emit".into(),
+                seq: Some(seq),
+                ts_ms: Some(current_epoch_ms()),
+                params: map,
+            },
+            max_frame_bytes,
+        )
+        .map_err(Box::new)?;
+    }
+    Ok(())
+}
+
+/// Projects a validated metadata-only `speak.*` `event.emit` payload into [`SpeakEventUpdate`].
+///
+/// Drops any raw transcript text fields so only coarse state flags and opaque `record_id` cross.
+fn project_speak_event_update(event: &EventEmitParams) -> Option<SpeakEventUpdate> {
+    let kind = match event.topic {
+        EventTopic::SpeakStateChanged => SpeakEventKind::StateChanged,
+        EventTopic::SpeakDictationCommitted => SpeakEventKind::DictationCommitted,
+        EventTopic::SpeakMeetingState => SpeakEventKind::MeetingState,
+        EventTopic::SpeakMeetingDetected => SpeakEventKind::MeetingDetected,
+        _ => return None,
+    };
+    let dictating = event
+        .payload
+        .get("dictating")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            event
+                .payload
+                .get("state")
+                .and_then(Value::as_str)
+                .map(|s| s == "dictating" || s == "recording")
+        });
+    let meeting_active = event
+        .payload
+        .get("meeting_active")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            matches!(kind, SpeakEventKind::MeetingState)
+                .then(|| event.payload.get("active").and_then(Value::as_bool))
+                .flatten()
+        });
+    let record_id = event
+        .payload
+        .get("record_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(SpeakEventUpdate {
+        kind,
+        dictating,
+        meeting_active,
+        record_id,
+        needs_refresh: true,
+    })
 }

@@ -283,13 +283,35 @@ fn try_lazy_spawn_serve_socket(socket_path: &Path, state: &CenterWebViewProtocol
     false
 }
 
-/// Handles one `owo-ui://` custom protocol request over `0600` `AF_UNIX`, with optional lazy spawn and themed offline HTML fallback.
+/// Handles one `owo-ui://` custom protocol request over `0600` `AF_UNIX`, attaching directly to
+/// `owod`'s warm `ui.sock` with zero subprocess spawns and falling back to lazy `owo ui serve-socket`
+/// strictly on `ENOENT`/`ECONNREFUSED` (never on security errors).
 fn handle_owo_ui_protocol_request(
     request: &Request<Vec<u8>>,
     socket_path_override: Option<&Path>,
     allow_lazy_spawn: bool,
     state: &CenterWebViewProtocolState,
 ) -> Response<Cow<'static, [u8]>> {
+    handle_owo_ui_protocol_request_with_spawner(
+        request,
+        socket_path_override,
+        allow_lazy_spawn,
+        state,
+        try_lazy_spawn_serve_socket,
+    )
+}
+
+/// Testable seam for [`handle_owo_ui_protocol_request`] with an injectable lazy-spawn hook.
+fn handle_owo_ui_protocol_request_with_spawner<F>(
+    request: &Request<Vec<u8>>,
+    socket_path_override: Option<&Path>,
+    allow_lazy_spawn: bool,
+    state: &CenterWebViewProtocolState,
+    lazy_spawn: F,
+) -> Response<Cow<'static, [u8]>>
+where
+    F: FnOnce(&Path, &CenterWebViewProtocolState) -> bool,
+{
     let uri = request.uri().to_string();
     let (surface, target) = match parse_owo_ui_request_target(&uri) {
         Ok(parsed) => parsed,
@@ -319,7 +341,7 @@ fn handle_owo_ui_protocol_request(
             surface,
             &target,
             state.current_theme(),
-            "HOME is unavailable; cannot locate ~/Library/Application Support/owo/ui.sock",
+            "HOME is unavailable; cannot locate ui.sock",
         );
     };
 
@@ -328,7 +350,7 @@ fn handle_owo_ui_protocol_request(
     if let Err(ref err) = fetch_result
         && allow_lazy_spawn
         && is_owo_ui_socket_unavailable_error(err)
-        && try_lazy_spawn_serve_socket(&socket_path, state)
+        && lazy_spawn(&socket_path, state)
     {
         fetch_result =
             fetch_owo_ui_unix_socket(&socket_path, surface, method, &target, content_type, body);
@@ -1836,6 +1858,141 @@ mod tests {
         // Built-in owo-mux:// surface is not an owo-ui:// surface, so never reloads via this hook.
         host.show_built_in_webview_session(SessionId::new(22), MuxBuiltInSurface::Kanban)?;
         assert!(!host.reload_if_owo_ui_offline_with_socket(Some(&missing_sock))?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owo_ui_protocol_attaches_to_warm_socket_with_zero_spawns_and_falls_back_only_on_unavailable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::net::UnixListener;
+        use std::path::Path;
+        use std::thread;
+
+        use super::handle_owo_ui_protocol_request_with_spawner;
+
+        fn spawn_single_http_listener(
+            sock_path: &Path,
+            body: &'static str,
+        ) -> Result<thread::JoinHandle<()>, Box<dyn std::error::Error>> {
+            let listener = UnixListener::bind(sock_path)?;
+            fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
+            listener.set_nonblocking(true)?;
+            Ok(thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            return;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }))
+        }
+
+        let dir = TempDir::new("warm-ui")?;
+        fs::set_permissions(&dir.path, fs::Permissions::from_mode(0o700))?;
+        let state = CenterWebViewProtocolState::new(ThemeColors::from_preset(ThemePreset::Nord));
+
+        // 1. Warm 0600 ui.sock listener: attaches directly with 0 subprocess spawns.
+        let warm_sock = dir.path.join("warm-ui.sock");
+        let warm_server = spawn_single_http_listener(&warm_sock, "<h1>Warm owod ui.sock</h1>")?;
+        let spawns = AtomicUsize::new(0);
+        let req = Request::builder().uri("owo-ui://config/").body(Vec::new())?;
+        let resp = handle_owo_ui_protocol_request_with_spawner(
+            &req,
+            Some(&warm_sock),
+            true,
+            &state,
+            |_, _| {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        );
+        let _ = warm_server.join();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.body().as_ref(), b"<h1>Warm owod ui.sock</h1>");
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+        assert!(!state.was_last_owo_ui_offline());
+
+        // 2. Missing ui.sock (ENOENT): falls back to lazy spawner once and succeeds on retry.
+        let cold_sock = dir.path.join("cold-ui.sock");
+        let cold_spawns = AtomicUsize::new(0);
+        let mut cold_server: Option<thread::JoinHandle<()>> = None;
+        let cold_resp = handle_owo_ui_protocol_request_with_spawner(
+            &req,
+            Some(&cold_sock),
+            true,
+            &state,
+            |path, _| {
+                cold_spawns.fetch_add(1, Ordering::SeqCst);
+                if let Ok(handle) =
+                    spawn_single_http_listener(path, "<h1>Lazy Fallback</h1>")
+                {
+                    cold_server = Some(handle);
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        if let Some(handle) = cold_server {
+            let _ = handle.join();
+        }
+        assert_eq!(cold_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(cold_resp.status().as_u16(), 200);
+        assert_eq!(cold_resp.body().as_ref(), b"<h1>Lazy Fallback</h1>");
+
+        // 3. Security error (0644 mode): fails closed and NEVER invokes lazy spawner.
+        let bad_mode_sock = dir.path.join("bad-mode.sock");
+        let _bad_listener = UnixListener::bind(&bad_mode_sock)?;
+        fs::set_permissions(&bad_mode_sock, fs::Permissions::from_mode(0o644))?;
+        let sec_spawns = AtomicUsize::new(0);
+        let sec_resp = handle_owo_ui_protocol_request_with_spawner(
+            &req,
+            Some(&bad_mode_sock),
+            true,
+            &state,
+            |_, _| {
+                sec_spawns.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        );
+        assert_eq!(sec_spawns.load(Ordering::SeqCst), 0);
+        assert!(state.was_last_owo_ui_offline());
+        let sec_body = std::str::from_utf8(sec_resp.body())?;
+        assert!(sec_body.contains("OwO Control is offline"));
+
+        // 4. Security error (symlink): fails closed and NEVER invokes lazy spawner.
+        let sym_sock = dir.path.join("sym-ui.sock");
+        symlink(&warm_sock, &sym_sock)?;
+        let sym_spawns = AtomicUsize::new(0);
+        let _sym_resp = handle_owo_ui_protocol_request_with_spawner(
+            &req,
+            Some(&sym_sock),
+            true,
+            &state,
+            |_, _| {
+                sym_spawns.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        );
+        assert_eq!(sym_spawns.load(Ordering::SeqCst), 0);
+        assert!(state.was_last_owo_ui_offline());
         Ok(())
     }
 }
