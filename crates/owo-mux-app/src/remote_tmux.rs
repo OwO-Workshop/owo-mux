@@ -1737,19 +1737,10 @@ impl SessionBackend for RemoteTmuxSessionBackend {
     /// Registers the Session and returns without waiting for `new-window`; a failed spawn arrives later as
     /// `SessionOutputEvent::Error`, and input sent before the pane binds is replayed once it does.
     ///
-    /// A reconnecting Host is refused up front so the caller still rolls the Session back. `Connecting` goes to the
-    /// worker, which orders it after handshake replies already queued; `Disconnected` is idle and the worker reconnects.
+    /// Spawns while `Connecting`, `Disconnected`, or `Reconnecting` are forwarded to the worker, which wakes or
+    /// reconnects immediately and defers `new-window` until the `tmux -C` handshake confirms.
     fn spawn_session(&mut self, config: SessionSpawnConfig) -> Result<(), CoreError> {
         let session_id = config.session_id;
-        if let RemoteConnectionStatus::Reconnecting { last_error, .. } = self.connection_status() {
-            let detail = match last_error {
-                Some(reason) if !reason.trim().is_empty() => {
-                    format!("remote host {} is not connected: {reason}", self.host_id)
-                }
-                _ => format!("remote host {} is not connected", self.host_id),
-            };
-            return Err(CoreError::backend("spawn remote tmux session", detail));
-        }
         {
             let mut sessions = self.known_sessions.lock().map_err(|_| {
                 CoreError::backend("spawn remote tmux session", "session registry poisoned")
@@ -2132,11 +2123,13 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 if self.sleep_backoff_or_drain_commands(self.current_backoff) {
                     break;
                 }
-                // Clamp exponential backoff at MAX_RECONNECT_BACKOFF so lid-open recovery stays responsive.
-                self.current_backoff = self
-                    .current_backoff
-                    .saturating_mul(RECONNECT_BACKOFF_MULTIPLIER)
-                    .min(MAX_RECONNECT_BACKOFF);
+                if self.connection.is_none() {
+                    // Clamp exponential backoff at MAX_RECONNECT_BACKOFF so lid-open recovery stays responsive.
+                    self.current_backoff = self
+                        .current_backoff
+                        .saturating_mul(RECONNECT_BACKOFF_MULTIPLIER)
+                        .min(MAX_RECONNECT_BACKOFF);
+                }
             }
 
             if self.connection.is_none()
@@ -2424,7 +2417,9 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         }
 
         self.flow.clear();
+        self.pending_reconnect_reason = None;
         self.connection = Some(active);
+        self.set_status(RemoteConnectionStatus::Connecting);
         self.liveness_backoff.reset();
         self.last_liveness_poll = Instant::now();
         Ok(())
@@ -2558,7 +2553,12 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             let slice = remaining.min(BACKOFF_SLEEP_SLICE);
             match self.recv_timeout_worker_input(slice) {
                 Ok(WorkerInput::Shutdown) => return true,
-                Ok(WorkerInput::Command(command)) => self.handle_command(*command),
+                Ok(WorkerInput::Command(command)) => {
+                    self.handle_command(*command);
+                    if self.connection.is_some() {
+                        return false;
+                    }
+                }
                 Ok(WorkerInput::WireBatch { .. } | WorkerInput::Disconnected { .. }) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return true,
@@ -2727,7 +2727,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         return;
                     }
                 };
-                let mut freshly_reconnected_from_idle = false;
                 if self.idle_empty {
                     self.idle_empty = false;
                     self.connection.take();
@@ -2738,32 +2737,25 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         self.fail_spawn(session_id, &err);
                         return;
                     }
-                    freshly_reconnected_from_idle = true;
+                } else if self.connection.is_none() {
+                    self.pending_reconnect_reason = None;
+                    if let Err(err) = self.establish_connection() {
+                        self.pending_reconnect_reason = Some(err.to_string());
+                        self.fail_spawn(session_id, &err);
+                        return;
+                    }
                 }
                 let Some(conn) = self.connection.as_mut() else {
-                    let status_error = self.status.lock().ok().and_then(|guard| match &*guard {
-                        RemoteConnectionStatus::Reconnecting { last_error, .. } => {
-                            last_error.clone()
-                        }
-                        _ => None,
-                    });
-                    let reason = self
-                        .pending_reconnect_reason
-                        .as_deref()
-                        .or(status_error.as_deref());
-                    let detail = match reason {
-                        Some(msg) if !msg.trim().is_empty() => {
-                            format!("remote host {} is not connected: {msg}", self.host_config.id)
-                        }
-                        _ => format!("remote host {} is not connected", self.host_config.id),
-                    };
                     self.fail_spawn(
                         session_id,
-                        &CoreError::backend("spawn remote session", detail),
+                        &CoreError::backend(
+                            "spawn remote session",
+                            format!("remote host {} is not connected", self.host_config.id),
+                        ),
                     );
                     return;
                 };
-                if !freshly_reconnected_from_idle && !conn.handshake_confirmed {
+                if !conn.handshake_confirmed {
                     conn.deferred_spawns.push_back(DeferredSpawn {
                         session_id,
                         command: cmd_str,
@@ -4533,8 +4525,9 @@ mod tests {
 
     use super::{
         AdaptiveLivenessPollBackoff, DiscoveredRemotePane, MAX_COALESCED_WORKER_OUTPUT_BYTES,
-        MAX_QUEUED_WORKER_COMMANDS, MAX_REMOTE_OUTPUT_BYTES_PER_POLL, RemoteTmuxSessionBackend,
-        TmuxTransport, TmuxTransportConnection, release_command_slot, try_reserve_command_slot,
+        MAX_QUEUED_WORKER_COMMANDS, MAX_REMOTE_OUTPUT_BYTES_PER_POLL, RemoteConnectionStatus,
+        RemoteTmuxOptions, RemoteTmuxSessionBackend, TmuxTransport, TmuxTransportConnection,
+        release_command_slot, try_reserve_command_slot,
     };
 
     #[test]
@@ -5651,6 +5644,286 @@ mod tests {
         assert!(pids.contains(&2002));
         assert!(!pids.contains(&0));
         assert_eq!(pids.len(), 3);
+        Ok(())
+    }
+
+    struct UnitQueuedTransport(VecDeque<Result<TmuxTransportConnection, CoreError>>);
+
+    impl TmuxTransport for UnitQueuedTransport {
+        fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError> {
+            self.0
+                .pop_front()
+                .unwrap_or_else(|| Err(CoreError::backend("unit transport", "exhausted")))
+        }
+    }
+
+    fn make_unit_connection() -> (TmuxTransportConnection, Sender<Vec<u8>>, Receiver<String>) {
+        let (server_out_tx, server_out_rx) = mpsc::channel();
+        let (client_in_tx, client_in_rx) = mpsc::channel();
+        let shutdown_tx = server_out_tx.clone();
+        let conn = TmuxTransportConnection {
+            stdin: Box::new(UnitChannelWriter {
+                tx: client_in_tx,
+                pending: Vec::new(),
+                write_calls: Arc::new(AtomicUsize::new(0)),
+                flush_calls: Arc::new(AtomicUsize::new(0)),
+                gate: Arc::new(Mutex::new(None)),
+            }),
+            stdout: Box::new(UnitChannelReader {
+                rx: server_out_rx,
+                buf: VecDeque::new(),
+            }),
+            shutdown: Box::new(move || {
+                let _ = shutdown_tx.send(Vec::new());
+            }),
+        };
+        (conn, server_out_tx, client_in_rx)
+    }
+
+    fn recv_unit_cmd(rx: &Receiver<String>) -> Result<String, CoreError> {
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test recv cmd", err.to_string()))
+    }
+
+    #[test]
+    fn spawn_from_idle_empty_defers_new_window_until_handshake_confirms() -> Result<(), CoreError> {
+        let (conn, server_out_tx, client_in_rx) = make_unit_connection();
+        let config = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")
+            .map_err(CoreError::from)?;
+        let mut backend = RemoteTmuxSessionBackend::with_transport_options_wakeup_and_idle(
+            config,
+            UnitQueuedTransport(VecDeque::from([Ok(conn)])),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            RemoteTmuxOptions::default(),
+            None,
+            true,
+        )?;
+        assert_eq!(
+            backend.connection_status(),
+            RemoteConnectionStatus::Disconnected
+        );
+
+        let session_id = SessionId::new(101);
+        backend.spawn_session(unit_spawn_config(session_id)?)?;
+        backend.write_input(session_id, b"hi\n")?;
+
+        assert!(recv_unit_cmd(&client_in_rx)?.starts_with("refresh-client -f pause-after="));
+        assert!(recv_unit_cmd(&client_in_rx)?.starts_with("list-panes -s -F "));
+        assert!(
+            client_in_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "new-window must stay deferred until handshake confirmation"
+        );
+
+        // Confirm handshake and reply to startup commands (including bootstrap pane %0).
+        send_unit_wire(&server_out_tx, b"%begin 10 1 0\n%end 10 1 0\n")?;
+        send_unit_wire(&server_out_tx, b"%begin 10 2 1\n%end 10 2 1\n")?;
+        send_unit_wire(
+            &server_out_tx,
+            b"%begin 10 3 1\n$0\twork\t@0\tbootstrap\t%0\t/workspace\t0\t\t\t100\tzsh\n%end 10 3 1\n",
+        )?;
+
+        let mut seq = 4_u64;
+        loop {
+            let cmd = recv_unit_cmd(&client_in_rx)?;
+            if cmd.starts_with("new-window ") {
+                send_unit_wire(
+                    &server_out_tx,
+                    format!(
+                        "%begin 10 {seq} 1\n$0\twork\t@1\tspawned\t%1\t/workspace\t0\t\t\t200\tzsh\n%end 10 {seq} 1\n"
+                    )
+                    .as_bytes(),
+                )?;
+                seq += 1;
+                break;
+            }
+            send_unit_wire(
+                &server_out_tx,
+                format!("%begin 10 {seq} 1\n%end 10 {seq} 1\n").as_bytes(),
+            )?;
+            seq += 1;
+        }
+
+        let mut replayed = false;
+        for _ in 0..8 {
+            let cmd = recv_unit_cmd(&client_in_rx)?;
+            send_unit_wire(
+                &server_out_tx,
+                format!("%begin 10 {seq} 1\n%end 10 {seq} 1\n").as_bytes(),
+            )?;
+            seq += 1;
+            if cmd.starts_with("send-keys -t %1 -H ") {
+                replayed = true;
+                break;
+            }
+        }
+        assert!(replayed, "expected deferred input replay onto %1");
+        assert_eq!(
+            backend.session_tmux_pane_id(session_id).as_deref(),
+            Some("%1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_while_reconnecting_wakes_out_of_backoff_and_defers_until_handshake()
+    -> Result<(), CoreError> {
+        let (conn, server_out_tx, client_in_rx) = make_unit_connection();
+        let config = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")
+            .map_err(CoreError::from)?;
+        let mut backend = RemoteTmuxSessionBackend::with_transport(
+            config,
+            UnitQueuedTransport(VecDeque::from([
+                Err(CoreError::backend("ssh connect", "connection refused")),
+                Ok(conn),
+            ])),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !matches!(
+                backend.connection_status(),
+                RemoteConnectionStatus::Reconnecting { .. }
+            )
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            backend.connection_status(),
+            RemoteConnectionStatus::Reconnecting { .. }
+        ));
+
+        let session_id = SessionId::new(102);
+        backend.spawn_session(unit_spawn_config(session_id)?)?;
+        backend.write_input(session_id, b"wake\n")?;
+
+        // Must wake immediately out of the 30 s backoff, not wait for the timer.
+        assert!(recv_unit_cmd(&client_in_rx)?.starts_with("refresh-client -f pause-after="));
+        assert!(recv_unit_cmd(&client_in_rx)?.starts_with("list-panes -s -F "));
+        assert!(
+            client_in_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "new-window must stay deferred until handshake confirmation"
+        );
+
+        send_unit_wire(&server_out_tx, b"%begin 20 1 0\n%end 20 1 0\n")?;
+        send_unit_wire(&server_out_tx, b"%begin 20 2 1\n%end 20 2 1\n")?;
+        send_unit_wire(&server_out_tx, b"%begin 20 3 1\n%end 20 3 1\n")?;
+
+        let new_win = recv_unit_cmd(&client_in_rx)?;
+        assert!(
+            new_win.starts_with("new-window "),
+            "expected deferred new-window after handshake, got {new_win:?}"
+        );
+        send_unit_wire(
+            &server_out_tx,
+            b"%begin 20 4 1\n$0\twork\t@1\tspawned\t%1\t/workspace\t0\t\t\t201\tzsh\n%end 20 4 1\n",
+        )?;
+
+        let mut replayed = false;
+        for seq in 5_u64..11 {
+            let cmd = recv_unit_cmd(&client_in_rx)?;
+            send_unit_wire(
+                &server_out_tx,
+                format!("%begin 20 {seq} 1\n%end 20 {seq} 1\n").as_bytes(),
+            )?;
+            if cmd.starts_with("send-keys -t %1 -H ") {
+                replayed = true;
+                break;
+            }
+        }
+        assert!(replayed, "expected deferred input replay onto %1");
+        assert_eq!(
+            backend.session_tmux_pane_id(session_id).as_deref(),
+            Some("%1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_while_disconnected_not_idle_reconnects_and_defers_until_handshake()
+    -> Result<(), CoreError> {
+        let (conn1, server_out_tx1, client_in_rx1) = make_unit_connection();
+        let (conn2, server_out_tx2, client_in_rx2) = make_unit_connection();
+        let config = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")
+            .map_err(CoreError::from)?;
+        let mut backend = RemoteTmuxSessionBackend::with_transport(
+            config,
+            UnitQueuedTransport(VecDeque::from([Ok(conn1), Ok(conn2)])),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )?;
+
+        // Complete initial handshake on conn1 so idle_empty is false and status is Connected.
+        assert!(recv_unit_cmd(&client_in_rx1)?.starts_with("refresh-client -f pause-after="));
+        assert!(recv_unit_cmd(&client_in_rx1)?.starts_with("list-panes -s -F "));
+        send_unit_wire(&server_out_tx1, b"%begin 30 1 0\n%end 30 1 0\n")?;
+        send_unit_wire(&server_out_tx1, b"%begin 30 2 1\n%end 30 2 1\n")?;
+        send_unit_wire(&server_out_tx1, b"%begin 30 3 1\n%end 30 3 1\n")?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && backend.connection_status() != RemoteConnectionStatus::Connected
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            backend.connection_status(),
+            RemoteConnectionStatus::Connected
+        );
+
+        // Drop conn1 so worker enters disconnected-not-idle (connection = None, idle_empty = false).
+        send_unit_wire(&server_out_tx1, b"")?;
+        drop(server_out_tx1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !matches!(
+                backend.connection_status(),
+                RemoteConnectionStatus::Reconnecting { .. }
+            )
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            backend.connection_status(),
+            RemoteConnectionStatus::Reconnecting { .. }
+        ));
+
+        let session_id = SessionId::new(103);
+        backend.spawn_session(unit_spawn_config(session_id)?)?;
+
+        // Must reconnect onto conn2 immediately and defer new-window until handshake confirms.
+        assert!(recv_unit_cmd(&client_in_rx2)?.starts_with("refresh-client -f pause-after="));
+        assert!(recv_unit_cmd(&client_in_rx2)?.starts_with("list-panes -s -F "));
+        assert!(
+            client_in_rx2.recv_timeout(Duration::from_millis(60)).is_err(),
+            "new-window must stay deferred until handshake confirmation"
+        );
+
+        send_unit_wire(&server_out_tx2, b"%begin 31 1 0\n%end 31 1 0\n")?;
+        send_unit_wire(&server_out_tx2, b"%begin 31 2 1\n%end 31 2 1\n")?;
+        send_unit_wire(&server_out_tx2, b"%begin 31 3 1\n%end 31 3 1\n")?;
+
+        let new_win = recv_unit_cmd(&client_in_rx2)?;
+        assert!(
+            new_win.starts_with("new-window "),
+            "expected deferred new-window after handshake, got {new_win:?}"
+        );
+        send_unit_wire(
+            &server_out_tx2,
+            b"%begin 31 4 1\n$0\twork\t@2\tspawned\t%2\t/workspace\t0\t\t\t202\tzsh\n%end 31 4 1\n",
+        )?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && backend.session_tmux_pane_id(session_id).as_deref() != Some("%2")
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            backend.session_tmux_pane_id(session_id).as_deref(),
+            Some("%2")
+        );
         Ok(())
     }
 }
