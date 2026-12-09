@@ -1,0 +1,22 @@
+{
+  "max_objc_swizzle_calls": 4,
+  "objc_swizzle_allowlist": [
+    "crates/owo-mux-app/src/macos_capture.rs",
+    "crates/owo-mux-app/src/macos_window.rs"
+  ],
+  "ghostty_backend_path": "crates/owo-mux-app/src/ghostty_backend.rs",
+  "max_ghostty_backend_unsafe": 1,
+  "cockpit_shell_paths": [
+    "crates/owo-mux-app/src/cockpit_shell.rs",
+    "crates/owo-mux-app/src/cockpit_shell/mod.rs"
+  ],
+  "max_cockpit_shell_total_loc": 33413,
+  "max_cockpit_shell_prod_loc": 27036,
+  "appkit_metal_hook_allowlist": [
+    "crates/owo-mux-app/src/macos_capture.rs",
+    "crates/owo-mux-app/src/macos_window.rs",
+    "crates/owo-mux-app/src/panels/center_webview.rs",
+    "crates/owo-mux-app/src/panels/artifact_webview.rs",
+    "crates/owo-mux-app/tests/macos_dnd_headless.rs"
+  ]
+}
