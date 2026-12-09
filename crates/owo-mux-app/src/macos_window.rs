@@ -1236,7 +1236,7 @@ impl<T> PromiseBatchCoordinator<T> {
         T: Send + 'static,
     {
         let coordinator = Arc::clone(self);
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("owo-dnd-promise-watchdog".to_string())
             .spawn(move || {
                 let deadline = std::time::Instant::now() + timeout;
@@ -1273,7 +1273,15 @@ impl<T> PromiseBatchCoordinator<T> {
                 coordinator.done_cv.notify_all();
                 drop(guard);
                 on_timeout(expired);
-            });
+            })
+        {
+            owo_mux_core::log_session_error(
+                "dnd.file_promise",
+                None,
+                None,
+                &format!("failed to spawn promise watchdog thread: {err}"),
+            );
+        }
     }
 
     /// Returns `true` once all callbacks have completed or the watchdog has expired the batch.
@@ -2425,29 +2433,32 @@ mod macos_ffi {
                     images.push(unsafe { direct.as_bytes_unchecked() }.to_vec());
                     continue;
                 }
-                if let Some(matched_ty) = item.availableTypeFromArray(&convertible_array)
-                    && let Some(raw) = item.dataForType(&matched_ty).filter(|d| !d.is_empty())
-                    && let Some(png) = image_data_to_png(&raw)
-                {
-                    images.push(unsafe { png.as_bytes_unchecked() }.to_vec());
-                    continue;
-                }
-                // If the first matched convertible UTI failed to decode, try any other advertised
-                // convertible UTI on this item without calling `dataForType:` on unadvertised types.
-                let advertised: HashSet<String> = item
-                    .types()
-                    .iter()
-                    .map(|ty| ty.to_string())
-                    .collect();
-                for ty in &convertible_types {
-                    if !advertised.contains(&ty.to_string()) {
-                        continue;
-                    }
-                    if let Some(raw) = item.dataForType(ty).filter(|d| !d.is_empty())
+                if let Some(matched_ty) = item.availableTypeFromArray(&convertible_array) {
+                    if let Some(raw) = item.dataForType(&matched_ty).filter(|d| !d.is_empty())
                         && let Some(png) = image_data_to_png(&raw)
                     {
                         images.push(unsafe { png.as_bytes_unchecked() }.to_vec());
-                        break;
+                        continue;
+                    }
+                    // If the first matched convertible UTI failed to decode, try any other advertised
+                    // convertible UTI on this item without calling `dataForType:` on unadvertised types.
+                    let matched_name = matched_ty.to_string();
+                    let advertised: HashSet<String> = item
+                        .types()
+                        .iter()
+                        .map(|ty| ty.to_string())
+                        .collect();
+                    for ty in &convertible_types {
+                        let ty_name = ty.to_string();
+                        if ty_name == matched_name || !advertised.contains(&ty_name) {
+                            continue;
+                        }
+                        if let Some(raw) = item.dataForType(ty).filter(|d| !d.is_empty())
+                            && let Some(png) = image_data_to_png(&raw)
+                        {
+                            images.push(unsafe { png.as_bytes_unchecked() }.to_vec());
+                            break;
+                        }
                     }
                 }
             }
@@ -2733,55 +2744,58 @@ mod macos_ffi {
         );
         let ready_url_count = file_url_paths.len();
 
-        // Always inspect file promises even when ready file URLs exist so mixed drags collect both.
-        match start_file_promise_materialization(
-            &pasteboard,
-            &bridge,
-            target,
-            file_url_paths.clone(),
-        ) {
-            Ok(true) => {
-                owo_mux_core::log_session_error(
-                    "dnd.perform_drop",
-                    None,
-                    None,
-                    &format!(
-                        "accepted=true target={target:?} mode=promises ready_urls={ready_url_count}"
-                    ),
-                );
-                return Bool::YES;
-            }
-            Ok(false) => {
-                if !file_url_paths.is_empty() {
+        // When file promises are advertised, always start them even if ready file URLs also exist
+        // so mixed file-URL + promise drags collect both in one batch.
+        if has_file_promises {
+            match start_file_promise_materialization(
+                &pasteboard,
+                &bridge,
+                target,
+                file_url_paths.clone(),
+            ) {
+                Ok(true) => {
                     owo_mux_core::log_session_error(
                         "dnd.perform_drop",
                         None,
                         None,
                         &format!(
-                            "accepted=true target={target:?} mode=file_urls count={ready_url_count}"
+                            "accepted=true target={target:?} mode=promises ready_urls={ready_url_count}"
                         ),
                     );
-                    bridge.push_resolved_drop(target, file_url_paths);
                     return Bool::YES;
                 }
-            }
-            Err(err) => {
-                owo_mux_core::log_session_error(
-                    "dnd.perform_drop",
-                    None,
-                    None,
-                    &format!(
-                        "promise start failed target={target:?} ready_urls={ready_url_count} err={err}"
-                    ),
-                );
-                if !file_url_paths.is_empty() {
-                    bridge.push_resolved_drop(target, file_url_paths);
+                Ok(false) => {}
+                Err(err) => {
+                    owo_mux_core::log_session_error(
+                        "dnd.perform_drop",
+                        None,
+                        None,
+                        &format!(
+                            "promise start failed target={target:?} ready_urls={ready_url_count} err={err}"
+                        ),
+                    );
+                    if !file_url_paths.is_empty() {
+                        bridge.push_resolved_drop(target, file_url_paths);
+                        bridge.push_drop_error(err);
+                        return Bool::YES;
+                    }
                     bridge.push_drop_error(err);
-                    return Bool::YES;
+                    return Bool::NO;
                 }
-                bridge.push_drop_error(err);
-                return Bool::NO;
             }
+        }
+
+        if !file_url_paths.is_empty() {
+            owo_mux_core::log_session_error(
+                "dnd.perform_drop",
+                None,
+                None,
+                &format!(
+                    "accepted=true target={target:?} mode=file_urls count={ready_url_count}"
+                ),
+            );
+            bridge.push_resolved_drop(target, file_url_paths);
+            return Bool::YES;
         }
 
         match materialize_pasteboard_images(&pasteboard, &bridge) {

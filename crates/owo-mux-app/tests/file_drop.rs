@@ -475,7 +475,8 @@ fn remote_transfer_wall_clock_timeout_kills_wedged_receiver_and_returns_error()
         Duration::from_millis(150),
         |_remote_script| {
             let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-c").arg("sleep 30");
+            // Trailing `; true` forces a forked grandchild (`sleep`) holding stdout/stderr open.
+            cmd.arg("-c").arg("sleep 30; true");
             cmd
         },
     );

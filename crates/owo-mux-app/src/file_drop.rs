@@ -752,113 +752,111 @@ fn stream_tar_batch_with_deadline(
     let receiver_stdout = receiver_child.stdout.take();
     let receiver_stderr = receiver_child.stderr.take();
 
-    let (receiver_status_result, receiver_stdout_bytes, receiver_stderr_bytes, tar_status_result, tar_stderr_bytes) =
-        std::thread::scope(|scope| {
-            let tar_stderr_reader = scope.spawn(move || -> Vec<u8> {
-                apply_thread_qos(ThreadQosClass::Background);
-                let mut buffer = Vec::new();
-                if let Some(reader) = tar_stderr {
-                    let _ = reader
-                        .take(MAX_TRANSFER_STDERR_BYTES)
-                        .read_to_end(&mut buffer);
-                }
-                buffer
-            });
-            let recv_stdout_reader = scope.spawn(move || -> Vec<u8> {
-                apply_thread_qos(ThreadQosClass::Background);
-                let mut buffer = Vec::new();
-                if let Some(reader) = receiver_stdout {
-                    let _ = reader
-                        .take(MAX_TRANSFER_STDOUT_BYTES)
-                        .read_to_end(&mut buffer);
-                }
-                buffer
-            });
-            let recv_stderr_reader = scope.spawn(move || -> Vec<u8> {
-                apply_thread_qos(ThreadQosClass::Background);
-                let mut buffer = Vec::new();
-                if let Some(reader) = receiver_stderr {
-                    let _ = reader
-                        .take(MAX_TRANSFER_STDERR_BYTES)
-                        .read_to_end(&mut buffer);
-                }
-                buffer
-            });
-
-            let mut timed_out = false;
-            let receiver_status = loop {
-                match receiver_child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            timed_out = true;
-                            let _ = receiver_child.kill();
-                            let _ = tar_child.kill();
-                            let _ = receiver_child.wait();
-                            let _ = tar_child.wait();
-                            break Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                format!(
-                                    "remote drop transfer timed out after {}ms",
-                                    timeout.as_millis()
-                                ),
-                            ));
-                        }
-                        let remaining = deadline.saturating_duration_since(now);
-                        std::thread::sleep(remaining.min(TRANSFER_POLL_INTERVAL));
-                    }
-                    Err(err) => {
-                        let _ = receiver_child.kill();
-                        let _ = tar_child.kill();
-                        let _ = receiver_child.wait();
-                        let _ = tar_child.wait();
-                        break Err(err);
-                    }
-                }
-            };
-
-            let tar_status = if timed_out {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "local tar killed after remote transfer timeout",
-                ))
-            } else {
-                let receiver_failed = receiver_status
-                    .as_ref()
-                    .map_or(true, |status| !status.success());
-                if receiver_failed {
-                    let _ = tar_child.kill();
-                }
-                loop {
-                    match tar_child.try_wait() {
-                        Ok(Some(status)) => break Ok(status),
-                        Ok(None) => {
-                            let now = Instant::now();
-                            if now >= deadline {
-                                let _ = tar_child.kill();
-                                let _ = tar_child.wait();
-                                break Err(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    format!(
-                                        "local tar timed out after {}ms",
-                                        timeout.as_millis()
-                                    ),
-                                ));
-                            }
-                            let remaining = deadline.saturating_duration_since(now);
-                            std::thread::sleep(remaining.min(TRANSFER_POLL_INTERVAL));
-                        }
-                        Err(err) => break Err(err),
-                    }
-                }
-            };
-
-            let recv_out = recv_stdout_reader.join().unwrap_or_default();
-            let recv_err = recv_stderr_reader.join().unwrap_or_default();
-            let tar_err = tar_stderr_reader.join().unwrap_or_default();
-            (receiver_status, recv_out, recv_err, tar_status, tar_err)
+    let (tar_err_tx, tar_err_rx) = std::sync::mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new()
+        .name("owo-drop-tar-stderr".to_string())
+        .spawn(move || {
+            apply_thread_qos(ThreadQosClass::Background);
+            let mut buffer = Vec::new();
+            if let Some(reader) = tar_stderr {
+                let _ = reader
+                    .take(MAX_TRANSFER_STDERR_BYTES)
+                    .read_to_end(&mut buffer);
+            }
+            let _ = tar_err_tx.send(buffer);
         });
+
+    let (recv_out_tx, recv_out_rx) = std::sync::mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new()
+        .name("owo-drop-recv-stdout".to_string())
+        .spawn(move || {
+            apply_thread_qos(ThreadQosClass::Background);
+            let mut buffer = Vec::new();
+            if let Some(reader) = receiver_stdout {
+                let _ = reader
+                    .take(MAX_TRANSFER_STDOUT_BYTES)
+                    .read_to_end(&mut buffer);
+            }
+            let _ = recv_out_tx.send(buffer);
+        });
+
+    let (recv_err_tx, recv_err_rx) = std::sync::mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new()
+        .name("owo-drop-recv-stderr".to_string())
+        .spawn(move || {
+            apply_thread_qos(ThreadQosClass::Background);
+            let mut buffer = Vec::new();
+            if let Some(reader) = receiver_stderr {
+                let _ = reader
+                    .take(MAX_TRANSFER_STDERR_BYTES)
+                    .read_to_end(&mut buffer);
+            }
+            let _ = recv_err_tx.send(buffer);
+        });
+
+    let receiver_status_result = loop {
+        match receiver_child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = receiver_child.kill();
+                    let _ = tar_child.kill();
+                    let _ = receiver_child.wait();
+                    let _ = tar_child.wait();
+                    return Err(FileDropError::TransferFailed {
+                        host: host_display_label.to_string(),
+                        message: format!(
+                            "remote drop transfer timed out after {}ms",
+                            timeout.as_millis()
+                        ),
+                    });
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(TRANSFER_POLL_INTERVAL));
+            }
+            Err(err) => {
+                let _ = receiver_child.kill();
+                let _ = tar_child.kill();
+                let _ = receiver_child.wait();
+                let _ = tar_child.wait();
+                break Err(err);
+            }
+        }
+    };
+
+    let receiver_failed = receiver_status_result
+        .as_ref()
+        .map_or(true, |status| !status.success());
+    if receiver_failed {
+        let _ = tar_child.kill();
+    }
+    let tar_status_result = loop {
+        match tar_child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = tar_child.kill();
+                    let _ = tar_child.wait();
+                    return Err(FileDropError::TransferFailed {
+                        host: host_display_label.to_string(),
+                        message: format!("local tar timed out after {}ms", timeout.as_millis()),
+                    });
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(TRANSFER_POLL_INTERVAL));
+            }
+            Err(err) => break Err(err),
+        }
+    };
+
+    let drain_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(200));
+    let receiver_stdout_bytes = recv_out_rx.recv_timeout(drain_wait).unwrap_or_default();
+    let receiver_stderr_bytes = recv_err_rx.recv_timeout(drain_wait).unwrap_or_default();
+    let tar_stderr_bytes = tar_err_rx.recv_timeout(drain_wait).unwrap_or_default();
 
     let receiver_status = receiver_status_result.map_err(|err| FileDropError::TransferFailed {
         host: host_display_label.to_string(),
