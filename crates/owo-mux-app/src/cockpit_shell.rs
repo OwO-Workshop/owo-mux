@@ -1573,6 +1573,8 @@ impl CockpitShell {
                 default_sidebar_mode: app_settings.default_sidebar_mode.to_sidebar_mode(),
                 agents: &tickets.config.agents,
                 dangerously_skip_permissions: app_settings.dangerously_skip_permissions,
+                helper_model: tickets.config.helper_model.as_deref(),
+                helper_effort: tickets.config.helper_effort.as_deref(),
             },
             &mut last_error,
         );
@@ -3550,9 +3552,12 @@ impl CockpitShell {
             outcome.active_terminal_dirty = true;
         }
 
+        self.runtime
+            .set_helper_prioritized(self.is_docked_helper_visible());
         match self.runtime.pump_events_detailed_at(now_ms) {
             Ok(pumped) => {
                 outcome.active_terminal_dirty |= pumped.active_terminal_dirty;
+                outcome.helper_terminal_dirty |= pumped.helper_terminal_dirty;
                 outcome.chrome_dirty |= pumped.chrome_dirty;
                 if pumped.chrome_dirty {
                     self.sync_helper_session_ids();
@@ -21490,9 +21495,14 @@ impl CockpitShell {
         });
         let now_ms = self.elapsed_ms();
         let tickets_subtitle = self.tickets.current_repo.as_ref().map(RepoSlug::name);
-        let all_artifacts = self.runtime.all_discovered_artifacts();
-        self.artifact_section_collapse
-            .prune_closed(self.runtime.controller().sessions());
+        let (all_artifacts, artifacts_count) = if active_plugin == ContextPluginId::Artifacts {
+            let all = self.runtime.all_discovered_artifacts();
+            self.artifact_section_collapse
+                .prune_closed(self.runtime.controller().sessions());
+            (all, 0)
+        } else {
+            (Vec::new(), self.runtime.total_discovered_artifact_count())
+        };
         let controller = self.runtime.controller();
         let helper_terminal_bg = self
             .app_settings
@@ -21526,6 +21536,7 @@ impl CockpitShell {
                     preview,
                     sharing_keys: &self.in_flight_artifact_shares,
                 },
+                artifacts_count,
                 transcripts: &self.transcripts_panel,
                 wasm_plugins: &wasm_plugins,
             },
@@ -23025,6 +23036,10 @@ struct StartupRestoreOptions<'a> {
     agents: &'a AgentRegistry,
     /// Whether opt-in `skip_permissions_flag` is prepended when restoring configured agent profiles.
     dangerously_skip_permissions: bool,
+    /// Optional configured `[dispatch].helper_model` override for restoring a docked Helper Session.
+    helper_model: Option<&'a str>,
+    /// Optional configured `[dispatch].helper_effort` override for restoring a docked Helper Session.
+    helper_effort: Option<&'a str>,
 }
 
 /// Prepends the shared harness statusline `--settings` for a local launch of a hooked agent (`claude`, `agy`)
@@ -23089,8 +23104,8 @@ fn resolve_agent_profile_spawn_command(
 const HELPER_INITIAL_PROMPT: &str = "/owo-harness:owo";
 /// Default fast model passed when OwO Helper launches Antigravity (`agy`) and `[dispatch].helper_model` is unset.
 const DEFAULT_AGY_HELPER_MODEL: &str = "gemini-4-neon-low";
-/// Default reasoning effort passed when OwO Helper launches Antigravity (`agy`) and `[dispatch].helper_effort` is unset.
-const DEFAULT_AGY_HELPER_EFFORT: &str = "low";
+/// Default reasoning effort passed when OwO Helper launches `agy` or `claude` and `[dispatch].helper_effort` is unset.
+const DEFAULT_HELPER_EFFORT: &str = "low";
 
 /// Clears docked Helper pane focus and returns the `PanelDirtyMask` required to repaint focus rings
 /// (`RIGHT_DRAWER | TERMINAL` when focus changed, `PanelDirtyMask::NONE` when already blurred).
@@ -23137,7 +23152,8 @@ fn build_helper_owo_mcp_config_json(owo_cli_binary: &Path) -> Option<String> {
 
 /// Resolves the local spawn command for the dedicated OwO Helper session, launching the configured
 /// `[dispatch].helper_agent` (or default coding agent profile) with `/owo-harness:owo` pre-loaded,
-/// `--model` / `--effort` (defaulting to fast Neon at low effort on `agy`), and pre-wired `owo mcp`
+/// `--model` / `--effort` (defaulting to fast Neon on `agy` and `low` effort on `agy` and `claude`),
+/// and pre-wired `owo mcp` via `--mcp-config <json>` (separated from positional prompt args by `--`)
 /// where supported, or falling back to an interactive local login shell when only `zsh` is available.
 #[allow(clippy::too_many_arguments)]
 fn resolve_helper_session_spawn_command(
@@ -23177,10 +23193,8 @@ fn resolve_helper_session_spawn_command(
             .then_some(DEFAULT_AGY_HELPER_MODEL)
     });
     let resolved_effort = helper_effort.or_else(|| {
-        profile
-            .id
-            .eq_ignore_ascii_case("agy")
-            .then_some(DEFAULT_AGY_HELPER_EFFORT)
+        (profile.id.eq_ignore_ascii_case("agy") || profile.id.eq_ignore_ascii_case("claude"))
+            .then_some(DEFAULT_HELPER_EFFORT)
     });
     let mut prompt_args: Vec<String> = Vec::new();
     if let Some(model) = resolved_model {
@@ -23199,6 +23213,13 @@ fn resolve_helper_session_spawn_command(
     {
         prompt_args.push("--mcp-config".to_string());
         prompt_args.push(mcp_json);
+        if profile
+            .prompt_args
+            .first()
+            .is_some_and(|arg| !arg.replace("{prompt}", HELPER_INITIAL_PROMPT).starts_with('-'))
+        {
+            prompt_args.push("--".to_string());
+        }
     }
     prompt_args.extend(
         profile
@@ -23233,6 +23254,8 @@ fn restore_startup_sessions(
         default_sidebar_mode,
         agents,
         dangerously_skip_permissions,
+        helper_model,
+        helper_effort,
     } = options;
     let uses_local_tmux = runtime.session_backend().uses_local_tmux();
     let has_adopting_remote_hosts = runtime.session_backend().has_adopting_remote_hosts();
@@ -23358,8 +23381,8 @@ fn restore_startup_sessions(
                     let (resolved_id, spawn_cmd) = resolve_helper_session_spawn_command(
                         agents,
                         profile_id,
-                        None,
-                        None,
+                        helper_model,
+                        helper_effort,
                         owo_cli_binary.as_deref(),
                         dangerously_skip_permissions,
                         &local_host,
@@ -26368,6 +26391,8 @@ mod tests {
                 default_sidebar_mode: SidebarMode::Expanded,
                 agents: &builtin_agents,
                 dangerously_skip_permissions: false,
+                helper_model: None,
+                helper_effort: None,
             },
             &mut last_error,
         );
@@ -26405,6 +26430,8 @@ mod tests {
                 default_sidebar_mode: SidebarMode::Expanded,
                 agents: &builtin_agents,
                 dangerously_skip_permissions: false,
+                helper_model: None,
+                helper_effort: None,
             },
             &mut last_error,
         );
@@ -26422,6 +26449,8 @@ mod tests {
                 default_sidebar_mode: SidebarMode::Condensed,
                 agents: &builtin_agents,
                 dangerously_skip_permissions: false,
+                helper_model: None,
+                helper_effort: None,
             },
             &mut last_error,
         );
@@ -26482,6 +26511,8 @@ mod tests {
                 default_sidebar_mode: SidebarMode::Expanded,
                 agents: &builtin_agents,
                 dangerously_skip_permissions: false,
+                helper_model: None,
+                helper_effort: None,
             },
             &mut last_error,
         );
@@ -26683,6 +26714,8 @@ mod tests {
                 default_sidebar_mode: SidebarMode::Expanded,
                 agents: &builtin_agents,
                 dangerously_skip_permissions: false,
+                helper_model: None,
+                helper_effort: None,
             },
             &mut last_error,
         );
@@ -26873,6 +26906,8 @@ mod tests {
                 default_sidebar_mode: SidebarMode::Expanded,
                 agents: &builtin_agents,
                 dangerously_skip_permissions: false,
+                helper_model: None,
+                helper_effort: None,
             },
             &mut last_error,
         );
@@ -28922,6 +28957,8 @@ command = "true"
                 default_sidebar_mode: SidebarMode::Expanded,
                 agents: &agents,
                 dangerously_skip_permissions: false,
+                helper_model: None,
+                helper_effort: None,
             },
             &mut last_error,
         );
@@ -29011,6 +29048,8 @@ command = "true"
                 default_sidebar_mode: SidebarMode::Expanded,
                 agents: &agents,
                 dangerously_skip_permissions: false,
+                helper_model: None,
+                helper_effort: None,
             },
             &mut last_error,
         );
@@ -30516,6 +30555,41 @@ command = "true"
             "claude helper spawn must pre-wire owo mcp via --mcp-config: {:?}",
             claude_spawn.args
         );
+        let claude_cmd = claude_spawn.args.join(" ");
+        let mcp_idx = claude_cmd.find("'--mcp-config'");
+        let terminator_idx = mcp_idx.and_then(|idx| {
+            claude_cmd[idx..]
+                .find("'--'")
+                .map(|offset| idx + offset)
+        });
+        let prompt_idx = claude_cmd.find("'/owo-harness:owo'");
+        assert!(
+            matches!(
+                (mcp_idx, terminator_idx, prompt_idx),
+                (Some(mcp), Some(term), Some(prompt)) if mcp < term && term < prompt
+            ),
+            "claude helper spawn must separate variadic --mcp-config from positional /owo-harness:owo with --: {claude_cmd}"
+        );
+
+        // Default claude helper defaults --effort to low when helper_effort is unset.
+        let (_, claude_default_spawn) = resolve_helper_session_spawn_command(
+            &agents,
+            "claude",
+            None,
+            None,
+            Some(owo_bin),
+            false,
+            &local_host,
+            "/bin/zsh",
+        );
+        assert!(
+            claude_default_spawn
+                .args
+                .join(" ")
+                .contains("'--effort' 'low'"),
+            "claude helper spawn must default to --effort low when unset: {:?}",
+            claude_default_spawn.args
+        );
 
         // Default agy helper passes fast Gemini 4 Neon low model, --effort low, and /owo-harness:owo.
         let (agy_id, agy_spawn) = resolve_helper_session_spawn_command(
@@ -30595,6 +30669,80 @@ command = "true"
         assert_eq!(zsh_id.as_deref(), Some("zsh"));
         assert!(zsh_spawn.program.is_none());
         assert!(zsh_spawn.args.is_empty());
+    }
+
+    #[test]
+    fn restore_startup_sessions_forwards_helper_model_and_effort_to_helper_spawn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local_id = HostId::new("local");
+        let size = TerminalSize::new(80, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(local_id.clone(), "Local"),
+            AppSessionBackend::sim(BTreeMap::new()),
+            size,
+            AppTerminalBackend::new_live,
+        );
+        let mut buddies = BuddiesSliverState::new();
+        let agents = AgentRegistry::builtin();
+        let mut last_error = None;
+        let saved_state = PersistedSessionsState {
+            sessions: vec![PersistedSession {
+                host_id: local_id,
+                title: "OwO Helper".into(),
+                user_named: true,
+                working_directory: Some("/tmp".into()),
+                linked_ticket_id: None,
+                buddy_species: None,
+                buddy_icon: None,
+                custom_buddy_id: None,
+                buddy_note: None,
+                active: false,
+                tmux_pane_id: None,
+                folder_id: None,
+                agent_profile: Some("claude".into()),
+                webview: None,
+                built_in_webview: None,
+                is_helper: true,
+            }],
+            folders: Vec::new(),
+            sidebar_mode: SidebarMode::Expanded,
+            dismissed_remote_panes: BTreeMap::new(),
+        };
+
+        let _restored = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            Some(saved_state),
+            StartupRestoreOptions {
+                home_dir: Some("/tmp"),
+                default_sidebar_mode: SidebarMode::Expanded,
+                agents: &agents,
+                dangerously_skip_permissions: false,
+                helper_model: Some("claude-sonnet-4-6"),
+                helper_effort: Some("medium"),
+            },
+            &mut last_error,
+        );
+        assert_eq!(last_error, None);
+        let helper_id = runtime
+            .controller()
+            .helper_session_id()
+            .ok_or("expected restored helper session")?;
+        let spawned = runtime
+            .session_backend()
+            .as_sim()
+            .and_then(|sim| sim.spawn_config(helper_id))
+            .ok_or("expected spawn config for restored helper session")?;
+        let joined = spawned.args.join(" ");
+        assert!(
+            joined.contains("--model") && joined.contains("claude-sonnet-4-6"),
+            "restored helper must forward configured helper_model: {joined}"
+        );
+        assert!(
+            joined.contains("--effort") && joined.contains("medium"),
+            "restored helper must forward configured helper_effort: {joined}"
+        );
+        Ok(())
     }
 
     #[test]

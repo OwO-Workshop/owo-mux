@@ -748,45 +748,65 @@ impl SessionBackend for LocalPtySessionBackend {
         &mut self,
         active_session: Option<SessionId>,
     ) -> Vec<SessionOutputEvent> {
+        self.poll_events_prioritized_with_secondary(active_session, None)
+    }
+
+    /// Drains the active Session (and optional secondary prioritized Session, such as a visible
+    /// docked OwO Helper PTY) first on foreground QoS, then background Sessions round-robin; a
+    /// one-chunk byte floor keeps each tier draining while another Session floods.
+    fn poll_events_prioritized_with_secondary(
+        &mut self,
+        active_session: Option<SessionId>,
+        secondary_active_session: Option<SessionId>,
+    ) -> Vec<SessionOutputEvent> {
         let mut events = Vec::new();
         let mut hit_any_cap = false;
-        let mut active_bytes = 0usize;
+        let mut prioritized_bytes = 0usize;
+        let secondary_session = secondary_active_session.filter(|id| Some(*id) != active_session);
 
         for (&session_id, session) in &self.sessions {
-            session
-                .is_active
-                .store(active_session == Some(session_id), Ordering::Relaxed);
+            let is_prioritized =
+                active_session == Some(session_id) || secondary_session == Some(session_id);
+            session.is_active.store(is_prioritized, Ordering::Relaxed);
         }
 
-        if let Some(active_id) = active_session
-            && let Some(active) = self.sessions.get(&active_id)
-        {
-            let (_, drained_bytes, capped) = Self::drain_session_channel(
-                active_id,
-                &active.output_rx,
-                MAX_ACTIVE_CHUNKS_PER_POLL,
-                MAX_OUTPUT_BYTES_PER_POLL,
-                &mut events,
-            );
-            active_bytes = drained_bytes;
-            hit_any_cap |= capped;
+        for prioritized_id in [active_session, secondary_session].into_iter().flatten() {
+            if let Some(session) = self.sessions.get(&prioritized_id) {
+                // Clamp remaining foreground budget to at least one PTY read chunk so a flooding active session never starves Helper.
+                let byte_budget = MAX_OUTPUT_BYTES_PER_POLL
+                    .saturating_sub(prioritized_bytes)
+                    .max(PTY_READ_BUFFER_BYTES);
+                let (_, drained_bytes, capped) = Self::drain_session_channel(
+                    prioritized_id,
+                    &session.output_rx,
+                    MAX_ACTIVE_CHUNKS_PER_POLL,
+                    byte_budget,
+                    &mut events,
+                );
+                // Saturate accumulated foreground byte count so per-poll accounting never wraps.
+                prioritized_bytes = prioritized_bytes.saturating_add(drained_bytes);
+                hit_any_cap |= capped;
+            }
         }
 
         let has_active = active_session.is_some_and(|id| self.sessions.contains_key(&id));
-        let bg_count = self.sessions.len().saturating_sub(usize::from(has_active));
+        let has_secondary = secondary_session.is_some_and(|id| self.sessions.contains_key(&id));
+        let prioritized_count = usize::from(has_active) + usize::from(has_secondary);
+        // Clamp background session count to zero if prioritized IDs ever exceed map size.
+        let bg_count = self.sessions.len().saturating_sub(prioritized_count);
         if let Some(per_session_raw) = MAX_BACKGROUND_CHUNKS_PER_POLL.checked_div(bg_count) {
             let start = self.bg_poll_cursor % bg_count;
             self.bg_poll_cursor = self.bg_poll_cursor.wrapping_add(1);
             let mut remaining = MAX_BACKGROUND_CHUNKS_PER_POLL;
             let per_session_budget = per_session_raw.max(1);
             let mut remaining_bytes = MAX_OUTPUT_BYTES_PER_POLL
-                .saturating_sub(active_bytes)
+                .saturating_sub(prioritized_bytes)
                 .max(PTY_READ_BUFFER_BYTES);
 
             let bg_iter = self
                 .sessions
                 .iter()
-                .filter(|&(&id, _)| Some(id) != active_session);
+                .filter(|&(&id, _)| Some(id) != active_session && Some(id) != secondary_session);
             for (&session_id, session) in bg_iter.clone().skip(start).chain(bg_iter.take(start)) {
                 if remaining == 0 || remaining_bytes == 0 {
                     hit_any_cap = true;
@@ -1563,16 +1583,18 @@ mod macos_proc {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::SyncSender;
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
-    use portable_pty::{PtySize, native_pty_system};
+    use portable_pty::{ChildKiller, PtySize, native_pty_system};
 
     use super::{
-        LocalPtySessionBackend, MAX_OUTPUT_BYTES_PER_POLL, OSC7_CWD_FRESHNESS_WINDOW,
-        PTY_READ_BUFFER_BYTES, ProbeResult, ProbeTarget, PtyProbeState, apply_probe_result,
-        expand_tilde_with_home, is_interactive_shell_invocation, is_remote_transport_command,
-        snapshot_probe_target,
+        LiveLocalPtySession, LocalPtySessionBackend, MAX_OUTPUT_BYTES_PER_POLL,
+        MAX_QUEUED_CHUNKS_PER_SESSION, OSC7_CWD_FRESHNESS_WINDOW, PTY_READ_BUFFER_BYTES,
+        ProbeResult, ProbeTarget, PtyProbeState, apply_probe_result, expand_tilde_with_home,
+        is_interactive_shell_invocation, is_remote_transport_command, snapshot_probe_target,
     };
     use owo_mux_core::{
         CoreError, SessionBackend, SessionId, SessionOutputEvent, SessionProcessLiveness,
@@ -1997,6 +2019,100 @@ scrub_env = ["MYBOT_SESSION_TOKEN", "TMUX"]
             !state.targets[0].osc7_cwd_authoritative,
             "osc7_cwd_authoritative must be cleared once local proc_pidinfo updates cwd"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn poll_events_prioritized_with_secondary_keeps_helper_active_and_unthrottled()
+    -> Result<(), CoreError> {
+        #[derive(Debug)]
+        struct NoopChildKiller;
+
+        impl ChildKiller for NoopChildKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+                Box::new(Self)
+            }
+        }
+
+        let mut backend = LocalPtySessionBackend::new();
+        let active_id = SessionId::new(901);
+        let helper_id = SessionId::new(902);
+        let bg_id = SessionId::new(903);
+
+        let make_session = || -> Result<(SyncSender<SessionOutputEvent>, LiveLocalPtySession), CoreError> {
+            let pair = native_pty_system()
+                .openpty(PtySize::default())
+                .map_err(|err| CoreError::backend("open test pty", err.to_string()))?;
+            let (output_tx, output_rx) = mpsc::sync_channel(MAX_QUEUED_CHUNKS_PER_SESSION);
+            let (write_tx, _write_rx) = mpsc::sync_channel(4);
+            let session = LiveLocalPtySession {
+                master: Arc::new(Mutex::new(pair.master)),
+                output_rx,
+                write_tx,
+                killer: Box::new(NoopChildKiller),
+                is_active: Arc::new(AtomicBool::new(false)),
+            };
+            Ok((output_tx, session))
+        };
+
+        let (active_tx, active_session) = make_session()?;
+        let (helper_tx, helper_session) = make_session()?;
+        let (bg_tx, bg_session) = make_session()?;
+
+        let active_flag = Arc::clone(&active_session.is_active);
+        let helper_flag = Arc::clone(&helper_session.is_active);
+        let bg_flag = Arc::clone(&bg_session.is_active);
+
+        backend.sessions.insert(active_id, active_session);
+        backend.sessions.insert(helper_id, helper_session);
+        backend.sessions.insert(bg_id, bg_session);
+
+        active_tx
+            .send(SessionOutputEvent::Output {
+                session_id: active_id,
+                bytes: b"active".to_vec(),
+            })
+            .map_err(|err| CoreError::backend("send active", err.to_string()))?;
+        helper_tx
+            .send(SessionOutputEvent::Output {
+                session_id: helper_id,
+                bytes: b"helper".to_vec(),
+            })
+            .map_err(|err| CoreError::backend("send helper", err.to_string()))?;
+        bg_tx
+            .send(SessionOutputEvent::Output {
+                session_id: bg_id,
+                bytes: b"bg".to_vec(),
+            })
+            .map_err(|err| CoreError::backend("send bg", err.to_string()))?;
+
+        let events = backend.poll_events_prioritized_with_secondary(Some(active_id), Some(helper_id));
+        assert!(active_flag.load(Ordering::Relaxed));
+        assert!(
+            helper_flag.load(Ordering::Relaxed),
+            "secondary prioritized helper session must stay on foreground QoS"
+        );
+        assert!(
+            !bg_flag.load(Ordering::Relaxed),
+            "non-prioritized background session must remain on background QoS"
+        );
+        let order: Vec<SessionId> = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionOutputEvent::Output { session_id, .. } => Some(*session_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, vec![active_id, helper_id, bg_id]);
+
+        // Clearing secondary priority demotes helper back to background QoS.
+        let _ = backend.poll_events_prioritized_with_secondary(Some(active_id), None);
+        assert!(active_flag.load(Ordering::Relaxed));
+        assert!(!helper_flag.load(Ordering::Relaxed));
         Ok(())
     }
 }

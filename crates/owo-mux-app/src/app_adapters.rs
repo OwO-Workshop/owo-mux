@@ -323,6 +323,20 @@ impl SessionBackend for AppSessionBackend {
         }
     }
 
+    fn poll_events_prioritized_with_secondary(
+        &mut self,
+        active_session: Option<SessionId>,
+        secondary_active_session: Option<SessionId>,
+    ) -> Vec<SessionOutputEvent> {
+        match self {
+            Self::Live(backend) => backend
+                .poll_events_prioritized_with_secondary(active_session, secondary_active_session),
+            #[cfg(any(test, feature = "sim-harness"))]
+            Self::Sim { backend, .. } => backend
+                .poll_events_prioritized_with_secondary(active_session, secondary_active_session),
+        }
+    }
+
     fn notify_osc7_working_directory(
         &mut self,
         session_id: SessionId,

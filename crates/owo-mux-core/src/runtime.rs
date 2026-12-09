@@ -148,6 +148,7 @@ where
     option_as_alt: bool,
     viewport_size: TerminalSize,
     window_focused: bool,
+    helper_prioritized: bool,
     last_timestamp_ms: u64,
     last_liveness_poll_ms: Option<u64>,
     last_working_directory_poll_ms: Option<u64>,
@@ -203,6 +204,7 @@ where
             option_as_alt: true,
             viewport_size,
             window_focused: true,
+            helper_prioritized: false,
             last_timestamp_ms: 0,
             last_liveness_poll_ms: None,
             last_working_directory_poll_ms: None,
@@ -224,6 +226,12 @@ where
     /// Returns whether developer Debug Mode is currently active on the underlying `CockpitController`.
     pub const fn debug_mode(&self) -> bool {
         self.controller.debug_mode()
+    }
+
+    /// Sets whether the docked OwO Helper PTY is currently visible and should share foreground
+    /// poll priority and thread QoS alongside the active center-stage Session.
+    pub const fn set_helper_prioritized(&mut self, prioritized: bool) {
+        self.helper_prioritized = prioritized;
     }
 
     /// Updates developer Debug Mode on the underlying `CockpitController`, returning `true` when the flag changed.
@@ -1384,9 +1392,10 @@ where
         let mut first_error: Option<CoreError> = self.deferred_errors.drain(..).next();
         let active_session_id = self.controller.active_session_id();
         let helper_session_id = self.controller.helper_session_id();
+        let prioritized_helper = self.helper_prioritized.then_some(helper_session_id).flatten();
         let events = self
             .session_backend
-            .poll_events_prioritized(active_session_id);
+            .poll_events_prioritized_with_secondary(active_session_id, prioritized_helper);
         let mut outcome = PumpOutcome::default();
         let mut modified_sessions: Vec<SessionId> = Vec::new();
         let mut pending_output: Option<(SessionId, Vec<u8>)> = None;

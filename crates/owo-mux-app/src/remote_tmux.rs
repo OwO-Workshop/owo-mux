@@ -1867,44 +1867,62 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         &mut self,
         active_session: Option<SessionId>,
     ) -> Vec<SessionOutputEvent> {
+        self.poll_events_prioritized_with_secondary(active_session, None)
+    }
+
+    /// Drains the active pane (and optional secondary prioritized pane, such as a visible docked
+    /// OwO Helper running in persistent local `tmux -C`) first on foreground QoS, then background
+    /// panes round-robin; a one-chunk byte floor keeps each tier draining while another pane floods.
+    fn poll_events_prioritized_with_secondary(
+        &mut self,
+        active_session: Option<SessionId>,
+        secondary_active_session: Option<SessionId>,
+    ) -> Vec<SessionOutputEvent> {
+        let secondary_session = secondary_active_session.filter(|id| Some(*id) != active_session);
         let owns_active = active_session.is_some_and(|id| self.output_rxs.contains_key(&id));
-        self.host_is_active.store(owns_active, Ordering::Relaxed);
+        let owns_secondary = secondary_session.is_some_and(|id| self.output_rxs.contains_key(&id));
+        self.host_is_active
+            .store(owns_active || owns_secondary, Ordering::Relaxed);
 
         let mut events = Vec::new();
         let mut hit_any_cap = false;
-        let mut active_bytes = 0usize;
+        let mut prioritized_bytes = 0usize;
 
-        if let Some(active_id) = active_session
-            && let Some(rx) = self.output_rxs.get(&active_id)
-        {
-            let (_, drained_bytes, capped) = Self::drain_remote_channel(
-                active_id,
-                rx,
-                MAX_ACTIVE_REMOTE_CHUNKS_PER_POLL,
-                MAX_REMOTE_OUTPUT_BYTES_PER_POLL,
-                &mut events,
-            );
-            active_bytes = drained_bytes;
-            hit_any_cap |= capped;
+        for prioritized_id in [active_session, secondary_session].into_iter().flatten() {
+            if let Some(rx) = self.output_rxs.get(&prioritized_id) {
+                // Clamp remaining foreground budget to at least one worker chunk so a flooding active pane never starves Helper.
+                let byte_budget = MAX_REMOTE_OUTPUT_BYTES_PER_POLL
+                    .saturating_sub(prioritized_bytes)
+                    .max(MAX_COALESCED_WORKER_OUTPUT_BYTES);
+                let (_, drained_bytes, capped) = Self::drain_remote_channel(
+                    prioritized_id,
+                    rx,
+                    MAX_ACTIVE_REMOTE_CHUNKS_PER_POLL,
+                    byte_budget,
+                    &mut events,
+                );
+                // Saturate accumulated foreground byte count so per-poll accounting never wraps.
+                prioritized_bytes = prioritized_bytes.saturating_add(drained_bytes);
+                hit_any_cap |= capped;
+            }
         }
 
-        let bg_count = self
-            .output_rxs
-            .len()
-            .saturating_sub(usize::from(owns_active));
+        let prioritized_count = usize::from(owns_active) + usize::from(owns_secondary);
+        // Clamp background pane count to zero if prioritized IDs ever exceed map size.
+        let bg_count = self.output_rxs.len().saturating_sub(prioritized_count);
         if let Some(per_session_raw) = MAX_BACKGROUND_REMOTE_CHUNKS_PER_POLL.checked_div(bg_count) {
             let start = self.bg_poll_cursor % bg_count;
             self.bg_poll_cursor = self.bg_poll_cursor.wrapping_add(1);
             let mut remaining = MAX_BACKGROUND_REMOTE_CHUNKS_PER_POLL;
             let per_session_budget = per_session_raw.max(1);
             let mut remaining_bytes = MAX_REMOTE_OUTPUT_BYTES_PER_POLL
-                .saturating_sub(active_bytes)
+                .saturating_sub(prioritized_bytes)
                 .max(MAX_COALESCED_WORKER_OUTPUT_BYTES);
 
             let bg_iter = self
                 .output_rxs
                 .iter()
-                .filter(|&(&id, _)| Some(id) != active_session);
+                .filter(|&(&id, _)| Some(id) != active_session && Some(id) != secondary_session);
             for (&session_id, rx) in bg_iter.clone().skip(start).chain(bg_iter.take(start)) {
                 if remaining == 0 || remaining_bytes == 0 {
                     hit_any_cap = true;
@@ -4023,6 +4041,19 @@ impl SessionBackend for LocalSessionBackend {
         }
     }
 
+    fn poll_events_prioritized_with_secondary(
+        &mut self,
+        active_session: Option<SessionId>,
+        secondary_active_session: Option<SessionId>,
+    ) -> Vec<SessionOutputEvent> {
+        match self {
+            Self::Tmux(backend) => backend
+                .poll_events_prioritized_with_secondary(active_session, secondary_active_session),
+            Self::Pty(backend) => backend
+                .poll_events_prioritized_with_secondary(active_session, secondary_active_session),
+        }
+    }
+
     fn notify_osc7_working_directory(
         &mut self,
         session_id: SessionId,
@@ -4422,24 +4453,43 @@ impl SessionBackend for MultiHostSessionBackend {
         &mut self,
         active_session: Option<SessionId>,
     ) -> Vec<SessionOutputEvent> {
+        self.poll_events_prioritized_with_secondary(active_session, None)
+    }
+
+    fn poll_events_prioritized_with_secondary(
+        &mut self,
+        active_session: Option<SessionId>,
+        secondary_active_session: Option<SessionId>,
+    ) -> Vec<SessionOutputEvent> {
         let active_remote_host = active_session
             .and_then(|id| self.session_hosts.get(&id))
             .filter(|host_id| *host_id != &self.local_host_id)
             .cloned();
+        let local_secondary = secondary_active_session.filter(|id| {
+            self.session_hosts
+                .get(id)
+                .is_none_or(|host_id| host_id == &self.local_host_id)
+        });
 
         let mut events = Vec::new();
         if let Some(active_host) = active_remote_host.as_ref() {
             if let Some(remote) = self.remotes.get_mut(active_host) {
                 events.extend(remote.poll_events_prioritized(active_session));
             }
-            events.extend(self.local.poll_events_prioritized(None));
+            events.extend(
+                self.local
+                    .poll_events_prioritized_with_secondary(None, local_secondary),
+            );
             for (host_id, remote) in &mut self.remotes {
                 if host_id != active_host {
                     events.extend(remote.poll_events_prioritized(None));
                 }
             }
         } else {
-            events.extend(self.local.poll_events_prioritized(active_session));
+            events.extend(
+                self.local
+                    .poll_events_prioritized_with_secondary(active_session, local_secondary),
+            );
             for remote in self.remotes.values_mut() {
                 events.extend(remote.poll_events_prioritized(None));
             }

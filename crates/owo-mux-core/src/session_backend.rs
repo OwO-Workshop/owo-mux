@@ -131,6 +131,17 @@ pub trait SessionBackend {
         self.poll_events()
     }
 
+    /// Drains pending events while prioritizing both `active_session` and an optional
+    /// `secondary_active_session` (such as a visible docked OwO Helper PTY) so neither is
+    /// demoted to background QoS or throttled behind background Sessions.
+    fn poll_events_prioritized_with_secondary(
+        &mut self,
+        active_session: Option<SessionId>,
+        _secondary_active_session: Option<SessionId>,
+    ) -> Vec<SessionOutputEvent> {
+        self.poll_events_prioritized(active_session)
+    }
+
     /// Records that `session_id` emitted an authoritative OSC 7 working directory update at `now_ms`.
     fn notify_osc7_working_directory(
         &mut self,
