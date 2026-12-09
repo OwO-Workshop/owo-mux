@@ -3240,7 +3240,7 @@ fn runtime_filters_isp_bare_hostnames_on_both_osc_and_tmux_pane_titles() -> Resu
     let session_id = runtime.spawn_local_session("zsh".into(), None)?;
 
     let bare_hostnames = [
-        "constdealserrno.attlocal.net",
+        "workstation.attlocal.net",
         "macmini.home",
         "gateway.fios-router.home",
         "nas.fritz.box",
@@ -3286,7 +3286,7 @@ fn runtime_filters_isp_bare_hostnames_on_both_osc_and_tmux_pane_titles() -> Resu
     // Subsequent bare-hostname OSC 0/2 cannot clobber the real title either.
     runtime
         .session_backend_mut()
-        .push_output(session_id, b"\x1b]0;constdealserrno.attlocal.net\x07".to_vec())?;
+        .push_output(session_id, b"\x1b]0;workstation.attlocal.net\x07".to_vec())?;
     let clobber_poll = runtime.pump_events_detailed_at(10_500)?;
     assert!(!clobber_poll.chrome_dirty);
     assert_eq!(
@@ -3310,7 +3310,7 @@ fn runtime_auto_names_unnamed_generic_sessions_from_working_directory_and_skips_
     let local_num_session = runtime.spawn_local_session("Local #3".into(), None)?;
     let terminal_session = runtime.spawn_local_session("Terminal".into(), None)?;
     let bare_host_session =
-        runtime.spawn_local_session("constdealserrno.attlocal.net".into(), None)?;
+        runtime.spawn_local_session("workstation.attlocal.net".into(), None)?;
     let pinned_session = runtime.spawn_local_session("zsh".into(), None)?;
     runtime.rename_session(pinned_session, "Pinned Tab".into())?;
     let custom_unpinned_session = runtime.spawn_local_session("codex".into(), None)?;
@@ -3318,7 +3318,7 @@ fn runtime_auto_names_unnamed_generic_sessions_from_working_directory_and_skips_
     // Root and $HOME-like directories must be skipped for auto-naming.
     for (at_ms, osc7) in [
         (500, b"\x1b]7;file://local/\x07".to_vec()),
-        (600, b"\x1b]7;file://local/Users/constdecimalserrno\x07".to_vec()),
+        (600, b"\x1b]7;file://local/Users/tester\x07".to_vec()),
         (700, b"\x1b]7;file://local/home/ubuntu\x07".to_vec()),
     ] {
         runtime
@@ -3334,11 +3334,11 @@ fn runtime_auto_names_unnamed_generic_sessions_from_working_directory_and_skips_
     // Real project CWD auto-names generic placeholder sessions while keeping user_named = false.
     runtime.session_backend_mut().push_output(
         zsh_session,
-        b"\x1b]7;file://local/Volumes/Tabletop/Office/OwO/owo-mux\x07".to_vec(),
+        b"\x1b]7;file://local/Volumes/Data/workspace/owo-mux\x07".to_vec(),
     )?;
     runtime
         .session_backend_mut()
-        .set_working_directory(zsh_num_session, Some("/Users/chris/projects/api".into()))?;
+        .set_working_directory(zsh_num_session, Some("/Users/tester/projects/api".into()))?;
     runtime
         .session_backend_mut()
         .set_working_directory(mini_num_session, Some("/home/ubuntu/wsd".into()))?;
@@ -3425,7 +3425,7 @@ fn title_helpers_classify_custom_tmux_windows_generic_placeholders_and_cwd_basen
     assert!(!is_custom_tmux_window_name("mini #2", Some(&mini_host)));
     assert!(!is_custom_tmux_window_name("Local #3", Some(&local_host)));
     assert!(!is_custom_tmux_window_name(
-        "constdealserrno.attlocal.net",
+        "workstation.attlocal.net",
         Some(&local_host)
     ));
     assert!(!is_custom_tmux_window_name("mini", Some(&mini_host)));
@@ -3442,7 +3442,7 @@ fn title_helpers_classify_custom_tmux_windows_generic_placeholders_and_cwd_basen
     assert!(!is_generic_placeholder_title("owo-mux", Some(&local_host)));
 
     assert!(is_bare_hostname_title(
-        "constdealserrno.attlocal.net",
+        "workstation.attlocal.net",
         Some(&local_host)
     ));
     assert!(is_bare_hostname_title("router.fios-router.home", None));
@@ -3461,7 +3461,7 @@ fn title_helpers_classify_custom_tmux_windows_generic_placeholders_and_cwd_basen
         None
     );
     assert_eq!(
-        auto_session_title_from_working_directory_with_home("/Users/alice", Some("/var/home/dev")),
+        auto_session_title_from_working_directory_with_home("/Users/example", Some("/var/home/dev")),
         None
     );
     assert_eq!(
@@ -3470,8 +3470,8 @@ fn title_helpers_classify_custom_tmux_windows_generic_placeholders_and_cwd_basen
     );
     assert_eq!(
         auto_session_title_from_working_directory_with_home(
-            "/Users/alice/projects/owo-mux/",
-            Some("/Users/alice")
+            "/Users/example/projects/owo-mux/",
+            Some("/Users/example")
         )
         .as_deref(),
         Some("owo-mux")
@@ -3486,11 +3486,11 @@ fn title_helpers_classify_custom_tmux_windows_generic_placeholders_and_cwd_basen
         ("mini #2".into(), false)
     );
     assert_eq!(
-        resolve_created_session_title(None, Some("/Users/alice/owo-mux"), "mini #2".into()),
+        resolve_created_session_title(None, Some("/Users/example/owo-mux"), "mini #2".into()),
         ("owo-mux".into(), false)
     );
     assert_eq!(
-        resolve_created_session_title(None, Some("/Users/alice"), "mini #2".into()),
+        resolve_created_session_title(None, Some("/Users/example"), "mini #2".into()),
         ("mini #2".into(), false)
     );
 }

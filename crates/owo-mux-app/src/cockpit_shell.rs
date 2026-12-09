@@ -23896,9 +23896,7 @@ fn reconcile_discovered_panes_into_runtime(
                     if should_pin
                         && let Err(pin_err) = runtime.set_session_user_named(session_id, true)
                     {
-                        eprintln!(
-                            "owo-mux failed to pin adopted session {session_id}: {pin_err}"
-                        );
+                        eprintln!("owo-mux failed to pin adopted session: {pin_err}");
                     }
                     if let Some((saved_slot, saved)) = matched_persisted {
                         if !user_reordered_sessions {
@@ -24084,7 +24082,7 @@ fn attach_unadopted_remote_pane_in_runtime(
         runtime.seed_terminal_title_baseline(session_id, pane_title);
     }
     if should_pin && let Err(pin_err) = runtime.set_session_user_named(session_id, true) {
-        eprintln!("owo-mux failed to pin attached remote session {session_id}: {pin_err}");
+        eprintln!("owo-mux failed to pin attached remote session: {pin_err}");
     }
     clear_dismissed_remote_pane(dismissed_remote_panes, host_id, pane_id);
     Ok(session_id)
@@ -33080,7 +33078,7 @@ command = "true"
 
     #[test]
     fn decide_clipboard_paste_prioritizes_file_urls_over_plain_text_and_image_fallback() {
-        let photo = PathBuf::from("/Users/test/Pictures/screenshot.png");
+        let photo = PathBuf::from("/Users/tester/Pictures/screenshot.png");
         assert_eq!(
             decide_clipboard_paste(vec![photo.clone()], Some("screenshot.png".to_string())),
             ClipboardPasteDecision::FileUrls(vec![photo])
@@ -33228,9 +33226,9 @@ command = "true"
             sessions: vec![
                 PersistedSession {
                     host_id: mini_id.clone(),
-                    title: "constdealserrno.attlocal.net".into(),
+                    title: "workstation.attlocal.net".into(),
                     user_named: false,
-                    working_directory: Some("/Users/chris/owo-mux".into()),
+                    working_directory: Some("/Users/tester/owo-mux".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
                     buddy_icon: None,
@@ -33246,9 +33244,9 @@ command = "true"
                 },
                 PersistedSession {
                     host_id: mini_id.clone(),
-                    title: "constdealserrno.attlocal.net".into(),
+                    title: "workstation.attlocal.net".into(),
                     user_named: false,
-                    working_directory: Some("/Users/chris/wsd".into()),
+                    working_directory: Some("/Users/tester/wsd".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
                     buddy_icon: None,
@@ -33302,15 +33300,15 @@ command = "true"
         // %1: clobbered persisted + custom window_name "api" -> recovers to "owo-mux:api" and pins user_named=true.
         // %2: clobbered persisted + generic window_name "zsh" -> recovers to CWD basename "wsd", user_named=false.
         // %3: unpersisted + custom window_name "worker" + pane_title "Claude Code" -> pins user_named=true + seeds pane_title.
-        // %4: unpersisted + generic window_name "zsh" + CWD "/Users/chris/blog" + pane_title "Claude Code" -> "blog", user_named=false, seeds pane_title.
+        // %4: unpersisted + generic window_name "zsh" + CWD "/Users/tester/blog" + pane_title "Claude Code" -> "blog", user_named=false, seeds pane_title.
         send_test_wire(
             &wire_tx,
             concat!(
                 "%begin 100 3 1\n",
-                "$0\towo-mux\t@1\tapi\t%1\t/Users/chris/owo-mux\t0\t\t\t1001\tclaude\t⠋ Claude Code\n",
-                "$0\towo-mux\t@2\tzsh\t%2\t/Users/chris/wsd\t0\t\t\t1002\tzsh\tconstdealserrno.attlocal.net\n",
-                "$0\towo-mux\t@3\tworker\t%3\t/Users/chris\t0\t\t\t1003\tclaude\tClaude Code\n",
-                "$0\towo-mux\t@4\tzsh\t%4\t/Users/chris/blog\t0\t\t\t1004\tclaude\tClaude Code\n",
+                "$0\towo-mux\t@1\tapi\t%1\t/Users/tester/owo-mux\t0\t\t\t1001\tclaude\t⠋ Claude Code\n",
+                "$0\towo-mux\t@2\tzsh\t%2\t/Users/tester/wsd\t0\t\t\t1002\tzsh\tworkstation.attlocal.net\n",
+                "$0\towo-mux\t@3\tworker\t%3\t/Users/tester\t0\t\t\t1003\tclaude\tClaude Code\n",
+                "$0\towo-mux\t@4\tzsh\t%4\t/Users/tester/blog\t0\t\t\t1004\tclaude\tClaude Code\n",
                 "%end 100 3 1\n",
             ),
         )?;

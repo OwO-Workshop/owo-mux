@@ -1814,14 +1814,14 @@ fn apply_restored_session_metadata_recovers_clobbered_bare_hostname_title_from_w
     let mut buddies = BuddyStateController::new();
 
     let s_with_cwd = runtime.spawn_local_session(
-        "constdealserrno.attlocal.net".into(),
-        Some("/Users/chris/owo-mux".into()),
+        "workstation.attlocal.net".into(),
+        Some("/Users/tester/owo-mux".into()),
     )?;
     let persisted_with_cwd = PersistedSession {
         host_id: HostId::new("local"),
-        title: "constdealserrno.attlocal.net".into(),
+        title: "workstation.attlocal.net".into(),
         user_named: false,
-        working_directory: Some("/Users/chris/owo-mux".into()),
+        working_directory: Some("/Users/tester/owo-mux".into()),
         linked_ticket_id: None,
         buddy_species: None,
         buddy_icon: None,
@@ -1843,13 +1843,15 @@ fn apply_restored_session_metadata_recovers_clobbered_bare_hostname_title_from_w
     assert_eq!(restored_with_cwd.title, "owo-mux");
     assert!(!restored_with_cwd.user_named);
 
-    let s_home_only =
-        runtime.spawn_local_session("constdealserrno.attlocal.net".into(), Some("/Users/chris".into()))?;
+    let s_home_only = runtime.spawn_local_session(
+        "workstation.attlocal.net".into(),
+        Some("/Users/tester".into()),
+    )?;
     let persisted_home_only = PersistedSession {
         host_id: HostId::new("local"),
-        title: "constdealserrno.attlocal.net".into(),
+        title: "workstation.attlocal.net".into(),
         user_named: false,
-        working_directory: Some("/Users/chris".into()),
+        working_directory: Some("/Users/tester".into()),
         linked_ticket_id: None,
         buddy_species: None,
         buddy_icon: None,
@@ -1868,7 +1870,7 @@ fn apply_restored_session_metadata_recovers_clobbered_bare_hostname_title_from_w
         .controller()
         .session(s_home_only)
         .ok_or("missing home-only restored session")?;
-    assert_ne!(restored_home_only.title, "constdealserrno.attlocal.net");
+    assert_ne!(restored_home_only.title, "workstation.attlocal.net");
     assert!(!restored_home_only.user_named);
 
     Ok(())

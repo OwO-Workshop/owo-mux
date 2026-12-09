@@ -796,15 +796,6 @@ where
             .set_session_user_named(session_id, user_named)
     }
 
-    /// Applies an automatic Session title when `user_named == false`, returning `Ok(false)` when pinned.
-    pub fn apply_auto_session_title(
-        &mut self,
-        session_id: SessionId,
-        title: String,
-    ) -> Result<bool, CoreError> {
-        self.controller.apply_auto_session_title(session_id, title)
-    }
-
     /// Recovers a persisted non-`user_named` Session title that was previously clobbered to a bare hostname
     /// using the Session's or persisted `working_directory` basename, or `"shell"` when no usable CWD exists.
     pub fn recover_clobbered_persisted_session_title(

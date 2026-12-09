@@ -9340,7 +9340,7 @@ fn create_session_launch_preset_and_dispatch_ticket_pin_explicit_titles_against_
             .push_output(id, b"\x1b]2;Agent Clobber\x07".to_vec())?;
         sim.runtime_mut()
             .session_backend_mut()
-            .set_pane_title(id, Some("constdealserrno.attlocal.net".into()))?;
+            .set_pane_title(id, Some("workstation.attlocal.net".into()))?;
         sim.runtime_mut().pump_events_detailed_at(1_000)?;
         assert_eq!(
             sim.runtime().controller().session(id).map(|s| s.title.as_str()),
