@@ -2647,11 +2647,13 @@ pub(crate) fn render_sidebar_panel(
         .id("sidebar-session-list")
         .flex()
         .flex_col()
-        .gap_1()
-        .p_2()
         .flex_1()
+        .w_full()
+        .min_w_0()
         .min_h_0()
-        .overflow_y_scroll()
+        .when(visible_session_count > 0, |el| {
+            el.gap_1().p_2().overflow_y_scroll()
+        })
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
@@ -3369,15 +3371,20 @@ pub(crate) fn render_sidebar_panel(
     }
 
     if visible_session_count == 0 {
-        session_list = session_list.child(
-            div()
-                .p_3()
-                .rounded_md()
-                .bg(rgb(colors.bg_surface))
-                .text_xs()
-                .text_color(rgb(colors.text_secondary))
-                .child("No active Sessions. Press ⌘N or click +."),
-        );
+        session_list = session_list.child(super::render_empty_state_panel(
+            super::EmptyStatePanelSpec {
+                id: "sidebar-empty-state",
+                heading: None,
+                body: SharedString::from("No active Sessions. Press ⌘N or click +."),
+                action_id: "sidebar-empty-new-session-button",
+                action_label: "New Session",
+                action_tooltip: "Start a new local interactive Terminal Session (⌘N)",
+                action_border_color: None,
+            },
+            colors,
+            |shell, window, cx| shell.spawn_new_session(window, cx),
+            cx,
+        ));
     }
 
     if !menu_items.is_empty() || !app_menu_items.is_empty() {

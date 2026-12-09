@@ -204,6 +204,7 @@ pub(crate) fn render_speak_install_card(
         .flex()
         .flex_wrap()
         .items_center()
+        .justify_center()
         .gap_1p5();
     actions = actions.child(
         div()
@@ -341,17 +342,22 @@ fn render_inline_addon_card_shell(
     expanded_addon: Option<OwOAddonId>,
     colors: ThemeColors,
 ) -> impl IntoElement {
+    let needs_scroll = expanded_addon.is_some() || error.is_some();
     div()
         .id(id)
         .flex_1()
-        .min_h_0()
         .w_full()
+        .h_full()
         .min_w_0()
-        .overflow_y_scroll()
-        .p_3()
+        .min_h_0()
+        .p_4()
         .flex()
         .flex_col()
+        .items_center()
+        .justify_center()
+        .text_center()
         .gap_2()
+        .when(needs_scroll, |el| el.overflow_y_scroll())
         .child(
             div()
                 .w_full()
@@ -363,6 +369,8 @@ fn render_inline_addon_card_shell(
                 .border_color(rgb(colors.border_subtle))
                 .flex()
                 .flex_col()
+                .items_center()
+                .text_center()
                 .gap_2p5()
                 .child(
                     div()
@@ -370,9 +378,14 @@ fn render_inline_addon_card_shell(
                         .min_w_0()
                         .flex()
                         .flex_col()
+                        .items_center()
+                        .text_center()
                         .gap_1()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .text_center()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(colors.text_primary))
@@ -380,6 +393,9 @@ fn render_inline_addon_card_shell(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .text_center()
                                 .text_xs()
                                 .text_color(rgb(colors.text_secondary))
                                 .child(subtitle),

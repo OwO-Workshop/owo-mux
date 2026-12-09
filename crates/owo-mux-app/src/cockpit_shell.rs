@@ -11869,6 +11869,11 @@ impl CockpitShell {
         true
     }
 
+    /// Triggers an explicit `OwO Speak` transcript and snippet refresh over `control.sock`.
+    pub(crate) fn refresh_speak_transcripts(&mut self, cx: &mut Context<Self>) {
+        self.refresh_speak_transcripts_inner(true, true, cx);
+    }
+
     /// Runs an explicit or silent flicker-free E-core `OwO Speak` refresh over `0600` `control.sock`.
     fn refresh_speak_transcripts_inner(
         &mut self,
@@ -18813,17 +18818,22 @@ impl CockpitShell {
                         )
                         .child(terminal_surface)
                 } else {
-                    div()
-                        .id("terminal-empty-placeholder")
-                        .flex_1()
-                        .w_full()
-                        .min_h_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(rgb(colors.text_secondary))
-                        .child("Press ⌘N to start a local interactive Terminal Session.")
+                    crate::panels::render_empty_state_panel(
+                        crate::panels::EmptyStatePanelSpec {
+                            id: "terminal-empty-placeholder",
+                            heading: None,
+                            body: gpui::SharedString::from(
+                                "Press ⌘N to start a local interactive Terminal Session.",
+                            ),
+                            action_id: "terminal-empty-new-session-button",
+                            action_label: "New Session",
+                            action_tooltip: "Start a new local interactive Terminal Session (⌘N)",
+                            action_border_color: None,
+                        },
+                        colors,
+                        |shell, window, cx| shell.spawn_new_session(window, cx),
+                        cx,
+                    )
                 },
             )
             .when_some(hovered_link, |el, link| {

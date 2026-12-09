@@ -252,76 +252,78 @@ pub(crate) fn render_transcripts_tab_content(
             .clone()
             .unwrap_or_else(|| "OwO Speak control.sock is not listening yet.".to_string());
         div()
-            .p_3()
+            .id("speak-socket-off-empty-state")
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .p_4()
             .flex()
             .flex_col()
+            .items_center()
+            .justify_center()
+            .text_center()
             .gap_2()
             .child(
                 div()
-                    .p_3()
+                    .w_full()
+                    .min_w_0()
+                    .text_center()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.text_primary))
+                    .child("Enable OwO Speak Local Query Socket"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgb(colors.text_secondary))
+                    .child(message),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgb(colors.text_muted))
+                    .child("In OwO Speak, turn on \"Allow OwO Mux Local Query Socket (control.sock)\" (or set mux_control_socket_enabled = true in ~/.config/owo/speak.toml). OwO Mux connects automatically (or press ⌘R)."),
+            )
+            .child(
+                div()
+                    .id("speak-launch-app-btn")
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .py_1()
                     .rounded_md()
-                    .bg(rgb(colors.bg_surface))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(rgb(colors.bg_surface_active))
                     .border_1()
-                    .border_color(rgb(colors.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(colors.text_primary))
-                            .child("Enable OwO Speak Local Query Socket"),
+                    .border_color(rgb(colors.accent_primary))
+                    .text_color(rgb(colors.text_primary))
+                    .hover(|style| {
+                        style
+                            .bg(rgb(colors.bg_surface_hover))
+                            .border_color(rgb(colors.accent_primary_hover))
+                    })
+                    .tooltip(simple_tooltip_builder(
+                        "Launch OwO Speak in the background and reconnect control.sock",
+                        colors,
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, _window, cx| {
+                            cx.stop_propagation();
+                            shell.launch_owo_speak_and_repoll(cx);
+                        }),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(colors.text_secondary))
-                            .child(message),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(colors.text_muted))
-                            .child("In OwO Speak, turn on \"Allow OwO Mux Local Query Socket (control.sock)\" (or set mux_control_socket_enabled = true in ~/.config/owo/speak.toml). OwO Mux connects automatically (or press ⌘R)."),
-                    )
-                    .child(
-                        div()
-                            .pt_1()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("speak-launch-app-btn")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .bg(rgb(colors.bg_surface_active))
-                                    .border_1()
-                                    .border_color(rgb(colors.accent_primary))
-                                    .text_color(rgb(colors.text_primary))
-                                    .hover(|style| {
-                                        style
-                                            .bg(rgb(colors.bg_surface_hover))
-                                            .border_color(rgb(colors.accent_primary_hover))
-                                    })
-                                    .tooltip(simple_tooltip_builder(
-                                        "Launch OwO Speak in the background and reconnect control.sock",
-                                        colors,
-                                    ))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|shell, _, _window, cx| {
-                                            cx.stop_propagation();
-                                            shell.launch_owo_speak_and_repoll(cx);
-                                        }),
-                                    )
-                                    .child("Launch OwO Speak"),
-                            ),
-                    ),
+                    .child("Launch OwO Speak"),
             )
             .into_any_element()
     } else if state.filter_tab == SpeakFilterTab::Snippets {
@@ -340,20 +342,21 @@ pub(crate) fn render_transcripts_tab_content(
                     "Connected to OwO Speak · No dictations or meetings recorded yet."
                 }
             };
-            div()
-                .p_3()
-                .child(
-                    div()
-                        .p_3()
-                        .rounded_md()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .child(empty_copy),
-                )
-                .into_any_element()
+            super::render_empty_state_panel(
+                super::EmptyStatePanelSpec {
+                    id: "speak-transcripts-empty-state",
+                    heading: None,
+                    body: gpui::SharedString::from(empty_copy),
+                    action_id: "speak-transcripts-empty-refresh-button",
+                    action_label: "Refresh",
+                    action_tooltip: "Refresh OwO Speak transcripts",
+                    action_border_color: None,
+                },
+                colors,
+                |shell, _window, cx| shell.refresh_speak_transcripts(cx),
+                cx,
+            )
+            .into_any_element()
         } else {
             let inline_banner = state.unavailable_message.as_ref().map(|msg| {
                 div()
@@ -626,20 +629,21 @@ fn render_snippets_list_view(
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     if snippets.is_empty() {
-        return div()
-            .p_3()
-            .child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(colors.bg_surface))
-                    .border_1()
-                    .border_color(rgb(colors.border_subtle))
-                    .text_xs()
-                    .text_color(rgb(colors.text_muted))
-                    .child("No Sentinel Snippets configured yet in OwO Speak."),
-            )
-            .into_any_element();
+        return super::render_empty_state_panel(
+            super::EmptyStatePanelSpec {
+                id: "speak-snippets-empty-state",
+                heading: None,
+                body: gpui::SharedString::from("No Sentinel Snippets configured yet in OwO Speak."),
+                action_id: "speak-snippets-empty-refresh-button",
+                action_label: "Refresh",
+                action_tooltip: "Refresh OwO Speak snippets",
+                action_border_color: None,
+            },
+            colors,
+            |shell, _window, cx| shell.refresh_speak_transcripts(cx),
+            cx,
+        )
+        .into_any_element();
     }
 
     let mut list = div()

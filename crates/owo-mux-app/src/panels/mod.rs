@@ -500,7 +500,7 @@ pub(crate) fn render_right_drawer(
                 .into_any_element()
         }
         ContextPluginId::Wasm(panel_id) => {
-            render_wasm_plugin_context_panel(panel_id, props.wasm_plugins, colors)
+            render_wasm_plugin_context_panel(panel_id, props.wasm_plugins, colors, cx)
                 .into_any_element()
         }
     };
@@ -864,30 +864,142 @@ fn render_context_plugin_tile(
         })
 }
 
+/// Configuration for a standardized vertically and horizontally centered empty-state panel.
+pub(crate) struct EmptyStatePanelSpec {
+    /// Stable GPUI element id for the outer centered container.
+    pub(crate) id: &'static str,
+    /// Optional semibold primary heading displayed above `body`.
+    pub(crate) heading: Option<SharedString>,
+    /// Centered body copy explaining the empty/no-context state.
+    pub(crate) body: SharedString,
+    /// Stable GPUI element id for the primary action button.
+    pub(crate) action_id: &'static str,
+    /// Action button label shown directly below `body`.
+    pub(crate) action_label: &'static str,
+    /// Hover tooltip for the primary action button.
+    pub(crate) action_tooltip: &'static str,
+    /// Optional border color override for the action button (defaults to `colors.accent_primary`).
+    pub(crate) action_border_color: Option<u32>,
+}
+
+/// Renders a standardized vertically and horizontally centered empty-state panel with centered text
+/// and a themed clickable action button directly below.
+///
+/// Must NOT be mounted inside `.overflow_y_scroll()`, which collapses GPUI/Taffy flex children to
+/// intrinsic height instead of centering vertically.
+pub(crate) fn render_empty_state_panel<F>(
+    spec: EmptyStatePanelSpec,
+    colors: ThemeColors,
+    on_action: F,
+    cx: &mut Context<CockpitShell>,
+) -> Stateful<Div>
+where
+    F: Fn(&mut CockpitShell, &mut Window, &mut Context<CockpitShell>) + 'static,
+{
+    let border_color = spec.action_border_color.unwrap_or(colors.accent_primary);
+    let hover_border_color = spec
+        .action_border_color
+        .unwrap_or(colors.accent_primary_hover);
+
+    div()
+        .id(spec.id)
+        .flex_1()
+        .w_full()
+        .h_full()
+        .min_w_0()
+        .min_h_0()
+        .p_4()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .text_center()
+        .gap_2()
+        .when_some(spec.heading, |el, heading| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_center()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.text_primary))
+                    .child(heading),
+            )
+        })
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_center()
+                .text_xs()
+                .text_color(rgb(colors.text_secondary))
+                .child(spec.body),
+        )
+        .child(
+            div()
+                .id(spec.action_id)
+                .flex_shrink_0()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(rgb(colors.bg_surface_active))
+                .border_1()
+                .border_color(rgb(border_color))
+                .text_color(rgb(colors.text_primary))
+                .hover(move |style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(hover_border_color))
+                })
+                .tooltip(simple_tooltip_builder(spec.action_tooltip, colors))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _, window, cx| {
+                        cx.stop_propagation();
+                        on_action(shell, window, cx);
+                    }),
+                )
+                .child(spec.action_label),
+        )
+}
+
 /// Renders the read-only host card for an active registered Rust -> WASM plugin inside the Context Drawer body.
 fn render_wasm_plugin_context_panel(
     panel_id: &str,
     wasm_plugins: &[ContextDrawerWasmPluginSummary],
     colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let summary = wasm_plugins.iter().find(|plugin| plugin.id == panel_id);
-    let title = summary
-        .map(|plugin| {
-            let trimmed = plugin.title.trim();
-            if trimmed.is_empty() {
-                plugin.id.as_str()
-            } else {
-                trimmed
-            }
-        })
-        .unwrap_or(panel_id)
-        .to_string();
-    let revision = summary.map_or(1, |plugin| plugin.revision);
-    let status_label = if summary.is_some() {
-        "Active · Read-only host"
-    } else {
-        "Not registered"
+    let Some(summary) = wasm_plugins.iter().find(|plugin| plugin.id == panel_id) else {
+        return render_empty_state_panel(
+            EmptyStatePanelSpec {
+                id: "wasm-plugin-empty-state",
+                heading: Some(SharedString::from(panel_id.to_string())),
+                body: SharedString::from("Plugin is not registered in OwO Control."),
+                action_id: "wasm-plugin-open-control-button",
+                action_label: "Open Control",
+                action_tooltip: "Open OwO Control to manage registered plugins",
+                action_border_color: None,
+            },
+            colors,
+            |shell, window, cx| shell.open_owo_control_webview(Some(window), cx),
+            cx,
+        )
+        .into_any_element();
     };
+    let trimmed = summary.title.trim();
+    let title = if trimmed.is_empty() {
+        summary.id.as_str()
+    } else {
+        trimmed
+    }
+    .to_string();
+    let revision = summary.revision;
+    let status_label = "Active · Read-only host";
 
     div()
         .flex_1()
@@ -977,6 +1089,7 @@ fn render_wasm_plugin_context_panel(
                         .child(status_label),
                 ),
         )
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -1176,6 +1289,125 @@ mod tests {
         collapse.prune_closed(controller.sessions());
         assert!(collapse.is_expanded(s1, true));
         assert!(!collapse.is_expanded(s2, false));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_state_helper_and_all_panels_center_vertically_horizontally_with_action_buttons()
+    -> Result<(), owo_mux_core::CoreError> {
+        fn prod_section<'a>(src: &'a str, name: &str) -> Result<&'a str, owo_mux_core::CoreError> {
+            src.split("\n#[cfg(test)]\nmod tests").next().ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", format!("missing prod section in {name}"))
+            })
+        }
+
+        let mod_prod = prod_section(include_str!("mod.rs"), "mod.rs")?;
+        let helper_start = mod_prod
+            .find("pub(crate) fn render_empty_state_panel")
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing render_empty_state_panel"))?;
+        let wasm_start = mod_prod
+            .find("fn render_wasm_plugin_context_panel")
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing render_wasm_plugin_context_panel"))?;
+        let helper_body = &mod_prod[helper_start..wasm_start];
+        for required in [
+            ".flex_1()",
+            ".w_full()",
+            ".h_full()",
+            ".min_w_0()",
+            ".min_h_0()",
+            ".flex()",
+            ".flex_col()",
+            ".items_center()",
+            ".justify_center()",
+            ".text_center()",
+            ".gap_2()",
+            ".on_mouse_down(",
+            ".child(spec.action_label)",
+        ] {
+            assert!(
+                helper_body.contains(required),
+                "render_empty_state_panel must include `{required}`"
+            );
+        }
+        assert!(
+            !helper_body.contains(".overflow_y_scroll()"),
+            "render_empty_state_panel must not mount inside overflow_y_scroll()"
+        );
+
+        let wasm_body = &mod_prod[wasm_start..];
+        assert!(wasm_body.contains("render_empty_state_panel("));
+        assert!(wasm_body.contains("\"Open Control\""));
+        assert!(wasm_body.contains("open_owo_control_webview"));
+
+        let cockpit_prod = prod_section(include_str!("../cockpit_shell.rs"), "cockpit_shell.rs")?;
+        assert!(cockpit_prod.contains("\"terminal-empty-placeholder\""));
+        assert!(cockpit_prod.contains("render_empty_state_panel("));
+        assert!(cockpit_prod.contains("\"terminal-empty-new-session-button\""));
+
+        let sidebar_prod = prod_section(include_str!("sidebar.rs"), "sidebar.rs")?;
+        assert!(sidebar_prod.contains("when(visible_session_count > 0"));
+        assert!(sidebar_prod.contains("render_empty_state_panel("));
+        assert!(sidebar_prod.contains("\"sidebar-empty-new-session-button\""));
+
+        let tickets_prod = prod_section(include_str!("tickets.rs"), "tickets.rs")?;
+        assert!(tickets_prod.contains("when(!bypass_scroll"));
+        assert!(tickets_prod.contains("render_empty_state_panel("));
+        assert!(tickets_prod.contains("\"tickets-empty-new-session-button\""));
+        assert!(tickets_prod.contains("\"tickets-empty-refresh-button\""));
+
+        let artifacts_prod = prod_section(include_str!("artifact_webview.rs"), "artifact_webview.rs")?;
+        assert!(artifacts_prod.contains("render_empty_state_panel("));
+        assert!(artifacts_prod.contains("\"artifact-empty-new-session-button\""));
+        assert!(artifacts_prod.contains("\"artifact-empty-refresh-button\""));
+
+        let addons_prod = prod_section(include_str!("addons.rs"), "addons.rs")?;
+        let addon_shell_start = addons_prod
+            .find("fn render_inline_addon_card_shell")
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing render_inline_addon_card_shell"))?;
+        let addon_shell_body = &addons_prod[addon_shell_start..];
+        for required in [
+            ".h_full()",
+            ".items_center()",
+            ".justify_center()",
+            ".text_center()",
+            ".when(needs_scroll, |el| el.overflow_y_scroll())",
+        ] {
+            assert!(
+                addon_shell_body.contains(required),
+                "render_inline_addon_card_shell must include `{required}`"
+            );
+        }
+
+        let transcripts_prod = prod_section(include_str!("transcripts.rs"), "transcripts.rs")?;
+        let socket_off_start = transcripts_prod
+            .find("\"speak-socket-off-empty-state\"")
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing speak-socket-off-empty-state"))?;
+        let socket_off_end = transcripts_prod[socket_off_start..]
+            .find("SpeakFilterTab::Snippets")
+            .map(|offset| socket_off_start + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing SpeakFilterTab::Snippets")
+            })?;
+        let socket_off_body = &transcripts_prod[socket_off_start..socket_off_end];
+        for required in [
+            ".h_full()",
+            ".items_center()",
+            ".justify_center()",
+            ".text_center()",
+            "\"Launch OwO Speak\"",
+        ] {
+            assert!(
+                socket_off_body.contains(required),
+                "Dictation socket-off empty state must include `{required}`"
+            );
+        }
+        assert!(transcripts_prod.contains("\"speak-transcripts-empty-refresh-button\""));
+        assert!(transcripts_prod.contains("\"speak-snippets-empty-refresh-button\""));
+
+        let helper_prod = prod_section(include_str!("helper.rs"), "helper.rs")?;
+        assert!(helper_prod.contains("\"right-drawer-helper-empty\""));
+        assert!(helper_prod.contains("render_empty_state_panel("));
+        assert!(helper_prod.contains("\"Launch Helper\""));
         Ok(())
     }
 }

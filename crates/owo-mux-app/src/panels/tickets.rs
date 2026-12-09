@@ -1164,13 +1164,24 @@ impl TicketsPanelState {
     }
 }
 
-/// Pure heading and subtext copy rendered inside the Tickets drawer empty state (`RULE-024`, `RULE-027`).
+/// Action offered directly below the Tickets drawer empty-state message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketsEmptyStateAction {
+    /// Start a new Terminal Session when no repo is linked or watched.
+    NewSession,
+    /// Re-sync GitHub Issues when watched repos are in a clean slate.
+    Refresh,
+}
+
+/// Pure heading, subtext copy, and primary action rendered inside the Tickets drawer empty state (`RULE-024`, `RULE-027`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TicketsEmptyStateCopy {
     /// Optional semibold primary heading displayed above `body`.
     heading: Option<&'static str>,
     /// Concise secondary copy explaining why no Tickets are displayed.
     body: String,
+    /// Primary action button rendered directly below `body`.
+    action: TicketsEmptyStateAction,
 }
 
 /// Resolves the Tickets drawer empty-state copy when no Tickets are visible and no sync is in flight.
@@ -1188,6 +1199,7 @@ fn tickets_empty_state_copy(
         return Some(TicketsEmptyStateCopy {
             heading: Some("No tickets"),
             body: "No repository linked to this session.".to_string(),
+            action: TicketsEmptyStateAction::NewSession,
         });
     }
     if !has_watched_repos {
@@ -1195,6 +1207,7 @@ fn tickets_empty_state_copy(
             heading: Some("No watched repositories yet"),
             body: "Open a GitHub repo Session or add watched_repos to ~/.config/owo/mux.toml."
                 .to_string(),
+            action: TicketsEmptyStateAction::NewSession,
         });
     }
     if grouped_total_count == 0 {
@@ -1208,6 +1221,7 @@ fn tickets_empty_state_copy(
         return Some(TicketsEmptyStateCopy {
             heading: None,
             body,
+            action: TicketsEmptyStateAction::Refresh,
         });
     }
     None
@@ -1278,17 +1292,30 @@ pub(crate) fn render_tickets_tab_content(
         tickets_header_title(effective_filter, state.current_repo.as_ref())
     };
 
+    let empty_state = if state.cached_session_groups.is_empty() {
+        tickets_empty_state_copy(
+            effective_filter,
+            state.current_repo.as_ref(),
+            !watched_repos.is_empty(),
+            grouped.total_count(),
+            state.loading,
+        )
+    } else {
+        None
+    };
+    let bypass_scroll = empty_state.is_some() && state.dispatch_launcher.is_none();
+
     let mut content = div()
         .id("tickets-panel-scroll")
         .flex_1()
         .w_full()
         .min_w_0()
         .min_h_0()
-        .overflow_y_scroll()
-        .p_2p5()
         .flex()
         .flex_col()
-        .gap_3();
+        .when(!bypass_scroll, |el| {
+            el.overflow_y_scroll().p_2p5().gap_3()
+        });
 
     if let Some(launcher) = &state.dispatch_launcher {
         content = content.child(render_dispatch_launcher(
@@ -1428,42 +1455,39 @@ pub(crate) fn render_tickets_tab_content(
             }
             content = content.child(session_section);
         }
-    } else if let Some(empty_state) = tickets_empty_state_copy(
-        effective_filter,
-        state.current_repo.as_ref(),
-        !watched_repos.is_empty(),
-        grouped.total_count(),
-        state.loading,
-    ) {
-        let mut empty_card = div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .p_3()
-            .rounded_md()
-            .bg(rgb(colors.bg_surface))
-            .border_1()
-            .border_color(rgb(colors.border_subtle))
-            .flex()
-            .flex_col()
-            .gap_1();
-        if let Some(heading) = empty_state.heading {
-            empty_card = empty_card.child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(colors.text_primary))
-                    .child(heading),
-            );
-        }
-        content = content.child(
-            empty_card.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(colors.text_secondary))
-                    .child(empty_state.body),
+    } else if let Some(empty_state) = empty_state {
+        let heading = empty_state.heading.map(SharedString::from);
+        let body = SharedString::from(empty_state.body);
+        content = content.child(match empty_state.action {
+            TicketsEmptyStateAction::NewSession => super::render_empty_state_panel(
+                super::EmptyStatePanelSpec {
+                    id: "tickets-empty-state",
+                    heading,
+                    body,
+                    action_id: "tickets-empty-new-session-button",
+                    action_label: "New Session",
+                    action_tooltip: "Start a new local interactive Terminal Session (⌘N)",
+                    action_border_color: None,
+                },
+                colors,
+                |shell, window, cx| shell.spawn_new_session(window, cx),
+                cx,
             ),
-        );
+            TicketsEmptyStateAction::Refresh => super::render_empty_state_panel(
+                super::EmptyStatePanelSpec {
+                    id: "tickets-empty-state",
+                    heading,
+                    body,
+                    action_id: "tickets-empty-refresh-button",
+                    action_label: "Refresh",
+                    action_tooltip: "Refresh GitHub Issues",
+                    action_border_color: None,
+                },
+                colors,
+                |shell, _window, cx| shell.refresh_tickets(cx),
+                cx,
+            ),
+        });
     } else {
         content = content
             .child(render_section(
@@ -3986,6 +4010,7 @@ prompt_args = ["--work", "{prompt}"]
         let expected_unlinked_empty = Some(super::TicketsEmptyStateCopy {
             heading: Some("No tickets"),
             body: "No repository linked to this session.".to_string(),
+            action: super::TicketsEmptyStateAction::NewSession,
         });
         assert_eq!(
             super::tickets_empty_state_copy(TicketFilter::CurrentRepo, None, true, 0, false),
@@ -4006,6 +4031,7 @@ prompt_args = ["--work", "{prompt}"]
             Some(super::TicketsEmptyStateCopy {
                 heading: None,
                 body: "Clean slate — no open GitHub Issues in alpha.".to_string(),
+                action: super::TicketsEmptyStateAction::Refresh,
             })
         );
         assert_eq!(
@@ -4014,6 +4040,7 @@ prompt_args = ["--work", "{prompt}"]
                 heading: Some("No watched repositories yet"),
                 body: "Open a GitHub repo Session or add watched_repos to ~/.config/owo/mux.toml."
                     .to_string(),
+                action: super::TicketsEmptyStateAction::NewSession,
             })
         );
 
