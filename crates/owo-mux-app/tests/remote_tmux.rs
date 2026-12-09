@@ -3611,3 +3611,162 @@ fn real_tmux_integration_utf8_flag_preserves_tabs_under_c_locale() -> Result<(),
     drop(backend);
     Ok(())
 }
+
+#[test]
+fn send_keys_tmux_error_emits_session_output_error_instead_of_ignoring() -> Result<(), CoreError> {
+    let (transport, _connect_count) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+    let config = RemoteHostConfig::new(HostId::new("mini"), "Mac mini", "mini")
+        .map_err(CoreError::from)?;
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        config,
+        transport,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )?;
+
+    conn.send_wire("%begin 100 1 0\n%end 100 1 0\n");
+    let _pause = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 100 2 1\n%end 100 2 1\n");
+    let _list = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire(concat!(
+        "%begin 100 3 1\n",
+        "$0\texisting\t@0\tzsh\t%0\t/workspace\t0\t\t\t4242\tzsh\n",
+        "%end 100 3 1\n",
+    ));
+
+    let mut discovered = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && discovered.is_empty() {
+        discovered = backend.drain_discovered_panes();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(discovered.len(), 1);
+
+    let session_id = SessionId::new(6161);
+    backend.adopt_pane(session_id, &discovered[0], TerminalSize::new(80, 24, 8, 16)?)?;
+    let _resize = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 101 4 1\n%end 101 4 1\n");
+    let _capture = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 101 5 1\n%end 101 5 1\n");
+    ack_bracket_paste_query(&conn, "%0")?;
+
+    backend.write_input(session_id, b"/tmp/drop.png")?;
+    let cmd_keys = conn.recv_command(Duration::from_secs(2))?;
+    assert!(
+        cmd_keys.starts_with("send-keys -t %0 -H "),
+        "expected send-keys -H, got {cmd_keys:?}"
+    );
+    conn.send_wire("%begin 102 6 1\ncan't find pane: %0\n%error 102 6 1\n");
+
+    let mut observed_error = None;
+    let err_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < err_deadline && observed_error.is_none() {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Error {
+                session_id: err_sid,
+                message,
+            } = event
+                && err_sid == session_id
+            {
+                observed_error = Some(message);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let message = observed_error.ok_or_else(|| {
+        CoreError::backend(
+            "test",
+            "expected SessionOutputEvent::Error on send-keys %error",
+        )
+    })?;
+    assert!(
+        message.contains("send-keys") && message.contains("can't find pane: %0"),
+        "expected send-keys error detail, got {message:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn write_input_while_disconnected_emits_session_output_error_instead_of_silently_dropping()
+-> Result<(), CoreError> {
+    let (transport, _connect_count) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+    let config = RemoteHostConfig::new(HostId::new("mini"), "Mac mini", "mini")
+        .map_err(CoreError::from)?;
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        config,
+        transport,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )?;
+
+    conn.send_wire("%begin 100 1 0\n%end 100 1 0\n");
+    let _pause = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 100 2 1\n%end 100 2 1\n");
+    let _list = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire(concat!(
+        "%begin 100 3 1\n",
+        "$0\texisting\t@0\tzsh\t%0\t/workspace\t0\t\t\t4242\tzsh\n",
+        "%end 100 3 1\n",
+    ));
+
+    let mut discovered = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && discovered.is_empty() {
+        discovered = backend.drain_discovered_panes();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(discovered.len(), 1);
+
+    let session_id = SessionId::new(6162);
+    backend.adopt_pane(session_id, &discovered[0], TerminalSize::new(80, 24, 8, 16)?)?;
+    let _resize = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 101 4 1\n%end 101 4 1\n");
+    let _capture = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 101 5 1\n%end 101 5 1\n");
+    ack_bracket_paste_query(&conn, "%0")?;
+
+    conn.send_wire("%exit\n");
+    drop(conn);
+    let disc_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < disc_deadline
+        && backend.connection_status() == RemoteConnectionStatus::Connected
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(backend.connection_status(), RemoteConnectionStatus::Connected);
+
+    backend.write_input(session_id, b"/tmp/drop.png")?;
+
+    let mut observed_error = None;
+    let err_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < err_deadline && observed_error.is_none() {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Error {
+                session_id: err_sid,
+                message,
+            } = event
+                && err_sid == session_id
+            {
+                observed_error = Some(message);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let message = observed_error.ok_or_else(|| {
+        CoreError::backend(
+            "test",
+            "expected SessionOutputEvent::Error when write_input runs while disconnected",
+        )
+    })?;
+    assert!(
+        message.contains("mini"),
+        "expected host id in disconnected write_input error, got {message:?}"
+    );
+    Ok(())
+}
