@@ -11,7 +11,8 @@ use owo_mux_core::{
     format_duration_compact, load_usage_cache_from_home, parse_app_settings,
     parse_collected_metrics_output, parse_cpu_ticks, parse_df_storage, parse_linux_meminfo,
     parse_macos_memory, parse_macos_swap_usage, parse_ps_memory_by_process, parse_top_cpu_usage,
-    parse_usage_tsv, serialize_app_settings, usage_cache_candidate_paths, usage_percent,
+    parse_usage_toml_section, parse_usage_tsv, serialize_app_settings,
+    usage_cache_candidate_paths, usage_percent,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -84,6 +85,7 @@ fn parses_usage_tsv_fresh_stale_malformed_and_candidate_fallback() -> TestResult
             seven_day_reset: "6d5h".into(),
             pace_percent: -7,
             five_hour_disabled: false,
+            five_hour_unavailable: false,
         }
     );
     assert!(!parsed.is_stale(1300));
@@ -127,6 +129,7 @@ fn parses_usage_tsv_fresh_stale_malformed_and_candidate_fallback() -> TestResult
             seven_day_reset: "5d4h".into(),
             pace_percent: 6,
             five_hour_disabled: false,
+            five_hour_unavailable: false,
         })
     );
 
@@ -145,6 +148,7 @@ fn parses_usage_tsv_fresh_stale_malformed_and_candidate_fallback() -> TestResult
             seven_day_reset: "6d20h".into(),
             pace_percent: -19,
             five_hour_disabled: false,
+            five_hour_unavailable: false,
         })
     );
 
@@ -595,6 +599,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         seven_day_reset: String::new(),
         pace_percent: 0,
         five_hour_disabled: false,
+        five_hour_unavailable: false,
     });
     let sanitized_view = project_status_bar(&StatusBarInput {
         settings: StatusBarSettings {
@@ -635,6 +640,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         seven_day_reset: "6d8h".into(),
         pace_percent: 4,
         five_hour_disabled: false,
+        five_hour_unavailable: false,
     });
     let populated_snapshot = SystemMetricsSnapshot {
         host_id: HostId::new("devbox"),
@@ -949,6 +955,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         seven_day_reset: "<1m".into(),
         pace_percent: 4,
         five_hour_disabled: false,
+        five_hour_unavailable: false,
     });
     let short_unit_view = project_status_bar(&StatusBarInput {
         settings: StatusBarSettings {
@@ -1342,6 +1349,7 @@ fn agy_usage_throttle_cache_clear_cooldowns_allows_immediate_reprobe_and_preserv
         seven_day_reset: "5d12h".into(),
         pace_percent: 6,
         five_hour_disabled: false,
+        five_hour_unavailable: false,
     };
     let metrics_b = AgentUsageMetrics {
         epoch_secs: 1_000,
@@ -1351,6 +1359,7 @@ fn agy_usage_throttle_cache_clear_cooldowns_allows_immediate_reprobe_and_preserv
         seven_day_reset: "3d4h".into(),
         pace_percent: -10,
         five_hour_disabled: false,
+        five_hour_unavailable: false,
     };
 
     assert!(cache.try_begin_probe(&host_a, 1_000));
@@ -1402,6 +1411,7 @@ fn throttles_agy_usage_fallback_per_host_at_60s_boundaries_and_deduplicates_in_f
         seven_day_reset: "6d12h".into(),
         pace_percent: -42,
         five_hour_disabled: false,
+        five_hour_unavailable: false,
     };
     cache.finish_probe(&host_a, true, Some(sample_a.clone()), 1_000);
     cache.finish_probe(&host_b, false, None, 1_000);
@@ -1513,6 +1523,7 @@ fn projects_status_bar_with_agy_context_tokens_and_model_label_while_preserving_
         seven_day_reset: "6d12h".into(),
         pace_percent: -42,
         five_hour_disabled: false,
+        five_hour_unavailable: false,
     });
     let agy_ctx = AgySessionContext {
         context_used_percent: 8,
@@ -1657,6 +1668,7 @@ fn executes_remote_usage_and_context_shell_script_end_to_end_across_missing_fres
             .arg(&script)
             .env("HOME", &fake_home)
             .env("PATH", "/usr/bin:/bin")
+            .env_remove("OWO_HOME")
             .output()?;
         assert!(output.status.success(), "sh probe failed: {:?}", output);
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -1857,6 +1869,7 @@ fn projects_disabled_five_hour_window_as_dim_off_and_renders_inline_pool_badge()
         seven_day_reset: "3d4h".into(),
         pace_percent: -52,
         five_hour_disabled: true,
+        five_hour_unavailable: false,
     });
 
     let plain_view = project_status_bar(&StatusBarInput {
@@ -2678,6 +2691,7 @@ fn projects_tailored_per_agent_statusline_layouts_and_per_field_telemetry_merge(
         seven_day_reset: "5d2h".into(),
         pace_percent: 4,
         five_hour_disabled: false,
+        five_hour_unavailable: false,
     });
     let disabled_5h_usage = UsageCacheState::Available(AgentUsageMetrics {
         epoch_secs: 1_000,
@@ -2687,6 +2701,7 @@ fn projects_tailored_per_agent_statusline_layouts_and_per_field_telemetry_merge(
         seven_day_reset: "4d1h".into(),
         pace_percent: -10,
         five_hour_disabled: true,
+        five_hour_unavailable: false,
     });
     let settings = StatusBarSettings::default();
 
@@ -3069,6 +3084,7 @@ fn executes_remote_agent_scripts_for_codex_claude_gemini_and_agy_without_prose_l
             .arg(script)
             .env("HOME", &fake_home)
             .env("PATH", "/usr/bin:/bin")
+            .env_remove("OWO_HOME")
             .output()?;
         assert!(output.status.success(), "sh failed: {:?}", output);
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -4011,6 +4027,7 @@ fn grok_model_windows_session_parser_remote_probe_and_status_bar_projection() ->
         seven_day_reset: "5d".into(),
         pace_percent: 4,
         five_hour_disabled: false,
+        five_hour_unavailable: false,
     });
     let grok_full = project_status_bar_for_agent(
         &StatusBarInput {
@@ -4153,5 +4170,248 @@ fn big_five_quota_provider_and_kimi_status_bar_projection() -> Result<(), Box<dy
         "Kimi must render model + ctx% without Claude/Codex plan quota placeholders"
     );
 
+    Ok(())
+}
+
+#[test]
+fn parse_usage_tsv_accepts_blank_5h_with_valid_7d_and_reflexive_eq() -> TestResult {
+    use owo_mux_core::{
+        DetectedAgentKind, QuotaWindowState, SessionTelemetry, StatusBarInput, StatusBarSettings,
+        project_status_bar_for_agent,
+    };
+    let parsed = parse_usage_tsv("1796437887\t\t\t11\t5d12h\t10\n")
+        .ok_or("expected valid parse for blank 5h with valid 7d")?;
+    assert_eq!(parsed.epoch_secs, 1_796_437_887);
+    assert!(parsed.five_hour_unavailable);
+    assert!(!parsed.five_hour_disabled);
+    assert!(parsed.five_hour_percent.is_finite());
+    assert_eq!(
+        parsed.five_hour_window_state(),
+        QuotaWindowState::Unavailable
+    );
+    assert_eq!(parsed.seven_day_percent, 11.0);
+    assert_eq!(parsed.seven_day_reset, "5d12h");
+    assert_eq!(parsed.pace_percent, 10);
+    assert_eq!(parsed, parsed.clone(), "PartialEq must remain reflexive");
+
+    let view = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings: StatusBarSettings {
+                show_system_summary: false,
+                show_context_window: false,
+                ..StatusBarSettings::default()
+            },
+            telemetry: SessionTelemetry::default(),
+            usage: &UsageCacheState::Available(parsed),
+            now_epoch_secs: 1_796_437_900,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::ClaudeCode,
+        None,
+        None,
+    )
+    .ok_or("expected Claude status bar view")?;
+    assert_eq!(view.plain_text(), "5h -- · 7d 11% (5d) · pace +10%");
+
+    let remote_script =
+        owo_mux_core::build_remote_usage_cache_script_with_options(None, true);
+    assert!(
+        remote_script.contains("($2 != \"\" || $4 != \"\")"),
+        "remote awk guard must allow blank 5h when 7d is present"
+    );
+    assert!(
+        remote_script.contains("cache/usage.toml"),
+        "remote usage script must check usage.toml before usage.txt"
+    );
+    Ok(())
+}
+
+#[test]
+fn usage_toml_per_agent_parsing_isolation_and_usage_txt_fallback() -> TestResult {
+    use owo_mux_core::QuotaWindowState;
+    let full_toml = r#"
+[claude]
+epoch_secs = 1796437887
+five_hour_percent = 24.5
+five_hour_reset = "2h15m"
+seven_day_percent = 11.0
+seven_day_reset = "5d12h"
+pace_percent = 10
+
+[codex]
+epoch_secs = 1796437999
+five_hour_percent = 77.0
+five_hour_reset = "45m"
+seven_day_percent = 65.0
+seven_day_reset = "2d3h"
+pace_percent = -12
+
+[agy]
+epoch_secs = 1796438000
+seven_day_percent = 30.0
+seven_day_reset = "4d1h"
+pace_percent = 4
+"#;
+
+    let claude = parse_usage_toml_section(full_toml, "claude")
+        .ok_or("expected [claude] section to parse")?;
+    assert_eq!(claude.epoch_secs, 1_796_437_887);
+    assert_eq!(claude.five_hour_window_state(), QuotaWindowState::Active(25));
+    assert_eq!(claude.five_hour_reset, "2h15m");
+    assert_eq!(claude.seven_day_percent, 11.0);
+    assert_eq!(claude.seven_day_reset, "5d12h");
+    assert_eq!(claude.pace_percent, 10);
+
+    let codex = parse_usage_toml_section(full_toml, "codex")
+        .ok_or("expected [codex] section to parse")?;
+    assert_eq!(codex.five_hour_percent, 77.0);
+    assert_eq!(codex.pace_percent, -12);
+
+    let agy = parse_usage_toml_section(full_toml, "agy")
+        .ok_or("expected [agy] section without 5h to parse")?;
+    assert!(agy.five_hour_unavailable);
+    assert_eq!(agy.five_hour_window_state(), QuotaWindowState::Unavailable);
+    assert_eq!(agy, agy.clone());
+
+    assert!(
+        parse_usage_toml_section(full_toml, "gemini").is_none(),
+        "missing [gemini] section must not bleed from other sections"
+    );
+
+    let blank_5h_claude = r#"
+[claude]
+epoch_secs = 1796437887
+seven_day_percent = 11
+seven_day_reset = "5d12h"
+pace_percent = 10
+"#;
+    let parsed_blank = parse_usage_toml_section(blank_5h_claude, "claude")
+        .ok_or("expected [claude] with omitted 5h to parse")?;
+    assert!(parsed_blank.five_hour_unavailable);
+    assert_eq!(
+        parsed_blank.five_hour_window_state(),
+        QuotaWindowState::Unavailable
+    );
+    assert_eq!(parsed_blank, parsed_blank.clone());
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "owo-mux-usage-toml-fallback-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let cache_dir = tmp_dir.join("context/cache");
+    fs::create_dir_all(&cache_dir)?;
+
+    // Only usage.txt present -> graceful fallback works.
+    fs::write(cache_dir.join("usage.txt"), "1796437887\t\t\t11\t5d12h\t10\n")?;
+    let from_txt = load_usage_cache_from_home(&tmp_dir);
+    assert_eq!(from_txt, UsageCacheState::Available(parsed_blank.clone()));
+
+    // usage.toml with only [codex] -> still falls back to usage.txt for Claude without bleeding.
+    fs::write(
+        cache_dir.join("usage.toml"),
+        "[codex]\nepoch_secs = 9999\nseven_day_percent = 99\n",
+    )?;
+    assert_eq!(
+        load_usage_cache_from_home(&tmp_dir),
+        UsageCacheState::Available(parsed_blank)
+    );
+
+    // usage.toml with [claude] -> preferred over usage.txt.
+    fs::write(cache_dir.join("usage.toml"), full_toml)?;
+    assert_eq!(
+        load_usage_cache_from_home(&tmp_dir),
+        UsageCacheState::Available(claude.clone())
+    );
+
+    // Remote ===USAGE=== parser also parses TOML [claude] and treats non-Claude TOML as Missing.
+    let remote_out = format!("===EPOCH===\n1796437900\n===USAGE===\n{full_toml}");
+    let (remote_state, _) = owo_mux_core::parse_collected_usage_output(&remote_out, 1_796_437_900);
+    assert_eq!(remote_state, UsageCacheState::Available(claude));
+    let remote_codex_only =
+        "===EPOCH===\n1796437900\n===USAGE===\n[codex]\nepoch_secs = 9999\nseven_day_percent = 99\n";
+    let (remote_codex_state, _) =
+        owo_mux_core::parse_collected_usage_output(remote_codex_only, 1_796_437_900);
+    assert_eq!(remote_codex_state, UsageCacheState::Missing);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+#[test]
+fn agy_and_claude_transcript_step_up_tail_past_64kib_trailing_entry() -> TestResult {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "owo-mux-transcript-step-tail-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let big_padding = "x".repeat(90_000);
+
+    // 1. agy transcript with >64 KiB trailing line after usage turn.
+    let agy_cid = "11111111-2222-3333-4444-555555555555";
+    let agy_log = tmp_dir
+        .join(".gemini/antigravity-cli/brain")
+        .join(agy_cid)
+        .join(".system_generated/logs/transcript.jsonl");
+    if let Some(parent) = agy_log.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let agy_content = format!(
+        "{{\"input_tokens\":120000,\"cache_read_tokens\":30000,\"model\":\"claude-opus-4-6-high\"}}\n{{\"tool_result\":\"{big_padding}\"}}\n"
+    );
+    fs::write(&agy_log, agy_content)?;
+    let agy_ctx = owo_mux_core::load_agy_session_context_for_conversation_from_home(
+        &tmp_dir, agy_cid,
+    )
+    .ok_or("expected stepped tail to find agy usage before >64 KiB trailing entry")?;
+    assert_eq!(agy_ctx.context_tokens, 150_000);
+    assert_eq!(agy_ctx.context_used_percent, 15);
+
+    // 2. claude transcript with >64 KiB trailing line after assistant usage entry.
+    let claude_sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let fake_cwd = tmp_dir.join("workspace/demo");
+    fs::create_dir_all(&fake_cwd)?;
+    let cwd_str = fake_cwd.to_str().ok_or("non-utf8 cwd")?;
+    let encoded_cwd: String = cwd_str
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let claude_log = tmp_dir
+        .join(".claude/projects")
+        .join(encoded_cwd)
+        .join(format!("{claude_sid}.jsonl"));
+    if let Some(parent) = claude_log.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let claude_content = format!(
+        "{{\"type\":\"assistant\",\"message\":{{\"model\":\"claude-opus-4-6\",\"usage\":{{\"input_tokens\":45000,\"cache_creation_input_tokens\":5000,\"cache_read_input_tokens\":50000}}}}}}\n{{\"type\":\"user\",\"content\":\"{big_padding}\"}}\n"
+    );
+    fs::write(&claude_log, claude_content)?;
+
+    let claude_log_str = claude_log.to_str().ok_or("non-utf8 claude log path")?;
+    let by_path = owo_mux_core::load_claude_context_from_transcript_path(claude_log_str)
+        .ok_or("expected load_claude_context_from_transcript_path to step past >64 KiB tail")?;
+    assert_eq!(by_path.context_tokens, 100_000);
+
+    let by_home_bound =
+        owo_mux_core::load_claude_session_context_from_home(&tmp_dir, cwd_str, Some(claude_sid))
+            .ok_or("expected bound load_claude_session_context_from_home to step past >64 KiB tail")?;
+    assert_eq!(by_home_bound.context_tokens, 100_000);
+
+    let by_home_unbound =
+        owo_mux_core::load_claude_session_context_from_home(&tmp_dir, cwd_str, None)
+            .ok_or("expected unbound load_claude_session_context_from_home to step past >64 KiB tail")?;
+    assert_eq!(by_home_unbound.context_tokens, 100_000);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())
 }

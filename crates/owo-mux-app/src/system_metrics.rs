@@ -29,6 +29,7 @@ use owo_mux_core::{
     parse_collected_usage_and_context_output, parse_daily_audit_log, parse_df_storage,
     parse_ps_memory_by_process, parse_remote_daily_audit_output, parse_top_cpu_usage,
     read_local_audit_log_from_env, resolve_owo_home_from_env, usage_cache_candidate_paths_with_env,
+    usage_toml_cache_candidate_paths_with_env,
 };
 
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
@@ -292,13 +293,23 @@ pub fn collect_status_bar_metrics_for_host_and_agent(
             } else {
                 None
             };
-            let (agent_context, codex_usage) = agent_target
+            let (agent_context, structured_usage) = agent_target
                 .map(|probe| read_local_agent_context_and_codex_quota(probe, now_epoch_secs))
                 .unwrap_or((None, None));
+            let is_claude_probe =
+                agent_target.is_some_and(|probe| probe.agent == DetectedAgentKind::ClaudeCode);
+            let is_codex_probe =
+                agent_target.is_some_and(|probe| probe.agent == DetectedAgentKind::Codex);
+            let claude_usage = if is_claude_probe {
+                merge_claude_usage_with_hook(snapshot.agent_usage.clone(), structured_usage.clone())
+            } else {
+                snapshot.agent_usage.clone()
+            };
+            let codex_usage = is_codex_probe.then_some(structured_usage).flatten();
             let quota = if collect_usage {
                 resolve_provider_quota_isolated_with_codex(
                     provider,
-                    snapshot.agent_usage.clone(),
+                    claude_usage,
                     agy_quota,
                     codex_usage,
                 )
@@ -378,18 +389,27 @@ pub fn collect_full_refresh_metrics_for_host(
                 explicit_usage_override,
                 collect_usage,
             )?;
-            let claude_usage = collect_usage.then(|| snapshot.agent_usage.clone());
+            let (agent_context, structured_usage) = agent_target
+                .map(|probe| read_local_agent_context_and_codex_quota(probe, now_epoch_secs))
+                .unwrap_or((None, None));
+            let claude_usage = collect_usage.then(|| {
+                if agent_target.is_some_and(|p| p.agent == DetectedAgentKind::ClaudeCode) {
+                    merge_claude_usage_with_hook(
+                        snapshot.agent_usage.clone(),
+                        structured_usage.clone(),
+                    )
+                } else {
+                    snapshot.agent_usage.clone()
+                }
+            });
             let agy_quota = if collect_usage {
                 collect_local_agy_quota(host_id, now_epoch_secs)
             } else {
                 None
             };
-            let (agent_context, codex_metrics) = agent_target
-                .map(|probe| read_local_agent_context_and_codex_quota(probe, now_epoch_secs))
-                .unwrap_or((None, None));
             let codex_usage = (collect_usage
                 && agent_target.is_some_and(|p| p.agent == DetectedAgentKind::Codex))
-            .then(|| codex_metrics.map_or(UsageCacheState::Missing, UsageCacheState::Available));
+            .then(|| structured_usage.map_or(UsageCacheState::Missing, UsageCacheState::Available));
             Ok(FullRefreshMetricsResult {
                 snapshot,
                 claude_usage,
@@ -624,14 +644,38 @@ fn resolve_local_usage_env(
     Some((owo_home, home_path, explicit))
 }
 
-/// Fast passive check returning `true` only when at least one local `$OWO_HOME/cache/usage.txt` candidate exists on disk.
+/// Fast passive check returning `true` only when at least one local `$OWO_HOME/cache/usage.{toml,txt}` candidate exists on disk.
 pub(crate) fn local_usage_cache_file_present(explicit_override: Option<&str>) -> bool {
     let Some((owo_home, home_path, explicit)) = resolve_local_usage_env(explicit_override) else {
         return false;
     };
-    usage_cache_candidate_paths_with_env(owo_home.as_deref(), &home_path, explicit.as_deref())
-        .iter()
-        .any(|path| std::fs::symlink_metadata(path).is_ok())
+    usage_toml_cache_candidate_paths_with_env(
+        owo_home.as_deref(),
+        &home_path,
+        explicit.as_deref(),
+    )
+    .iter()
+    .chain(
+        usage_cache_candidate_paths_with_env(owo_home.as_deref(), &home_path, explicit.as_deref())
+            .iter(),
+    )
+    .any(|path| std::fs::symlink_metadata(path).is_ok())
+}
+
+/// Merges a cached Claude usage file reading with live local Claude `statusLine` hook `rate_limits`,
+/// preferring `live` when the file cache is missing/unreadable or strictly older than `live`.
+fn merge_claude_usage_with_hook(
+    cache_state: UsageCacheState,
+    live: Option<AgentUsageMetrics>,
+) -> UsageCacheState {
+    match (cache_state, live) {
+        (UsageCacheState::Available(cached), Some(live)) if live.epoch_secs > cached.epoch_secs => {
+            UsageCacheState::Available(live)
+        }
+        (UsageCacheState::Available(cached), _) => UsageCacheState::Available(cached),
+        (_, Some(live)) => UsageCacheState::Available(live),
+        (other, None) => other,
+    }
 }
 
 /// Reads and parses the local `$OWO_HOME` agent usage cache via `load_usage_cache_from_env` (`RULE-027`).
@@ -931,26 +975,27 @@ pub fn collect_provider_usage_and_agent_context_for_host(
                 match provider {
                     QuotaProvider::Claude => {
                         let cache_state = read_local_usage_cache(explicit_override);
-                        let effective = match (cache_state, structured_usage) {
-                            (UsageCacheState::Available(cached), Some(live))
-                                if live.epoch_secs > cached.epoch_secs =>
-                            {
-                                UsageCacheState::Available(live)
-                            }
-                            (UsageCacheState::Available(cached), _) => {
-                                UsageCacheState::Available(cached)
-                            }
-                            (_, Some(live)) => UsageCacheState::Available(live),
-                            (other, None) => other,
-                        };
-                        ProviderQuotaResult::Claude(effective)
+                        let claude_live = agent_target
+                            .is_some_and(|p| p.agent == DetectedAgentKind::ClaudeCode)
+                            .then_some(structured_usage)
+                            .flatten();
+                        ProviderQuotaResult::Claude(merge_claude_usage_with_hook(
+                            cache_state,
+                            claude_live,
+                        ))
                     }
                     QuotaProvider::Antigravity => ProviderQuotaResult::Antigravity(
                         collect_local_agy_quota(host_id, now_epoch_secs),
                     ),
-                    QuotaProvider::Codex => ProviderQuotaResult::Codex(
-                        structured_usage.map_or(UsageCacheState::Missing, UsageCacheState::Available),
-                    ),
+                    QuotaProvider::Codex => {
+                        let codex_live = agent_target
+                            .is_some_and(|p| p.agent == DetectedAgentKind::Codex)
+                            .then_some(structured_usage)
+                            .flatten();
+                        ProviderQuotaResult::Codex(
+                            codex_live.map_or(UsageCacheState::Missing, UsageCacheState::Available),
+                        )
+                    }
                     QuotaProvider::None => ProviderQuotaResult::None,
                 }
             };
@@ -1796,6 +1841,7 @@ mod tests {
                         seven_day_reset: "3d".into(),
                         pace_percent: -52,
                         five_hour_disabled: true,
+                        five_hour_unavailable: false,
                     },
                     has_real_reset: true,
                 },
@@ -1812,6 +1858,7 @@ mod tests {
                         seven_day_reset: "6d".into(),
                         pace_percent: 10,
                         five_hour_disabled: false,
+                        five_hour_unavailable: false,
                     },
                     has_real_reset: true,
                 },
@@ -1850,6 +1897,7 @@ mod tests {
             seven_day_reset: "6d".into(),
             pace_percent: 2,
             five_hour_disabled: false,
+            five_hour_unavailable: false,
         };
         let agy_never_overridden = resolve_provider_quota_isolated(
             QuotaProvider::Antigravity,
@@ -1991,5 +2039,58 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn merge_claude_usage_with_hook_prefers_live_when_cache_missing_or_older() {
+        use super::merge_claude_usage_with_hook;
+
+        let make_metrics = |epoch_secs: i64, five_hour_percent: f32| AgentUsageMetrics {
+            epoch_secs,
+            five_hour_percent,
+            five_hour_reset: "2h".into(),
+            seven_day_percent: 15.0,
+            seven_day_reset: "5d".into(),
+            pace_percent: 4,
+            five_hour_disabled: false,
+            five_hour_unavailable: false,
+        };
+
+        let live = make_metrics(2_000, 33.0);
+        assert_eq!(
+            merge_claude_usage_with_hook(UsageCacheState::Missing, Some(live.clone())),
+            UsageCacheState::Available(live.clone()),
+            "missing cache must use live Claude hook rate_limits"
+        );
+        assert_eq!(
+            merge_claude_usage_with_hook(UsageCacheState::Unreadable, Some(live.clone())),
+            UsageCacheState::Available(live.clone()),
+            "unreadable cache must use live Claude hook rate_limits"
+        );
+
+        let older_cache = make_metrics(1_500, 12.0);
+        assert_eq!(
+            merge_claude_usage_with_hook(
+                UsageCacheState::Available(older_cache),
+                Some(live.clone())
+            ),
+            UsageCacheState::Available(live.clone()),
+            "strictly newer live hook must supersede older file cache"
+        );
+
+        let newer_cache = make_metrics(2_500, 44.0);
+        assert_eq!(
+            merge_claude_usage_with_hook(
+                UsageCacheState::Available(newer_cache.clone()),
+                Some(live)
+            ),
+            UsageCacheState::Available(newer_cache),
+            "newer file cache must win over older hook snapshot"
+        );
+
+        assert_eq!(
+            merge_claude_usage_with_hook(UsageCacheState::Missing, None),
+            UsageCacheState::Missing
+        );
     }
 }

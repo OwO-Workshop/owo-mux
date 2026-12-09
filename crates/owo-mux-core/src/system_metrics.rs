@@ -10,6 +10,7 @@ use crate::agent_detect::DetectedAgentKind;
 use crate::daily_audit::StatusBarAuditPill;
 use crate::domain::{HostId, SessionTelemetry};
 use crate::error::CoreError;
+use crate::host_config::{parse_toml_string, strip_toml_comment};
 use crate::input::shell_single_quote;
 use crate::json::{JsonValue, parse_json};
 use crate::session_persistence::{ensure_private_directory, write_text_file_atomic};
@@ -67,6 +68,10 @@ const MACOS_O_NONBLOCK: i32 = 0x0000_0004;
 const CANONICAL_OWO_HOME_DIR_NAME: &str = ".owo";
 /// Legacy relative directory name for `$OWO_HOME` fallback under `$HOME` (`~/context`).
 const LEGACY_OWO_HOME_DIR_NAME: &str = "context";
+/// Relative path under `$OWO_HOME` holding the unified per-agent TOML usage cache.
+const OWO_HOME_USAGE_TOML_RELATIVE_PATH: &str = "cache/usage.toml";
+/// Primary relative path under `$HOME` checked for unified per-agent TOML usage cache data.
+const PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH: &str = "context/cache/usage.toml";
 /// Relative path under `$OWO_HOME` holding the passive `OwO Monitor` / statusline usage TSV row.
 const OWO_HOME_USAGE_RELATIVE_PATH: &str = "cache/usage.txt";
 /// Primary relative path under `$HOME` checked for cached agent usage TSV data.
@@ -143,8 +148,10 @@ const GROK_CONTEXT_WINDOW_256K: u64 = 256_000;
 const MAX_GEMINI_CHAT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Minimum cooldown in seconds between `agy usage --json` fallback polls per Host so 10 s / 1 s UI timers never spam quota RPCs (`PROG-051`).
 pub const AGY_USAGE_POLL_COOLDOWN_SECS: i64 = 60;
-/// Maximum number of trailing bytes read from an `agy` session `transcript.jsonl` log (`64 KiB`, enough for recent model turns without loading full transcripts) (`PROG-051`).
+/// Maximum number of trailing bytes read from an `agy` session `transcript.jsonl` log (`64 KiB`, initial window before stepping up) (`PROG-051`).
 pub const AGY_TRANSCRIPT_TAIL_BYTES: usize = 65_536;
+/// Upper bound in bytes when stepping up an `agy` or `claude` transcript tail scan past large trailing tool results (`1 MiB`) (`PROG-051`).
+const TRANSCRIPT_MAX_TAIL_BYTES: usize = 1024 * 1024;
 /// Seconds per 7-day plan window (`7 * 86_400`) used for burn-rate pace calculation (`PROG-051`).
 const SECS_PER_WEEK: i64 = 604_800;
 /// Minimum Unix epoch timestamp treated as a real `agy` quota reset time (`1970-01-02T00:00:00Z`, excluding unused `1970-01-01T00:00:00Z` buckets) (`PROG-051`).
@@ -426,6 +433,8 @@ pub struct AgentUsageMetrics {
     pub pace_percent: i32,
     /// `true` when the provider explicitly marked the 5-hour rolling window disabled (`"disabled": true`).
     pub five_hour_disabled: bool,
+    /// `true` when the 5-hour rolling window was omitted/blank in the usage cache (`renders 5h --`).
+    pub five_hour_unavailable: bool,
 }
 
 impl AgentUsageMetrics {
@@ -449,6 +458,8 @@ impl AgentUsageMetrics {
     pub fn five_hour_window_state(&self) -> QuotaWindowState {
         if self.five_hour_disabled {
             QuotaWindowState::Disabled
+        } else if self.five_hour_unavailable {
+            QuotaWindowState::Unavailable
         } else {
             QuotaWindowState::Active(normalize_plan_percent(self.five_hour_percent))
         }
@@ -636,6 +647,36 @@ pub fn resolve_owo_home_from_env(owo_home_env: Option<&str>, home_dir: &Path) ->
     canonical
 }
 
+/// Resolves ordered unified per-agent `usage.toml` candidate paths honoring `$OWO_HOME`, `~/.owo`, and `~/context`.
+///
+/// When `explicit_override` is `Some`, returns only that configured path so a misconfigured or unsafe
+/// override fails closed rather than silently falling back to default paths.
+pub fn usage_toml_cache_candidate_paths_with_env(
+    owo_home_env: Option<&str>,
+    home_dir: &Path,
+    explicit_override: Option<&Path>,
+) -> Vec<PathBuf> {
+    if let Some(explicit) = explicit_override {
+        return vec![explicit.to_path_buf()];
+    }
+    let mut candidates = Vec::with_capacity(3);
+    let mut push_unique = |candidate: PathBuf| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    if let Some(owo_home) = sanitize_owo_home_env(owo_home_env) {
+        push_unique(owo_home.join(OWO_HOME_USAGE_TOML_RELATIVE_PATH));
+    }
+    push_unique(
+        home_dir
+            .join(CANONICAL_OWO_HOME_DIR_NAME)
+            .join(OWO_HOME_USAGE_TOML_RELATIVE_PATH),
+    );
+    push_unique(home_dir.join(PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH));
+    candidates
+}
+
 /// Returns the ordered `[primary, fallback]` usage cache paths under `home_dir`.
 pub fn usage_cache_candidate_paths(home_dir: &Path) -> [PathBuf; 2] {
     [
@@ -727,8 +768,9 @@ fn read_usage_cache_file_hardened(path: &Path) -> Result<Option<String>, ()> {
 
 /// Parses a 6-field tab-separated agent usage cache row (`epoch\t5h%\t5h_reset\t7d%\t7d_reset\tpace`).
 ///
-/// Returns `None` when fewer than 6 tab-separated fields exist, numeric fields fail to parse,
-/// or percentage values are non-finite. Strips control characters from reset strings.
+/// Accepts a blank `5h%` field when `7d%` is valid (`five_hour_unavailable = true`, `five_hour_percent = 0.0`
+/// so `PartialEq` remains reflexive). Returns `None` when fewer than 6 tab-separated fields exist,
+/// required numeric fields fail to parse, or percentage values are non-finite. Strips control characters from reset strings.
 pub fn parse_usage_tsv(raw: &str) -> Option<AgentUsageMetrics> {
     let line = raw
         .lines()
@@ -739,37 +781,202 @@ pub fn parse_usage_tsv(raw: &str) -> Option<AgentUsageMetrics> {
         return None;
     }
     let epoch_secs: i64 = fields[0].trim().parse().ok()?;
-    let five_hour_percent: f32 = fields[1].trim().parse().ok()?;
+    let five_hour_raw = fields[1].trim();
+    let (five_hour_percent, five_hour_unavailable) = if five_hour_raw.is_empty() {
+        (0.0, true)
+    } else {
+        let parsed: f32 = five_hour_raw.parse().ok()?;
+        if !parsed.is_finite() {
+            return None;
+        }
+        (parsed.clamp(0.0, 100.0), false)
+    };
     let seven_day_percent: f32 = fields[3].trim().parse().ok()?;
     let pace_percent: i32 = fields[5].trim().parse().ok()?;
-    if !five_hour_percent.is_finite() || !seven_day_percent.is_finite() {
+    if !seven_day_percent.is_finite() {
         return None;
     }
     Some(AgentUsageMetrics {
         epoch_secs,
-        five_hour_percent: five_hour_percent.clamp(0.0, 100.0),
+        five_hour_percent,
         five_hour_reset: sanitize_usage_reset_field(fields[2]),
         seven_day_percent: seven_day_percent.clamp(0.0, 100.0),
         seven_day_reset: sanitize_usage_reset_field(fields[4]),
         pace_percent,
         five_hour_disabled: false,
+        five_hour_unavailable,
     })
 }
 
-/// Reads and parses the first readable usage cache from `candidates` using `O_NOFOLLOW`, regular-file `fstat`, and bounded reads (`RULE-027`).
-fn load_usage_cache_from_candidates(candidates: &[PathBuf]) -> UsageCacheState {
+/// Returns `true` when `raw` declares a `[<section>]` TOML table header.
+fn toml_has_section(raw: &str, section: &str) -> bool {
+    raw.lines().any(|line| {
+        let trimmed = strip_toml_comment(line).trim();
+        trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .is_some_and(|name| name.trim() == section)
+    })
+}
+
+/// Parses one per-agent section (e.g. `[claude]`, `[codex]`, `[agy]`, `[gemini]`, `[grok]`) from a
+/// unified `usage.toml` cache file. Enforces strict per-section isolation so keys from other agents
+/// never bleed into `section`.
+pub fn parse_usage_toml_section(raw: &str, section: &str) -> Option<AgentUsageMetrics> {
+    let mut in_target_section = false;
+    let mut saw_target_section = false;
+    let mut epoch_secs: Option<i64> = None;
+    let mut five_hour_percent: Option<f32> = None;
+    let mut five_hour_reset = String::new();
+    let mut five_hour_disabled = false;
+    let mut seven_day_percent: Option<f32> = None;
+    let mut seven_day_reset = String::new();
+    let mut pace_percent: i32 = 0;
+
+    for (idx, line) in raw.lines().enumerate() {
+        let stripped = strip_toml_comment(line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if let Some(header) = stripped
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            if header.starts_with('[') || header.ends_with(']') {
+                in_target_section = false;
+                continue;
+            }
+            in_target_section = header.trim() == section;
+            if in_target_section {
+                saw_target_section = true;
+            }
+            continue;
+        }
+        if !in_target_section {
+            continue;
+        }
+        let (raw_key, raw_val) = stripped.split_once('=')?;
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        let line_num = idx + 1;
+        match key {
+            "epoch_secs" => {
+                epoch_secs = Some(val.parse::<i64>().ok()?);
+            }
+            "five_hour_percent" => {
+                if val.is_empty() || val == "\"\"" || val == "''" {
+                    five_hour_percent = None;
+                } else {
+                    let parsed: f32 = val.parse().ok()?;
+                    if !parsed.is_finite() {
+                        return None;
+                    }
+                    five_hour_percent = Some(parsed.clamp(0.0, 100.0));
+                }
+            }
+            "five_hour_reset" => {
+                let parsed = parse_toml_string(val, line_num).ok()?;
+                five_hour_reset = sanitize_usage_reset_field(&parsed);
+            }
+            "five_hour_disabled" => {
+                five_hour_disabled = match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => return None,
+                };
+            }
+            "seven_day_percent" => {
+                let parsed: f32 = val.parse().ok()?;
+                if !parsed.is_finite() {
+                    return None;
+                }
+                seven_day_percent = Some(parsed.clamp(0.0, 100.0));
+            }
+            "seven_day_reset" => {
+                let parsed = parse_toml_string(val, line_num).ok()?;
+                seven_day_reset = sanitize_usage_reset_field(&parsed);
+            }
+            "pace_percent" => {
+                pace_percent = val.parse::<i32>().ok()?;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_target_section {
+        return None;
+    }
+    let epoch_secs = epoch_secs?;
+    let seven_day_percent = seven_day_percent?;
+    let (five_hour_percent_val, five_hour_unavailable) = match five_hour_percent {
+        Some(pct) => (pct, false),
+        None => (0.0, !five_hour_disabled),
+    };
+    Some(AgentUsageMetrics {
+        epoch_secs,
+        five_hour_percent: five_hour_percent_val,
+        five_hour_reset,
+        seven_day_percent,
+        seven_day_reset,
+        pace_percent,
+        five_hour_disabled,
+        five_hour_unavailable,
+    })
+}
+
+/// Parses either a per-agent `usage.toml` section or (strictly for `"claude"`) a legacy `usage.txt` TSV row.
+fn parse_usage_cache_text(raw: &str, section: &str) -> Option<AgentUsageMetrics> {
+    if let Some(parsed) = parse_usage_toml_section(raw, section) {
+        return Some(parsed);
+    }
+    if section == "claude" {
+        return parse_usage_tsv(raw);
+    }
+    None
+}
+
+/// Reads and parses the first readable usage cache from `toml_candidates` (preferring `[section]`)
+/// then `tsv_candidates` (for `"claude"` fallback) using `O_NOFOLLOW`, regular-file `fstat`, and bounded reads (`RULE-027`).
+fn load_usage_cache_from_toml_and_tsv(
+    toml_candidates: &[PathBuf],
+    tsv_candidates: &[PathBuf],
+    section: &str,
+) -> UsageCacheState {
     let mut saw_existing_file = false;
-    for path in candidates {
+    for path in toml_candidates {
         match read_usage_cache_file_hardened(path) {
             Ok(Some(contents)) => {
-                saw_existing_file = true;
-                if let Some(parsed) = parse_usage_tsv(&contents) {
+                if let Some(parsed) = parse_usage_toml_section(&contents, section) {
                     return UsageCacheState::Available(parsed);
+                }
+                if toml_has_section(&contents, section)
+                    || !contents.lines().any(|l| {
+                        let s = strip_toml_comment(l).trim();
+                        s.starts_with('[') && s.ends_with(']')
+                    })
+                {
+                    saw_existing_file = true;
                 }
             }
             Ok(None) => {}
             Err(()) => {
                 saw_existing_file = true;
+            }
+        }
+    }
+    if section == "claude" {
+        for path in tsv_candidates {
+            match read_usage_cache_file_hardened(path) {
+                Ok(Some(contents)) => {
+                    saw_existing_file = true;
+                    if let Some(parsed) = parse_usage_tsv(&contents) {
+                        return UsageCacheState::Available(parsed);
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    saw_existing_file = true;
+                }
             }
         }
     }
@@ -780,21 +987,30 @@ fn load_usage_cache_from_candidates(candidates: &[PathBuf]) -> UsageCacheState {
     }
 }
 
-/// Reads and parses the agent usage cache under `home_dir`, checking primary before fallback (`PROG-074`).
+/// Reads and parses the Claude agent usage cache under `home_dir`, checking `usage.toml` (`[claude]`) before legacy `usage.txt` (`PROG-074`).
 pub fn load_usage_cache_from_home(home_dir: &Path) -> UsageCacheState {
-    let candidates = usage_cache_candidate_paths(home_dir);
-    load_usage_cache_from_candidates(&candidates)
+    let toml_candidates = [home_dir.join(PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH)];
+    let tsv_candidates = usage_cache_candidate_paths(home_dir);
+    load_usage_cache_from_toml_and_tsv(&toml_candidates, &tsv_candidates, "claude")
 }
 
-/// Reads and parses the passive `$OWO_HOME/cache/usage.txt` cache across the 4-step resolver (`$OWO_HOME` -> `~/.owo` -> `~/context` -> legacy).
+/// Reads and parses the passive `$OWO_HOME/cache/usage.toml` (`[claude]`) or legacy `usage.txt` cache across the 4-step resolver (`$OWO_HOME` -> `~/.owo` -> `~/context` -> legacy).
 pub fn load_usage_cache_from_env(
     owo_home_env: Option<&str>,
     home_dir: &Path,
     explicit_override: Option<&Path>,
 ) -> UsageCacheState {
-    let candidates =
-        usage_cache_candidate_paths_with_env(owo_home_env, home_dir, explicit_override);
-    load_usage_cache_from_candidates(&candidates)
+    if let Some(explicit) = explicit_override {
+        return match read_usage_cache_file_hardened(explicit) {
+            Ok(Some(contents)) => parse_usage_cache_text(&contents, "claude")
+                .map_or(UsageCacheState::Unreadable, UsageCacheState::Available),
+            Ok(None) => UsageCacheState::Missing,
+            Err(()) => UsageCacheState::Unreadable,
+        };
+    }
+    let toml_candidates = usage_toml_cache_candidate_paths_with_env(owo_home_env, home_dir, None);
+    let tsv_candidates = usage_cache_candidate_paths_with_env(owo_home_env, home_dir, None);
+    load_usage_cache_from_toml_and_tsv(&toml_candidates, &tsv_candidates, "claude")
 }
 
 /// Parses per-core CPU tick lines emitted by either macOS Mach probes (`cpuN user sys idle nice`)
@@ -1869,14 +2085,21 @@ pub fn project_status_bar_for_agent(
     })
 }
 
-/// Shared POSIX shell fragment emitting `===USAGE===` from `$OWO_HOME`, `~/.owo`, `~/context`,
-/// or legacy usage cache paths, and optionally emitting `===AGY_USAGE===` via `agy usage --json`
-/// when the cache is missing, unreadable, or stale (`> USAGE_STALE_THRESHOLD_SECS`) (`RULE-027`).
+/// Shared POSIX shell fragment emitting `===USAGE===` from `$OWO_HOME`, `~/.owo`, `~/context`
+/// (`usage.toml` containing `[claude]` preferred before legacy `usage.txt`), and optionally emitting
+/// `===AGY_USAGE===` via `agy usage --json` when the cache is missing, unreadable, or stale (`> USAGE_STALE_THRESHOLD_SECS`) (`RULE-027`).
 fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String {
+    let toml_has_claude = "grep -Eq '^[[:space:]]*\\[claude\\][[:space:]]*(#.*)?\\r?$'";
     if !include_agy_usage_fallback {
         return format!(
             "echo '{REMOTE_METRICS_SECTION_USAGE}'; \
-            if [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
+            if [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ] && {toml_has_claude} \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; then \
+                cat \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; \
+            elif [ -s \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ] && {toml_has_claude} \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; then \
+                cat \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; \
+            elif [ -s \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" ] && {toml_has_claude} \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" 2>/dev/null; then \
+                cat \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
+            elif [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
                 cat \"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\" 2>/dev/null; \
             elif [ -s \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
                 cat \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" 2>/dev/null; \
@@ -1895,7 +2118,16 @@ fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String 
     format!(
         "echo '{REMOTE_METRICS_SECTION_USAGE}'; \
         USAGE_FILE=''; \
-        if [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
+        if [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ] && {toml_has_claude} \"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; then \
+            USAGE_FILE=\"$OWO_HOME/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\"; \
+            cat \"$USAGE_FILE\" 2>/dev/null; \
+        elif [ -s \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" ] && {toml_has_claude} \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\" 2>/dev/null; then \
+            USAGE_FILE=\"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_TOML_RELATIVE_PATH}\"; \
+            cat \"$USAGE_FILE\" 2>/dev/null; \
+        elif [ -s \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" ] && {toml_has_claude} \"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\" 2>/dev/null; then \
+            USAGE_FILE=\"$HOME/{PRIMARY_USAGE_TOML_CACHE_RELATIVE_PATH}\"; \
+            cat \"$USAGE_FILE\" 2>/dev/null; \
+        elif [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
             USAGE_FILE=\"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\"; \
             cat \"$USAGE_FILE\" 2>/dev/null; \
         elif [ -s \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
@@ -1914,8 +2146,10 @@ fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String 
         fi; \
         NEED_AGY_USAGE=1; \
         if [ -n \"$USAGE_FILE\" ]; then \
-            USAGE_LINE=$(awk 'NF {{print; exit}}' \"$USAGE_FILE\" 2>/dev/null); \
-            U_EPOCH=$(printf '%s' \"$USAGE_LINE\" | awk -F '\\t' 'NF >= 6 && $1 ~ /^[0-9]+$/ && $2 != \"\" && $4 != \"\" && $6 != \"\" {{print $1; exit}}'); \
+            case \"$USAGE_FILE\" in \
+                *.toml) U_EPOCH=$(awk '{{gsub(/\\r/, \"\")}} /^[[:space:]]*\\[claude\\][[:space:]]*(#.*)?$/ {{in_c=1; next}} /^[[:space:]]*\\[/ {{in_c=0}} in_c && /^[[:space:]]*epoch_secs[[:space:]]*=/ {{sub(/^[^=]*=[[:space:]]*/, \"\"); sub(/[^0-9].*/, \"\"); if ($0 ~ /^[0-9]+$/) {{print; exit}}}}' \"$USAGE_FILE\" 2>/dev/null) ;; \
+                *) USAGE_LINE=$(awk 'NF {{print; exit}}' \"$USAGE_FILE\" 2>/dev/null); U_EPOCH=$(printf '%s' \"$USAGE_LINE\" | awk -F '\\t' 'NF >= 6 && $1 ~ /^[0-9]+$/ && ($2 != \"\" || $4 != \"\") && $6 != \"\" {{print $1; exit}}') ;; \
+            esac; \
             if [ -n \"$U_EPOCH\" ]; then \
                 NOW_EPOCH=$(date +%s 2>/dev/null); \
                 case \"$NOW_EPOCH\" in \
@@ -2055,21 +2289,26 @@ tp=transcript_path(cid)
 try:
     with open(tp,"rb") as f:
         f.seek(0,2); sz=f.tell()
-        f.seek(max(0,sz-{AGY_TRANSCRIPT_TAIL_BYTES}))
-        tail=f.read().decode("utf-8","replace")
-except Exception: sys.exit(0)
-for line in reversed(tail.splitlines()):
-    s=line.strip()
-    if not s.startswith("{{"): continue
-    try: obj=json.loads(s)
-    except Exception: continue
-    if isinstance(obj,dict) and isinstance(obj.get("input_tokens"),(int,float)) and not isinstance(obj.get("input_tokens"),bool):
-        out={{"input_tokens":int(obj["input_tokens"])}}
-        cr=obj.get("cache_read_tokens")
-        if isinstance(cr,(int,float)) and not isinstance(cr,bool): out["cache_read_tokens"]=int(cr)
-        m=obj.get("model")
-        if isinstance(m,str): out["model"]=m
-        print(json.dumps(out)); break"##
+        win={AGY_TRANSCRIPT_TAIL_BYTES}
+        while True:
+            f.seek(max(0,sz-win))
+            tail=f.read(win).decode("utf-8","replace")
+            found=False
+            for line in reversed(tail.splitlines()):
+                s=line.strip()
+                if not s.startswith("{{"): continue
+                try: obj=json.loads(s)
+                except Exception: continue
+                if isinstance(obj,dict) and isinstance(obj.get("input_tokens"),(int,float)) and not isinstance(obj.get("input_tokens"),bool):
+                    out={{"input_tokens":int(obj["input_tokens"])}}
+                    cr=obj.get("cache_read_tokens")
+                    if isinstance(cr,(int,float)) and not isinstance(cr,bool): out["cache_read_tokens"]=int(cr)
+                    m=obj.get("model")
+                    if isinstance(m,str): out["model"]=m
+                    print(json.dumps(out)); found=True; break
+            if found or sz<=win or win>={TRANSCRIPT_MAX_TAIL_BYTES}: break
+            win=min(win*4,{TRANSCRIPT_MAX_TAIL_BYTES})
+except Exception: sys.exit(0)"##
     );
     format!(
         "echo '{REMOTE_METRICS_SECTION_AGY_CONTEXT}'; python3 -c '{python_script}' {quoted_cwd} {quoted_pane} {quoted_socket} 2>/dev/null || true"
@@ -2295,27 +2534,31 @@ for fp in target_files:
     try:
         with open(fp,"rb") as f:
             f.seek(0,2); sz=f.tell()
-            f.seek(max(0,sz-{AGY_TRANSCRIPT_TAIL_BYTES}))
-            tail=f.read().decode("utf-8","replace")
-    except OSError: continue
-    for ln in reversed(tail.splitlines()):
-        s=ln.strip()
-        if not s.startswith("{{"): continue
-        try: obj=json.loads(s)
-        except Exception: continue
-        if obj.get("isSidechain") is True: continue
-        if obj.get("type") not in (None,"assistant"): continue
-        msg=obj.get("message")
-        if not isinstance(msg,dict): continue
-        m=msg.get("model")
-        if isinstance(m,str) and m.strip()=="<synthetic>": continue
-        u=msg.get("usage")
-        if not isinstance(u,dict): continue
-        cu={{k:int(u[k]) for k in ("input_tokens","cache_creation_input_tokens","cache_read_input_tokens") if isinstance(u.get(k),(int,float)) and not isinstance(u.get(k),bool)}}
-        if not cu: continue
-        out_msg={{"usage":cu}}
-        if isinstance(m,str): out_msg["model"]=m
-        print(json.dumps({{"type":"assistant","message":out_msg}})); sys.exit(0)"##
+            win={AGY_TRANSCRIPT_TAIL_BYTES}
+            while True:
+                f.seek(max(0,sz-win))
+                tail=f.read(win).decode("utf-8","replace")
+                for ln in reversed(tail.splitlines()):
+                    s=ln.strip()
+                    if not s.startswith("{{"): continue
+                    try: obj=json.loads(s)
+                    except Exception: continue
+                    if obj.get("isSidechain") is True: continue
+                    if obj.get("type") not in (None,"assistant"): continue
+                    msg=obj.get("message")
+                    if not isinstance(msg,dict): continue
+                    m=msg.get("model")
+                    if isinstance(m,str) and m.strip()=="<synthetic>": continue
+                    u=msg.get("usage")
+                    if not isinstance(u,dict): continue
+                    cu={{k:int(u[k]) for k in ("input_tokens","cache_creation_input_tokens","cache_read_input_tokens") if isinstance(u.get(k),(int,float)) and not isinstance(u.get(k),bool)}}
+                    if not cu: continue
+                    out_msg={{"usage":cu}}
+                    if isinstance(m,str): out_msg["model"]=m
+                    print(json.dumps({{"type":"assistant","message":out_msg}})); sys.exit(0)
+                if sz<=win or win>={TRANSCRIPT_MAX_TAIL_BYTES}: break
+                win=min(win*4,{TRANSCRIPT_MAX_TAIL_BYTES})
+    except OSError: continue"##
     );
     format!(
         "echo '{REMOTE_METRICS_SECTION_CLAUDE_CONTEXT}'; python3 -c '{python_script}' {quoted_cwd} {quoted_pane} {quoted_socket} 2>/dev/null || true"
@@ -2630,8 +2873,15 @@ fn parse_usage_cache_section(sections: &BTreeMap<&str, String>) -> UsageCacheSta
         || usage_raw == REMOTE_USAGE_MISSING_SENTINEL
     {
         UsageCacheState::Missing
-    } else if let Some(parsed) = parse_usage_tsv(usage_raw) {
+    } else if let Some(parsed) = parse_usage_cache_text(usage_raw, "claude") {
         UsageCacheState::Available(parsed)
+    } else if !toml_has_section(usage_raw, "claude")
+        && usage_raw.lines().any(|line| {
+            let s = strip_toml_comment(line).trim();
+            s.starts_with('[') && s.ends_with(']')
+        })
+    {
+        UsageCacheState::Missing
     } else {
         UsageCacheState::Unreadable
     }
@@ -3163,6 +3413,7 @@ impl CodexSessionTelemetry {
             seven_day_reset,
             pace_percent,
             five_hour_disabled,
+            five_hour_unavailable: false,
         })
     }
 }
@@ -3570,6 +3821,7 @@ pub fn parse_agy_usage_pools_json(raw_json: &str, now_epoch_secs: i64) -> Option
                 seven_day_reset,
                 pace_percent,
                 five_hour_disabled,
+                five_hour_unavailable: false,
             },
             has_real_reset,
         });
@@ -4174,7 +4426,26 @@ fn read_file_tail_bounded(path: &Path, max_bytes: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of a specific validated `agy` `conversation_id` under `home_dir`.
+/// Reads a transcript file's tail with a stepping window (`64 KiB -> 256 KiB -> 1 MiB`) until `parse` finds a usage record.
+fn parse_file_tail_stepped<T, F>(path: &Path, mut parse: F) -> Option<T>
+where
+    F: FnMut(&str) -> Option<T>,
+{
+    let file_len = fs::metadata(path).ok()?.len();
+    let mut window = AGY_TRANSCRIPT_TAIL_BYTES;
+    loop {
+        let tail_text = read_file_tail_bounded(path, window)?;
+        if let Some(parsed) = parse(&tail_text) {
+            return Some(parsed);
+        }
+        if file_len <= window as u64 || window >= TRANSCRIPT_MAX_TAIL_BYTES {
+            return None;
+        }
+        window = window.saturating_mul(4).min(TRANSCRIPT_MAX_TAIL_BYTES);
+    }
+}
+
+/// Reads the trailing bytes (stepping `64 KiB -> 256 KiB -> 1 MiB`) of a specific validated `agy` `conversation_id` under `home_dir`.
 pub fn load_agy_session_context_for_conversation_from_home(
     home_dir: &Path,
     conversation_id: &str,
@@ -4186,8 +4457,7 @@ pub fn load_agy_session_context_for_conversation_from_home(
         .join(AGY_BRAIN_RELATIVE_PATH)
         .join(conversation_id)
         .join(AGY_TRANSCRIPT_LOG_RELATIVE_PATH);
-    let tail_text = read_file_tail_bounded(&transcript_path, AGY_TRANSCRIPT_TAIL_BYTES)?;
-    parse_agy_transcript_context(&tail_text)
+    parse_file_tail_stepped(&transcript_path, parse_agy_transcript_context)
 }
 
 /// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of an `agy` conversation transcript under `home_dir`,
@@ -4971,6 +5241,7 @@ impl ClaudeHookTelemetryState {
             seven_day_reset,
             pace_percent,
             five_hour_disabled,
+            five_hour_unavailable: false,
         })
     }
 
@@ -5614,14 +5885,22 @@ pub fn load_claude_context_from_transcript_path(transcript_path: &str) -> Option
         return None;
     }
     let len = file_meta.len();
-    let max_bytes = AGY_TRANSCRIPT_TAIL_BYTES as u64;
-    if len > max_bytes {
-        file.seek(SeekFrom::Start(len - max_bytes)).ok()?;
+    let mut window = AGY_TRANSCRIPT_TAIL_BYTES;
+    loop {
+        let max_bytes = window as u64;
+        let seek_pos = len.saturating_sub(max_bytes);
+        file.seek(SeekFrom::Start(seek_pos)).ok()?;
+        let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
+        (&file).take(max_bytes).read_to_end(&mut buf).ok()?;
+        let tail = String::from_utf8_lossy(&buf);
+        if let Some(parsed) = parse_claude_transcript_tail(&tail) {
+            return Some(parsed);
+        }
+        if len <= max_bytes || window >= TRANSCRIPT_MAX_TAIL_BYTES {
+            return None;
+        }
+        window = window.saturating_mul(4).min(TRANSCRIPT_MAX_TAIL_BYTES);
     }
-    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
-    file.take(max_bytes).read_to_end(&mut buf).ok()?;
-    let tail = String::from_utf8_lossy(&buf);
-    parse_claude_transcript_tail(&tail)
 }
 
 /// Encodes a POSIX workspace path into Claude Code's `~/.claude/projects/<encoded-cwd>` directory slug.
@@ -5703,12 +5982,14 @@ pub fn load_claude_session_context_from_home(
     // the pane shows the old one until relaunch; upgrade by reading `session_id` from the #340 statusline payload.
     if let Some(id) = session_id.filter(|id| is_valid_agy_conversation_uuid(id)) {
         return project_dirs.iter().find_map(|dir| {
-            read_file_tail_bounded(&dir.join(format!("{id}.jsonl")), AGY_TRANSCRIPT_TAIL_BYTES)
-                .and_then(|tail| parse_claude_transcript_tail(&tail))
-                .map(|mut parsed| {
-                    parsed.agent_session_id = Some(id.to_string());
-                    parsed
-                })
+            parse_file_tail_stepped(
+                &dir.join(format!("{id}.jsonl")),
+                parse_claude_transcript_tail,
+            )
+            .map(|mut parsed| {
+                parsed.agent_session_id = Some(id.to_string());
+                parsed
+            })
         });
     }
 
@@ -5730,9 +6011,7 @@ pub fn load_claude_session_context_from_home(
     jsonl_files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     for (_, path) in jsonl_files.into_iter().take(4) {
-        if let Some(tail) = read_file_tail_bounded(&path, AGY_TRANSCRIPT_TAIL_BYTES)
-            && let Some(mut parsed) = parse_claude_transcript_tail(&tail)
-        {
+        if let Some(mut parsed) = parse_file_tail_stepped(&path, parse_claude_transcript_tail) {
             if let Some(stem) = path
                 .file_stem()
                 .and_then(|s| s.to_str())

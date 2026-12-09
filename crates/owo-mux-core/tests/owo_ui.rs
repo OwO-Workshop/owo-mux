@@ -1752,6 +1752,7 @@ fn build_system_monitor_webview_snapshot_projects_telemetry_hosts_keep_alive_and
             seven_day_reset: "4d".into(),
             pace_percent: 12,
             five_hour_disabled: false,
+            five_hour_unavailable: false,
         }),
         raw_cpu_ticks: None,
     };
