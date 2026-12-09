@@ -9,17 +9,15 @@ use owo_mux_core::{
     DEFAULT_LOCAL_TMUX_SESSION, DEFAULT_LOCAL_TMUX_SOCKET, DEFAULT_PAUSE_AFTER_SECS,
     DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
     DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TMUX_SESSION_NAME, HostConfigError, HostId, HostKind,
-    LEGACY_CONFIG_DEPRECATION_WARNING, LocalHostConfig, MAX_CONTROL_PATH_BYTES,
-    MAX_OWO_SHARED_CONFIG_BYTES, McpConfig, OwoMuxConfig, RemoteHostConfig, ThemePreset,
-    TicketsConfig, add_remote_host_to_config_path, add_remote_host_to_config_path_with_legacy,
+    LocalHostConfig, MAX_CONTROL_PATH_BYTES, MAX_OWO_SHARED_CONFIG_BYTES, McpConfig, OwoMuxConfig,
+    RemoteHostConfig, ThemePreset, TicketsConfig, add_remote_host_to_config_path,
     add_remote_host_to_toml, build_remote_tmux_command, build_ssh_control_args,
     build_ssh_multiplexed_command_args, command_control_socket_path_checked,
     default_control_socket_path, default_control_socket_path_checked,
     default_owo_shared_config_path, load_shared_theme_preset_from_path,
     load_theme_preset_from_config_dir, parse_mcp_config, parse_shared_theme_preset_toml,
-    parse_tickets_config, prepare_ssh_control_socket_dir, read_default_config_with_fallback,
-    remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
-    remove_remote_host_from_toml, resolve_control_socket_path, resolve_legacy_config_path_from_env,
+    parse_tickets_config, prepare_ssh_control_socket_dir, read_default_config_file,
+    remove_remote_host_from_config_path, remove_remote_host_from_toml, resolve_control_socket_path,
     resolve_owo_config_dir_from_env, resolve_owo_shared_config_path_from_env,
 };
 
@@ -756,82 +754,54 @@ watched_repos = ["owo-workshop/owo-mux"]
 }
 
 #[test]
-fn config_loader_prefers_owo_mux_toml_and_falls_back_with_warning_to_legacy_config()
+fn config_loader_reads_canonical_owo_mux_toml_only()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = TempConfigDir::new("fallback")?;
+    let dir = TempConfigDir::new("canonical")?;
     let primary = dir.path.join("owo/mux.toml");
-    let legacy = dir.path.join("code-buddy/config.toml");
 
-    let (empty_cfg, empty_warn) = OwoMuxConfig::load_from_paths(&primary, Some(&legacy))?;
+    let empty_cfg = OwoMuxConfig::load_from_path(&primary)?;
     assert!(empty_cfg.hosts.is_empty());
-    assert_eq!(empty_warn, None);
-
-    if let Some(legacy_parent) = legacy.parent() {
-        fs::create_dir_all(legacy_parent)?;
-    }
-    fs::write(
-        &legacy,
-        "[hosts.legacybox]\nssh_alias = \"legacybox\"\n\n[mcp]\nallow_orchestrate = true\n",
-    )?;
-    let (legacy_cfg, legacy_warn) = OwoMuxConfig::load_from_paths(&primary, Some(&legacy))?;
-    assert_eq!(legacy_cfg.hosts.len(), 1);
-    assert_eq!(legacy_cfg.hosts[0].id, HostId::new("legacybox"));
-    assert_eq!(legacy_warn, Some(LEGACY_CONFIG_DEPRECATION_WARNING));
-
-    let fallback_raw = read_default_config_with_fallback(&primary, Some(&legacy))
-        .map_err(|(p, err)| format!("{}: {err}", p.display()))?;
-    let Some(loaded_file) = fallback_raw else {
-        return Err("expected legacy fallback file to be read".into());
-    };
-    assert!(loaded_file.used_legacy);
-    assert!(parse_mcp_config(&loaded_file.content)?.allow_orchestrate);
-
-    let (mcp_legacy, mcp_warn) = McpConfig::load_from_paths(&primary, Some(&legacy))?;
-    assert!(mcp_legacy.allow_orchestrate);
-    assert_eq!(mcp_warn, Some(LEGACY_CONFIG_DEPRECATION_WARNING));
+    assert!(read_default_config_file(&primary).map_err(|(p, err)| format!("{}: {err}", p.display()))?.is_none());
+    assert!(!McpConfig::load_from_path(&primary)?.allow_orchestrate);
 
     fs::create_dir_all(dir.path.join("owo"))?;
-    fs::write(&primary, "[hosts.newbox]\nssh_alias = \"newbox\"\n")?;
-    let (primary_cfg, primary_warn) = OwoMuxConfig::load_from_paths(&primary, Some(&legacy))?;
+    fs::write(
+        &primary,
+        "[hosts.newbox]\nssh_alias = \"newbox\"\n\n[mcp]\nallow_orchestrate = true\n",
+    )?;
+    let primary_cfg = OwoMuxConfig::load_from_path(&primary)?;
     assert_eq!(primary_cfg.hosts.len(), 1);
     assert_eq!(primary_cfg.hosts[0].id, HostId::new("newbox"));
-    assert_eq!(primary_warn, None);
-
-    let (mcp_primary, mcp_primary_warn) = McpConfig::load_from_paths(&primary, Some(&legacy))?;
-    assert!(!mcp_primary.allow_orchestrate);
-    assert_eq!(mcp_primary_warn, None);
+    assert!(McpConfig::load_from_path(&primary)?.allow_orchestrate);
 
     if let Some(default_path) = OwoMuxConfig::default_path() {
         assert!(default_path.ends_with("mux.toml"));
     }
-    if let Some(legacy_default_path) = OwoMuxConfig::legacy_default_path() {
-        assert!(legacy_default_path.ends_with("code-buddy/config.toml"));
-    }
+    assert_eq!(OwoMuxConfig::legacy_default_path(), None);
     Ok(())
 }
 
 #[test]
-fn host_mutations_seed_from_legacy_config_without_shadowing_existing_sections()
+fn host_mutations_preserve_existing_sections_in_canonical_config()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = TempConfigDir::new("legacy-mutate")?;
+    let dir = TempConfigDir::new("canonical-mutate")?;
     let primary = dir.path.join("owo/mux.toml");
-    let legacy = dir.path.join("code-buddy/config.toml");
-    if let Some(legacy_parent) = legacy.parent() {
-        fs::create_dir_all(legacy_parent)?;
+    if let Some(primary_parent) = primary.parent() {
+        fs::create_dir_all(primary_parent)?;
     }
     fs::write(
-        &legacy,
+        &primary,
         "[local]\nid = \"laptop\"\n\n[hosts.alpha]\nssh_alias = \"alpha-box\"\n\n[mcp]\nallow_orchestrate = true\n\n[tickets]\nwatched_repos = [\"owo-workshop/owo-mux\"]\n",
     )?;
 
     let beta = RemoteHostConfig::new(HostId::new("beta"), "Beta", "beta-box")?;
-    add_remote_host_to_config_path_with_legacy(&primary, Some(&legacy), &beta)?;
+    add_remote_host_to_config_path(&primary, &beta)?;
 
-    let migrated = OwoMuxConfig::load_from_path(&primary)?;
-    assert_eq!(migrated.resolved_local_host().id, HostId::new("laptop"));
-    assert_eq!(migrated.hosts.len(), 2);
-    assert_eq!(migrated.hosts[0].id, HostId::new("alpha"));
-    assert_eq!(migrated.hosts[1].id, HostId::new("beta"));
+    let updated = OwoMuxConfig::load_from_path(&primary)?;
+    assert_eq!(updated.resolved_local_host().id, HostId::new("laptop"));
+    assert_eq!(updated.hosts.len(), 2);
+    assert_eq!(updated.hosts[0].id, HostId::new("alpha"));
+    assert_eq!(updated.hosts[1].id, HostId::new("beta"));
     assert!(McpConfig::load_from_path(&primary)?.allow_orchestrate);
     assert_eq!(
         parse_tickets_config(&fs::read_to_string(&primary)?)?
@@ -840,24 +810,13 @@ fn host_mutations_seed_from_legacy_config_without_shadowing_existing_sections()
         1
     );
 
-    let dir2 = TempConfigDir::new("legacy-remove")?;
-    let primary2 = dir2.path.join("owo/mux.toml");
-    let legacy2 = dir2.path.join("code-buddy/config.toml");
-    if let Some(legacy_parent2) = legacy2.parent() {
-        fs::create_dir_all(legacy_parent2)?;
-    }
-    fs::write(
-        &legacy2,
-        "[hosts.alpha]\nssh_alias = \"alpha-box\"\n\n[hosts.gamma]\nssh_alias = \"gamma-box\"\n",
-    )?;
-    assert!(remove_remote_host_from_config_path_with_legacy(
-        &primary2,
-        Some(&legacy2),
+    assert!(remove_remote_host_from_config_path(
+        &primary,
         &HostId::new("alpha"),
     )?);
-    let after_remove = OwoMuxConfig::load_from_path(&primary2)?;
+    let after_remove = OwoMuxConfig::load_from_path(&primary)?;
     assert_eq!(after_remove.hosts.len(), 1);
-    assert_eq!(after_remove.hosts[0].id, HostId::new("gamma"));
+    assert_eq!(after_remove.hosts[0].id, HostId::new("beta"));
     Ok(())
 }
 
@@ -1053,7 +1012,7 @@ fn ssh_control_socket_path_uses_per_user_temp_dir_never_tmp_and_stays_within_86_
 }
 
 #[test]
-fn unified_config_dir_resolution_honors_owo_config_dir_xdg_and_home_with_legacy_fallback() {
+fn unified_config_dir_resolution_honors_owo_config_dir_xdg_and_home() {
     assert_eq!(
         resolve_owo_config_dir_from_env(
             Some("/custom/owo-dir"),
@@ -1061,14 +1020,6 @@ fn unified_config_dir_resolution_honors_owo_config_dir_xdg_and_home_with_legacy_
             Some("/home/demo"),
         ),
         Some(PathBuf::from("/custom/owo-dir"))
-    );
-    assert_eq!(
-        resolve_legacy_config_path_from_env(
-            Some("/custom/owo-dir"),
-            Some("/custom/xdg"),
-            Some("/home/demo"),
-        ),
-        None
     );
 
     assert_eq!(
@@ -1095,32 +1046,20 @@ fn unified_config_dir_resolution_honors_owo_config_dir_xdg_and_home_with_legacy_
         ),
         Some(PathBuf::from("/home/demo/.config/owo"))
     );
-    assert_eq!(
-        resolve_legacy_config_path_from_env(None, Some("/custom/xdg"), Some("/home/demo")),
-        Some(PathBuf::from("/custom/xdg/code-buddy/config.toml"))
-    );
 
     assert_eq!(
         resolve_owo_config_dir_from_env(None, None, Some("/home/demo")),
         Some(PathBuf::from("/home/demo/.config/owo"))
     );
-    assert_eq!(
-        resolve_legacy_config_path_from_env(None, None, Some("/home/demo")),
-        Some(PathBuf::from("/home/demo/.config/code-buddy/config.toml"))
-    );
 
     assert_eq!(resolve_owo_config_dir_from_env(None, None, None), None);
-    assert_eq!(resolve_legacy_config_path_from_env(None, None, None), None);
 
     assert_eq!(OwoMuxConfig::default_path(), TicketsConfig::default_path());
     assert_eq!(
         OwoMuxConfig::default_path(),
         McpConfig::default_config_path()
     );
-    assert_eq!(
-        OwoMuxConfig::legacy_default_path(),
-        TicketsConfig::legacy_default_path()
-    );
+    assert_eq!(OwoMuxConfig::legacy_default_path(), None);
 }
 
 #[test]

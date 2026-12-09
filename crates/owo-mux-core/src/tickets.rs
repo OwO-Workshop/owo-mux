@@ -27,9 +27,6 @@ pub const CONFIG_RELATIVE_PATH: &str = ".config/owo/mux.toml";
 /// Optional project-owned worktree bootstrap hook run after `git worktree add`.
 pub const WORKTREE_SETUP_HOOK_RELATIVE_PATH: &str = ".owo-mux/setup.sh";
 
-/// Legacy 1-release fallback worktree bootstrap hook path run with a deprecation warning when `.owo-mux/setup.sh` is absent.
-pub const LEGACY_WORKTREE_SETUP_HOOK_RELATIVE_PATH: &str = ".code-buddy/setup.sh";
-
 /// Canonical label marking a Frontier Ticket as ready for autonomous agent dispatch.
 pub const READY_FOR_AGENT_LABEL: &str = "ready-for-agent";
 
@@ -1201,11 +1198,6 @@ impl TicketsConfig {
     /// Resolves the canonical config path via `OwoMuxConfig::default_path()` (`RULE-027`).
     pub fn default_path() -> Option<PathBuf> {
         OwoMuxConfig::default_path()
-    }
-
-    /// Resolves the 1-release legacy fallback config path via `OwoMuxConfig::legacy_default_path()` (`RULE-027`).
-    pub fn legacy_default_path() -> Option<PathBuf> {
-        OwoMuxConfig::legacy_default_path()
     }
 
     /// Returns the explicitly configured `[dispatch].default_agent` from `mux.toml`, or `None` when omitted.

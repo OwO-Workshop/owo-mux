@@ -6,11 +6,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use owo_mux_core::{
-    CoreError, HostId, LEGACY_CONFIG_DEPRECATION_WARNING, REMOTE_HOMEBREW_PATH_PREFIX,
-    RemoteHostConfig, RepoSlug, TicketFuture, TicketRecord, TicketSource, TicketsConfig,
-    build_ssh_multiplexed_command_args, extract_fallback_blockers, extract_fallback_parent,
-    parse_tickets_config, read_default_config_with_fallback, shell_single_quote,
-    warn_legacy_config_once,
+    CoreError, HostId, REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, RepoSlug, TicketFuture,
+    TicketRecord, TicketSource, TicketsConfig, build_ssh_multiplexed_command_args,
+    extract_fallback_blockers, extract_fallback_parent, parse_tickets_config,
+    read_default_config_file, shell_single_quote,
 };
 
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
@@ -760,36 +759,22 @@ fn is_not_found_output(output: &CommandOutput) -> bool {
     is_not_found_stderr(error_diagnostic_text(output))
 }
 
-/// Loads the unified OwO Mux config (falling back for 1 release to legacy `code-buddy/config.toml`),
-/// returning default settings if neither file exists (PROG-074).
+/// Loads the unified OwO Mux config, returning default settings if the file does not exist (PROG-074).
 pub fn load_tickets_config() -> Result<TicketsConfig, CoreError> {
     let Some(primary) = TicketsConfig::default_path() else {
         return Ok(TicketsConfig::default());
     };
-    let legacy = TicketsConfig::legacy_default_path();
-    let (config, warning) = load_tickets_config_from_paths(&primary, legacy.as_deref())?;
-    if warning.is_some() {
-        warn_legacy_config_once();
-    }
-    Ok(config)
+    load_tickets_config_from_path(&primary)
 }
 
-/// Loads `TicketsConfig` from `primary`, falling back to `legacy` when `primary` is absent (`RULE-027`).
-pub fn load_tickets_config_from_paths(
-    primary: &Path,
-    legacy: Option<&Path>,
-) -> Result<(TicketsConfig, Option<&'static str>), CoreError> {
-    let (mut config, warning) = match read_default_config_with_fallback(primary, legacy) {
-        Ok(Some(loaded)) => (
-            parse_tickets_config(&loaded.content)?,
-            loaded
-                .used_legacy
-                .then_some(LEGACY_CONFIG_DEPRECATION_WARNING),
-        ),
-        Ok(None) => return Ok((TicketsConfig::default(), None)),
-        Err((path, err)) => {
+/// Loads a `TicketsConfig` from `path`, returning defaults on `NotFound` and errors on malformed TOML.
+pub fn load_tickets_config_from_path(path: &Path) -> Result<TicketsConfig, CoreError> {
+    let mut config = match read_default_config_file(path) {
+        Ok(Some(content)) => parse_tickets_config(&content)?,
+        Ok(None) => return Ok(TicketsConfig::default()),
+        Err((err_path, err)) => {
             return Err(CoreError::InvalidConfig {
-                key: path.to_string_lossy().into_owned(),
+                key: err_path.to_string_lossy().into_owned(),
                 message: err.to_string(),
             });
         }
@@ -804,12 +789,6 @@ pub fn load_tickets_config_from_paths(
         }
     }
 
-    Ok((config, warning))
-}
-
-/// Loads a `TicketsConfig` from `path`, returning defaults on `NotFound` and errors on malformed TOML.
-pub fn load_tickets_config_from_path(path: &Path) -> Result<TicketsConfig, CoreError> {
-    let (config, _) = load_tickets_config_from_paths(path, None)?;
     Ok(config)
 }
 

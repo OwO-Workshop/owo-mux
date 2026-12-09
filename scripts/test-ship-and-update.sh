@@ -1608,7 +1608,7 @@ assert data["sessions"][0]["host_id"] == "local", data
 PY
 }
 
-test_mux_03_launchagent_and_legacy_config_fallback() {
+test_mux_03_launchagent_and_canonical_config() {
     local dir="$1"
     local fake_home="${dir}/home"
     local fake_bin_dir="${dir}/bin"
@@ -1642,13 +1642,13 @@ EOF
     grep -Fq 'owo-mux-tmux-aqua.err.log' "${plist}"
 
     local xdg_dir="${dir}/xdg"
-    local legacy_cfg="${xdg_dir}/code-buddy/config.toml"
-    mkdir -p "$(dirname "${legacy_cfg}")"
-    cat > "${legacy_cfg}" <<'TOML'
+    local canonical_cfg="${xdg_dir}/owo/mux.toml"
+    mkdir -p "$(dirname "${canonical_cfg}")"
+    cat > "${canonical_cfg}" <<'TOML'
 [local]
-id = "legacy-host"
-tmux_socket = "legacy-sock"
-tmux_session = "legacy-sess"
+id = "canonical-host"
+tmux_socket = "canonical-sock"
+tmux_session = "canonical-sess"
 TOML
 
     cat > "${fake_bin_dir}/owo-mux" <<'EOF'
@@ -1661,7 +1661,7 @@ printf '%%1\tshell\t/workspace/app\tzsh\t0\n'
 EOF
     chmod +x "${fake_bin_dir}/owo-mux" "${fake_bin_dir}/tmux"
 
-    local err_file="${dir}/fallback.stderr"
+    local err_file="${dir}/canonical.stderr"
     local snap_out
     snap_out="$(
         env -u OWO_MUX_LOCAL_HOST -u OWO_MUX_LOCAL_TMUX_SOCKET -u OWO_MUX_LOCAL_TMUX_SESSION \
@@ -1672,11 +1672,10 @@ EOF
             --owo-mux "${fake_bin_dir}/owo-mux" \
             --tmux "${fake_bin_dir}/tmux" 2>"${err_file}"
     )"
-    grep -Fq 'reading legacy ~/.config/code-buddy/config.toml' "${err_file}"
     python3 -I - "${snap_out}" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
-assert data["sessions"][0]["host_id"] == "legacy-host", data
+assert data["sessions"][0]["host_id"] == "canonical-host", data
 PY
 }
 
@@ -1847,7 +1846,7 @@ run_test test_update_from_remote_full_flow_and_auto_restore_without_flag
 run_test test_update_from_remote_no_restart_sigterm_and_snapshot_preservation
 run_test test_update_from_remote_waits_for_tmux_hosts_synced_before_restore
 run_test test_oss_script_defaults_and_fail_closed_guards
-run_test test_mux_03_launchagent_and_legacy_config_fallback
+run_test test_mux_03_launchagent_and_canonical_config
 run_test test_readme_documents_one_line_commands
 
 printf 'Summary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"

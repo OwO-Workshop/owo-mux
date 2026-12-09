@@ -289,7 +289,7 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
 fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() -> TestResult {
     let with_unknown = r#"{
         "version": 1,
-        "icon_pack": "code_buddy_standard",
+        "icon_pack": "owo_standard",
         "theme_preset": "gruvbox",
         "show_inline_buddies": false,
         "default_sidebar_mode": "condensed",
@@ -795,12 +795,6 @@ fn settings_migrates_legacy_icon_pack_slugs_gracefully_to_owo_standard() -> Test
     let retired_json = format!(r#"{{"version": 1, "icon_pack": "{retired_slug}"}}"#);
     assert_eq!(
         parse_app_settings(&retired_json)?.icon_pack,
-        IconPackId::OwOStandard
-    );
-
-    let legacy_standard_json = r#"{"version": 1, "icon_pack": "code_buddy_standard"}"#;
-    assert_eq!(
-        parse_app_settings(legacy_standard_json)?.icon_pack,
         IconPackId::OwOStandard
     );
 

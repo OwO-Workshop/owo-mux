@@ -39,8 +39,8 @@ use crate::ghostty_config::{
     load_ghostty_config_file, parse_ghostty_config,
 };
 use crate::host_config::{
-    OwoMuxConfig, RemoteHostConfig, parse_toml_string, read_default_config_with_fallback,
-    strip_toml_comment, validate_host_id, warn_legacy_config_once,
+    OwoMuxConfig, RemoteHostConfig, parse_toml_string, read_default_config_file,
+    strip_toml_comment, validate_host_id,
 };
 use crate::icon_packs::{BuddyIconId, IconPackId};
 use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
@@ -111,9 +111,6 @@ pub const MCP_SERVER_NAME: &str = "owo-mux";
 /// Relative path under `$HOME` for the user-only `0o600` macOS control Unix domain socket.
 pub const DEFAULT_CONTROL_SOCKET_RELATIVE_PATH: &str =
     "Library/Application Support/owo/mux/control.sock";
-/// Legacy 1-release fallback relative path under `$HOME` for `control.sock`.
-pub const LEGACY_CONTROL_SOCKET_RELATIVE_PATH: &str =
-    "Library/Application Support/owo-mux/control.sock";
 /// Maximum byte length of a Unix socket path that fits macOS's 104-byte `sockaddr_un.sun_path` with NUL terminator.
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 /// Maximum byte length of a single newline-delimited JSON-RPC control or MCP message (1 MiB).
@@ -675,8 +672,7 @@ impl McpPolicy {
     }
 }
 
-/// Parsed `[mcp]` configuration loaded from `~/.config/owo/mux.toml`
-/// (with 1-release fallback to `~/.config/code-buddy/config.toml`).
+/// Parsed `[mcp]` configuration loaded from `~/.config/owo/mux.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct McpConfig {
     /// Explicitly opts into `orchestrate` MCP tools (`create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit`). Defaults to `false`.
@@ -691,44 +687,24 @@ impl McpConfig {
         OwoMuxConfig::default_path()
     }
 
-    /// Loads `[mcp]` config from the default path (with 1-release legacy fallback), returning fail-closed defaults when missing (`PROG-074`).
+    /// Loads `[mcp]` config from the default path, returning fail-closed defaults when missing (`PROG-074`).
     pub fn load_default() -> Result<Self, CoreError> {
         let Some(primary) = Self::default_config_path() else {
             return Ok(Self::default());
         };
-        let legacy = OwoMuxConfig::legacy_default_path();
-        let (config, warning) = Self::load_from_paths(&primary, legacy.as_deref())?;
-        if warning.is_some() {
-            warn_legacy_config_once();
-        }
-        Ok(config)
-    }
-
-    /// Loads `[mcp]` config from `primary`, falling back to `legacy` when `primary` is absent (`RULE-027`).
-    pub fn load_from_paths(
-        primary: &Path,
-        legacy: Option<&Path>,
-    ) -> Result<(Self, Option<&'static str>), CoreError> {
-        match read_default_config_with_fallback(primary, legacy) {
-            Ok(Some(loaded)) => {
-                let parsed = parse_mcp_config(&loaded.content)?;
-                let warning = loaded
-                    .used_legacy
-                    .then_some(crate::host_config::LEGACY_CONFIG_DEPRECATION_WARNING);
-                Ok((parsed, warning))
-            }
-            Ok(None) => Ok((Self::default(), None)),
-            Err((path, err)) => Err(CoreError::InvalidConfig {
-                key: path.display().to_string(),
-                message: format!("failed to read config: {err}"),
-            }),
-        }
+        Self::load_from_path(&primary)
     }
 
     /// Loads and validates `[mcp]` config from `path`, treating missing files as fail-closed defaults (`PROG-074`).
     pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
-        let (config, _) = Self::load_from_paths(path, None)?;
-        Ok(config)
+        match read_default_config_file(path) {
+            Ok(Some(content)) => parse_mcp_config(&content),
+            Ok(None) => Ok(Self::default()),
+            Err((err_path, err)) => Err(CoreError::InvalidConfig {
+                key: err_path.display().to_string(),
+                message: format!("failed to read config: {err}"),
+            }),
+        }
     }
 
     /// Loads and validates an explicitly requested `--config <path>` file, failing loudly if missing (`PROG-075`).
@@ -755,23 +731,6 @@ impl McpConfig {
         };
         validate_unix_socket_path(&path)?;
         Ok(path)
-    }
-
-    /// Resolves the primary control socket path and an optional 1-release legacy fallback path.
-    ///
-    /// Explicit CLI `--socket` or `[mcp].socket_path` overrides never fall back to the legacy path.
-    pub fn resolve_socket_path_with_fallback(
-        &self,
-        cli_override: Option<&Path>,
-    ) -> Result<(PathBuf, Option<PathBuf>), ControlError> {
-        let primary = self.resolve_socket_path(cli_override)?;
-        let fallback = if cli_override.is_none() && self.socket_path.is_none() {
-            crate::session_persistence::legacy_app_support_fallback_path(&primary)
-                .filter(|candidate| validate_unix_socket_path(candidate).is_ok())
-        } else {
-            None
-        };
-        Ok((primary, fallback))
     }
 }
 
@@ -807,11 +766,6 @@ fn expand_tilde_path(path: &Path) -> Result<PathBuf, ControlError> {
 /// Computes the canonical macOS Application Support control socket path under `home_dir`.
 pub fn default_app_control_socket_path(home_dir: &Path) -> PathBuf {
     home_dir.join(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH)
-}
-
-/// Computes the legacy 1-release fallback control socket path under `home_dir`.
-pub fn legacy_app_control_socket_path(home_dir: &Path) -> PathBuf {
-    home_dir.join(LEGACY_CONTROL_SOCKET_RELATIVE_PATH)
 }
 
 /// Validates that `path` is non-empty, NUL-free, and fits macOS's `sun_path` ceiling (`MAX_UNIX_SOCKET_PATH_BYTES`).
