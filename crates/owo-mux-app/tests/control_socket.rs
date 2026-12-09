@@ -3265,8 +3265,8 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
     if let Err(err) = missing_sysmon_action {
         let rendered = err.to_string();
         assert!(
-            !rendered.contains("code-buddy"),
-            "system-monitor CLI error must not contain stale code-buddy branding: {rendered}"
+            !rendered.contains(concat!("code", "-buddy")),
+            "system-monitor CLI error must not contain stale branding: {rendered}"
         );
     }
 
@@ -6944,35 +6944,13 @@ fn ctl_session_register_app_surface_parses_and_enforces_mutual_exclusion() -> Te
 }
 
 #[test]
-fn control_socket_enforces_0700_owo_and_mux_dirs_0600_socket_and_1_release_client_fallback()
--> TestResult {
-    use owo_mux_app::control_socket::probe_control_socket_health_with_fallback;
-    use owo_mux_core::{
-        HealthStatus, default_app_control_socket_path, legacy_app_control_socket_path,
-    };
+fn control_socket_enforces_0700_owo_and_mux_dirs_0600_socket_and_rejects_symlinks() -> TestResult {
+    use owo_mux_app::control_socket::probe_control_socket_health;
+    use owo_mux_core::{HealthStatus, default_app_control_socket_path};
 
     let home = PathBuf::from(format!("/tmp/om-m-{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
     let canonical_sock = default_app_control_socket_path(&home);
-    let legacy_sock = legacy_app_control_socket_path(&home);
-
-    let legacy_listener =
-        UnixControlListener::bind(legacy_sock.clone(), McpPolicy::default(), |_command| {
-            Ok(JsonValue::String("from-legacy".into()))
-        })?;
-
-    let health_fallback =
-        probe_control_socket_health_with_fallback(&canonical_sock, Some(&legacy_sock));
-    assert_eq!(health_fallback.status, HealthStatus::Ok);
-    assert_eq!(
-        health_fallback.socket_path,
-        legacy_sock.display().to_string()
-    );
-
-    let mut fallback_client =
-        UnixControlClient::with_fallback(canonical_sock.clone(), Some(legacy_sock.clone()));
-    let ctl_reply = fallback_client.execute_ctl(ControlCommand::GetState)?;
-    assert_eq!(ctl_reply, JsonValue::String("from-legacy".into()));
 
     let owo_dir = home.join("Library/Application Support/owo");
     fs::create_dir_all(&owo_dir)?;
@@ -6997,18 +6975,17 @@ fn control_socket_enforces_0700_owo_and_mux_dirs_0600_socket_and_1_release_clien
         0o600
     );
 
-    let health_canonical =
-        probe_control_socket_health_with_fallback(&canonical_sock, Some(&legacy_sock));
+    let health_canonical = probe_control_socket_health(&canonical_sock);
     assert_eq!(health_canonical.status, HealthStatus::Ok);
     assert_eq!(
         health_canonical.socket_path,
         canonical_sock.display().to_string()
     );
-    let ctl_canonical = fallback_client.execute_ctl(ControlCommand::GetState)?;
+    let mut canonical_client = UnixControlClient::new(canonical_sock.clone());
+    let ctl_canonical = canonical_client.execute_ctl(ControlCommand::GetState)?;
     assert_eq!(ctl_canonical, JsonValue::String("from-canonical".into()));
 
     drop(canonical_listener);
-    drop(legacy_listener);
 
     let _ = fs::remove_dir_all(&owo_dir);
     let decoy = home.join("decoy");
@@ -7272,10 +7249,7 @@ fn control_socket_helper_pty_stages_approval_while_normal_pty_remains_blocked()
             .and_then(JsonValue::as_str),
         Some("prompt_user_required")
     );
-    assert_eq!(
-        staged_ids.lock().map_err(|_| "poisoned")?.len(),
-        1
-    );
+    assert_eq!(staged_ids.lock().map_err(|_| "poisoned")?.len(), 1);
 
     // 2. As the verified OwO Helper PTY, UnixControlClient::probe_server_stages_orchestrate()
     //    returns true so `owo-mux mcp` stdio advertises orchestrate tools and stages approvals.

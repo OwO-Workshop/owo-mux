@@ -121,16 +121,13 @@ impl IconPackId {
         }
     }
 
-    /// Parses a case-insensitive icon pack slug, display label, or 1-release migration alias.
+    /// Parses a case-insensitive icon pack slug or display label.
     ///
-    /// Legacy standard and retired pack slugs normalize cleanly onto `IconPackId::OwOStandard`
-    /// so pre-rebrand configs and MCP scripts migrate without failing restore.
     /// Returns `Err(BuddyError::UnknownIconPack)` when `raw` does not match any registered pack.
     pub fn parse(raw: &str) -> Result<Self, BuddyError> {
         let normalized = normalize_identifier(raw);
         match normalized.as_str() {
-            "owostandard" | "owo" | "codebuddystandard" | "codebuddy" | "standard"
-            | "fitnessfrenzy" => Ok(Self::OwOStandard),
+            "owostandard" | "owo" | "standard" | "fitnessfrenzy" => Ok(Self::OwOStandard),
             "agent" | "agentauto" | "auto" => Ok(Self::Agent),
             _ => Err(BuddyError::UnknownIconPack(raw.trim().to_string())),
         }

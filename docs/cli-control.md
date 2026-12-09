@@ -10,7 +10,7 @@ Socket paths resolve in priority order:
 
 1. Explicit CLI flag `--socket <path>` (accepted anywhere after `ctl`, `health`, or `mcp`).
 2. `[mcp].socket_path` in `~/.config/owo/mux.toml` (`~/` expansion supported).
-3. Default macOS path: `~/Library/Application Support/owo/mux/control.sock` (clients probe the canonical path first and fall back to legacy `~/Library/Application Support/owo-mux/control.sock` for 1 release).
+3. Default macOS path: `~/Library/Application Support/owo/mux/control.sock`.
 
 All socket paths must fit macOS's 103-byte `sun_path` limit, must be direct non-symlink Unix domain sockets, and must carry user-only `0o600` permissions (refusing group/other-accessible sockets fail-closed).
 

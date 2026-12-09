@@ -8,7 +8,6 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::domain::{Host, HostId};
 use crate::error::CoreError;
@@ -49,8 +48,6 @@ pub const MUX_CONFIG_SCHEMA_VERSION: u64 = 1;
 /// Owner-only POSIX permissions (`rw-------`) enforced on `~/.config/owo/mux.toml`.
 #[cfg(unix)]
 const MUX_CONFIG_FILE_MODE: u32 = 0o600;
-/// Legacy 1-release fallback config path under `$XDG_CONFIG_HOME` or `$HOME/.config`.
-const LEGACY_CONFIG_RELATIVE_PATH: &str = "code-buddy/config.toml";
 /// Subdirectory under macOS `DARWIN_USER_TEMP_DIR` holding per-user `0o700` OpenSSH control sockets.
 const SSH_CONTROL_TEMP_SUBDIR: &str = "owo-ssh";
 /// Fallback relative directory under `$HOME` for `0o700` OpenSSH control sockets when `DARWIN_USER_TEMP_DIR` is unavailable.
@@ -81,10 +78,6 @@ const CS_DARWIN_USER_TEMP_DIR: c_int = 65537;
 /// Maximum buffer length allocated for `confstr(_CS_DARWIN_USER_TEMP_DIR)` on macOS (`PATH_MAX`).
 #[cfg(target_os = "macos")]
 const DARWIN_CONFSTR_BUF_BYTES: usize = 1024;
-/// Single deprecation warning emitted to stderr when falling back to legacy `~/.config/code-buddy/config.toml`.
-pub const LEGACY_CONFIG_DEPRECATION_WARNING: &str = "owo-mux: reading legacy ~/.config/code-buddy/config.toml; migrate to ~/.config/owo/mux.toml (removed next release)";
-/// Process-wide guard ensuring the legacy config deprecation warning is logged at most once per run.
-static WARNED_LEGACY_CONFIG: AtomicBool = AtomicBool::new(false);
 /// Default PATH prefix added on remote SSH non-interactive commands so Homebrew binaries resolve cleanly.
 pub const REMOTE_HOMEBREW_PATH_PREFIX: &str = "/opt/homebrew/bin:/usr/local/bin";
 /// FNV-1a 64-bit offset basis for deterministic collision-resistant `ControlPath` filenames.
@@ -344,8 +337,7 @@ impl RemoteHostConfig {
     }
 }
 
-/// Top-level OwO Mux user configuration loaded from `~/.config/owo/mux.toml`
-/// (with 1-release fallback to legacy `~/.config/code-buddy/config.toml`).
+/// Top-level OwO Mux user configuration loaded from `~/.config/owo/mux.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OwoMuxConfig {
     /// Optional explicit `[local]` Host configuration; falls back to `LocalHostConfig::default()` when `None`.
@@ -395,25 +387,6 @@ pub fn default_owo_config_dir() -> Option<PathBuf> {
     let xdg = std::env::var("XDG_CONFIG_HOME").ok();
     let home = std::env::var("HOME").ok();
     resolve_owo_config_dir_from_env(owo_dir.as_deref(), xdg.as_deref(), home.as_deref())
-}
-
-/// Resolves the legacy 1-release fallback config path (`$XDG_CONFIG_HOME/code-buddy/config.toml` or `~/.config/code-buddy/config.toml`) (`RULE-027`).
-///
-/// Returns `None` when a valid `$OWO_CONFIG_DIR` override is set so isolated configs never silently
-/// inherit legacy `~/.config/code-buddy/config.toml` settings.
-pub fn resolve_legacy_config_path_from_env(
-    owo_config_dir: Option<&str>,
-    xdg_config_home: Option<&str>,
-    home_dir: Option<&str>,
-) -> Option<PathBuf> {
-    if sanitize_env_config_dir(owo_config_dir).is_some() {
-        return None;
-    }
-    if let Some(xdg) = sanitize_env_config_dir(xdg_config_home) {
-        return Some(xdg.join(LEGACY_CONFIG_RELATIVE_PATH));
-    }
-    sanitize_env_config_dir(home_dir)
-        .map(|home| home.join(".config").join(LEGACY_CONFIG_RELATIVE_PATH))
 }
 
 /// Resolves the canonical `mux.toml` path under an explicit `home_dir` (`<home>/.config/owo/mux.toml`) (`RULE-027`).
@@ -787,23 +760,7 @@ pub fn load_theme_preset_from_config_dir(
     }
 }
 
-/// Logs `LEGACY_CONFIG_DEPRECATION_WARNING` to stderr at most once per process (`RULE-027`).
-pub fn warn_legacy_config_once() {
-    if !WARNED_LEGACY_CONFIG.swap(true, Ordering::Relaxed) {
-        eprintln!("{LEGACY_CONFIG_DEPRECATION_WARNING}");
-    }
-}
-
-/// Result of reading a config file with optional 1-release fallback to the legacy path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadedConfigFile {
-    /// Raw UTF-8 TOML source read from the resolved config file.
-    pub content: String,
-    /// `true` when the legacy fallback file was loaded because the canonical path was absent.
-    pub used_legacy: bool,
-}
-
-/// Tightens a legacy `mux.toml` regular file owned by the current UID to `0o600` on Unix without following symlinks.
+/// Tightens an existing `mux.toml` regular file owned by the current UID to `0o600` on Unix without following symlinks.
 #[cfg(unix)]
 fn tighten_owned_config_file_permissions(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -846,36 +803,15 @@ fn tighten_owned_config_file_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn tighten_owned_config_file_permissions(_path: &Path) {}
 
-/// Reads `primary` config first, falling back to `legacy` only when `primary` is `NotFound` (`RULE-027`).
-///
-/// Returns `Ok(Some(LoadedConfigFile))`, `Ok(None)` when neither file exists,
-/// or `Err((path, io_err))` on any non-`NotFound` I/O failure. Never merges both files.
-pub fn read_default_config_with_fallback(
-    primary: &Path,
-    legacy: Option<&Path>,
-) -> Result<Option<LoadedConfigFile>, (PathBuf, std::io::Error)> {
-    match std::fs::read_to_string(primary) {
+/// Reads `path`, returning `Ok(None)` when absent or `Err((path, io_err))` on any other I/O failure (`RULE-027`).
+pub fn read_default_config_file(path: &Path) -> Result<Option<String>, (PathBuf, std::io::Error)> {
+    match std::fs::read_to_string(path) {
         Ok(content) => {
-            tighten_owned_config_file_permissions(primary);
-            Ok(Some(LoadedConfigFile {
-                content,
-                used_legacy: false,
-            }))
+            tighten_owned_config_file_permissions(path);
+            Ok(Some(content))
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let Some(legacy_path) = legacy else {
-                return Ok(None);
-            };
-            match std::fs::read_to_string(legacy_path) {
-                Ok(content) => Ok(Some(LoadedConfigFile {
-                    content,
-                    used_legacy: true,
-                })),
-                Err(legacy_err) if legacy_err.kind() == ErrorKind::NotFound => Ok(None),
-                Err(legacy_err) => Err((legacy_path.to_path_buf(), legacy_err)),
-            }
-        }
-        Err(err) => Err((primary.to_path_buf(), err)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err((path.to_path_buf(), err)),
     }
 }
 
@@ -900,54 +836,29 @@ impl OwoMuxConfig {
         default_owo_config_dir().map(|dir| dir.join(MUX_CONFIG_FILE_NAME))
     }
 
-    /// Resolves the legacy 1-release fallback config path (`$XDG_CONFIG_HOME/code-buddy/config.toml` or `~/.config/code-buddy/config.toml`), returning `None` when `$OWO_CONFIG_DIR` is validly set.
+    /// Always returns `None`; legacy config fallback has been retired.
     pub fn legacy_default_path() -> Option<PathBuf> {
-        let owo_dir = std::env::var("OWO_CONFIG_DIR").ok();
-        let xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        let home = std::env::var("HOME").ok();
-        resolve_legacy_config_path_from_env(owo_dir.as_deref(), xdg.as_deref(), home.as_deref())
+        None
     }
 
-    /// Loads configuration from `default_path()`, falling back with a single stderr deprecation warning
-    /// to `legacy_default_path()` when the canonical file is absent (`PROG-074`).
+    /// Loads configuration from `default_path()`, treating missing files as empty config (`PROG-074`).
     pub fn load_default() -> Result<Self, HostConfigError> {
         let Some(primary) = Self::default_path() else {
             return Ok(Self::default());
         };
-        let legacy = Self::legacy_default_path();
-        let (config, warning) = Self::load_from_paths(&primary, legacy.as_deref())?;
-        if warning.is_some() {
-            warn_legacy_config_once();
-        }
-        Ok(config)
-    }
-
-    /// Loads configuration from `primary`, falling back to `legacy` when `primary` does not exist
-    /// and returning any deprecation warning message alongside the parsed config (`RULE-027`).
-    pub fn load_from_paths(
-        primary: &Path,
-        legacy: Option<&Path>,
-    ) -> Result<(Self, Option<&'static str>), HostConfigError> {
-        match read_default_config_with_fallback(primary, legacy) {
-            Ok(Some(loaded)) => {
-                let parsed = Self::parse_toml(&loaded.content)?;
-                let warning = loaded
-                    .used_legacy
-                    .then_some(LEGACY_CONFIG_DEPRECATION_WARNING);
-                Ok((parsed, warning))
-            }
-            Ok(None) => Ok((Self::default(), None)),
-            Err((path, err)) => Err(HostConfigError::Io {
-                path: path.display().to_string(),
-                message: err.to_string(),
-            }),
-        }
+        Self::load_from_path(&primary)
     }
 
     /// Loads and strictly validates configuration from `path`, treating missing files as empty config (`PROG-074`).
     pub fn load_from_path(path: &Path) -> Result<Self, HostConfigError> {
-        let (config, _) = Self::load_from_paths(path, None)?;
-        Ok(config)
+        match read_default_config_file(path) {
+            Ok(Some(content)) => Self::parse_toml(&content),
+            Ok(None) => Ok(Self::default()),
+            Err((err_path, err)) => Err(HostConfigError::Io {
+                path: err_path.display().to_string(),
+                message: err.to_string(),
+            }),
+        }
     }
 
     /// Parses and validates `[local]`, `[hosts.<id>]`, and `[[hosts]]` tables from `mux.toml`.
@@ -2462,19 +2373,9 @@ pub fn add_remote_host_to_config_path(
     path: &Path,
     host: &RemoteHostConfig,
 ) -> Result<(), HostConfigError> {
-    add_remote_host_to_config_path_with_legacy(path, None, host)
-}
-
-/// Reads `primary` (seeding from `legacy` if `primary` is absent so existing sections are never shadowed),
-/// appends a validated `[hosts.<id>]` entry, and writes atomically (`0o600`) to `primary` (`RULE-027`).
-pub fn add_remote_host_to_config_path_with_legacy(
-    primary: &Path,
-    legacy: Option<&Path>,
-    host: &RemoteHostConfig,
-) -> Result<(), HostConfigError> {
     host.validate()?;
-    let existing = match read_default_config_with_fallback(primary, legacy) {
-        Ok(Some(loaded)) => loaded.content,
+    let existing = match read_default_config_file(path) {
+        Ok(Some(content)) => content,
         Ok(None) => String::new(),
         Err((err_path, err)) => {
             return Err(HostConfigError::Io {
@@ -2484,7 +2385,16 @@ pub fn add_remote_host_to_config_path_with_legacy(
         }
     };
     let updated = add_remote_host_to_toml(&existing, host)?;
-    write_mux_config_atomic(primary, &updated)
+    write_mux_config_atomic(path, &updated)
+}
+
+/// Forwarding shim for `add_remote_host_to_config_path`; legacy config seeding has been retired.
+pub fn add_remote_host_to_config_path_with_legacy(
+    primary: &Path,
+    _legacy: Option<&Path>,
+    host: &RemoteHostConfig,
+) -> Result<(), HostConfigError> {
+    add_remote_host_to_config_path(primary, host)
 }
 
 /// Reads `path`, removes the remote Host matching `host_id` while preserving all other sections, and writes atomically if changed (`PROG-074`).
@@ -2492,18 +2402,8 @@ pub fn remove_remote_host_from_config_path(
     path: &Path,
     host_id: &HostId,
 ) -> Result<bool, HostConfigError> {
-    remove_remote_host_from_config_path_with_legacy(path, None, host_id)
-}
-
-/// Reads `primary` (seeding from `legacy` if `primary` is absent so removals persist across restarts),
-/// removes the remote Host matching `host_id`, and writes atomically (`0o600`) to `primary` if changed (`RULE-027`).
-pub fn remove_remote_host_from_config_path_with_legacy(
-    primary: &Path,
-    legacy: Option<&Path>,
-    host_id: &HostId,
-) -> Result<bool, HostConfigError> {
-    let existing = match read_default_config_with_fallback(primary, legacy) {
-        Ok(Some(loaded)) => loaded.content,
+    let existing = match read_default_config_file(path) {
+        Ok(Some(content)) => content,
         Ok(None) => return Ok(false),
         Err((err_path, err)) => {
             return Err(HostConfigError::Io {
@@ -2514,7 +2414,16 @@ pub fn remove_remote_host_from_config_path_with_legacy(
     };
     let (updated, removed) = remove_remote_host_from_toml(&existing, host_id)?;
     if removed {
-        write_mux_config_atomic(primary, &updated)?;
+        write_mux_config_atomic(path, &updated)?;
     }
     Ok(removed)
+}
+
+/// Forwarding shim for `remove_remote_host_from_config_path`; legacy config seeding has been retired.
+pub fn remove_remote_host_from_config_path_with_legacy(
+    primary: &Path,
+    _legacy: Option<&Path>,
+    host_id: &HostId,
+) -> Result<bool, HostConfigError> {
+    remove_remote_host_from_config_path(primary, host_id)
 }

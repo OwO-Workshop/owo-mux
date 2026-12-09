@@ -60,8 +60,7 @@ pub use cockpit_shell::CockpitShell;
 pub use cockpit_shell::SimArtifactPreviewState;
 pub use gh_tickets::{
     CommandOutput, GhCommandRunner, GhTicketSource, SystemGhRunner, load_tickets_config,
-    load_tickets_config_from_path, load_tickets_config_from_paths, parse_gh_issue_json,
-    parse_gh_issues_json,
+    load_tickets_config_from_path, parse_gh_issue_json, parse_gh_issues_json,
 };
 pub use ghostty_backend::{GhosttyTerminalBackend, run_ghostty_debug_benchmark_suite};
 pub use local_pty::{DEFAULT_TERM_PROGRAM, LocalPtySessionBackend};
@@ -89,11 +88,11 @@ pub use sim_fixture::{
 };
 pub use wakeup::{WakeupReceiver, WakeupSignal, wakeup_channel};
 pub use worktree_dispatch::{
-    DispatchSpawnCommand, LEGACY_SETUP_HOOK_DEPRECATION_WARNING, PreparedWorktree,
-    build_dispatch_spawn_command, build_remote_git_probe_command, build_remote_git_probe_ssh_args,
-    build_remote_worktree_script, classify_remote_git_probe_output, decode_working_directory_path,
-    discover_git_repo_from_dir, discover_remote_git_repo_from_dir, prepare_worktree_for_host,
-    resolve_worktree_setup_hook, shell_single_quote,
+    DispatchSpawnCommand, PreparedWorktree, build_dispatch_spawn_command,
+    build_remote_git_probe_command, build_remote_git_probe_ssh_args, build_remote_worktree_script,
+    classify_remote_git_probe_output, decode_working_directory_path, discover_git_repo_from_dir,
+    discover_remote_git_repo_from_dir, prepare_worktree_for_host, resolve_worktree_setup_hook,
+    shell_single_quote,
 };
 
 actions!(

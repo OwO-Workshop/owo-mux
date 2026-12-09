@@ -16,15 +16,15 @@ use owo_mux_core::{
     SpeakBridgePort, SpeakEventKind, SpeakEventUpdate, SpeakLiveEventState, SpeakRefreshDecision,
     SpeakSnippet, SpeakSpeaker, SpeakStatus, SpeakTabMode, SpeakTranscriptDetail,
     SpeakTranscriptMode, SpeakTranscriptSegment, SpeakTranscriptSummary, UnixSpeakBridgeClient,
-    UsageCacheState, check_speak_peer_euid, default_speak_socket_candidates,
-    detect_layout_preset, detect_owo_control_installed_in, detect_owo_speak_installed_in,
-    evaluate_speak_refresh_tick, evaluate_speak_refresh_tick_with_owod, load_usage_cache_from_env,
-    pace_state_token_hex, parse_app_settings, parse_panel_slot, parse_right_drawer_tab_arg,
-    parse_usage_tsv, probe_speak_store_fingerprint, resolve_addon_handoff,
-    resolve_addon_lifecycle_command, resolve_owo_home_from_env, resolve_speak_tab_enabled,
-    sanitize_speak_terminal_insert_text, serialize_app_settings, should_probe_speak_bridge,
-    show_addons_plus_button, speak_next_deadline_ms, speak_next_deadline_ms_with_owod,
-    usage_cache_candidate_paths_with_env, validate_speak_transcript_id, visible_right_drawer_tabs,
+    UsageCacheState, check_speak_peer_euid, default_speak_socket_candidates, detect_layout_preset,
+    detect_owo_control_installed_in, detect_owo_speak_installed_in, evaluate_speak_refresh_tick,
+    evaluate_speak_refresh_tick_with_owod, load_usage_cache_from_env, pace_state_token_hex,
+    parse_app_settings, parse_panel_slot, parse_right_drawer_tab_arg, parse_usage_tsv,
+    probe_speak_store_fingerprint, resolve_addon_handoff, resolve_addon_lifecycle_command,
+    resolve_owo_home_from_env, resolve_speak_tab_enabled, sanitize_speak_terminal_insert_text,
+    serialize_app_settings, should_probe_speak_bridge, show_addons_plus_button,
+    speak_next_deadline_ms, speak_next_deadline_ms_with_owod, usage_cache_candidate_paths_with_env,
+    validate_speak_transcript_id, visible_right_drawer_tabs,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -485,7 +485,6 @@ fn detect_owo_speak_installed_checks_sockets_configs_and_portable_bundles_passiv
 
     let decoy_target = dir.path().join("decoy.sock");
     fs::write(&decoy_target, b"decoy")?;
-    let compat_dir = home.join("Library/Application Support/owo-speak");
     let sym_sock = dir.path().join("sym-override.sock");
     symlink(&decoy_target, &sym_sock)?;
     assert!(!detect_owo_speak_installed_in(
@@ -504,15 +503,6 @@ fn detect_owo_speak_installed_checks_sockets_configs_and_portable_bundles_passiv
         override_sock.to_str(),
     ));
     fs::remove_file(&override_sock)?;
-
-    fs::create_dir_all(&compat_dir)?;
-    assert!(detect_owo_speak_installed_in(
-        Some(&sys_apps),
-        Some(&home),
-        Some(&fake_exe),
-        None,
-    ));
-    fs::remove_dir_all(&compat_dir)?;
 
     let canonical_dir = home.join("Library/Application Support/owo/speak");
     fs::create_dir_all(&canonical_dir)?;
@@ -754,13 +744,10 @@ fn speak_transcript_id_validation_and_default_socket_candidates() -> TestResult 
     }
 
     let candidates = default_speak_socket_candidates(Path::new("/opt/owo-test-home"));
+    assert_eq!(candidates.len(), 1);
     assert_eq!(
         candidates[0],
         Path::new("/opt/owo-test-home/Library/Application Support/owo/speak/control.sock")
-    );
-    assert_eq!(
-        candidates[1],
-        Path::new("/opt/owo-test-home/Library/Application Support/owo-speak/control.sock")
     );
     const {
         assert!(SPEAK_SOCKET_IO_TIMEOUT_MS <= 500);
@@ -986,21 +973,20 @@ fn speak_store_fingerprint_detects_index_snippets_and_socket_updates_without_rea
     let initial = probe_speak_store_fingerprint(Some(&home), None);
     assert!(!initial.socket.exists);
     assert!(!initial.canonical_index.exists);
-    assert!(!initial.compat_index.exists);
     assert!(!initial.snippets_config.exists);
 
-    let compat_index = home.join("Library/Application Support/owo-speak/transcripts/index.enc");
-    if let Some(parent) = compat_index.parent() {
+    let canonical_index = home.join("Library/Application Support/owo/speak/transcripts/index.enc");
+    if let Some(parent) = canonical_index.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&compat_index, b"ciphertext-v1")?;
+    fs::write(&canonical_index, b"ciphertext-v1")?;
     let after_index = probe_speak_store_fingerprint(Some(&home), None);
     assert_ne!(after_index, initial);
-    assert!(after_index.compat_index.exists);
+    assert!(after_index.canonical_index.exists);
 
-    let tmp_replace = home.join("Library/Application Support/owo-speak/transcripts/index.enc.new");
+    let tmp_replace = home.join("Library/Application Support/owo/speak/transcripts/index.enc.new");
     fs::write(&tmp_replace, b"ciphertext-v2-longer")?;
-    fs::rename(&tmp_replace, &compat_index)?;
+    fs::rename(&tmp_replace, &canonical_index)?;
     let after_replace = probe_speak_store_fingerprint(Some(&home), None);
     assert_ne!(after_replace, after_index);
 

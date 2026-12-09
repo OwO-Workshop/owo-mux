@@ -53,10 +53,17 @@ fn icon_pack_registry_covers_both_packs_unique_dense_indices_and_wire_id_round_t
     );
     assert_eq!(IconPackId::parse("OwO"), Ok(IconPackId::OwOStandard));
     assert_eq!(
-        IconPackId::parse("code_buddy_standard"),
-        Ok(IconPackId::OwOStandard)
+        IconPackId::parse(concat!("code", "_buddy_standard")),
+        Err(BuddyError::UnknownIconPack(
+            concat!("code", "_buddy_standard").into()
+        ))
     );
-    assert_eq!(IconPackId::parse("code-buddy"), Ok(IconPackId::OwOStandard));
+    assert_eq!(
+        IconPackId::parse(concat!("code", "-buddy")),
+        Err(BuddyError::UnknownIconPack(
+            concat!("code", "-buddy").into()
+        ))
+    );
     assert_eq!(IconPackId::parse("standard"), Ok(IconPackId::OwOStandard));
     assert_eq!(
         IconPackId::parse(concat!("fitness", "_", "frenzy")),
@@ -153,8 +160,10 @@ fn icon_pack_registry_covers_both_packs_unique_dense_indices_and_wire_id_round_t
         Err(BuddyError::UnknownIconId("owo_standard:nope".into()))
     );
     assert_eq!(
-        BuddyIconId::parse_wire_id("code_buddy_standard:pincer"),
-        Ok(BuddyIconId::OwOStandard(StandardBuddy::Pincer))
+        BuddyIconId::parse_wire_id(concat!("code", "_buddy_standard:pincer")),
+        Err(BuddyError::UnknownIconPack(
+            concat!("code", "_buddy_standard").into()
+        ))
     );
     Ok(())
 }

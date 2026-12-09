@@ -20,9 +20,7 @@ use crate::domain::RightDrawerTab;
 use crate::error::CoreError;
 #[cfg(unix)]
 use crate::host_config::current_euid;
-use crate::host_config::{
-    OwoMuxConfig, read_default_config_with_fallback, warn_legacy_config_once,
-};
+use crate::host_config::{OwoMuxConfig, read_default_config_file};
 use crate::json::{JsonValue, parse_json};
 use crate::owo_ui::{OwOUiSurface, TRUSTED_HOMEBREW_OWO_CLI_PATH, resolve_owo_cli_binary_in};
 use crate::tickets::{parse_toml_key, parse_toml_string, split_toml_key_value, strip_toml_comment};
@@ -30,9 +28,6 @@ use crate::tickets::{parse_toml_key, parse_toml_string, split_toml_key_value, st
 /// Canonical relative path under `$HOME` for `OwO Speak`'s opt-in `control.sock` (`owo-spec/products/owo-speak.md`).
 pub const CANONICAL_SPEAK_SOCKET_RELATIVE_PATH: &str =
     "Library/Application Support/owo/speak/control.sock";
-/// Compatibility relative path under `$HOME` used by current `OwO Speak` builds (`owo-speak/crates/owo-store/src/store.rs`).
-pub const COMPAT_SPEAK_SOCKET_RELATIVE_PATH: &str =
-    "Library/Application Support/owo-speak/control.sock";
 /// Maximum byte length allowed for any configured bridge path in `mux.toml`.
 const MAX_BRIDGE_PATH_BYTES: usize = 512;
 /// Maximum byte length allowed for a macOS Unix domain socket path (`sun_path` is 104 bytes including NUL).
@@ -62,16 +57,11 @@ const GROUP_AND_OTHER_WRITE_BITS: u32 = 0o022;
 pub const OWO_SPEAK_APP_BUNDLE_NAME: &str = "OwO Speak.app";
 /// Canonical relative app-support directory under `$HOME` for `OwO Speak`.
 pub const CANONICAL_SPEAK_SUPPORT_RELATIVE_PATH: &str = "Library/Application Support/owo/speak";
-/// Compatibility relative app-support directory under `$HOME` for `OwO Speak`.
-pub const COMPAT_SPEAK_SUPPORT_RELATIVE_PATH: &str = "Library/Application Support/owo-speak";
 /// Relative config path under `$HOME` for `OwO Speak` (`~/.config/owo/speak.toml`).
 pub const SPEAK_CONFIG_RELATIVE_PATH: &str = ".config/owo/speak.toml";
 /// Canonical relative encrypted transcript index path under `$HOME` (metadata-only fingerprint target).
 pub const CANONICAL_SPEAK_INDEX_RELATIVE_PATH: &str =
     "Library/Application Support/owo/speak/transcripts/index.enc";
-/// Compatibility relative encrypted transcript index path under `$HOME` (metadata-only fingerprint target).
-pub const COMPAT_SPEAK_INDEX_RELATIVE_PATH: &str =
-    "Library/Application Support/owo-speak/transcripts/index.enc";
 /// Relative Sentinel Snippets config path under `$HOME` (metadata-only fingerprint target).
 pub const SPEAK_SNIPPETS_CONFIG_RELATIVE_PATH: &str = ".config/owo/speak/snippets.toml";
 /// Maximum ancestor directories walked above `current_exe` when discovering portable sibling `OwO Speak.app` bundles.
@@ -194,33 +184,22 @@ impl Default for BridgesConfig {
 }
 
 impl BridgesConfig {
-    /// Loads `[bridges]` and `[ui].hide_uninstalled_addons` from the canonical `mux.toml` with 1-release fallback.
+    /// Loads `[bridges]` and `[ui].hide_uninstalled_addons` from the canonical `mux.toml`, returning defaults when missing.
     pub fn load_default() -> Result<Self, CoreError> {
         let Some(primary) = OwoMuxConfig::default_path() else {
             return Ok(Self::default());
         };
-        let legacy = OwoMuxConfig::legacy_default_path();
-        let (config, used_legacy) = Self::load_from_paths(&primary, legacy.as_deref())?;
-        if used_legacy {
-            warn_legacy_config_once();
-        }
-        Ok(config)
+        Self::load_from_path(&primary)
     }
 
-    /// Loads `[bridges]` from `primary` with optional fallback to `legacy` (`RULE-027`).
-    pub fn load_from_paths(
-        primary: &Path,
-        legacy: Option<&Path>,
-    ) -> Result<(Self, bool), CoreError> {
-        match read_default_config_with_fallback(primary, legacy) {
-            Ok(Some(loaded)) => {
-                let parsed = Self::parse_toml(&loaded.content)?;
-                Ok((parsed, loaded.used_legacy))
-            }
-            Ok(None) => Ok((Self::default(), false)),
-            Err((path, err)) => Err(CoreError::backend(
+    /// Loads `[bridges]` from `path`, returning defaults when missing (`RULE-027`).
+    pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
+        match read_default_config_file(path) {
+            Ok(Some(content)) => Self::parse_toml(&content),
+            Ok(None) => Ok(Self::default()),
+            Err((err_path, err)) => Err(CoreError::backend(
                 "load bridges config",
-                format!("failed to read {}: {err}", path.display()),
+                format!("failed to read {}: {err}", err_path.display()),
             )),
         }
     }
@@ -897,8 +876,7 @@ pub fn detect_owo_speak_installed_in(
                 return true;
             }
         }
-        if is_non_symlink_dir(&home.join(COMPAT_SPEAK_SUPPORT_RELATIVE_PATH))
-            || is_non_symlink_dir(&home.join(CANONICAL_SPEAK_SUPPORT_RELATIVE_PATH))
+        if is_non_symlink_dir(&home.join(CANONICAL_SPEAK_SUPPORT_RELATIVE_PATH))
             || is_non_symlink_file(&home.join(SPEAK_CONFIG_RELATIVE_PATH))
         {
             return true;
@@ -961,15 +939,13 @@ pub struct SpeakFileStamp {
     pub inode: Option<u64>,
 }
 
-/// Metadata-only change-detection snapshot across `OwO Speak` socket, encrypted index files, and snippets config.
+/// Metadata-only change-detection snapshot across `OwO Speak` socket, encrypted index file, and snippets config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SpeakStoreFingerprint {
     /// Active `control.sock` metadata stamp.
     pub socket: SpeakFileStamp,
     /// Canonical `~/Library/Application Support/owo/speak/transcripts/index.enc` metadata stamp.
     pub canonical_index: SpeakFileStamp,
-    /// Compatibility `~/Library/Application Support/owo-speak/transcripts/index.enc` metadata stamp.
-    pub compat_index: SpeakFileStamp,
     /// `~/.config/owo/speak/snippets.toml` metadata stamp.
     pub snippets_config: SpeakFileStamp,
 }
@@ -1023,23 +999,17 @@ pub fn probe_speak_store_fingerprint(
         SpeakFileStamp::default()
     };
 
-    let (canonical_index, compat_index, snippets_config) = match home_dir {
+    let (canonical_index, snippets_config) = match home_dir {
         Some(home) => (
             stamp_non_symlink_path(&home.join(CANONICAL_SPEAK_INDEX_RELATIVE_PATH)),
-            stamp_non_symlink_path(&home.join(COMPAT_SPEAK_INDEX_RELATIVE_PATH)),
             stamp_non_symlink_path(&home.join(SPEAK_SNIPPETS_CONFIG_RELATIVE_PATH)),
         ),
-        None => (
-            SpeakFileStamp::default(),
-            SpeakFileStamp::default(),
-            SpeakFileStamp::default(),
-        ),
+        None => (SpeakFileStamp::default(), SpeakFileStamp::default()),
     };
 
     SpeakStoreFingerprint {
         socket,
         canonical_index,
-        compat_index,
         snippets_config,
     }
 }
@@ -1693,12 +1663,9 @@ pub fn format_speak_duration(duration_ms: u64) -> String {
     }
 }
 
-/// Returns the ordered `[canonical, compat]` `OwO Speak` socket candidate paths under `home_dir`.
-pub fn default_speak_socket_candidates(home_dir: &Path) -> [PathBuf; 2] {
-    [
-        home_dir.join(CANONICAL_SPEAK_SOCKET_RELATIVE_PATH),
-        home_dir.join(COMPAT_SPEAK_SOCKET_RELATIVE_PATH),
-    ]
+/// Returns the canonical `OwO Speak` socket candidate path under `home_dir`.
+pub fn default_speak_socket_candidates(home_dir: &Path) -> [PathBuf; 1] {
+    [home_dir.join(CANONICAL_SPEAK_SOCKET_RELATIVE_PATH)]
 }
 
 /// Resolves candidate `OwO Speak` socket paths honoring an optional `[bridges] speak_socket_path` override.

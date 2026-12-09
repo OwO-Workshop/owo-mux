@@ -163,7 +163,7 @@ def query_ctl_sessions(
     return None, f"owo-mux ctl sessions list exited {proc.returncode}: {stderr}", False
 
 
-def resolve_config_paths() -> tuple[pathlib.Path, pathlib.Path] | None:
+def resolve_config_path() -> pathlib.Path | None:
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     if xdg:
         base = pathlib.Path(xdg)
@@ -172,32 +172,20 @@ def resolve_config_paths() -> tuple[pathlib.Path, pathlib.Path] | None:
         if not home:
             return None
         base = pathlib.Path(home) / ".config"
-    return base / "owo" / "mux.toml", base / "code-buddy" / "config.toml"
+    return base / "owo" / "mux.toml"
 
 
-def read_config_text_with_fallback() -> tuple[pathlib.Path | None, str | None, str | None]:
-    """Reads canonical `owo/mux.toml`, falling back to legacy `code-buddy/config.toml` only on FileNotFoundError."""
-    paths = resolve_config_paths()
-    if paths is None:
+def read_config_text() -> tuple[pathlib.Path | None, str | None, str | None]:
+    """Reads canonical `owo/mux.toml`, returning None when absent."""
+    primary = resolve_config_path()
+    if primary is None:
         return None, None, None
-    primary, legacy = paths
     try:
         return primary, primary.read_text(encoding="utf-8"), None
     except FileNotFoundError:
-        pass
-    except OSError as err:
-        return primary, None, f"failed to read `{primary}` for [local] config: {err}"
-    try:
-        text = legacy.read_text(encoding="utf-8")
-        print(
-            "owo-mux: reading legacy ~/.config/code-buddy/config.toml; migrate to ~/.config/owo/mux.toml (removed next release)",
-            file=sys.stderr,
-        )
-        return legacy, text, None
-    except FileNotFoundError:
         return None, None, None
     except OSError as err:
-        return legacy, None, f"failed to read `{legacy}` for [local] config: {err}"
+        return primary, None, f"failed to read `{primary}` for [local] config: {err}"
 
 
 def parse_local_section_fallback(toml_text: str) -> dict[str, Any]:
@@ -226,7 +214,7 @@ def load_local_tmux_config(
 ) -> tuple[str, bool, str, str, str | None]:
     """Resolves (local_host_id, persistent_tmux, tmux_socket, tmux_session, warning)."""
     cfg_local: dict[str, Any] = {}
-    cfg_path, raw_text, warning = read_config_text_with_fallback()
+    cfg_path, raw_text, warning = read_config_text()
     if raw_text is not None:
         try:
             try:

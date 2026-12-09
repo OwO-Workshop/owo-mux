@@ -8,17 +8,15 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_mux_app::{
-    CommandOutput, DEFAULT_TERM_PROGRAM, GhCommandRunner, GhTicketSource,
-    LEGACY_SETUP_HOOK_DEPRECATION_WARNING, SystemGhRunner, build_dispatch_spawn_command,
-    build_remote_git_probe_command, build_remote_git_probe_ssh_args, build_remote_worktree_script,
-    classify_remote_git_probe_output, decode_working_directory_path, discover_git_repo_from_dir,
-    load_tickets_config_from_path, load_tickets_config_from_paths, parse_gh_issue_json,
+    CommandOutput, DEFAULT_TERM_PROGRAM, GhCommandRunner, GhTicketSource, SystemGhRunner,
+    build_dispatch_spawn_command, build_remote_git_probe_command, build_remote_git_probe_ssh_args,
+    build_remote_worktree_script, classify_remote_git_probe_output, decode_working_directory_path,
+    discover_git_repo_from_dir, load_tickets_config_from_path, parse_gh_issue_json,
     parse_gh_issues_json, prepare_worktree_for_host, resolve_worktree_setup_hook,
     shell_single_quote,
 };
 use owo_mux_core::{
-    CoreError, DispatchRequest, Host, HostId, LEGACY_CONFIG_DEPRECATION_WARNING,
-    LEGACY_WORKTREE_SETUP_HOOK_RELATIVE_PATH, RemoteHostConfig, RepoSlug, TicketSource,
+    CoreError, DispatchRequest, Host, HostId, RemoteHostConfig, RepoSlug, TicketSource,
     WORKTREE_SETUP_HOOK_RELATIVE_PATH, command_control_socket_path_checked, plan_worktree_dispatch,
 };
 
@@ -1247,19 +1245,19 @@ fn gh_ticket_source_handles_no_remote_auth_and_cached_remote_404_boundaries()
 }
 
 #[test]
-fn worktree_setup_hook_prefers_owo_mux_and_falls_back_to_legacy_code_buddy_hook()
--> Result<(), CoreError> {
+fn worktree_setup_hook_runs_canonical_owo_mux_hook_and_ignores_legacy_path() -> Result<(), CoreError>
+{
     assert_eq!(DEFAULT_TERM_PROGRAM, "OwOMux");
 
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let sandbox_root = std::env::temp_dir().join(format!("owo-mux-hook-fallback-{unique}"));
+    let sandbox_root = std::env::temp_dir().join(format!("owo-mux-hook-canonical-{unique}"));
 
-    let legacy_repo = sandbox_root.join("legacy-repo");
-    init_temp_git_repo(&legacy_repo, None)?;
-    let legacy_hook_dir = legacy_repo.join(".code-buddy");
+    let legacy_only_repo = sandbox_root.join("legacy-only-repo");
+    init_temp_git_repo(&legacy_only_repo, None)?;
+    let legacy_hook_dir = legacy_only_repo.join(concat!(".code", "-buddy"));
     fs::create_dir_all(&legacy_hook_dir)
         .map_err(|err| CoreError::backend("create legacy hook dir", err.to_string()))?;
     fs::write(
@@ -1269,14 +1267,14 @@ fn worktree_setup_hook_prefers_owo_mux_and_falls_back_to_legacy_code_buddy_hook(
     .map_err(|err| CoreError::backend("write legacy hook", err.to_string()))?;
     let commit_legacy = Command::new("git")
         .arg("-C")
-        .arg(&legacy_repo)
+        .arg(&legacy_only_repo)
         .args(["add", "."])
         .output()
         .map_err(|err| CoreError::backend("git add legacy", err.to_string()))?;
     assert!(commit_legacy.status.success());
     let commit_legacy = Command::new("git")
         .arg("-C")
-        .arg(&legacy_repo)
+        .arg(&legacy_only_repo)
         .args(["commit", "-m", "add legacy hook"])
         .output()
         .map_err(|err| CoreError::backend("git commit legacy", err.to_string()))?;
@@ -1288,7 +1286,7 @@ fn worktree_setup_hook_prefers_owo_mux_and_falls_back_to_legacy_code_buddy_hook(
 
     let legacy_plan = plan_worktree_dispatch(&DispatchRequest {
         ticket: tickets[0].clone(),
-        repo_root: legacy_repo.to_string_lossy().into_owned(),
+        repo_root: legacy_only_repo.to_string_lossy().into_owned(),
         host_id: local_host.id.clone(),
         agent_command: "agy".into(),
     })?;
@@ -1296,86 +1294,46 @@ fn worktree_setup_hook_prefers_owo_mux_and_falls_back_to_legacy_code_buddy_hook(
 
     let remote_script = build_remote_worktree_script(&legacy_plan);
     assert!(remote_script.contains(WORKTREE_SETUP_HOOK_RELATIVE_PATH));
-    assert!(remote_script.contains(LEGACY_WORKTREE_SETUP_HOOK_RELATIVE_PATH));
-    assert!(remote_script.contains(LEGACY_SETUP_HOOK_DEPRECATION_WARNING));
+    assert!(!remote_script.contains(concat!(".code", "-buddy")));
     assert!(remote_script.contains("OWO_MUX_SETUP_HOOK_RAN"));
 
-    let resolved_legacy = resolve_worktree_setup_hook(&legacy_repo);
-    assert_eq!(
-        resolved_legacy.map(|(_, rel, is_legacy)| (rel, is_legacy)),
-        Some((LEGACY_WORKTREE_SETUP_HOOK_RELATIVE_PATH, true))
-    );
+    assert_eq!(resolve_worktree_setup_hook(&legacy_only_repo), None);
 
     let prepared_legacy = prepare_worktree_for_host(&legacy_plan, &local_host)?;
-    assert!(prepared_legacy.setup_hook_ran);
-    let legacy_marker =
-        fs::read_to_string(Path::new(&legacy_plan.worktree_path).join(".hook-origin"))
-            .map_err(|err| CoreError::backend("read legacy marker", err.to_string()))?;
-    assert_eq!(legacy_marker.trim(), "LEGACY_RAN");
+    assert!(!prepared_legacy.setup_hook_ran);
 
-    let both_repo = sandbox_root.join("both-repo");
+    let canonical_repo = sandbox_root.join("canonical-repo");
     init_temp_git_repo(
-        &both_repo,
+        &canonical_repo,
         Some("#!/bin/sh\necho PRIMARY_RAN > .hook-origin\n"),
     )?;
-    let both_legacy_dir = both_repo.join(".code-buddy");
-    fs::create_dir_all(&both_legacy_dir)
-        .map_err(|err| CoreError::backend("create both legacy dir", err.to_string()))?;
-    fs::write(
-        both_legacy_dir.join("setup.sh"),
-        "#!/bin/sh\necho LEGACY_RAN > .hook-origin\n",
-    )
-    .map_err(|err| CoreError::backend("write both legacy hook", err.to_string()))?;
-    let add_both = Command::new("git")
-        .arg("-C")
-        .arg(&both_repo)
-        .args(["add", "."])
-        .output()
-        .map_err(|err| CoreError::backend("git add both", err.to_string()))?;
-    assert!(add_both.status.success());
-    let commit_both = Command::new("git")
-        .arg("-C")
-        .arg(&both_repo)
-        .args(["commit", "-m", "add both hooks"])
-        .output()
-        .map_err(|err| CoreError::backend("git commit both", err.to_string()))?;
-    assert!(commit_both.status.success());
 
-    let resolved_primary = resolve_worktree_setup_hook(&both_repo);
+    let resolved_primary = resolve_worktree_setup_hook(&canonical_repo);
     assert_eq!(
-        resolved_primary.map(|(_, rel, is_legacy)| (rel, is_legacy)),
-        Some((WORKTREE_SETUP_HOOK_RELATIVE_PATH, false))
+        resolved_primary.map(|(_, rel)| rel),
+        Some(WORKTREE_SETUP_HOOK_RELATIVE_PATH)
     );
 
-    let both_plan = plan_worktree_dispatch(&DispatchRequest {
+    let canonical_plan = plan_worktree_dispatch(&DispatchRequest {
         ticket: tickets[0].clone(),
-        repo_root: both_repo.to_string_lossy().into_owned(),
+        repo_root: canonical_repo.to_string_lossy().into_owned(),
         host_id: local_host.id.clone(),
         agent_command: "agy".into(),
     })?;
-    let prepared_both = prepare_worktree_for_host(&both_plan, &local_host)?;
-    assert!(prepared_both.setup_hook_ran);
+    let prepared_canonical = prepare_worktree_for_host(&canonical_plan, &local_host)?;
+    assert!(prepared_canonical.setup_hook_ran);
     let primary_marker =
-        fs::read_to_string(Path::new(&both_plan.worktree_path).join(".hook-origin"))
+        fs::read_to_string(Path::new(&canonical_plan.worktree_path).join(".hook-origin"))
             .map_err(|err| CoreError::backend("read primary marker", err.to_string()))?;
     assert_eq!(primary_marker.trim(), "PRIMARY_RAN");
 
     let cfg_dir = sandbox_root.join("cfg");
     let primary_cfg = cfg_dir.join("owo/mux.toml");
-    let legacy_cfg = cfg_dir.join("code-buddy/config.toml");
-    if let Some(legacy_parent) = legacy_cfg.parent() {
-        fs::create_dir_all(legacy_parent)
-            .map_err(|err| CoreError::backend("create legacy cfg dir", err.to_string()))?;
-    }
-    fs::write(
-        &legacy_cfg,
-        "[tickets]\nwatched_repos = [\"owo-workshop/owo-mux\"]\n",
-    )
-    .map_err(|err| CoreError::backend("write legacy cfg", err.to_string()))?;
-    let (loaded_legacy, warn_legacy) =
-        load_tickets_config_from_paths(&primary_cfg, Some(&legacy_cfg))?;
-    assert_eq!(loaded_legacy.watched_repos.len(), 1);
-    assert_eq!(warn_legacy, Some(LEGACY_CONFIG_DEPRECATION_WARNING));
+    assert!(
+        load_tickets_config_from_path(&primary_cfg)?
+            .watched_repos
+            .is_empty()
+    );
 
     fs::create_dir_all(cfg_dir.join("owo"))
         .map_err(|err| CoreError::backend("create primary cfg dir", err.to_string()))?;
@@ -1384,13 +1342,11 @@ fn worktree_setup_hook_prefers_owo_mux_and_falls_back_to_legacy_code_buddy_hook(
         "[tickets]\nwatched_repos = [\"owo-workshop/owo-spec\"]\n",
     )
     .map_err(|err| CoreError::backend("write primary cfg", err.to_string()))?;
-    let (loaded_primary, warn_primary) =
-        load_tickets_config_from_paths(&primary_cfg, Some(&legacy_cfg))?;
+    let loaded_primary = load_tickets_config_from_path(&primary_cfg)?;
     assert_eq!(
         loaded_primary.watched_repos[0].full_name(),
         "owo-workshop/owo-spec"
     );
-    assert_eq!(warn_primary, None);
 
     let _ = fs::remove_dir_all(&sandbox_root);
     Ok(())

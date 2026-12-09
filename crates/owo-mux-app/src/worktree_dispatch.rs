@@ -5,17 +5,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use owo_mux_core::{
-    CoreError, DispatchPlan, Host, HostKind, LEGACY_WORKTREE_SETUP_HOOK_RELATIVE_PATH,
-    REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, RepoSlug, WORKTREE_SETUP_HOOK_RELATIVE_PATH,
-    build_ssh_multiplexed_command_args, is_idle_shell_command, parse_github_remote_url,
+    CoreError, DispatchPlan, Host, HostKind, REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig,
+    RepoSlug, WORKTREE_SETUP_HOOK_RELATIVE_PATH, build_ssh_multiplexed_command_args,
+    is_idle_shell_command, parse_github_remote_url,
 };
 
 pub use owo_mux_core::{decode_working_directory_path, shell_single_quote};
 
 /// Stdout marker emitted by the remote SSH worktree helper when the setup hook runs.
 const SETUP_HOOK_MARKER: &str = "OWO_MUX_SETUP_HOOK_RAN";
-/// Deprecation warning emitted to stderr when falling back to legacy `.code-buddy/setup.sh`.
-pub const LEGACY_SETUP_HOOK_DEPRECATION_WARNING: &str = "owo-mux: running legacy .code-buddy/setup.sh; migrate to .owo-mux/setup.sh (removed next release)";
 
 /// Connection timeout in seconds for non-interactive SSH worktree preparation.
 const SSH_CONNECT_TIMEOUT_SECONDS: u32 = 10;
@@ -26,25 +24,20 @@ const GIT_FATAL_EXIT_CODE: i32 = 128;
 /// Upper bound of standard non-shell/non-signal command exit codes (POSIX `126`/`127` are exec errors, `>= 129` are signals).
 const POSIX_MAX_COMMAND_EXIT_CODE: i32 = 125;
 
-/// Result returned after creating a worktree and optionally executing `.owo-mux/setup.sh` (or legacy `.code-buddy/setup.sh`).
+/// Result returned after creating a worktree and optionally executing `.owo-mux/setup.sh`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedWorktree {
     pub worktree_path: String,
     pub setup_hook_ran: bool,
 }
 
-/// Resolves the worktree setup hook inside `worktree_root`, preferring `.owo-mux/setup.sh`
-/// and falling back for 1 release to legacy `.code-buddy/setup.sh` (`RULE-027`).
+/// Resolves the canonical `.owo-mux/setup.sh` worktree setup hook inside `worktree_root` (`RULE-027`).
 ///
-/// Returns `(script_path, relative_path, is_legacy)` when a hook file exists.
-pub fn resolve_worktree_setup_hook(worktree_root: &Path) -> Option<(PathBuf, &'static str, bool)> {
+/// Returns `(script_path, relative_path)` when `.owo-mux/setup.sh` exists.
+pub fn resolve_worktree_setup_hook(worktree_root: &Path) -> Option<(PathBuf, &'static str)> {
     let primary = worktree_root.join(WORKTREE_SETUP_HOOK_RELATIVE_PATH);
     if primary.is_file() {
-        return Some((primary, WORKTREE_SETUP_HOOK_RELATIVE_PATH, false));
-    }
-    let legacy = worktree_root.join(LEGACY_WORKTREE_SETUP_HOOK_RELATIVE_PATH);
-    if legacy.is_file() {
-        return Some((legacy, LEGACY_WORKTREE_SETUP_HOOK_RELATIVE_PATH, true));
+        return Some((primary, WORKTREE_SETUP_HOOK_RELATIVE_PATH));
     }
     None
 }
@@ -58,16 +51,13 @@ pub struct DispatchSpawnCommand {
 }
 
 /// Builds the remote POSIX shell script that validates the repo, creates the worktree, runs
-/// `.owo-mux/setup.sh` (falling back with a deprecation warning to `.code-buddy/setup.sh`),
-/// and rolls back the worktree + branch if the hook fails.
+/// `.owo-mux/setup.sh` if present, and rolls back the worktree + branch if the hook fails.
 pub fn build_remote_worktree_script(plan: &DispatchPlan) -> String {
     let quoted_parent_dir = shell_single_quote(&plan.worktree_parent_dir);
     let quoted_repo_root = shell_single_quote(&plan.repo_root);
     let quoted_branch_name = shell_single_quote(&plan.branch_name);
     let quoted_worktree_path = shell_single_quote(&plan.worktree_path);
     let quoted_setup_hook = shell_single_quote(WORKTREE_SETUP_HOOK_RELATIVE_PATH);
-    let quoted_legacy_hook = shell_single_quote(LEGACY_WORKTREE_SETUP_HOOK_RELATIVE_PATH);
-    let quoted_legacy_warn = shell_single_quote(LEGACY_SETUP_HOOK_DEPRECATION_WARNING);
 
     format!(
         "set -e; \
@@ -75,14 +65,8 @@ pub fn build_remote_worktree_script(plan: &DispatchPlan) -> String {
          [ ! -e {quoted_worktree_path} ] || {{ printf 'worktree path already exists: %s\\n' {quoted_worktree_path} >&2; exit 1; }}; \
          mkdir -p {quoted_parent_dir}; \
          git -C {quoted_repo_root} worktree add -b {quoted_branch_name} {quoted_worktree_path}; \
-         hook=''; \
          if [ -f {quoted_worktree_path}/{quoted_setup_hook} ]; then \
            hook={quoted_setup_hook}; \
-         elif [ -f {quoted_worktree_path}/{quoted_legacy_hook} ]; then \
-           printf '%s\\n' {quoted_legacy_warn} >&2; \
-           hook={quoted_legacy_hook}; \
-         fi; \
-         if [ -n \"$hook\" ]; then \
            if ! (cd {quoted_worktree_path} && if [ -x \"$hook\" ]; then ./\"$hook\"; else sh \"$hook\"; fi); then \
              git -C {quoted_repo_root} worktree remove --force {quoted_worktree_path} >/dev/null 2>&1 || true; \
              git -C {quoted_repo_root} branch -D {quoted_branch_name} >/dev/null 2>&1 || true; \
@@ -94,7 +78,7 @@ pub fn build_remote_worktree_script(plan: &DispatchPlan) -> String {
 }
 
 /// Creates the isolated Git worktree (`../<repo>-wt/issue-<n>` on `owo/<n>-<slug>`) and runs
-/// `.owo-mux/setup.sh` (or legacy `.code-buddy/setup.sh`) if present, targeting either local or remote SSH.
+/// `.owo-mux/setup.sh` if present, targeting either local or remote SSH.
 pub fn prepare_worktree_for_host(
     plan: &DispatchPlan,
     host: &Host,
@@ -105,7 +89,7 @@ pub fn prepare_worktree_for_host(
     }
 }
 
-/// Creates a local git worktree and runs `.owo-mux/setup.sh` (or legacy `.code-buddy/setup.sh` with deprecation warning), rolling back if setup fails.
+/// Creates a local git worktree and runs `.owo-mux/setup.sh`, rolling back if setup fails.
 fn prepare_local_worktree(plan: &DispatchPlan) -> Result<PreparedWorktree, CoreError> {
     // Validate repo existence and absence of target worktree before creating parent dirs (PROG-064).
     if !Path::new(&plan.repo_root).is_dir() {
@@ -150,12 +134,9 @@ fn prepare_local_worktree(plan: &DispatchPlan) -> Result<PreparedWorktree, CoreE
     }
 
     let mut setup_hook_ran = false;
-    if let Some((setup_script, hook_rel_path, is_legacy)) =
+    if let Some((setup_script, hook_rel_path)) =
         resolve_worktree_setup_hook(Path::new(&plan.worktree_path))
     {
-        if is_legacy {
-            eprintln!("{LEGACY_SETUP_HOOK_DEPRECATION_WARNING}");
-        }
         let mut hook_cmd = if is_executable_file(&setup_script) {
             Command::new(&setup_script)
         } else {
@@ -258,10 +239,6 @@ fn prepare_remote_worktree(
         ));
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains(LEGACY_SETUP_HOOK_DEPRECATION_WARNING) {
-        eprintln!("{LEGACY_SETUP_HOOK_DEPRECATION_WARNING}");
-    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(PreparedWorktree {
         worktree_path: plan.worktree_path.clone(),

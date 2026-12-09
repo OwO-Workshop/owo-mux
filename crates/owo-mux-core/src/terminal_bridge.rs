@@ -7,9 +7,7 @@ use std::path::{Component, Path};
 
 use crate::domain::{Session, SessionId, SessionStatus};
 use crate::error::CoreError;
-use crate::host_config::{
-    OwoMuxConfig, read_default_config_with_fallback, warn_legacy_config_once,
-};
+use crate::host_config::{OwoMuxConfig, read_default_config_file};
 use crate::json::{JsonValue, parse_json};
 use crate::tickets::{parse_toml_key, parse_toml_string, split_toml_key_value, strip_toml_comment};
 
@@ -135,33 +133,22 @@ impl Default for TerminalBridgeConfig {
 }
 
 impl TerminalBridgeConfig {
-    /// Loads `[terminal_bridge]` from the unified OwO Mux config path with 1-release fallback to the legacy path.
+    /// Loads `[terminal_bridge]` from the unified OwO Mux config path, returning defaults when missing.
     pub fn load_default() -> Result<Self, CoreError> {
         let Some(primary) = OwoMuxConfig::default_path() else {
             return Ok(Self::default());
         };
-        let legacy = OwoMuxConfig::legacy_default_path();
-        let (config, used_legacy) = Self::load_from_paths(&primary, legacy.as_deref())?;
-        if used_legacy {
-            warn_legacy_config_once();
-        }
-        Ok(config)
+        Self::load_from_path(&primary)
     }
 
-    /// Loads `[terminal_bridge]` from `primary` with optional fallback to `legacy` (`RULE-027`).
-    pub fn load_from_paths(
-        primary: &Path,
-        legacy: Option<&Path>,
-    ) -> Result<(Self, bool), CoreError> {
-        match read_default_config_with_fallback(primary, legacy) {
-            Ok(Some(loaded)) => {
-                let parsed = Self::parse_toml(&loaded.content)?;
-                Ok((parsed, loaded.used_legacy))
-            }
-            Ok(None) => Ok((Self::default(), false)),
-            Err((path, err)) => Err(CoreError::backend(
+    /// Loads `[terminal_bridge]` from `path`, returning defaults when missing (`RULE-027`).
+    pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
+        match read_default_config_file(path) {
+            Ok(Some(content)) => Self::parse_toml(&content),
+            Ok(None) => Ok(Self::default()),
+            Err((err_path, err)) => Err(CoreError::backend(
                 "load terminal_bridge config",
-                format!("failed to read {}: {err}", path.display()),
+                format!("failed to read {}: {err}", err_path.display()),
             )),
         }
     }

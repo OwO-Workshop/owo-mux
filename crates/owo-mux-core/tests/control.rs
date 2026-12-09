@@ -232,25 +232,17 @@ fn unix_socket_path_defaults_and_enforces_macos_sun_path_boundary() -> TestResul
         default_path,
         PathBuf::from("/home/user").join(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH)
     );
-    let legacy_path = owo_mux_core::legacy_app_control_socket_path(Path::new("/home/user"));
-    assert_eq!(
-        legacy_path,
-        PathBuf::from("/home/user/Library/Application Support/owo-mux/control.sock")
-    );
 
     let explicit_override = PathBuf::from("/tmp/custom-owo.sock");
-    let (primary, fallback) =
-        McpConfig::default().resolve_socket_path_with_fallback(Some(&explicit_override))?;
+    let primary = McpConfig::default().resolve_socket_path(Some(&explicit_override))?;
     assert_eq!(primary, explicit_override);
-    assert_eq!(fallback, None);
 
     let configured_cfg = McpConfig {
         allow_orchestrate: false,
         socket_path: Some(PathBuf::from("/tmp/configured-owo.sock")),
     };
-    let (cfg_primary, cfg_fallback) = configured_cfg.resolve_socket_path_with_fallback(None)?;
+    let cfg_primary = configured_cfg.resolve_socket_path(None)?;
     assert_eq!(cfg_primary, PathBuf::from("/tmp/configured-owo.sock"));
-    assert_eq!(cfg_fallback, None);
 
     let exact_limit = PathBuf::from(format!("/{}", "a".repeat(MAX_UNIX_SOCKET_PATH_BYTES - 1)));
     assert_eq!(exact_limit.as_os_str().len(), MAX_UNIX_SOCKET_PATH_BYTES);

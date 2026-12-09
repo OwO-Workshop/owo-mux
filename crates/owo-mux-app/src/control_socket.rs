@@ -3908,22 +3908,22 @@ fn parse_ctl_toast_args(
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
 ) -> Result<CliCommand, CliError> {
-    let action =
-        match consume_subcommand_token("code-buddy ctl toast", &mut cursor, &mut socket_path)? {
-            SubcommandScan::Help => return Ok(CliCommand::Help),
-            SubcommandScan::Token(token) => token,
-        };
+    let action = match consume_subcommand_token("owo-mux ctl toast", &mut cursor, &mut socket_path)?
+    {
+        SubcommandScan::Help => return Ok(CliCommand::Help),
+        SubcommandScan::Token(token) => token,
+    };
     match action.as_str() {
         "send" => parse_ctl_toast_send(cursor, socket_path),
         "dismiss" => parse_ctl_toast_dismiss(cursor, socket_path),
         _ => Err(CliError::UnknownArgument {
-            command: "code-buddy ctl toast",
+            command: "owo-mux ctl toast",
             argument: action,
         }),
     }
 }
 
-/// Parses `code-buddy ctl toast send [--kind <kind>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]`.
+/// Parses `owo-mux ctl toast send [--kind <kind>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]`.
 fn parse_ctl_toast_send(
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
@@ -3988,7 +3988,7 @@ fn parse_ctl_toast_send(
             continue;
         }
         return Err(CliError::UnknownArgument {
-            command: "code-buddy ctl toast send",
+            command: "owo-mux ctl toast send",
             argument: arg,
         });
     }
@@ -4016,7 +4016,7 @@ fn parse_ctl_toast_send(
     })
 }
 
-/// Parses `code-buddy ctl toast dismiss [<toast_id>]`.
+/// Parses `owo-mux ctl toast dismiss [<toast_id>]`.
 fn parse_ctl_toast_dismiss(
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
@@ -4032,13 +4032,13 @@ fn parse_ctl_toast_dismiss(
         }
         if arg.starts_with('-') {
             return Err(CliError::UnknownArgument {
-                command: "code-buddy ctl toast dismiss",
+                command: "owo-mux ctl toast dismiss",
                 argument: arg,
             });
         }
         if toast_id.is_some() {
             return Err(CliError::UnknownArgument {
-                command: "code-buddy ctl toast dismiss",
+                command: "owo-mux ctl toast dismiss",
                 argument: arg,
             });
         }
@@ -5889,61 +5889,27 @@ fn handle_client_stream(
 pub struct UnixControlClient {
     /// Filesystem path of the target `control.sock` Unix domain socket.
     socket_path: PathBuf,
-    /// Optional 1-release legacy fallback socket path (`~/Library/Application Support/owo-mux/control.sock`).
-    fallback_socket_path: Option<PathBuf>,
 }
 
 impl UnixControlClient {
-    /// Creates a `UnixControlClient` targeting `socket_path` without a legacy fallback.
+    /// Creates a `UnixControlClient` targeting `socket_path`.
     pub fn new(socket_path: PathBuf) -> Self {
-        Self {
-            socket_path,
-            fallback_socket_path: None,
-        }
+        Self { socket_path }
     }
 
-    /// Creates a `UnixControlClient` probing `socket_path` first and falling back to `fallback_socket_path`
-    /// only when `socket_path` is unavailable (1-release migration window).
-    pub fn with_fallback(socket_path: PathBuf, fallback_socket_path: Option<PathBuf>) -> Self {
-        Self {
-            socket_path,
-            fallback_socket_path,
-        }
-    }
-
-    /// Connects to `self.socket_path`, falling back to `self.fallback_socket_path` only on `ServerUnavailable`.
+    /// Connects to `self.socket_path` after verifying socket safety and peer EUID.
     fn connect_stream(&self) -> Result<(UnixStream, &Path), ControlError> {
-        let connect_one = |path: &Path| -> Result<UnixStream, ControlError> {
-            verify_client_socket_safety(path)?;
-            let stream =
-                UnixStream::connect(path).map_err(|err| ControlError::ServerUnavailable {
-                    path: path.to_path_buf(),
-                    message: err.to_string(),
-                })?;
-            verify_peer_euid(&stream).map_err(|reason| ControlError::UnsafeSocketPath {
-                path: path.to_path_buf(),
-                reason,
-            })?;
-            Ok(stream)
-        };
-
-        match connect_one(&self.socket_path) {
-            Ok(stream) => Ok((stream, self.socket_path.as_path())),
-            Err(primary_err @ ControlError::ServerUnavailable { .. }) => {
-                let Some(fallback) = self.fallback_socket_path.as_deref() else {
-                    return Err(primary_err);
-                };
-                if fs::symlink_metadata(fallback).is_err() {
-                    return Err(primary_err);
-                }
-                match connect_one(fallback) {
-                    Ok(stream) => Ok((stream, fallback)),
-                    Err(ControlError::ServerUnavailable { .. }) => Err(primary_err),
-                    Err(err) => Err(err),
-                }
-            }
-            Err(err) => Err(err),
-        }
+        let path = self.socket_path.as_path();
+        verify_client_socket_safety(path)?;
+        let stream = UnixStream::connect(path).map_err(|err| ControlError::ServerUnavailable {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        verify_peer_euid(&stream).map_err(|reason| ControlError::UnsafeSocketPath {
+            path: path.to_path_buf(),
+            reason,
+        })?;
+        Ok((stream, path))
     }
 
     /// Probes the live `control.sock` listener's `tools/list` to check whether this peer (verified via
@@ -6034,10 +6000,7 @@ impl UnixControlClient {
         }
 
         if !use_ctl_channel {
-            let health = probe_control_socket_health_with_fallback(
-                &self.socket_path,
-                self.fallback_socket_path.as_deref(),
-            );
+            let health = probe_control_socket_health(&self.socket_path);
             match health.status {
                 HealthStatus::Ok | HealthStatus::UiStalled
                     if health.allow_orchestrate == Some(true) => {}
@@ -6443,32 +6406,13 @@ pub fn probe_control_socket_health_with_timeout(
     }
 }
 
-/// Probes `primary` first, falling back for 1 release to `fallback` only when `primary` is `NotRunning`
-/// and `fallback` exists and is not `NotRunning`.
-pub fn probe_control_socket_health_with_fallback(
-    primary: &Path,
-    fallback: Option<&Path>,
-) -> HealthReport {
-    let primary_report = probe_control_socket_health(primary);
-    if primary_report.status == HealthStatus::NotRunning
-        && let Some(legacy) = fallback
-        && fs::symlink_metadata(legacy).is_ok()
-    {
-        let legacy_report = probe_control_socket_health(legacy);
-        if legacy_report.status != HealthStatus::NotRunning {
-            return legacy_report;
-        }
-    }
-    primary_report
-}
-
 /// Resolves the target control socket path and runs `owo-mux health`, always returning a
 /// structured `HealthReport` suitable for machine-readable JSON output (`PROG-012`, `PROG-013`).
 pub fn run_health_cli(socket_path_override: Option<PathBuf>) -> HealthReport {
-    let (socket_path, fallback_path) = match socket_path_override {
+    let socket_path = match socket_path_override {
         Some(override_path) => {
-            match McpConfig::default().resolve_socket_path_with_fallback(Some(&override_path)) {
-                Ok(paths) => paths,
+            match McpConfig::default().resolve_socket_path(Some(&override_path)) {
+                Ok(path) => path,
                 Err(err) => {
                     return HealthReport::with_detail(
                         HealthStatus::Error,
@@ -6500,8 +6444,8 @@ pub fn run_health_cli(socket_path_override: Option<PathBuf>) -> HealthReport {
                         .into(),
                 );
             }
-            match config.resolve_socket_path_with_fallback(None) {
-                Ok(paths) => paths,
+            match config.resolve_socket_path(None) {
+                Ok(path) => path,
                 Err(err) => {
                     let display = config.socket_path.as_ref().map_or_else(
                         || DEFAULT_CONTROL_SOCKET_RELATIVE_PATH.to_string(),
@@ -6517,7 +6461,7 @@ pub fn run_health_cli(socket_path_override: Option<PathBuf>) -> HealthReport {
         }
     };
 
-    probe_control_socket_health_with_fallback(&socket_path, fallback_path.as_deref())
+    probe_control_socket_health(&socket_path)
 }
 
 impl ControlServer for UnixControlClient {
@@ -6790,8 +6734,8 @@ pub fn run_ctl_cli(
     command: ControlCommand,
     socket_path_override: Option<PathBuf>,
 ) -> Result<JsonValue, ControlError> {
-    let (socket_path, fallback_path) = resolve_cli_socket_paths(socket_path_override)?;
-    UnixControlClient::with_fallback(socket_path, fallback_path).execute_ctl(command)
+    let socket_path = resolve_cli_socket_path(socket_path_override)?;
+    UnixControlClient::new(socket_path).execute_ctl(command)
 }
 
 /// Resolves the target `control.sock` path and streams NDJSON `StageRectSnapshot` lines for `owo-mux ctl session watch-stage`.
@@ -6799,24 +6743,19 @@ pub fn run_watch_stage_cli(
     session_id: SessionId,
     socket_path_override: Option<PathBuf>,
 ) -> Result<(), ControlError> {
-    let (socket_path, fallback_path) = resolve_cli_socket_paths(socket_path_override)?;
+    let socket_path = resolve_cli_socket_path(socket_path_override)?;
     let stdout = io::stdout();
     let mut handle = stdout.lock();
-    UnixControlClient::with_fallback(socket_path, fallback_path)
-        .watch_stage_to_writer(session_id, &mut handle)
+    UnixControlClient::new(socket_path).watch_stage_to_writer(session_id, &mut handle)
 }
 
-/// Resolves `control.sock` (plus optional 1-release legacy fallback) from an explicit CLI `--socket` override or `[mcp]` config defaults.
-fn resolve_cli_socket_paths(
-    socket_path_override: Option<PathBuf>,
-) -> Result<(PathBuf, Option<PathBuf>), ControlError> {
+/// Resolves `control.sock` from an explicit CLI `--socket` override or `[mcp]` config defaults.
+fn resolve_cli_socket_path(socket_path_override: Option<PathBuf>) -> Result<PathBuf, ControlError> {
     match socket_path_override {
-        Some(override_path) => {
-            McpConfig::default().resolve_socket_path_with_fallback(Some(&override_path))
-        }
+        Some(override_path) => McpConfig::default().resolve_socket_path(Some(&override_path)),
         None => {
             let config = McpConfig::load_default()?;
-            config.resolve_socket_path_with_fallback(None)
+            config.resolve_socket_path(None)
         }
     }
 }
@@ -6886,9 +6825,8 @@ pub fn run_mcp_stdio(
         allow_orchestrate_flag,
         config.allow_orchestrate,
     );
-    let (socket_path, fallback_path) =
-        config.resolve_socket_path_with_fallback(socket_path_override.as_deref())?;
-    let client = UnixControlClient::with_fallback(socket_path, fallback_path);
+    let socket_path = config.resolve_socket_path(socket_path_override.as_deref())?;
+    let client = UnixControlClient::new(socket_path);
     if matches!(
         policy.tier,
         owo_mux_core::McpPolicyTier::Allow | owo_mux_core::McpPolicyTier::PromptUser
