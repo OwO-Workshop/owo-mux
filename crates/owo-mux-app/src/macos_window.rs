@@ -809,27 +809,38 @@ pub(crate) fn negotiate_drag_operation_bits(source_mask: usize) -> usize {
     }
 }
 
-/// Returns `true` for transient macOS screenshot/promise staging paths (e.g. a `TemporaryItems`,
-/// `screencaptureui`, or `NSIRD_screencaptureui*` parent directory component) that must not
-/// short-circuit `NSFilePromiseReceiver` materialization when a file promise is present.
+/// Returns `true` for transient macOS screenshot/promise staging paths (`TemporaryItems`,
+/// `screencaptureui`, any `NSIRD_*` directory, or a sandboxed app container's `tmp` directory)
+/// that must not short-circuit `NSFilePromiseReceiver` materialization when a file promise is present.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn is_transient_promise_path(path: &std::path::Path) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
-    parent.components().any(|component| {
+    let mut saw_container = false;
+    for component in parent.components() {
         let std::path::Component::Normal(os_str) = component else {
-            return false;
+            continue;
         };
         let lower = os_str.to_string_lossy().to_ascii_lowercase();
-        lower == "temporaryitems"
+        if lower == "temporaryitems"
             || lower == "screencaptureui"
-            || lower.starts_with("nsird_screencaptureui")
-    })
+            || lower.starts_with("nsird_")
+        {
+            return true;
+        }
+        if lower == "containers" || lower == "group containers" {
+            saw_container = true;
+        } else if saw_container && lower == "tmp" {
+            return true;
+        }
+    }
+    false
 }
 
-/// Filters pasteboard file URLs to existing local paths, deferring transient macOS staging paths
-/// only when the pasteboard also advertises a file promise (`NSFilePromiseReceiver`).
+/// Filters pasteboard file URLs to existing local filesystem entries (using `symlink_metadata` so
+/// broken symlinks are preserved), deferring transient macOS staging paths only when the pasteboard
+/// also advertises a file promise (`NSFilePromiseReceiver`).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn filter_ready_file_url_paths(
     paths: Vec<PathBuf>,
@@ -837,7 +848,10 @@ pub(crate) fn filter_ready_file_url_paths(
 ) -> Vec<PathBuf> {
     paths
         .into_iter()
-        .filter(|path| path.exists() && (!has_file_promises || !is_transient_promise_path(path)))
+        .filter(|path| {
+            std::fs::symlink_metadata(path).is_ok()
+                && (!has_file_promises || !is_transient_promise_path(path))
+        })
         .collect()
 }
 
@@ -1085,16 +1099,31 @@ pub fn extract_general_pasteboard_image_drop_paths(
     }
 }
 
-/// Completion step returned by `InFlightPromiseRetainer::finish_one`.
+/// Completion outcome returned by `PromiseBatchCoordinator::record_callback`.
 #[cfg(any(target_os = "macos", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PromiseBatchStep {
+#[derive(Debug)]
+enum PromiseBatchOutcome<T> {
     /// More promise callbacks are still pending; retained resources remain alive.
     Pending,
-    /// The final expected callback completed and released retained resources.
-    Completed,
-    /// An extra callback arrived after the batch had already completed.
-    Overflow,
+    /// The final expected callback completed; caller delivers `paths`/`first_error` and releases `retained`.
+    Completed {
+        paths: Vec<PathBuf>,
+        first_error: Option<String>,
+        retained: Option<T>,
+    },
+    /// An extra callback arrived after normal completion (not watchdog expiry).
+    Overflow(Option<PathBuf>),
+    /// A late callback arrived after the 15s watchdog expired; must be ignored to prevent double-drops.
+    ExpiredIgnored,
+}
+
+/// Snapshot returned once when the 15s watchdog expires an incomplete promise batch.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+struct ExpiredPromiseBatch<T> {
+    paths: Vec<PathBuf>,
+    first_error: Option<String>,
+    retained: Option<T>,
 }
 
 /// Computes the expected callback count for one `NSFilePromiseReceiver`.
@@ -1107,108 +1136,121 @@ fn expected_promise_callbacks_for_file_names(file_names_len: usize) -> usize {
     file_names_len.max(1)
 }
 
-/// Maximum time to wait for a multi-file `NSFilePromiseReceiver` batch before flushing partial
-/// paths or reporting a timeout error and releasing retained AppKit objects.
+/// Maximum time to wait for a multi-file `NSFilePromiseReceiver` batch before cancelling pending
+/// operations, flushing any partial paths or error, and releasing retained AppKit objects.
 #[cfg(any(target_os = "macos", test))]
 const FILE_PROMISE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Retains async file-promise resources (`NSOperationQueue` and `NSFilePromiseReceiver`s)
-/// until every expected promise callback has finished or the timeout watchdog expires, then drops
-/// them exactly once.
+/// Single-mutex state for an in-flight `NSFilePromiseReceiver` batch so `Pending`/`Completed`
+/// transitions, collected paths, errors, and watchdog expiry are completely atomic and never race.
 #[cfg(any(target_os = "macos", test))]
-struct InFlightPromiseRetainer<T> {
-    remaining: std::sync::atomic::AtomicUsize,
-    retained: Mutex<Option<T>>,
+struct PromiseBatchState<T> {
+    remaining: usize,
+    completed: bool,
+    expired: bool,
+    paths: Vec<PathBuf>,
+    first_error: Option<String>,
+    retained: Option<T>,
+}
+
+/// Coordinates async `NSFilePromiseReceiver` callbacks and watchdog expiry under one mutex.
+#[cfg(any(target_os = "macos", test))]
+struct PromiseBatchCoordinator<T> {
+    state: Mutex<PromiseBatchState<T>>,
     done_cv: std::sync::Condvar,
 }
 
 #[cfg(any(target_os = "macos", test))]
-impl<T> InFlightPromiseRetainer<T> {
-    /// Creates a retainer keeping `payload` alive until `expected_callbacks` completions arrive.
-    fn new(expected_callbacks: usize, payload: T) -> Self {
+impl<T> PromiseBatchCoordinator<T> {
+    /// Creates a coordinator keeping `payload` alive until `expected_callbacks` completions arrive
+    /// or the watchdog expires, optionally pre-seeded with ready file-URL `initial_paths`.
+    fn new(expected_callbacks: usize, initial_paths: Vec<PathBuf>, payload: T) -> Self {
+        let completed = expected_callbacks == 0;
+        let mut paths = Vec::with_capacity(initial_paths.len() + expected_callbacks);
+        for path in initial_paths {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
         Self {
-            remaining: std::sync::atomic::AtomicUsize::new(expected_callbacks),
-            retained: Mutex::new((expected_callbacks > 0).then_some(payload)),
+            state: Mutex::new(PromiseBatchState {
+                remaining: expected_callbacks,
+                completed,
+                expired: false,
+                paths,
+                first_error: None,
+                retained: (!completed).then_some(payload),
+            }),
             done_cv: std::sync::Condvar::new(),
         }
     }
 
-    /// Records one completed callback and drops the retained payload once the count reaches zero.
-    fn finish_one(&self) -> PromiseBatchStep {
-        let prev = self.remaining.try_update(
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-            |current| current.checked_sub(1),
-        );
-        match prev {
-            Ok(1) => {
-                let released = {
-                    let mut guard = self
-                        .retained
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let released = guard.take();
-                    self.done_cv.notify_all();
-                    released
-                };
-                drop(released);
-                PromiseBatchStep::Completed
-            }
-            Ok(_) => PromiseBatchStep::Pending,
-            Err(_) => PromiseBatchStep::Overflow,
+    /// Records one completed promise callback atomically under the batch mutex.
+    fn record_callback(
+        &self,
+        path: Option<PathBuf>,
+        error: Option<String>,
+    ) -> PromiseBatchOutcome<T> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.expired {
+            return PromiseBatchOutcome::ExpiredIgnored;
         }
-    }
-
-    /// Forces completion if callbacks are still pending, releasing retained resources once.
-    /// Returns `true` iff this call transitioned the batch from pending to completed.
-    fn expire(&self) -> bool {
-        let prev = self.remaining.swap(0, std::sync::atomic::Ordering::AcqRel);
-        if prev == 0 {
-            return false;
+        if guard.completed {
+            return PromiseBatchOutcome::Overflow(path);
         }
-        let released = {
-            let mut guard = self
-                .retained
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let released = guard.take();
+        if let Some(p) = path
+            && !guard.paths.contains(&p)
+        {
+            guard.paths.push(p);
+        }
+        if guard.first_error.is_none() {
+            guard.first_error = error;
+        }
+        guard.remaining = guard.remaining.saturating_sub(1);
+        if guard.remaining == 0 {
+            guard.completed = true;
+            let paths = std::mem::take(&mut guard.paths);
+            let first_error = guard.first_error.take();
+            let retained = guard.retained.take();
             self.done_cv.notify_all();
-            released
-        };
-        drop(released);
-        true
+            PromiseBatchOutcome::Completed {
+                paths,
+                first_error,
+                retained,
+            }
+        } else {
+            PromiseBatchOutcome::Pending
+        }
     }
 
-    /// Returns `true` once all callbacks have completed or the watchdog has expired the batch.
-    fn is_completed(&self) -> bool {
-        self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0
-    }
-
-    /// Spawns a bounded watchdog thread that wakes immediately on normal completion or invokes
-    /// `on_timeout` once after `timeout` if callbacks stall.
+    /// Spawns a bounded watchdog thread that wakes immediately on normal completion or expires
+    /// the batch once after `timeout`, passing the collected state and retained payload to `on_timeout`.
     fn spawn_watchdog(
         self: &Arc<Self>,
         timeout: std::time::Duration,
-        on_timeout: impl FnOnce() + Send + 'static,
+        on_timeout: impl FnOnce(ExpiredPromiseBatch<T>) + Send + 'static,
     ) where
         T: Send + 'static,
     {
-        let retainer = Arc::clone(self);
+        let coordinator = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("owo-dnd-promise-watchdog".to_string())
             .spawn(move || {
                 let deadline = std::time::Instant::now() + timeout;
-                let mut guard = retainer
-                    .retained
+                let mut guard = coordinator
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                while guard.is_some() {
+                while !guard.completed {
                     let now = std::time::Instant::now();
                     if now >= deadline {
                         break;
                     }
                     let wait_for = deadline.saturating_duration_since(now);
-                    let (next_guard, wait_res) = retainer
+                    let (next_guard, wait_res) = coordinator
                         .done_cv
                         .wait_timeout(guard, wait_for)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1217,24 +1259,44 @@ impl<T> InFlightPromiseRetainer<T> {
                         break;
                     }
                 }
-                drop(guard);
-                if retainer.expire() {
-                    on_timeout();
+                if guard.completed {
+                    return;
                 }
+                guard.completed = true;
+                guard.expired = true;
+                guard.remaining = 0;
+                let expired = ExpiredPromiseBatch {
+                    paths: std::mem::take(&mut guard.paths),
+                    first_error: guard.first_error.take(),
+                    retained: guard.retained.take(),
+                };
+                coordinator.done_cv.notify_all();
+                drop(guard);
+                on_timeout(expired);
             });
+    }
+
+    /// Returns `true` once all callbacks have completed or the watchdog has expired the batch.
+    #[cfg(test)]
+    fn is_completed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .completed
     }
 
     /// Returns `true` while the retained payload is still held alive.
     #[cfg(test)]
     fn is_retained(&self) -> bool {
-        self.retained
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retained
             .is_some()
     }
 }
 
-/// RAII handle owning the AppKit `NSWindow` terminal drag-and-drop bridge registration.
+/// RAII handle owning the AppKit `NSView` (`GPUIView`) terminal drag-and-drop bridge registration.
 pub struct TerminalDropObserver {
     #[cfg(target_os = "macos")]
     _inner: macos_ffi::MacosTerminalDropObserver,
@@ -1243,7 +1305,8 @@ pub struct TerminalDropObserver {
 impl TerminalDropObserver {
     /// Registers dragged types (`NSFilenamesPboardType`, `public.file-url`,
     /// `NSFilePromiseReceiver`, `public.png`, `public.tiff`, `public.jpeg`, `public.heic`,
-    /// `public.image`) on the GPUI `NSWindow` and bridges terminal drops into `bridge`.
+    /// `public.webp`, `public.image`) on `GPUIView` (unregistering `NSWindow`'s dragged types)
+    /// and bridges terminal drops into `bridge`.
     pub fn attach(window: &Window, bridge: Arc<TerminalDropBridge>) -> Option<Self> {
         #[cfg(target_os = "macos")]
         {
@@ -1332,10 +1395,10 @@ mod macos_ffi {
     };
 
     use super::{
-        BorderlessFullScreenState, CocoaRect, FILE_PROMISE_TIMEOUT, FrontmostAppInfo,
-        InFlightPromiseRetainer, PromiseBatchStep, StageRectHub, TerminalDropBridge,
-        TerminalDropTarget,
-        WindowStageMetrics, expected_promise_callbacks_for_file_names, filter_ready_file_url_paths,
+        BorderlessFullScreenState, CocoaRect, ExpiredPromiseBatch, FILE_PROMISE_TIMEOUT,
+        FrontmostAppInfo, PromiseBatchCoordinator, PromiseBatchOutcome, StageRectHub,
+        TerminalDropBridge, TerminalDropTarget, WindowStageMetrics,
+        expected_promise_callbacks_for_file_names, filter_ready_file_url_paths,
         negotiate_drag_operation_bits, validate_cg_window_id,
     };
 
@@ -1343,6 +1406,32 @@ mod macos_ffi {
     unsafe extern "C" {
         fn sel_registerName(name: *const c_char) -> *const c_void;
         fn objc_msgSend();
+    }
+
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    extern "C" fn dispatch_trampoline<F: FnOnce()>(ctx: *mut c_void) {
+        let f = unsafe { Box::from_raw(ctx.cast::<F>()) };
+        f();
+    }
+
+    /// Dispatches `f` asynchronously onto macOS's GCD main queue (`dispatch_get_main_queue()`).
+    fn dispatch_main_async<F: FnOnce() + Send + 'static>(f: F) {
+        let ctx = Box::into_raw(Box::new(f)).cast::<c_void>();
+        unsafe {
+            dispatch_async_f(
+                std::ptr::addr_of!(_dispatch_main_q).cast_mut(),
+                ctx,
+                dispatch_trampoline::<F>,
+            );
+        }
     }
 
     /// Queries `[[ns_view window] windowNumber]` on the AppKit main thread and validates it as a `CGWindowID`.
@@ -1694,121 +1783,113 @@ mod macos_ffi {
     type DraggingUpdatedImp =
         unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> NSDragOperation;
     type DraggingExitedImp = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject);
+    type PrepareDragImp = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool;
     type PerformDragImp = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool;
     type ConcludeDragImp = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject);
+    type DraggingEndedImp = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject);
 
-    #[derive(Clone, Copy)]
-    struct OriginalWindowDragImps {
-        dragging_entered: Option<DraggingEnteredImp>,
-        dragging_updated: Option<DraggingUpdatedImp>,
-        dragging_exited: Option<DraggingExitedImp>,
-        perform_drag_operation: Option<PerformDragImp>,
-        conclude_drag_operation: Option<ConcludeDragImp>,
-    }
+    type DragUpdateStateMap = Mutex<HashMap<usize, (bool, Option<TerminalDropTarget>)>>;
 
-    static WINDOW_DROP_BRIDGES: OnceLock<Mutex<HashMap<usize, Arc<TerminalDropBridge>>>> =
+    static VIEW_DROP_BRIDGES: OnceLock<Mutex<HashMap<usize, Arc<TerminalDropBridge>>>> =
         OnceLock::new();
-    static ORIGINAL_DRAG_IMPS: OnceLock<Mutex<HashMap<usize, OriginalWindowDragImps>>> =
-        OnceLock::new();
+    static INSTALLED_VIEW_DRAG_CLASSES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+    static LAST_DRAG_UPDATE_STATE: OnceLock<DragUpdateStateMap> = OnceLock::new();
 
-    fn window_drop_bridges() -> &'static Mutex<HashMap<usize, Arc<TerminalDropBridge>>> {
-        WINDOW_DROP_BRIDGES.get_or_init(|| Mutex::new(HashMap::new()))
+    fn view_drop_bridges() -> &'static Mutex<HashMap<usize, Arc<TerminalDropBridge>>> {
+        VIEW_DROP_BRIDGES.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    fn original_drag_imps() -> &'static Mutex<HashMap<usize, OriginalWindowDragImps>> {
-        ORIGINAL_DRAG_IMPS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn installed_view_drag_classes() -> &'static Mutex<HashSet<usize>> {
+        INSTALLED_VIEW_DRAG_CLASSES.get_or_init(|| Mutex::new(HashSet::new()))
     }
 
-    fn lookup_bridge(window_obj: *mut AnyObject) -> Option<Arc<TerminalDropBridge>> {
-        window_drop_bridges()
+    fn last_drag_update_state() -> &'static DragUpdateStateMap {
+        LAST_DRAG_UPDATE_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn lookup_bridge(view_obj: *mut AnyObject) -> Option<Arc<TerminalDropBridge>> {
+        view_drop_bridges()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&(window_obj as usize))
+            .get(&(view_obj as usize))
             .cloned()
     }
 
-    fn lookup_original_imps(window_obj: *mut AnyObject) -> Option<OriginalWindowDragImps> {
-        // Use Objective-C `-class` rather than `object_getClass` so KVO dynamic subclasses
-        // (`NSKVONotifying_GPUIWindow`) resolve to the true underlying window class.
-        let mut cls: *const AnyClass = unsafe { msg_send![window_obj, class] };
-        let imps_map = original_drag_imps()
+    fn clear_drag_update_state(view_obj: *mut AnyObject) {
+        last_drag_update_state()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while !cls.is_null() {
-            if let Some(imps) = imps_map.get(&(cls as usize)).copied() {
-                return Some(imps);
-            }
-            cls = unsafe { objc2::ffi::class_getSuperclass(cls.cast()).cast() };
-        }
-        None
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(view_obj as usize));
     }
 
-    /// Replaces or adds `sel` on `cls` with `replacement`, returning the previous `Imp` if one existed
-    /// and was not already pointing to `replacement`. Falls back to `class_addMethod` so subclasses
-    /// inheriting or omitting `NSDraggingDestination` selectors are always hooked cleanly.
-    unsafe fn replace_instance_method(
+    fn record_drag_update_transition(
+        view_obj: *mut AnyObject,
+        accepted: bool,
+        target: Option<TerminalDropTarget>,
+    ) -> bool {
+        let mut guard = last_drag_update_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = (accepted, target);
+        if guard.get(&(view_obj as usize)).copied() == Some(next) {
+            return false;
+        }
+        guard.insert(view_obj as usize, next);
+        true
+    }
+
+    /// Adds `sel` onto `cls` using `class_addMethod` only (zero swizzling / zero method overwrites).
+    unsafe fn add_view_drag_method(
         cls: *const AnyClass,
         sel: Sel,
         replacement: Imp,
-        fallback_types: &CStr,
-    ) -> Option<Imp> {
-        let method = unsafe { objc2::ffi::class_getInstanceMethod(cls.cast(), sel) };
-        let prev_imp = if method.is_null() {
-            None
-        } else {
-            unsafe { objc2::ffi::method_getImplementation(method) }
-        };
-        if prev_imp.is_some_and(|imp| std::ptr::fn_addr_eq(imp, replacement)) {
-            return None;
-        }
-        let type_encoding = if method.is_null() {
-            fallback_types.as_ptr()
-        } else {
-            let encoded = unsafe { objc2::ffi::method_getTypeEncoding(method) };
-            if encoded.is_null() {
-                fallback_types.as_ptr()
-            } else {
-                encoded
-            }
-        };
+        type_encoding: &CStr,
+    ) {
         let added = unsafe {
-            objc2::ffi::class_addMethod(cls.cast_mut().cast(), sel, replacement, type_encoding)
+            objc2::ffi::class_addMethod(
+                cls.cast_mut().cast(),
+                sel,
+                replacement,
+                type_encoding.as_ptr(),
+            )
         };
         if added.as_bool() {
-            return prev_imp;
+            return;
         }
-        if method.is_null() {
+        let existing = unsafe { objc2::ffi::class_getInstanceMethod(cls.cast(), sel) };
+        let already_ours = !existing.is_null()
+            && unsafe { objc2::ffi::method_getImplementation(existing) }
+                .is_some_and(|imp| std::ptr::fn_addr_eq(imp, replacement));
+        if !already_ours {
             let msg = format!(
-                "failed to install drag hook {} on window class",
+                "zero-swizzle attach skipped {}: class already defines selector",
                 sel.name().to_string_lossy()
             );
             owo_mux_core::log_session_error("dnd.hook", None, None, &msg);
-            eprintln!("owo-mux: warning: {msg}");
-            return None;
         }
-        unsafe { objc2::ffi::method_setImplementation(method, replacement) }
     }
 
-    /// Installs the `NSDraggingDestination` trampolines once per runtime `NSWindow` class.
-    fn install_window_drag_hooks(ns_window: &NSWindow) {
-        let window_obj: *const AnyObject = (ns_window as *const NSWindow).cast();
-        let cls: *const AnyClass = unsafe { msg_send![window_obj, class] };
+    /// Installs all 7 `NSDraggingDestination` selectors once per `NSView` class (`GPUIView`)
+    /// via `class_addMethod` without overwriting any upstream GPUI method.
+    fn install_view_drag_hooks(ns_view: &NSView) {
+        let view_obj: *const AnyObject = (ns_view as *const NSView).cast();
+        // Use Objective-C `-class` rather than `object_getClass` so KVO dynamic subclasses
+        // resolve to the true underlying `NSView` subclass.
+        let cls: *const AnyClass = unsafe { msg_send![view_obj, class] };
         if cls.is_null() {
-            let msg = "NSWindow returned null class while installing drag hooks";
+            let msg = "NSView returned null class while installing zero-swizzle drag hooks";
             owo_mux_core::log_session_error("dnd.hook", None, None, msg);
-            eprintln!("owo-mux: warning: {msg}");
             return;
         }
         let cls_key = cls as usize;
-        let mut imps_map = original_drag_imps()
+        let mut installed = installed_view_drag_classes()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if imps_map.contains_key(&cls_key) {
+        if installed.contains(&cls_key) {
             return;
         }
 
-        let cls_ptr = cls;
-        let orig = unsafe {
+        unsafe {
             let entered_imp: Imp = std::mem::transmute::<DraggingEnteredImp, Imp>(
                 bridge_dragging_entered,
             );
@@ -1818,78 +1899,51 @@ mod macos_ffi {
             let exited_imp: Imp = std::mem::transmute::<DraggingExitedImp, Imp>(
                 bridge_dragging_exited,
             );
+            let prepare_imp: Imp = std::mem::transmute::<PrepareDragImp, Imp>(
+                bridge_prepare_for_drag_operation,
+            );
             let perform_imp: Imp = std::mem::transmute::<PerformDragImp, Imp>(
                 bridge_perform_drag_operation,
             );
             let conclude_imp: Imp = std::mem::transmute::<ConcludeDragImp, Imp>(
                 bridge_conclude_drag_operation,
             );
+            let ended_imp: Imp = std::mem::transmute::<DraggingEndedImp, Imp>(
+                bridge_dragging_ended,
+            );
 
-            OriginalWindowDragImps {
-                dragging_entered: replace_instance_method(
-                    cls_ptr,
-                    sel!(draggingEntered:),
-                    entered_imp,
-                    c"Q@:@",
-                )
-                .map(|imp| std::mem::transmute::<Imp, DraggingEnteredImp>(imp)),
-                dragging_updated: replace_instance_method(
-                    cls_ptr,
-                    sel!(draggingUpdated:),
-                    updated_imp,
-                    c"Q@:@",
-                )
-                .map(|imp| std::mem::transmute::<Imp, DraggingUpdatedImp>(imp)),
-                dragging_exited: replace_instance_method(
-                    cls_ptr,
-                    sel!(draggingExited:),
-                    exited_imp,
-                    c"v@:@",
-                )
-                .map(|imp| std::mem::transmute::<Imp, DraggingExitedImp>(imp)),
-                perform_drag_operation: replace_instance_method(
-                    cls_ptr,
-                    sel!(performDragOperation:),
-                    perform_imp,
-                    c"B@:@",
-                )
-                .map(|imp| std::mem::transmute::<Imp, PerformDragImp>(imp)),
-                conclude_drag_operation: replace_instance_method(
-                    cls_ptr,
-                    sel!(concludeDragOperation:),
-                    conclude_imp,
-                    c"v@:@",
-                )
-                .map(|imp| std::mem::transmute::<Imp, ConcludeDragImp>(imp)),
-            }
-        };
-        imps_map.insert(cls_key, orig);
+            add_view_drag_method(cls, sel!(draggingEntered:), entered_imp, c"Q@:@");
+            add_view_drag_method(cls, sel!(draggingUpdated:), updated_imp, c"Q@:@");
+            add_view_drag_method(cls, sel!(draggingExited:), exited_imp, c"v@:@");
+            add_view_drag_method(cls, sel!(prepareForDragOperation:), prepare_imp, c"B@:@");
+            add_view_drag_method(cls, sel!(performDragOperation:), perform_imp, c"B@:@");
+            add_view_drag_method(cls, sel!(concludeDragOperation:), conclude_imp, c"v@:@");
+            add_view_drag_method(cls, sel!(draggingEnded:), ended_imp, c"v@:@");
+        }
+        installed.insert(cls_key);
     }
 
-    /// Converts AppKit `draggingLocation` (window bottom-left) to GPUI top-left local coordinates.
-    unsafe fn drag_location_in_window_top_left(
-        window_obj: *mut AnyObject,
+    /// Converts AppKit `draggingLocation` (window bottom-left) directly on `ns_view` into
+    /// GPUI top-left local coordinates.
+    unsafe fn drag_location_in_view_top_left(
+        view_obj: *mut AnyObject,
         dragging_info: *mut AnyObject,
     ) -> Option<(f32, f32)> {
-        let ns_window = unsafe { window_obj.cast::<NSWindow>().as_ref()? };
+        let ns_view = unsafe { view_obj.cast::<NSView>().as_ref()? };
         let drag_loc: NSPoint = unsafe { msg_send![dragging_info, draggingLocation] };
-        if let Some(content_view) = ns_window.contentView() {
-            let local_pt: NSPoint = unsafe {
-                msg_send![
-                    &*content_view,
-                    convertPoint: drag_loc,
-                    fromView: ptr::null::<AnyObject>()
-                ]
-            };
-            let y = if content_view.isFlipped() {
-                local_pt.y
-            } else {
-                content_view.bounds().size.height - local_pt.y
-            };
-            return Some((local_pt.x as f32, y as f32));
-        }
-        let content_height = ns_window.contentRectForFrameRect(ns_window.frame()).size.height;
-        Some((drag_loc.x as f32, (content_height - drag_loc.y) as f32))
+        let local_pt: NSPoint = unsafe {
+            msg_send![
+                ns_view,
+                convertPoint: drag_loc,
+                fromView: ptr::null::<AnyObject>()
+            ]
+        };
+        let y = if ns_view.isFlipped() {
+            local_pt.y
+        } else {
+            ns_view.bounds().size.height - local_pt.y
+        };
+        Some((local_pt.x as f32, y as f32))
     }
 
     /// Returns the `NSPasteboard` attached to an `id<NSDraggingInfo>`.
@@ -1981,18 +2035,65 @@ mod macos_ffi {
     }
 
     /// Resolves a local `file://` `NSURL` (including macOS `file:///.file/id=...` file reference URLs)
-    /// to a real POSIX `PathBuf`, returning `None` for non-file or unresolvable reference URLs.
+    /// to a real POSIX `PathBuf`, logging and returning `None` for non-file or unresolvable reference URLs.
     fn resolve_local_file_url_path(url: &NSURL) -> Option<PathBuf> {
         if !url.isFileURL() {
+            let desc = url
+                .absoluteString()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            owo_mux_core::log_session_error(
+                "dnd.file_url",
+                None,
+                None,
+                &format!("ignoring non-file URL on pasteboard: {desc}"),
+            );
             return None;
         }
         let resolved = if url.isFileReferenceURL() {
-            url.filePathURL()?
+            match url.filePathURL() {
+                Some(path_url) => path_url,
+                None => {
+                    let desc = url
+                        .absoluteString()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "<unknown>".to_string());
+                    owo_mux_core::log_session_error(
+                        "dnd.file_url",
+                        None,
+                        None,
+                        &format!("unresolvable fileReferenceURL on pasteboard: {desc}"),
+                    );
+                    return None;
+                }
+            }
         } else {
             url.filePathURL().unwrap_or_else(|| Retained::from(url))
         };
-        let path_str = resolved.path()?.to_string();
-        (!path_str.is_empty()).then(|| PathBuf::from(path_str))
+        let Some(path_ns) = resolved.path() else {
+            let desc = resolved
+                .absoluteString()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            owo_mux_core::log_session_error(
+                "dnd.file_url",
+                None,
+                None,
+                &format!("file URL yielded no POSIX path: {desc}"),
+            );
+            return None;
+        };
+        let path_str = path_ns.to_string();
+        if path_str.is_empty() {
+            owo_mux_core::log_session_error(
+                "dnd.file_url",
+                None,
+                None,
+                "file URL yielded empty POSIX path",
+            );
+            return None;
+        }
+        Some(PathBuf::from(path_str))
     }
 
     /// Priority 1: extracts local filesystem paths via AppKit's canonical `NSURL` reading
@@ -2037,6 +2138,12 @@ mod macos_ffi {
                     continue;
                 };
                 let Some(url) = NSURL::URLWithString(&url_str) else {
+                    owo_mux_core::log_session_error(
+                        "dnd.file_url",
+                        None,
+                        None,
+                        &format!("malformed file URL string on pasteboard: {url_str}"),
+                    );
                     continue;
                 };
                 if let Some(path) = resolve_local_file_url_path(&url) {
@@ -2079,12 +2186,37 @@ mod macos_ffi {
         Vec::new()
     }
 
+    struct RetainedFilePromises {
+        op_queue: Retained<NSOperationQueue>,
+        _receivers: Retained<NSArray<NSFilePromiseReceiver>>,
+    }
+
+    // Objective-C reference release (`objc_release`) is thread-safe, and we explicitly
+    // release `RetainedFilePromises` on the main queue via `release_on_main_queue`.
+    unsafe impl Send for RetainedFilePromises {}
+
+    impl RetainedFilePromises {
+        fn cancel_operations(&self) {
+            self.op_queue.cancelAllOperations();
+        }
+
+        fn release_on_main_queue(self) {
+            if MainThreadMarker::new().is_some() {
+                drop(self);
+            } else {
+                dispatch_main_async(move || drop(self));
+            }
+        }
+    }
+
     /// Priority 2: starts asynchronous `NSFilePromiseReceiver` materialization into a unique per-drop
-    /// `0700` subdirectory, snapshotting raw pasteboard image bytes as a fallback if promise delivery fails.
+    /// `0700` subdirectory, seeding `initial_paths` for mixed file-URL + promise drags and avoiding
+    /// any main-thread `dataForType:` IPC calls before promises run.
     fn start_file_promise_materialization(
         pasteboard: &NSPasteboard,
         bridge: &Arc<TerminalDropBridge>,
         target: TerminalDropTarget,
+        initial_paths: Vec<PathBuf>,
     ) -> Result<bool, String> {
         let classes: Retained<NSArray<AnyClass>> = unsafe {
             let cls_obj: *const AnyClass = NSFilePromiseReceiver::class();
@@ -2109,8 +2241,6 @@ mod macos_ffi {
             .map(|receiver| expected_promise_callbacks_for_file_names(receiver.fileNames().len()))
             .sum();
 
-        let fallback_image = Arc::new(Mutex::new(snapshot_pasteboard_image_bytes(pasteboard)));
-
         let cache_dir = default_drop_cache_dir().map_err(|err| err.to_string())?;
         let drop_id = next_drop_id(bridge.next_image_sequence());
         let drop_dir =
@@ -2118,155 +2248,87 @@ mod macos_ffi {
         let dest_str = NSString::from_str(&drop_dir.to_string_lossy());
         let dest_url = NSURL::fileURLWithPath_isDirectory(&dest_str, true);
         let options = NSDictionary::<AnyObject, AnyObject>::new();
-        struct RetainedFilePromises {
-            _op_queue: Retained<NSOperationQueue>,
-            _receivers: Retained<NSArray<NSFilePromiseReceiver>>,
-        }
-        // Objective-C reference release (`objc_release`) is thread-safe, and this wrapper
-        // only keeps the queue and receivers retained until dropped once on final callback.
-        unsafe impl Send for RetainedFilePromises {}
 
         let op_queue = NSOperationQueue::new();
-        let retainer = Arc::new(InFlightPromiseRetainer::new(
+        let coordinator = Arc::new(PromiseBatchCoordinator::new(
             expected_callbacks,
+            initial_paths,
             RetainedFilePromises {
-                _op_queue: Retained::clone(&op_queue),
+                op_queue: Retained::clone(&op_queue),
                 _receivers: Retained::clone(&receivers),
             },
         ));
-        let collected = Arc::new(Mutex::new(Vec::<PathBuf>::with_capacity(expected_callbacks)));
-        let first_error = Arc::new(Mutex::new(None::<String>));
 
         {
-            let collected = Arc::clone(&collected);
-            let first_error = Arc::clone(&first_error);
-            let fallback_image = Arc::clone(&fallback_image);
-            let cache_dir = cache_dir.clone();
             let bridge = Arc::clone(bridge);
-            retainer.spawn_watchdog(FILE_PROMISE_TIMEOUT, move || {
-                let paths = std::mem::take(
-                    &mut *collected
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                );
-                let error_msg = first_error
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take();
-                let fallback_snapshot = fallback_image
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take();
-                let timeout_secs = FILE_PROMISE_TIMEOUT.as_secs();
-                owo_mux_core::log_session_error(
-                    "dnd.file_promise",
-                    None,
-                    None,
-                    &format!(
-                        "file promise batch timed out after {timeout_secs}s (materialized {} path(s))",
-                        paths.len()
-                    ),
-                );
-                if !paths.is_empty() {
-                    bridge.push_resolved_drop(target, paths);
-                    bridge.push_drop_error(error_msg.unwrap_or_else(|| {
-                        format!(
-                            "some promised files timed out after {timeout_secs}s; delivered partial drop"
-                        )
-                    }));
-                } else if let Some(png_bytes) =
-                    fallback_snapshot.and_then(PasteboardImageSnapshot::into_png_bytes)
-                {
-                    match materialize_dropped_image_png(
-                        &cache_dir,
-                        &png_bytes,
-                        bridge.next_image_sequence(),
-                    ) {
-                        Ok(fallback_path) => {
-                            bridge.push_resolved_drop(target, vec![fallback_path]);
-                        }
-                        Err(fallback_err) => {
-                            bridge.push_drop_error(
-                                error_msg.unwrap_or_else(|| fallback_err.to_string()),
-                            );
-                        }
+            coordinator.spawn_watchdog(
+                FILE_PROMISE_TIMEOUT,
+                move |expired: ExpiredPromiseBatch<RetainedFilePromises>| {
+                    if let Some(retained) = expired.retained {
+                        retained.cancel_operations();
+                        retained.release_on_main_queue();
                     }
-                } else {
-                    bridge.push_drop_error(error_msg.unwrap_or_else(|| {
-                        format!("promised file drag timed out after {timeout_secs}s")
-                    }));
-                }
-            });
+                    let timeout_secs = FILE_PROMISE_TIMEOUT.as_secs();
+                    owo_mux_core::log_session_error(
+                        "dnd.file_promise",
+                        None,
+                        None,
+                        &format!(
+                            "file promise batch timed out after {timeout_secs}s (materialized {} path(s))",
+                            expired.paths.len()
+                        ),
+                    );
+                    if !expired.paths.is_empty() {
+                        bridge.push_resolved_drop(target, expired.paths);
+                        bridge.push_drop_error(expired.first_error.unwrap_or_else(|| {
+                            format!(
+                                "some promised files timed out after {timeout_secs}s; delivered partial drop"
+                            )
+                        }));
+                    } else {
+                        bridge.push_drop_error(expired.first_error.unwrap_or_else(|| {
+                            format!("promised file drag timed out after {timeout_secs}s")
+                        }));
+                    }
+                },
+            );
         }
 
         for receiver in receivers.iter() {
-            let retainer = Arc::clone(&retainer);
-            let collected = Arc::clone(&collected);
-            let first_error = Arc::clone(&first_error);
-            let fallback_image = Arc::clone(&fallback_image);
-            let cache_dir = cache_dir.clone();
+            let coordinator = Arc::clone(&coordinator);
             let bridge = Arc::clone(bridge);
 
             // Use raw `*mut NSURL` because AppKit may pass `nil` for `fileURL` when `err != nil`.
             let reader = RcBlock::new(move |file_url: *mut NSURL, err: *mut NSError| {
                 let mut resolved_path = None;
+                let mut err_message = None;
                 if !err.is_null() {
                     let err_ref = unsafe { &*err };
-                    let mut err_guard = first_error
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if err_guard.is_none() {
-                        *err_guard = Some(format!(
-                            "failed to materialize promised file: {}",
-                            err_ref.localizedDescription()
-                        ));
-                    }
+                    err_message = Some(format!(
+                        "failed to materialize promised file: {}",
+                        err_ref.localizedDescription()
+                    ));
                 } else if !file_url.is_null() {
                     let url = unsafe { &*file_url };
                     resolved_path = resolve_local_file_url_path(url);
                 }
 
-                match retainer.finish_one() {
-                    PromiseBatchStep::Completed => {
-                        let mut paths = std::mem::take(
-                            &mut *collected
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                        );
-                        if let Some(path) = resolved_path {
-                            paths.push(path);
+                match coordinator.record_callback(resolved_path, err_message) {
+                    PromiseBatchOutcome::Pending => {}
+                    PromiseBatchOutcome::Completed {
+                        paths,
+                        first_error,
+                        retained,
+                    } => {
+                        if let Some(retained) = retained {
+                            retained.release_on_main_queue();
                         }
-                        let error_msg = first_error
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .take();
-                        let fallback_snapshot = fallback_image
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .take();
                         if !paths.is_empty() {
                             bridge.push_resolved_drop(target, paths);
-                            if let Some(message) = error_msg {
+                            if let Some(message) = first_error {
                                 bridge.push_drop_error(message);
                             }
-                        } else if let Some(png_bytes) =
-                            fallback_snapshot.and_then(PasteboardImageSnapshot::into_png_bytes)
-                        {
-                            match materialize_dropped_image_png(
-                                &cache_dir,
-                                &png_bytes,
-                                bridge.next_image_sequence(),
-                            ) {
-                                Ok(fallback_path) => {
-                                    bridge.push_resolved_drop(target, vec![fallback_path]);
-                                }
-                                Err(fallback_err) => {
-                                    bridge.push_drop_error(
-                                        error_msg.unwrap_or_else(|| fallback_err.to_string()),
-                                    );
-                                }
-                            }
-                        } else if let Some(message) = error_msg {
+                        } else if let Some(message) = first_error {
                             bridge.push_drop_error(message);
                         } else {
                             bridge.push_drop_error(
@@ -2274,25 +2336,17 @@ mod macos_ffi {
                             );
                         }
                     }
-                    PromiseBatchStep::Pending => {
-                        if let Some(path) = resolved_path {
-                            let mut guard = collected
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.push(path);
-                            if retainer.is_completed() {
-                                let late_paths = std::mem::take(&mut *guard);
-                                drop(guard);
-                                if !late_paths.is_empty() {
-                                    bridge.push_resolved_drop(target, late_paths);
-                                }
-                            }
-                        }
+                    PromiseBatchOutcome::Overflow(Some(path)) => {
+                        bridge.push_resolved_drop(target, vec![path]);
                     }
-                    PromiseBatchStep::Overflow => {
-                        if let Some(path) = resolved_path {
-                            bridge.push_resolved_drop(target, vec![path]);
-                        }
+                    PromiseBatchOutcome::Overflow(None) => {}
+                    PromiseBatchOutcome::ExpiredIgnored => {
+                        owo_mux_core::log_session_error(
+                            "dnd.file_promise",
+                            None,
+                            None,
+                            "ignoring late file promise callback after watchdog timeout",
+                        );
                     }
                 }
             });
@@ -2311,30 +2365,7 @@ mod macos_ffi {
         Ok(true)
     }
 
-    /// Raw pasteboard image bytes captured cheaply on the AppKit main thread so PNG conversion
-    /// only runs off-thread if a file promise fails.
-    enum PasteboardImageSnapshot {
-        Png(Vec<u8>),
-        RawBitmap(Vec<u8>),
-    }
-
-    impl PasteboardImageSnapshot {
-        fn into_png_bytes(self) -> Option<Vec<u8>> {
-            match self {
-                Self::Png(bytes) => (!bytes.is_empty()).then_some(bytes),
-                Self::RawBitmap(raw) => {
-                    if raw.is_empty() {
-                        return None;
-                    }
-                    let data = NSData::with_bytes(&raw);
-                    let png = bitmap_data_to_png(&data)?;
-                    Some(unsafe { png.as_bytes_unchecked() }.to_vec())
-                }
-            }
-        }
-    }
-
-    /// Lists non-PNG image UTIs convertible via `NSBitmapImageRep`.
+    /// Lists non-PNG image UTIs convertible via `NSBitmapImageRep` or `NSImage::initWithData`.
     fn convertible_image_pasteboard_types() -> Vec<Retained<NSString>> {
         let mut convertible_types: Vec<Retained<NSString>> = vec![
             unsafe { Retained::from(NSPasteboardTypeTIFF) },
@@ -2342,6 +2373,7 @@ mod macos_ffi {
             NSString::from_str("public.heic"),
             NSString::from_str("public.webp"),
             NSString::from_str("com.compuserve.gif"),
+            NSString::from_str("com.adobe.pdf"),
             NSString::from_str("public.image"),
         ];
         let mut seen: HashSet<String> = convertible_types.iter().map(|s| s.to_string()).collect();
@@ -2353,120 +2385,125 @@ mod macos_ffi {
         convertible_types
     }
 
-    /// Snapshots direct PNG or raw convertible image bytes from `pasteboard` without running
-    /// synchronous `NSBitmapImageRep` PNG compression on the AppKit main thread.
-    fn snapshot_pasteboard_image_bytes(
-        pasteboard: &NSPasteboard,
-    ) -> Option<PasteboardImageSnapshot> {
-        let png_type = unsafe { NSPasteboardTypePNG };
-        if let Some(direct) = pasteboard.dataForType(png_type).filter(|d| !d.is_empty()) {
-            return Some(PasteboardImageSnapshot::Png(
-                unsafe { direct.as_bytes_unchecked() }.to_vec(),
-            ));
+    /// Converts raw bitmap or vector/container image bytes (TIFF, JPEG, PDF, HEIC, WebP, etc.)
+    /// into PNG `NSData`, falling back to `NSImage::initWithData` -> `TIFFRepresentation`.
+    pub(super) fn image_data_to_png(raw: &NSData) -> Option<Retained<NSData>> {
+        if raw.is_empty() {
+            return None;
         }
-        if let Some(items) = pasteboard.pasteboardItems() {
-            for item in items.iter() {
-                if let Some(direct) = item.dataForType(png_type).filter(|d| !d.is_empty()) {
-                    return Some(PasteboardImageSnapshot::Png(
-                        unsafe { direct.as_bytes_unchecked() }.to_vec(),
-                    ));
-                }
-            }
-        }
-
-        let convertible_types = convertible_image_pasteboard_types();
-        for ty in &convertible_types {
-            if let Some(raw) = pasteboard.dataForType(ty).filter(|d| !d.is_empty()) {
-                return Some(PasteboardImageSnapshot::RawBitmap(
-                    unsafe { raw.as_bytes_unchecked() }.to_vec(),
-                ));
-            }
-        }
-        if let Some(items) = pasteboard.pasteboardItems() {
-            for item in items.iter() {
-                for ty in &convertible_types {
-                    if let Some(raw) = item.dataForType(ty).filter(|d| !d.is_empty()) {
-                        return Some(PasteboardImageSnapshot::RawBitmap(
-                            unsafe { raw.as_bytes_unchecked() }.to_vec(),
-                        ));
-                    }
-                }
-            }
-        }
-
-        None
-    }
-
-    /// Converts raw image bytes via `NSBitmapImageRep` into PNG `NSData`.
-    fn bitmap_data_to_png(raw: &NSData) -> Option<Retained<NSData>> {
-        let rep = NSBitmapImageRep::imageRepWithData(raw)?;
         let props = NSDictionary::new();
+        if let Some(rep) = NSBitmapImageRep::imageRepWithData(raw)
+            && let Some(png) = unsafe {
+                rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
+            }
+            .filter(|data| !data.is_empty())
+        {
+            return Some(png);
+        }
+        let image = NSImage::initWithData(NSImage::alloc(), raw)?;
+        let tiff = image.TIFFRepresentation().filter(|d| !d.is_empty())?;
+        let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
         unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }
             .filter(|data| !data.is_empty())
     }
 
-    /// Extracts PNG bytes from `pasteboard` across direct PNG, convertible image UTIs (iterating all
-    /// `pasteboardItems()`), and `NSImage::initWithPasteboard` -> `TIFFRepresentation` -> PNG fallback.
-    pub(super) fn extract_pasteboard_image_png_bytes(pasteboard: &NSPasteboard) -> Option<Vec<u8>> {
+    /// Extracts PNG byte buffers for every image item on `pasteboard` (supporting multi-image drops),
+    /// checking advertised types before calling `dataForType:` and falling back to
+    /// `NSImage::initWithPasteboard` -> `TIFFRepresentation` -> PNG.
+    pub(super) fn extract_pasteboard_images_png_bytes(pasteboard: &NSPasteboard) -> Vec<Vec<u8>> {
         let png_type = unsafe { NSPasteboardTypePNG };
-        if let Some(direct) = pasteboard.dataForType(png_type).filter(|d| !d.is_empty()) {
-            return Some(unsafe { direct.as_bytes_unchecked() }.to_vec());
-        }
-        if let Some(items) = pasteboard.pasteboardItems() {
-            for item in items.iter() {
-                if let Some(direct) = item.dataForType(png_type).filter(|d| !d.is_empty()) {
-                    return Some(unsafe { direct.as_bytes_unchecked() }.to_vec());
-                }
-            }
-        }
-
+        let png_only = NSArray::from_retained_slice(&[Retained::from(png_type)]);
         let convertible_types = convertible_image_pasteboard_types();
+        let convertible_array = NSArray::from_retained_slice(&convertible_types);
 
-        for ty in &convertible_types {
-            if let Some(raw) = pasteboard.dataForType(ty).filter(|d| !d.is_empty())
-                && let Some(png) = bitmap_data_to_png(&raw)
-            {
-                return Some(unsafe { png.as_bytes_unchecked() }.to_vec());
-            }
-        }
         if let Some(items) = pasteboard.pasteboardItems() {
+            let mut images = Vec::new();
             for item in items.iter() {
+                if item.availableTypeFromArray(&png_only).is_some()
+                    && let Some(direct) = item.dataForType(png_type).filter(|d| !d.is_empty())
+                {
+                    images.push(unsafe { direct.as_bytes_unchecked() }.to_vec());
+                    continue;
+                }
+                if let Some(matched_ty) = item.availableTypeFromArray(&convertible_array)
+                    && let Some(raw) = item.dataForType(&matched_ty).filter(|d| !d.is_empty())
+                    && let Some(png) = image_data_to_png(&raw)
+                {
+                    images.push(unsafe { png.as_bytes_unchecked() }.to_vec());
+                    continue;
+                }
+                // If the first matched convertible UTI failed to decode, try any other advertised
+                // convertible UTI on this item without calling `dataForType:` on unadvertised types.
+                let advertised: HashSet<String> = item
+                    .types()
+                    .iter()
+                    .map(|ty| ty.to_string())
+                    .collect();
                 for ty in &convertible_types {
+                    if !advertised.contains(&ty.to_string()) {
+                        continue;
+                    }
                     if let Some(raw) = item.dataForType(ty).filter(|d| !d.is_empty())
-                        && let Some(png) = bitmap_data_to_png(&raw)
+                        && let Some(png) = image_data_to_png(&raw)
                     {
-                        return Some(unsafe { png.as_bytes_unchecked() }.to_vec());
+                        images.push(unsafe { png.as_bytes_unchecked() }.to_vec());
+                        break;
                     }
                 }
             }
+            if !images.is_empty() {
+                return images;
+            }
+        }
+
+        if pasteboard.availableTypeFromArray(&png_only).is_some()
+            && let Some(direct) = pasteboard.dataForType(png_type).filter(|d| !d.is_empty())
+        {
+            return vec![unsafe { direct.as_bytes_unchecked() }.to_vec()];
+        }
+
+        if let Some(matched_ty) = pasteboard.availableTypeFromArray(&convertible_array)
+            && let Some(raw) = pasteboard.dataForType(&matched_ty).filter(|d| !d.is_empty())
+            && let Some(png) = image_data_to_png(&raw)
+        {
+            return vec![unsafe { png.as_bytes_unchecked() }.to_vec()];
         }
 
         if let Some(image) = NSImage::initWithPasteboard(NSImage::alloc(), pasteboard)
             && let Some(tiff) = image.TIFFRepresentation().filter(|d| !d.is_empty())
-            && let Some(png) = bitmap_data_to_png(&tiff)
+            && let Some(png) = image_data_to_png(&tiff)
         {
-            return Some(unsafe { png.as_bytes_unchecked() }.to_vec());
+            return vec![unsafe { png.as_bytes_unchecked() }.to_vec()];
         }
 
-        None
+        Vec::new()
     }
 
-    /// Priority 3: extracts raw or convertible image bytes from `pasteboard` and writes a
-    /// timestamped `0600` `.png` in the `0700` drop cache.
-    fn materialize_pasteboard_image(
+    /// Priority 3: extracts all raw or convertible images from `pasteboard` and writes timestamped
+    /// `0600` `.png` files in the `0700` drop cache.
+    fn materialize_pasteboard_images(
         pasteboard: &NSPasteboard,
         bridge: &TerminalDropBridge,
-    ) -> Result<Option<PathBuf>, String> {
-        let Some(bytes) = extract_pasteboard_image_png_bytes(pasteboard) else {
-            return Ok(None);
-        };
-        if bytes.is_empty() {
-            return Ok(None);
+    ) -> Result<Vec<PathBuf>, String> {
+        let png_list = extract_pasteboard_images_png_bytes(pasteboard);
+        if png_list.is_empty() {
+            return Ok(Vec::new());
         }
         let cache_dir = default_drop_cache_dir().map_err(|err| err.to_string())?;
-        let path = materialize_dropped_image_png(&cache_dir, &bytes, bridge.next_image_sequence())
+        let mut paths = Vec::with_capacity(png_list.len());
+        for bytes in png_list {
+            if bytes.is_empty() {
+                continue;
+            }
+            let path = materialize_dropped_image_png(
+                &cache_dir,
+                &bytes,
+                bridge.next_image_sequence(),
+            )
             .map_err(|err| err.to_string())?;
-        Ok(Some(path))
+            paths.push(path);
+        }
+        Ok(paths)
     }
 
     /// Reads ready local file URLs from `NSPasteboard::generalPasteboard()` for `Cmd+V`.
@@ -2482,176 +2519,336 @@ mod macos_ffi {
         bridge: &TerminalDropBridge,
     ) -> Result<Vec<PathBuf>, String> {
         let pasteboard = NSPasteboard::generalPasteboard();
-        match materialize_pasteboard_image(&pasteboard, bridge)? {
-            Some(path) => Ok(vec![path]),
-            None => Ok(Vec::new()),
-        }
+        materialize_pasteboard_images(&pasteboard, bridge)
     }
 
     /// Handles `draggingEntered:` (`is_entry == true`) / `draggingUpdated:` (`is_entry == false`)
-    /// through `TerminalDropBridge`; returns `None` only when no bridge or pasteboard is attached.
+    /// directly on `GPUIView` through `TerminalDropBridge` with structured `dnd.*` diagnostics.
     unsafe fn handle_modern_drag_hover(
         this: *mut AnyObject,
         dragging_info: *mut AnyObject,
         is_entry: bool,
-    ) -> Option<NSDragOperation> {
-        let bridge = lookup_bridge(this)?;
-        let pasteboard = unsafe { dragging_pasteboard(dragging_info)? };
+    ) -> NSDragOperation {
+        let source = if is_entry {
+            "dnd.drag_entered"
+        } else {
+            "dnd.drag_updated"
+        };
+        let Some(bridge) = lookup_bridge(this) else {
+            owo_mux_core::log_session_error(
+                source,
+                None,
+                None,
+                "rejected: no TerminalDropBridge registered for NSView",
+            );
+            return NSDragOperation::None;
+        };
+        let Some(pasteboard) = (unsafe { dragging_pasteboard(dragging_info) }) else {
+            owo_mux_core::log_session_error(
+                source,
+                None,
+                None,
+                "rejected: NSDraggingInfo returned nil draggingPasteboard",
+            );
+            return NSDragOperation::None;
+        };
         let has_payload = pasteboard_has_supported_payload(&pasteboard);
-        let location = unsafe { drag_location_in_window_top_left(this, dragging_info) };
+        let location = unsafe { drag_location_in_view_top_left(this, dragging_info) };
+        let hit_target = if has_payload {
+            location.and_then(|(x, y)| bridge.hit_test_target(x, y))
+        } else {
+            None
+        };
         let accepted = bridge.evaluate_modern_drag(is_entry, has_payload, location);
-        if is_entry && !accepted {
-            let reason = if !has_payload {
-                format!(
-                    "draggingEntered rejected: unsupported pasteboard types ({})",
-                    describe_pasteboard_types(&pasteboard)
-                )
-            } else {
-                "draggingEntered rejected: no terminal or helper target can accept drops"
-                    .to_string()
-            };
-            log_drag_hover_entry_rejection(&reason);
-        }
-        Some(if accepted {
+        let op = if accepted {
             let source_mask: NSDragOperation =
                 unsafe { msg_send![dragging_info, draggingSourceOperationMask] };
             NSDragOperation(negotiate_drag_operation_bits(source_mask.0))
         } else {
             NSDragOperation::None
-        })
+        };
+
+        if is_entry {
+            let _ = record_drag_update_transition(this, accepted, hit_target);
+            if accepted {
+                owo_mux_core::log_session_error(
+                    source,
+                    None,
+                    None,
+                    &format!(
+                        "accepted=true target={hit_target:?} op={} loc={location:?} types=({})",
+                        op.0,
+                        describe_pasteboard_types(&pasteboard)
+                    ),
+                );
+            } else {
+                let reason = if !has_payload {
+                    format!(
+                        "accepted=false reason=unsupported_pasteboard_types types=({})",
+                        describe_pasteboard_types(&pasteboard)
+                    )
+                } else {
+                    "accepted=false reason=no_eligible_terminal_target".to_string()
+                };
+                log_drag_hover_entry_rejection(&reason);
+            }
+        } else if record_drag_update_transition(this, accepted, hit_target) {
+            owo_mux_core::log_session_error(
+                source,
+                None,
+                None,
+                &format!(
+                    "transition accepted={accepted} target={hit_target:?} op={} loc={location:?}",
+                    op.0
+                ),
+            );
+        }
+
+        op
     }
 
     unsafe extern "C" fn bridge_dragging_entered(
         this: *mut AnyObject,
-        sel: Sel,
+        _sel: Sel,
         dragging_info: *mut AnyObject,
     ) -> NSDragOperation {
-        if let Some(op) = unsafe { handle_modern_drag_hover(this, dragging_info, true) } {
-            return op;
-        }
-        if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.dragging_entered) {
-            unsafe { orig(this, sel, dragging_info) }
-        } else {
-            NSDragOperation::None
-        }
+        unsafe { handle_modern_drag_hover(this, dragging_info, true) }
     }
 
     unsafe extern "C" fn bridge_dragging_updated(
         this: *mut AnyObject,
-        sel: Sel,
+        _sel: Sel,
         dragging_info: *mut AnyObject,
     ) -> NSDragOperation {
-        if let Some(op) = unsafe { handle_modern_drag_hover(this, dragging_info, false) } {
-            return op;
-        }
-        if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.dragging_updated) {
-            unsafe { orig(this, sel, dragging_info) }
-        } else {
-            NSDragOperation::None
-        }
+        unsafe { handle_modern_drag_hover(this, dragging_info, false) }
     }
 
     unsafe extern "C" fn bridge_dragging_exited(
         this: *mut AnyObject,
-        sel: Sel,
-        dragging_info: *mut AnyObject,
+        _sel: Sel,
+        _dragging_info: *mut AnyObject,
     ) {
+        clear_drag_update_state(this);
         if let Some(bridge) = lookup_bridge(this) {
             bridge.set_drag_hover_target(None);
         }
-        if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.dragging_exited) {
-            unsafe { orig(this, sel, dragging_info) };
+    }
+
+    unsafe extern "C" fn bridge_prepare_for_drag_operation(
+        this: *mut AnyObject,
+        _sel: Sel,
+        dragging_info: *mut AnyObject,
+    ) -> Bool {
+        let Some(bridge) = lookup_bridge(this) else {
+            owo_mux_core::log_session_error(
+                "dnd.prepare_drop",
+                None,
+                None,
+                "prepareForDragOperation rejected: no TerminalDropBridge registered for NSView",
+            );
+            return Bool::NO;
+        };
+        let Some(pasteboard) = (unsafe { dragging_pasteboard(dragging_info) }) else {
+            owo_mux_core::log_session_error(
+                "dnd.prepare_drop",
+                None,
+                None,
+                "prepareForDragOperation rejected: nil draggingPasteboard",
+            );
+            return Bool::NO;
+        };
+        if !pasteboard_has_supported_payload(&pasteboard) {
+            owo_mux_core::log_session_error(
+                "dnd.prepare_drop",
+                None,
+                None,
+                &format!(
+                    "prepareForDragOperation rejected: unsupported pasteboard types ({})",
+                    describe_pasteboard_types(&pasteboard)
+                ),
+            );
+            return Bool::NO;
         }
+        let location = unsafe { drag_location_in_view_top_left(this, dragging_info) };
+        if location
+            .and_then(|(x, y)| bridge.hit_test_target(x, y))
+            .is_none()
+        {
+            owo_mux_core::log_session_error(
+                "dnd.prepare_drop",
+                None,
+                None,
+                &format!(
+                    "prepareForDragOperation rejected: loc={location:?} outside active terminal/helper target"
+                ),
+            );
+            return Bool::NO;
+        }
+        Bool::YES
     }
 
     unsafe extern "C" fn bridge_perform_drag_operation(
         this: *mut AnyObject,
-        sel: Sel,
+        _sel: Sel,
         dragging_info: *mut AnyObject,
     ) -> Bool {
-        if let Some(bridge) = lookup_bridge(this)
-            && let Some(pasteboard) = unsafe { dragging_pasteboard(dragging_info) }
-        {
-            bridge.set_drag_hover_target(None);
-            let Some(target) = unsafe { drag_location_in_window_top_left(this, dragging_info) }
-                .and_then(|(x, y)| bridge.hit_test_target(x, y))
-            else {
+        clear_drag_update_state(this);
+        let Some(bridge) = lookup_bridge(this) else {
+            owo_mux_core::log_session_error(
+                "dnd.perform_drop",
+                None,
+                None,
+                "performDragOperation rejected: no TerminalDropBridge registered for NSView",
+            );
+            return Bool::NO;
+        };
+        let Some(pasteboard) = (unsafe { dragging_pasteboard(dragging_info) }) else {
+            owo_mux_core::log_session_error(
+                "dnd.perform_drop",
+                None,
+                None,
+                "performDragOperation rejected: nil draggingPasteboard",
+            );
+            return Bool::NO;
+        };
+
+        bridge.set_drag_hover_target(None);
+        let location = unsafe { drag_location_in_view_top_left(this, dragging_info) };
+        let Some(target) = location.and_then(|(x, y)| bridge.hit_test_target(x, y)) else {
+            owo_mux_core::log_session_error(
+                "dnd.perform_drop",
+                None,
+                None,
+                &format!(
+                    "performDragOperation rejected: loc={location:?} outside active terminal/helper target"
+                ),
+            );
+            return Bool::NO;
+        };
+
+        let has_file_promises = pasteboard_has_file_promises(&pasteboard);
+        let file_url_paths = filter_ready_file_url_paths(
+            extract_file_url_paths(&pasteboard),
+            has_file_promises,
+        );
+        let ready_url_count = file_url_paths.len();
+
+        // Always inspect file promises even when ready file URLs exist so mixed drags collect both.
+        match start_file_promise_materialization(
+            &pasteboard,
+            &bridge,
+            target,
+            file_url_paths.clone(),
+        ) {
+            Ok(true) => {
                 owo_mux_core::log_session_error(
                     "dnd.perform_drop",
                     None,
                     None,
-                    "performDragOperation rejected: drop location outside active terminal/helper target",
+                    &format!(
+                        "accepted=true target={target:?} mode=promises ready_urls={ready_url_count}"
+                    ),
                 );
-                return Bool::NO;
-            };
-
-            let has_file_promises = pasteboard_has_file_promises(&pasteboard);
-            let file_url_paths = filter_ready_file_url_paths(
-                extract_file_url_paths(&pasteboard),
-                has_file_promises,
-            );
-            if !file_url_paths.is_empty() {
-                bridge.push_resolved_drop(target, file_url_paths);
                 return Bool::YES;
             }
-
-            match start_file_promise_materialization(&pasteboard, &bridge, target) {
-                Ok(true) => return Bool::YES,
-                Ok(false) => {}
-                Err(err) => {
-                    bridge.push_drop_error(err);
-                    return Bool::NO;
-                }
-            }
-
-            match materialize_pasteboard_image(&pasteboard, &bridge) {
-                Ok(Some(image_path)) => {
-                    bridge.push_resolved_drop(target, vec![image_path]);
-                    return Bool::YES;
-                }
-                Ok(None) => {
-                    let types = describe_pasteboard_types(&pasteboard);
+            Ok(false) => {
+                if !file_url_paths.is_empty() {
                     owo_mux_core::log_session_error(
                         "dnd.perform_drop",
                         None,
                         None,
                         &format!(
-                            "performDragOperation yielded no file URLs, file promises, or image bytes (pasteboard types: {types})"
+                            "accepted=true target={target:?} mode=file_urls count={ready_url_count}"
                         ),
                     );
-                    return Bool::NO;
+                    bridge.push_resolved_drop(target, file_url_paths);
+                    return Bool::YES;
                 }
-                Err(err) => {
+            }
+            Err(err) => {
+                owo_mux_core::log_session_error(
+                    "dnd.perform_drop",
+                    None,
+                    None,
+                    &format!(
+                        "promise start failed target={target:?} ready_urls={ready_url_count} err={err}"
+                    ),
+                );
+                if !file_url_paths.is_empty() {
+                    bridge.push_resolved_drop(target, file_url_paths);
                     bridge.push_drop_error(err);
-                    return Bool::NO;
+                    return Bool::YES;
                 }
+                bridge.push_drop_error(err);
+                return Bool::NO;
             }
         }
 
-        if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.perform_drag_operation) {
-            unsafe { orig(this, sel, dragging_info) }
-        } else {
-            Bool::NO
+        match materialize_pasteboard_images(&pasteboard, &bridge) {
+            Ok(image_paths) if !image_paths.is_empty() => {
+                owo_mux_core::log_session_error(
+                    "dnd.perform_drop",
+                    None,
+                    None,
+                    &format!(
+                        "accepted=true target={target:?} mode=raw_images count={}",
+                        image_paths.len()
+                    ),
+                );
+                bridge.push_resolved_drop(target, image_paths);
+                Bool::YES
+            }
+            Ok(_) => {
+                let types = describe_pasteboard_types(&pasteboard);
+                owo_mux_core::log_session_error(
+                    "dnd.perform_drop",
+                    None,
+                    None,
+                    &format!(
+                        "performDragOperation yielded no file URLs, file promises, or image bytes (pasteboard types: {types})"
+                    ),
+                );
+                Bool::NO
+            }
+            Err(err) => {
+                owo_mux_core::log_session_error(
+                    "dnd.perform_drop",
+                    None,
+                    None,
+                    &format!("raw image materialization failed target={target:?} err={err}"),
+                );
+                bridge.push_drop_error(err);
+                Bool::NO
+            }
         }
     }
 
     unsafe extern "C" fn bridge_conclude_drag_operation(
         this: *mut AnyObject,
-        sel: Sel,
-        dragging_info: *mut AnyObject,
+        _sel: Sel,
+        _dragging_info: *mut AnyObject,
     ) {
+        clear_drag_update_state(this);
         if let Some(bridge) = lookup_bridge(this) {
             bridge.set_drag_hover_target(None);
         }
-        if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.conclude_drag_operation)
-        {
-            unsafe { orig(this, sel, dragging_info) };
+    }
+
+    unsafe extern "C" fn bridge_dragging_ended(
+        this: *mut AnyObject,
+        _sel: Sel,
+        _dragging_info: *mut AnyObject,
+    ) {
+        clear_drag_update_state(this);
+        if let Some(bridge) = lookup_bridge(this) {
+            bridge.set_drag_hover_target(None);
         }
     }
 
-    /// Live macOS `NSWindow` drag-and-drop bridge registration removed cleanly on `Drop`.
+    /// Live macOS `NSView` (`GPUIView`) zero-swizzle drag-and-drop bridge registration removed cleanly on `Drop`.
     pub(super) struct MacosTerminalDropObserver {
-        window_key: usize,
+        view_key: usize,
+        ns_view: Option<Retained<NSView>>,
         bridge: Arc<TerminalDropBridge>,
     }
 
@@ -2669,7 +2866,17 @@ mod macos_ffi {
                 );
                 return None;
             };
-            let Some(ns_window) = ns_window_from_view_ptr(ns_view_ptr) else {
+            let Some(view_ptr) = NonNull::new(ns_view_ptr.cast::<NSView>()) else {
+                owo_mux_core::log_session_error(
+                    "dnd.attach",
+                    None,
+                    None,
+                    "MacosTerminalDropObserver::attach received null NSView pointer",
+                );
+                return None;
+            };
+            let ns_view: &NSView = unsafe { view_ptr.as_ref() };
+            let Some(ns_window) = ns_view.window() else {
                 owo_mux_core::log_session_error(
                     "dnd.attach",
                     None,
@@ -2678,28 +2885,53 @@ mod macos_ffi {
                 );
                 return None;
             };
-            install_window_drag_hooks(&ns_window);
 
-            let window_key = (&*ns_window as *const NSWindow) as usize;
-            window_drop_bridges()
+            // Release GPUI's per-instance NSWindow dragged-types registration so AppKit routes
+            // drags directly to GPUIView without swizzling any NSWindow method.
+            ns_window.unregisterDraggedTypes();
+            install_view_drag_hooks(ns_view);
+
+            let view_key = (ns_view as *const NSView) as usize;
+            view_drop_bridges()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(window_key, Arc::clone(&bridge));
+                .insert(view_key, Arc::clone(&bridge));
 
             let registered = supported_drag_types();
-            ns_window.registerForDraggedTypes(&registered);
+            ns_view.registerForDraggedTypes(&registered);
 
-            Some(Self { window_key, bridge })
+            Some(Self {
+                view_key,
+                ns_view: Some(Retained::from(ns_view)),
+                bridge,
+            })
         }
     }
 
     impl Drop for MacosTerminalDropObserver {
         fn drop(&mut self) {
             self.bridge.set_drag_hover_target(None);
-            window_drop_bridges()
+            view_drop_bridges()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&self.window_key);
+                .remove(&self.view_key);
+            last_drag_update_state()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.view_key);
+            if let Some(ns_view) = self.ns_view.take() {
+                if MainThreadMarker::new().is_some() {
+                    ns_view.unregisterDraggedTypes();
+                    drop(ns_view);
+                } else {
+                    let raw_view = Retained::into_raw(ns_view) as usize;
+                    dispatch_main_async(move || {
+                        if let Some(view) = unsafe { Retained::from_raw(raw_view as *mut NSView) } {
+                            view.unregisterDraggedTypes();
+                        }
+                    });
+                }
+            }
         }
     }
 }
@@ -2713,8 +2945,8 @@ mod tests {
     use owo_mux_core::{CoreError, ExternalAppTarget, SessionId};
 
     use super::{
-        CocoaRect, FrontmostAppInfo, InFlightPromiseRetainer, PromiseBatchStep, StageLocalBounds,
-        StageRectHub, TerminalDropBridge, TerminalDropTarget, TopLeftScreenRect,
+        CocoaRect, FrontmostAppInfo, PromiseBatchCoordinator, PromiseBatchOutcome,
+        StageLocalBounds, StageRectHub, TerminalDropBridge, TerminalDropTarget, TopLeftScreenRect,
         WindowStageMetrics, cocoa_window_and_stage_to_top_left_screen_rect, compute_mux_frontmost,
         expected_promise_callbacks_for_file_names, filter_ready_file_url_paths,
         is_transient_promise_path, negotiate_drag_operation_bits, validate_cg_window_id,
@@ -3220,7 +3452,7 @@ mod tests {
     }
 
     #[test]
-    fn transient_promise_url_filter_excludes_screencapture_and_missing_paths()
+    fn transient_promise_url_filter_broadens_nsird_container_tmp_and_preserves_broken_symlinks()
     -> Result<(), std::io::Error> {
         assert!(is_transient_promise_path(std::path::Path::new(
             "/var/folders/xx/T/TemporaryItems/NSIRD_screencaptureui_abc/Screenshot.png"
@@ -3228,8 +3460,24 @@ mod tests {
         assert!(is_transient_promise_path(std::path::Path::new(
             "/var/folders/xx/T/screencaptureui/Screenshot.png"
         )));
+        assert!(is_transient_promise_path(std::path::Path::new(
+            "/var/folders/xx/T/NSIRD_Mail_xyz/Attachment.pdf"
+        )));
+        assert!(is_transient_promise_path(std::path::Path::new(
+            "/Users/me/Library/Containers/com.apple.mail/Data/tmp/Attachment.pdf"
+        )));
+        assert!(is_transient_promise_path(std::path::Path::new(
+            "/Users/me/Library/Group Containers/group.com.apple.notes/tmp/Note.png"
+        )));
         assert!(!is_transient_promise_path(std::path::Path::new(
             "/Users/me/Desktop/Screenshot.png"
+        )));
+        // Plain /tmp or project tmp (outside macOS Containers) must not be treated as container tmp.
+        assert!(!is_transient_promise_path(std::path::Path::new(
+            "/tmp/Screenshot.png"
+        )));
+        assert!(!is_transient_promise_path(std::path::Path::new(
+            "/Users/me/projects/app/tmp/Screenshot.png"
         )));
         // Sibling directory names and filenames containing substrings must not falsely match.
         assert!(!is_transient_promise_path(std::path::Path::new(
@@ -3252,10 +3500,8 @@ mod tests {
 
         // An existing file under a TemporaryItems directory is kept when no file promise is present,
         // and deferred only when the pasteboard advertises a file promise.
-        let temp_dir = std::env::temp_dir().join(format!(
-            "owo-dnd-test-{}/TemporaryItems",
-            std::process::id()
-        ));
+        let test_root = std::env::temp_dir().join(format!("owo-dnd-test-{}", std::process::id()));
+        let temp_dir = test_root.join("TemporaryItems");
         std::fs::create_dir_all(&temp_dir)?;
         let temp_file = temp_dir.join("real-file.txt");
         std::fs::write(&temp_file, b"ok")?;
@@ -3266,14 +3512,26 @@ mod tests {
         );
         assert!(filter_ready_file_url_paths(vec![temp_file.clone()], true).is_empty());
 
-        let _ = std::fs::remove_dir_all(
-            std::env::temp_dir().join(format!("owo-dnd-test-{}", std::process::id())),
-        );
+        // Broken symlinks exist via symlink_metadata and must not be silently dropped.
+        #[cfg(unix)]
+        {
+            let broken_link = test_root.join("broken-symlink.txt");
+            let _ = std::fs::remove_file(&broken_link);
+            std::os::unix::fs::symlink("/nonexistent/target/for/broken/link", &broken_link)?;
+            assert!(!broken_link.exists());
+            assert_eq!(
+                filter_ready_file_url_paths(vec![broken_link.clone()], false),
+                vec![broken_link]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&test_root);
         Ok(())
     }
 
     #[test]
-    fn in_flight_promise_retainer_watchdog_flushes_and_releases_on_timeout() {
+    fn promise_batch_coordinator_watchdog_flushes_and_ignores_late_callbacks_after_expiry()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -3285,48 +3543,69 @@ mod tests {
         }
 
         let dropped = Arc::new(AtomicUsize::new(0));
-        let retainer = Arc::new(InFlightPromiseRetainer::new(
+        let coordinator = Arc::new(PromiseBatchCoordinator::new(
             2,
+            vec![PathBuf::from("/tmp/initial-ready.txt")],
             DropCounter(Arc::clone(&dropped)),
         ));
         let (tx, rx) = mpsc::channel();
-        retainer.spawn_watchdog(Duration::from_millis(30), move || {
-            let _ = tx.send(());
+        coordinator.spawn_watchdog(Duration::from_millis(30), move |expired| {
+            drop(expired.retained);
+            let _ = tx.send(expired.paths);
         });
 
         // Deliver only 1 of 2 expected callbacks, then let the watchdog expire.
-        assert_eq!(retainer.finish_one(), PromiseBatchStep::Pending);
-        assert!(retainer.is_retained());
+        assert!(matches!(
+            coordinator.record_callback(Some(PathBuf::from("/tmp/promise-1.png")), None),
+            PromiseBatchOutcome::Pending
+        ));
+        assert!(coordinator.is_retained());
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
 
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(()));
-        assert!(!retainer.is_retained());
-        assert!(retainer.is_completed());
+        let flushed = rx.recv_timeout(Duration::from_secs(2))?;
+        assert_eq!(
+            flushed,
+            vec![
+                PathBuf::from("/tmp/initial-ready.txt"),
+                PathBuf::from("/tmp/promise-1.png"),
+            ]
+        );
+        assert!(!coordinator.is_retained());
+        assert!(coordinator.is_completed());
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
 
-        // Any late callback after timeout must return Overflow without double-dropping.
-        assert_eq!(retainer.finish_one(), PromiseBatchStep::Overflow);
+        // Late callbacks after watchdog expiry must return ExpiredIgnored (never double-drop).
+        assert!(matches!(
+            coordinator.record_callback(Some(PathBuf::from("/tmp/late-promise-2.png")), None),
+            PromiseBatchOutcome::ExpiredIgnored
+        ));
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[test]
-    fn in_flight_promise_retainer_watchdog_does_not_fire_after_normal_completion() {
+    fn promise_batch_coordinator_watchdog_does_not_fire_after_normal_completion() {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let retainer = Arc::new(InFlightPromiseRetainer::new(1, ()));
+        let coordinator = Arc::new(PromiseBatchCoordinator::new(1, Vec::new(), ()));
         let (tx, rx) = mpsc::channel();
-        retainer.spawn_watchdog(Duration::from_millis(40), move || {
+        coordinator.spawn_watchdog(Duration::from_millis(40), move |_| {
             let _ = tx.send(());
         });
 
-        assert_eq!(retainer.finish_one(), PromiseBatchStep::Completed);
-        assert!(retainer.is_completed());
+        assert!(matches!(
+            coordinator.record_callback(Some(PathBuf::from("/tmp/ok.png")), None),
+            PromiseBatchOutcome::Completed { .. }
+        ));
+        assert!(coordinator.is_completed());
         assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
     }
 
     #[test]
-    fn in_flight_promise_retainer_keeps_resources_alive_until_final_callback() {
+    fn promise_batch_coordinator_collects_mixed_and_concurrent_callbacks_atomically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Debug)]
         struct DropCounter(Arc<AtomicUsize>);
         impl Drop for DropCounter {
             fn drop(&mut self) {
@@ -3335,46 +3614,88 @@ mod tests {
         }
 
         let dropped = Arc::new(AtomicUsize::new(0));
-        let retainer = InFlightPromiseRetainer::new(3, DropCounter(Arc::clone(&dropped)));
-        assert!(retainer.is_retained());
+        let coordinator = PromiseBatchCoordinator::new(
+            3,
+            vec![PathBuf::from("/tmp/ready-0.txt")],
+            DropCounter(Arc::clone(&dropped)),
+        );
+        assert!(coordinator.is_retained());
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
 
-        assert_eq!(retainer.finish_one(), PromiseBatchStep::Pending);
-        assert!(retainer.is_retained());
-        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            coordinator.record_callback(Some(PathBuf::from("/tmp/p1.png")), None),
+            PromiseBatchOutcome::Pending
+        ));
+        assert!(coordinator.is_retained());
 
-        assert_eq!(retainer.finish_one(), PromiseBatchStep::Pending);
-        assert!(retainer.is_retained());
-        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            coordinator.record_callback(Some(PathBuf::from("/tmp/p2.png")), None),
+            PromiseBatchOutcome::Pending
+        ));
+        assert!(coordinator.is_retained());
 
-        assert_eq!(retainer.finish_one(), PromiseBatchStep::Completed);
-        assert!(!retainer.is_retained());
+        let outcome = coordinator.record_callback(Some(PathBuf::from("/tmp/p3.png")), None);
+        let PromiseBatchOutcome::Completed {
+            paths,
+            first_error,
+            retained,
+        } = outcome
+        else {
+            return Err(format!("expected Completed, got {outcome:?}").into());
+        };
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/tmp/ready-0.txt"),
+                PathBuf::from("/tmp/p1.png"),
+                PathBuf::from("/tmp/p2.png"),
+                PathBuf::from("/tmp/p3.png"),
+            ]
+        );
+        assert_eq!(first_error, None);
+        assert!(retained.is_some());
+        drop(retained);
+        assert!(!coordinator.is_retained());
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
 
-        assert_eq!(retainer.finish_one(), PromiseBatchStep::Overflow);
+        // Extra callback after normal (non-expired) completion yields Overflow.
+        assert!(matches!(
+            coordinator.record_callback(Some(PathBuf::from("/tmp/extra.png")), None),
+            PromiseBatchOutcome::Overflow(Some(ref p)) if p == &PathBuf::from("/tmp/extra.png")
+        ));
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[test]
     fn promise_expected_callbacks_ignores_multiple_file_types_and_completes_on_first_callback() {
-        // Multi-UTI NSFilePromiseReceiver (e.g. fileTypes = ["public.png", "public.image"])
-        // with empty or single fileNames must expect exactly 1 callback and complete immediately.
         for file_names_len in [0usize, 1usize] {
             let expected = expected_promise_callbacks_for_file_names(file_names_len);
             assert_eq!(expected, 1);
-            let retainer = InFlightPromiseRetainer::new(expected, ());
-            assert_eq!(retainer.finish_one(), PromiseBatchStep::Completed);
-            assert!(!retainer.is_retained());
+            let coordinator = PromiseBatchCoordinator::new(expected, Vec::new(), ());
+            assert!(matches!(
+                coordinator.record_callback(Some(PathBuf::from("/tmp/a.png")), None),
+                PromiseBatchOutcome::Completed { .. }
+            ));
+            assert!(!coordinator.is_retained());
         }
 
-        // Multiple promised files expect one callback per file name.
         let expected_multi = expected_promise_callbacks_for_file_names(3);
         assert_eq!(expected_multi, 3);
-        let retainer = InFlightPromiseRetainer::new(expected_multi, ());
-        assert_eq!(retainer.finish_one(), PromiseBatchStep::Pending);
-        assert_eq!(retainer.finish_one(), PromiseBatchStep::Pending);
-        assert_eq!(retainer.finish_one(), PromiseBatchStep::Completed);
-        assert!(!retainer.is_retained());
+        let coordinator = PromiseBatchCoordinator::new(expected_multi, Vec::new(), ());
+        assert!(matches!(
+            coordinator.record_callback(Some(PathBuf::from("/tmp/1.png")), None),
+            PromiseBatchOutcome::Pending
+        ));
+        assert!(matches!(
+            coordinator.record_callback(Some(PathBuf::from("/tmp/2.png")), None),
+            PromiseBatchOutcome::Pending
+        ));
+        assert!(matches!(
+            coordinator.record_callback(Some(PathBuf::from("/tmp/3.png")), None),
+            PromiseBatchOutcome::Completed { .. }
+        ));
+        assert!(!coordinator.is_retained());
     }
 
     #[cfg(target_os = "macos")]
@@ -3444,5 +3765,65 @@ mod tests {
             vec![PathBuf::from("/tmp/screenshot 1.png")]
         );
         let _: () = unsafe { objc2::msg_send![&*pb_url, releaseGlobally] };
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pasteboard_extracts_multiple_raw_images_and_decodes_pdf_via_nsimage_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use objc2::rc::Retained;
+        use objc2::runtime::ProtocolObject;
+        use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypePNG, NSPasteboardWriting};
+        use objc2_foundation::{NSArray, NSData};
+
+        fn make_1x1_png(rgba: [u8; 4]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let mut out = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut out, 1, 1);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header()?;
+                writer.write_image_data(&rgba)?;
+            }
+            Ok(out)
+        }
+
+        let png_a = make_1x1_png([255, 0, 0, 255])?;
+        let png_b = make_1x1_png([0, 255, 0, 255])?;
+        let png_type = unsafe { NSPasteboardTypePNG };
+
+        let item_a = NSPasteboardItem::new();
+        assert!(item_a.setData_forType(&NSData::with_bytes(&png_a), png_type));
+        let item_b = NSPasteboardItem::new();
+        assert!(item_b.setData_forType(&NSData::with_bytes(&png_b), png_type));
+
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let writers: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = vec![
+            ProtocolObject::from_retained(item_a),
+            ProtocolObject::from_retained(item_b),
+        ];
+        let items_array = NSArray::from_retained_slice(&writers);
+        assert!(pb.writeObjects(&items_array));
+
+        let extracted = super::macos_ffi::extract_pasteboard_images_png_bytes(&pb);
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0], png_a);
+        assert_eq!(extracted[1], png_b);
+        let _: () = unsafe { objc2::msg_send![&*pb, releaseGlobally] };
+
+        // Minimal valid 1-page PDF (not directly decodable by NSBitmapImageRep::imageRepWithData)
+        // must decode to PNG via the NSImage::initWithData -> TIFFRepresentation fallback.
+        let minimal_pdf = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >> endobj\n\
+xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n\
+trailer << /Size 4 /Root 1 0 R >>\nstartxref\n183\n%%EOF\n";
+        let pdf_data = NSData::with_bytes(minimal_pdf);
+        let decoded_png = super::macos_ffi::image_data_to_png(&pdf_data)
+            .ok_or("PDF must decode to PNG via NSImage::initWithData fallback")?;
+        let decoded_bytes = unsafe { decoded_png.as_bytes_unchecked() };
+        assert!(decoded_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        Ok(())
     }
 }

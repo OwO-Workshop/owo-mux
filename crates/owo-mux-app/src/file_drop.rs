@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_mux_core::{
     DropPathError, RemoteHostConfig, build_ssh_multiplexed_command_args, format_shell_path,
@@ -22,10 +22,17 @@ pub const DROP_STAGING_SUBDIR: &str = "owo-mux-drops";
 const REMOTE_DROP_DIR_MARKER: &str = "OWO_MUX_DROP_DIR:";
 /// First numeric subdirectory name used when a drop contains colliding basenames (`2/`, `3/`, ...).
 const FIRST_COLLISION_SLOT_INDEX: u64 = 2;
-/// Maximum stderr bytes captured from local `tar` for diagnostics to keep memory usage bounded.
+/// Maximum stderr bytes captured from local `tar` and remote `ssh` for diagnostics to keep memory usage bounded.
 const MAX_TRANSFER_STDERR_BYTES: u64 = 16 * 1024;
+/// Maximum stdout bytes captured from remote `ssh` staging commands (which only emit `OWO_MUX_DROP_DIR:<path>`).
+const MAX_TRANSFER_STDOUT_BYTES: u64 = 64 * 1024;
 /// Maximum total payload size (256 MiB) allowed for a single remote SSH drop transfer.
 pub const MAX_REMOTE_DROP_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
+/// Default wall-clock timeout for a remote SSH `tar` staging transfer so wedged `ControlPersist`
+/// connections fail cleanly instead of hanging forever.
+pub const DEFAULT_REMOTE_DROP_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Poll interval while waiting for remote transfer child processes against the wall-clock deadline.
+const TRANSFER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Maximum age (24 hours) for cached materialized drop files before best-effort pruning.
 const DROP_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -519,12 +526,36 @@ pub fn stage_dropped_paths_to_remote(
     )
 }
 
-/// Validates local sources (`PROG-064`) and streams `tar` archives into receiver commands built by `build_receiver`.
+/// Validates local sources (`PROG-064`) and streams `tar` archives into receiver commands built by `build_receiver`
+/// using `DEFAULT_REMOTE_DROP_TRANSFER_TIMEOUT`.
 pub fn stage_dropped_paths_with_executor<F>(
     paths: &[PathBuf],
     host_display_label: &str,
     drop_id: &str,
     custom_staging_dir: Option<&str>,
+    build_receiver: F,
+) -> Result<StagedRemoteDrop, FileDropError>
+where
+    F: FnMut(&str) -> Command,
+{
+    stage_dropped_paths_with_executor_timeout(
+        paths,
+        host_display_label,
+        drop_id,
+        custom_staging_dir,
+        DEFAULT_REMOTE_DROP_TRANSFER_TIMEOUT,
+        build_receiver,
+    )
+}
+
+/// Validates local sources (`PROG-064`) and streams `tar` archives into receiver commands built by `build_receiver`,
+/// enforcing an overall wall-clock `timeout` across all staging batches.
+pub fn stage_dropped_paths_with_executor_timeout<F>(
+    paths: &[PathBuf],
+    host_display_label: &str,
+    drop_id: &str,
+    custom_staging_dir: Option<&str>,
+    timeout: Duration,
     mut build_receiver: F,
 ) -> Result<StagedRemoteDrop, FileDropError>
 where
@@ -532,16 +563,19 @@ where
 {
     let entries = plan_drop_entries(paths)?;
     validate_local_sources(paths)?;
+    let deadline = Instant::now() + timeout;
 
     let primary_script = build_remote_staging_script(drop_id, custom_staging_dir)?;
     let primary_batch: Vec<&StagedDropEntry> = entries
         .iter()
         .filter(|entry| entry.slot_subdir.is_none())
         .collect();
-    let primary_stdout = stream_tar_batch(
+    let primary_stdout = stream_tar_batch_with_deadline(
         &primary_batch,
         host_display_label,
         build_receiver(&primary_script),
+        deadline,
+        timeout,
     )?;
     let remote_drop_dir =
         parse_remote_staging_dir(&primary_stdout).ok_or_else(|| FileDropError::TransferFailed {
@@ -552,7 +586,13 @@ where
     for entry in &entries {
         if let Some(slot_subdir) = entry.slot_subdir.as_deref() {
             let sub_script = build_remote_subdir_extract_script(&remote_drop_dir, slot_subdir)?;
-            let _ = stream_tar_batch(&[entry], host_display_label, build_receiver(&sub_script))?;
+            let _ = stream_tar_batch_with_deadline(
+                &[entry],
+                host_display_label,
+                build_receiver(&sub_script),
+                deadline,
+                timeout,
+            )?;
         }
     }
 
@@ -651,12 +691,22 @@ fn accumulate_dir_bytes(
     Ok(())
 }
 
-/// Pipes `tar -H -cf -` for `batch` directly into `receiver`'s stdin without deadlocking on pipe FDs or stderr.
-fn stream_tar_batch(
+/// Pipes `tar -H -cf -` for `batch` directly into `receiver`'s stdin without deadlocking on pipe FDs or stderr,
+/// killing and reaping both child processes if `deadline` elapses.
+fn stream_tar_batch_with_deadline(
     batch: &[&StagedDropEntry],
     host_display_label: &str,
     mut receiver: Command,
+    deadline: Instant,
+    timeout: Duration,
 ) -> Result<String, FileDropError> {
+    if Instant::now() >= deadline {
+        return Err(FileDropError::TransferFailed {
+            host: host_display_label.to_string(),
+            message: format!("remote drop transfer timed out after {}ms", timeout.as_millis()),
+        });
+    }
+
     let tar_args = build_local_tar_args(batch);
     let mut tar_child = Command::new("tar")
         .env("COPYFILE_DISABLE", "1")
@@ -680,7 +730,7 @@ fn stream_tar_batch(
     };
     let tar_stderr = tar_child.stderr.take();
 
-    let receiver_child = match receiver
+    let mut receiver_child = match receiver
         .stdin(Stdio::from(tar_stdout))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -699,38 +749,125 @@ fn stream_tar_batch(
     };
     drop(receiver);
 
-    let (receiver_result, tar_status_result, tar_stderr_bytes) = std::thread::scope(|scope| {
-        let stderr_reader = scope.spawn(move || -> Vec<u8> {
-            apply_thread_qos(ThreadQosClass::Background);
-            let mut buffer = Vec::new();
-            if let Some(reader) = tar_stderr {
-                let _ = reader
-                    .take(MAX_TRANSFER_STDERR_BYTES)
-                    .read_to_end(&mut buffer);
-            }
-            buffer
+    let receiver_stdout = receiver_child.stdout.take();
+    let receiver_stderr = receiver_child.stderr.take();
+
+    let (receiver_status_result, receiver_stdout_bytes, receiver_stderr_bytes, tar_status_result, tar_stderr_bytes) =
+        std::thread::scope(|scope| {
+            let tar_stderr_reader = scope.spawn(move || -> Vec<u8> {
+                apply_thread_qos(ThreadQosClass::Background);
+                let mut buffer = Vec::new();
+                if let Some(reader) = tar_stderr {
+                    let _ = reader
+                        .take(MAX_TRANSFER_STDERR_BYTES)
+                        .read_to_end(&mut buffer);
+                }
+                buffer
+            });
+            let recv_stdout_reader = scope.spawn(move || -> Vec<u8> {
+                apply_thread_qos(ThreadQosClass::Background);
+                let mut buffer = Vec::new();
+                if let Some(reader) = receiver_stdout {
+                    let _ = reader
+                        .take(MAX_TRANSFER_STDOUT_BYTES)
+                        .read_to_end(&mut buffer);
+                }
+                buffer
+            });
+            let recv_stderr_reader = scope.spawn(move || -> Vec<u8> {
+                apply_thread_qos(ThreadQosClass::Background);
+                let mut buffer = Vec::new();
+                if let Some(reader) = receiver_stderr {
+                    let _ = reader
+                        .take(MAX_TRANSFER_STDERR_BYTES)
+                        .read_to_end(&mut buffer);
+                }
+                buffer
+            });
+
+            let mut timed_out = false;
+            let receiver_status = loop {
+                match receiver_child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            timed_out = true;
+                            let _ = receiver_child.kill();
+                            let _ = tar_child.kill();
+                            let _ = receiver_child.wait();
+                            let _ = tar_child.wait();
+                            break Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!(
+                                    "remote drop transfer timed out after {}ms",
+                                    timeout.as_millis()
+                                ),
+                            ));
+                        }
+                        let remaining = deadline.saturating_duration_since(now);
+                        std::thread::sleep(remaining.min(TRANSFER_POLL_INTERVAL));
+                    }
+                    Err(err) => {
+                        let _ = receiver_child.kill();
+                        let _ = tar_child.kill();
+                        let _ = receiver_child.wait();
+                        let _ = tar_child.wait();
+                        break Err(err);
+                    }
+                }
+            };
+
+            let tar_status = if timed_out {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "local tar killed after remote transfer timeout",
+                ))
+            } else {
+                let receiver_failed = receiver_status
+                    .as_ref()
+                    .map_or(true, |status| !status.success());
+                if receiver_failed {
+                    let _ = tar_child.kill();
+                }
+                loop {
+                    match tar_child.try_wait() {
+                        Ok(Some(status)) => break Ok(status),
+                        Ok(None) => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                let _ = tar_child.kill();
+                                let _ = tar_child.wait();
+                                break Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    format!(
+                                        "local tar timed out after {}ms",
+                                        timeout.as_millis()
+                                    ),
+                                ));
+                            }
+                            let remaining = deadline.saturating_duration_since(now);
+                            std::thread::sleep(remaining.min(TRANSFER_POLL_INTERVAL));
+                        }
+                        Err(err) => break Err(err),
+                    }
+                }
+            };
+
+            let recv_out = recv_stdout_reader.join().unwrap_or_default();
+            let recv_err = recv_stderr_reader.join().unwrap_or_default();
+            let tar_err = tar_stderr_reader.join().unwrap_or_default();
+            (receiver_status, recv_out, recv_err, tar_status, tar_err)
         });
 
-        let receiver_out = receiver_child.wait_with_output();
-        let receiver_failed = receiver_out
-            .as_ref()
-            .map_or(true, |output| !output.status.success());
-        if receiver_failed {
-            let _ = tar_child.kill();
-        }
-        let tar_status = tar_child.wait();
-        let stderr_bytes = stderr_reader.join().unwrap_or_default();
-        (receiver_out, tar_status, stderr_bytes)
-    });
-
-    let receiver_output = receiver_result.map_err(|err| FileDropError::TransferFailed {
+    let receiver_status = receiver_status_result.map_err(|err| FileDropError::TransferFailed {
         host: host_display_label.to_string(),
         message: err.to_string(),
     })?;
 
-    if !receiver_output.status.success() {
-        let remote_detail = extract_output_detail(&receiver_output.stderr, &receiver_output.stdout)
-            .unwrap_or_else(|| format!("remote transfer exited with {}", receiver_output.status));
+    if !receiver_status.success() {
+        let remote_detail = extract_output_detail(&receiver_stderr_bytes, &receiver_stdout_bytes)
+            .unwrap_or_else(|| format!("remote transfer exited with {receiver_status}"));
         let detail = match extract_output_detail(&tar_stderr_bytes, &[]) {
             Some(local_detail) => format!("{remote_detail} (local tar: {local_detail})"),
             None => remote_detail,
@@ -754,7 +891,7 @@ fn stream_tar_batch(
         });
     }
 
-    Ok(String::from_utf8_lossy(&receiver_output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&receiver_stdout_bytes).into_owned())
 }
 
 /// Validates that `drop_id` is a non-empty ASCII `[A-Za-z0-9_-]+` directory segment.
