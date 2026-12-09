@@ -249,7 +249,7 @@ def query_tmux_panes(
 ) -> tuple[list[dict[str, Any]], str | None]:
     if not tmux_bin:
         return [], None
-    cmd = [tmux_bin]
+    cmd = [tmux_bin, "-u"]
     if socket_name:
         cmd.extend(["-L", socket_name])
     # -s lists panes across all windows in the session; `=` disables prefix matching against personal sessions.

@@ -593,7 +593,7 @@ impl LocalTmuxTransport {
         Ok(())
     }
 
-    /// Spawns a local piped `tmux -L <socket> -f /dev/null -C new-session -A -s <session>` control client.
+    /// Spawns a local piped `tmux -L <socket> -f /dev/null -u -C new-session -A -s <session>` control client.
     fn spawn_connection(&self) -> Result<TmuxTransportConnection, CoreError> {
         let mut command = Command::new(&self.tmux_binary);
         command
@@ -602,6 +602,7 @@ impl LocalTmuxTransport {
                 &self.socket_name,
                 "-f",
                 "/dev/null",
+                "-u",
                 "-C",
                 "new-session",
                 "-A",
