@@ -277,6 +277,44 @@ const DEFAULT_RUNBOOK_POPOVER_ANCHOR_X_PX: f32 = 960.0;
 const DEFAULT_RUNBOOK_POPOVER_ANCHOR_Y_PX: f32 = 220.0;
 /// Periodic liveness check cadence (ms) active strictly while at least one adopted PTY Session tracks an external app PID (0 Hz when none exist).
 const ADOPTED_EXTERNAL_PID_CHECK_INTERVAL_MS: u64 = 1_000;
+/// Minimum cooldown in milliseconds between background `OwO Speak.app` launch attempts.
+const OWO_SPEAK_LAUNCH_COOLDOWN_MS: u64 = 5_000;
+/// Delay in milliseconds before re-polling `OwO Speak` `control.sock` after launching `OwO Speak.app`.
+const OWO_SPEAK_LAUNCH_REPOLL_DELAY_MS: u64 = 1_500;
+/// macOS application bundle name passed to `/usr/bin/open -g -a`.
+const OWO_SPEAK_APP_NAME: &str = "OwO Speak";
+
+/// Returns `true` and records `now_ms` when `OWO_SPEAK_LAUNCH_COOLDOWN_MS` has elapsed since the previous `OwO Speak` launch attempt.
+fn claim_speak_launch_cooldown(last_launch_ms: &mut Option<u64>, now_ms: u64) -> bool {
+    if let Some(prev_ms) = *last_launch_ms
+        && now_ms.saturating_sub(prev_ms) < OWO_SPEAK_LAUNCH_COOLDOWN_MS
+    {
+        return false;
+    }
+    *last_launch_ms = Some(now_ms);
+    true
+}
+
+/// Builds the zero-shell `/usr/bin/open -g -a "OwO Speak"` command used to spin up `OwO Speak.app` in the background.
+fn build_launch_owo_speak_command() -> Command {
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(["-g", "-a", OWO_SPEAK_APP_NAME])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// Launches `OwO Speak.app` in the background via `/usr/bin/open -g -a "OwO Speak"` (zero shell).
+fn launch_owo_speak_app() -> Result<(), CoreError> {
+    build_launch_owo_speak_command().spawn().map_err(|err| {
+        CoreError::backend(
+            "launch OwO Speak",
+            format!("failed to launch {OWO_SPEAK_APP_NAME} via /usr/bin/open: {err}"),
+        )
+    })?;
+    Ok(())
+}
 
 /// Active `CockpitRuntime` parameterized by zero-cost compile-time adapter enums (`PROG-045`).
 type AppRuntime = CockpitRuntime<AppSessionBackend, AppTerminalBackend>;
@@ -1209,6 +1247,10 @@ pub struct CockpitShell {
     speak_last_full_poll_ms: Option<u64>,
     /// Monotonic millisecond timestamp of the last passive `detect_owo_speak_installed` probe.
     speak_last_install_probe_ms: Option<u64>,
+    /// Monotonic millisecond timestamp of the last background `OwO Speak.app` launch attempt (5 s cooldown).
+    speak_last_launch_ms: Option<u64>,
+    /// Owned one-shot delayed task re-polling `OwO Speak` `control.sock` after launching `OwO Speak.app`.
+    speak_launch_repoll_task: Option<Task<()>>,
     /// Whether the Minecraft F3-style live performance HUD overlay is currently visible (strictly gated by `debug_mode`).
     debug_hud_open: bool,
     /// Fixed-size rolling `120`-frame timing ring buffer (zero per-frame heap allocation; only sampled while HUD is visible).
@@ -2043,6 +2085,8 @@ impl CockpitShell {
             speak_last_fingerprint_check_ms: None,
             speak_last_full_poll_ms: None,
             speak_last_install_probe_ms: Some(0),
+            speak_last_launch_ms: None,
+            speak_launch_repoll_task: None,
             debug_hud_open: false,
             debug_frame_timings: FrameTimingRingBuffer::new(),
             debug_pty_tracker: PtyThroughputTracker::new(),
@@ -2518,6 +2562,8 @@ impl CockpitShell {
             speak_last_fingerprint_check_ms: None,
             speak_last_full_poll_ms: None,
             speak_last_install_probe_ms: None,
+            speak_last_launch_ms: None,
+            speak_launch_repoll_task: None,
             debug_hud_open: false,
             debug_frame_timings: FrameTimingRingBuffer::new(),
             debug_pty_tracker: PtyThroughputTracker::new(),
@@ -7561,12 +7607,13 @@ impl CockpitShell {
                 self.last_error = Some(err.to_string());
             }
         } else {
-            self.finish_session_focus_change(
-                previous_active != Some(session_id),
-                Some(window),
-                true,
-                cx,
-            );
+            let active_changed = previous_active != Some(session_id);
+            self.finish_session_focus_change(active_changed, Some(window), true, cx);
+            if !active_changed
+                && let Err(err) = self.center_webview.reload_if_owo_ui_offline()
+            {
+                self.last_error = Some(err.to_string());
+            }
         }
         cx.notify();
     }
@@ -11405,6 +11452,7 @@ impl CockpitShell {
         let now_probing = self.should_probe_speak_bridge();
         if was_probing && !now_probing {
             self.speak_fetch_task = None;
+            self.speak_launch_repoll_task = None;
             self.speak_fetch_in_flight = false;
             self.speak_last_fingerprint = None;
             self.transcripts_panel.clear();
@@ -11417,6 +11465,7 @@ impl CockpitShell {
     /// Clears cached `OwO Speak` transcript/snippet state and switches off the `Dictation` tab if it was open.
     fn clear_disabled_speak_tab_state(&mut self, cx: &mut Context<Self>) {
         self.speak_fetch_task = None;
+        self.speak_launch_repoll_task = None;
         self.speak_fetch_in_flight = false;
         self.speak_last_fingerprint = None;
         self.transcripts_panel.clear();
@@ -11768,6 +11817,37 @@ impl CockpitShell {
         ))
     }
 
+    /// Launches `OwO Speak.app` in the background (with a 5 s cooldown) and schedules a 1.5 s follow-up `control.sock` poll.
+    pub(crate) fn launch_owo_speak_and_repoll(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.sim_mode || !self.speak_installed {
+            return false;
+        }
+        let now_ms = self.elapsed_ms();
+        if !claim_speak_launch_cooldown(&mut self.speak_last_launch_ms, now_ms) {
+            return false;
+        }
+        if let Err(err) = launch_owo_speak_app() {
+            self.transcripts_panel.unavailable_message = Some(err.to_string());
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            return false;
+        }
+        self.transcripts_panel.unavailable_message =
+            Some("Launching OwO Speak… waiting for control.sock.".to_string());
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        self.speak_launch_repoll_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(OWO_SPEAK_LAUNCH_REPOLL_DELAY_MS))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.speak_launch_repoll_task = None;
+                if shell.should_probe_speak_bridge() {
+                    shell.refresh_speak_transcripts_inner(true, false, cx);
+                }
+            });
+        }));
+        true
+    }
+
     /// Runs an explicit or silent flicker-free E-core `OwO Speak` refresh over `0600` `control.sock`.
     fn refresh_speak_transcripts_inner(
         &mut self,
@@ -12106,6 +12186,12 @@ impl CockpitShell {
                 self.sync_right_drawer_side_effects(cx);
                 if effective_tab == RightDrawerTab::Transcripts && self.should_probe_speak_bridge()
                 {
+                    if self.transcripts_panel.status.is_none()
+                        && self.transcripts_panel.security_error.is_none()
+                        && !self.speak_fetch_in_flight
+                    {
+                        self.launch_owo_speak_and_repoll(cx);
+                    }
                     self.refresh_speak_transcripts_inner(false, false, cx);
                     self.reschedule_deadline_timer_if_sooner(cx);
                 }
@@ -14055,12 +14141,13 @@ impl CockpitShell {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         let (session_id, created) = self.runtime.open_webview_session(target)?;
-        self.finish_session_focus_change(
-            created || previous_active != Some(session_id),
-            window,
-            false,
-            cx,
-        );
+        let active_changed = created || previous_active != Some(session_id);
+        self.finish_session_focus_change(active_changed, window, false, cx);
+        if !active_changed
+            && let Err(err) = self.center_webview.reload_if_owo_ui_offline()
+        {
+            self.last_error = Some(err.to_string());
+        }
         self.notify_panels(
             PanelDirtyMask::SIDEBAR
                 .union(PanelDirtyMask::TERMINAL)
@@ -30608,5 +30695,43 @@ command = "true"
         )?;
         assert_eq!(clean_none, None);
         Ok(())
+    }
+
+    #[test]
+    fn speak_launch_cooldown_throttles_rapid_clicks_and_allows_retry_after_window() {
+        let mut last_launch_ms = None;
+        assert!(claim_speak_launch_cooldown(&mut last_launch_ms, 1_000));
+        assert_eq!(last_launch_ms, Some(1_000));
+
+        assert!(!claim_speak_launch_cooldown(&mut last_launch_ms, 1_000));
+        assert!(!claim_speak_launch_cooldown(
+            &mut last_launch_ms,
+            1_000 + OWO_SPEAK_LAUNCH_COOLDOWN_MS - 1
+        ));
+        assert_eq!(last_launch_ms, Some(1_000));
+
+        assert!(claim_speak_launch_cooldown(
+            &mut last_launch_ms,
+            1_000 + OWO_SPEAK_LAUNCH_COOLDOWN_MS
+        ));
+        assert_eq!(
+            last_launch_ms,
+            Some(1_000 + OWO_SPEAK_LAUNCH_COOLDOWN_MS)
+        );
+    }
+
+    #[test]
+    fn build_launch_owo_speak_command_uses_zero_shell_background_open() {
+        let cmd = build_launch_owo_speak_command();
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/open"));
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("-g"),
+                std::ffi::OsStr::new("-a"),
+                std::ffi::OsStr::new("OwO Speak"),
+            ]
+        );
     }
 }

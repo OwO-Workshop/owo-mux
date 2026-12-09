@@ -5,8 +5,11 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,11 +42,13 @@ pub(crate) const CENTER_STAGE_HEADER_HEIGHT_PX: f32 = 30.0;
 /// Maximum file size in bytes served by `owo-artifact://` from a validated local artifact directory (`16 MiB`).
 const MAX_LOCAL_ARTIFACT_ASSET_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum milliseconds spent polling for `ui.sock` after lazily spawning `owo ui serve-socket`.
-const SERVE_SOCKET_WAIT_BUDGET_MS: u64 = 800;
+const SERVE_SOCKET_WAIT_BUDGET_MS: u64 = 2_500;
 /// Polling interval in milliseconds while waiting for `ui.sock` readiness after lazy spawn.
 const SERVE_SOCKET_POLL_STEP_MS: u64 = 40;
 /// Minimum cooldown in milliseconds between lazy `owo ui serve-socket` spawn attempts.
 const SERVE_SOCKET_SPAWN_COOLDOWN_MS: u64 = 3_000;
+/// Static argv for lazy `owo ui serve-socket` spin-up (`--idle-timeout-secs 0` keeps it alive for the session).
+const SERVE_SOCKET_ARGS: &[&str] = &["ui", "serve-socket", "--idle-timeout-secs", "0"];
 /// Maximum number of queued JS -> Rust IPC messages retained before dropping oldest entries.
 const MAX_QUEUED_IPC_MESSAGES: usize = 256;
 
@@ -55,6 +60,8 @@ struct CenterWebViewProtocolState {
     artifact_root: RwLock<Option<PathBuf>>,
     /// Timestamp of the last lazy `owo ui serve-socket` spawn attempt preventing concurrent spawn storms.
     last_spawn_attempt: Mutex<Option<Instant>>,
+    /// True when the most recent `owo-ui://` protocol request fell back to offline/503.
+    last_owo_ui_offline: AtomicBool,
     /// Bounded FIFO queue of validated JS -> Rust IPC messages received from built-in `owo-mux://` pages.
     ipc_queue: Mutex<VecDeque<BuiltInWebViewMessage>>,
     /// Optional wakeup callback signaling the GPUI shell to drain `ipc_queue`.
@@ -67,6 +74,7 @@ impl CenterWebViewProtocolState {
             theme: RwLock::new(theme),
             artifact_root: RwLock::new(None),
             last_spawn_attempt: Mutex::new(None),
+            last_owo_ui_offline: AtomicBool::new(false),
             ipc_queue: Mutex::new(VecDeque::new()),
             ipc_wakeup: Mutex::new(None),
         }
@@ -171,6 +179,14 @@ impl CenterWebViewProtocolState {
         *guard = Some(now);
         true
     }
+
+    fn was_last_owo_ui_offline(&self) -> bool {
+        self.last_owo_ui_offline.load(Ordering::Acquire)
+    }
+
+    fn set_last_owo_ui_offline(&self, offline: bool) {
+        self.last_owo_ui_offline.store(offline, Ordering::Release);
+    }
 }
 
 /// Returns `true` ONLY for allowlisted `owo-ui://`, `owo-mux://`, or `owo-artifact://` URIs; rejects all network/file/js navigations.
@@ -244,7 +260,7 @@ fn try_lazy_spawn_serve_socket(socket_path: &Path, state: &CenterWebViewProtocol
         return false;
     }
     let spawned = Command::new(&owo_bin)
-        .args(["ui", "serve-socket"])
+        .args(SERVE_SOCKET_ARGS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -255,7 +271,9 @@ fn try_lazy_spawn_serve_socket(socket_path: &Path, state: &CenterWebViewProtocol
     let deadline = Instant::now() + Duration::from_millis(SERVE_SOCKET_WAIT_BUDGET_MS);
     while Instant::now() < deadline {
         #[cfg(unix)]
-        if validate_owo_ui_socket_path_before_connect(socket_path).is_ok() {
+        if validate_owo_ui_socket_path_before_connect(socket_path).is_ok()
+            && UnixStream::connect(socket_path).is_ok()
+        {
             return true;
         }
         #[cfg(not(unix))]
@@ -296,6 +314,7 @@ fn handle_owo_ui_protocol_request(
         .map(Path::to_path_buf)
         .or_else(default_owo_ui_socket_path);
     let Some(socket_path) = resolved_socket else {
+        state.set_last_owo_ui_offline(true);
         return render_offline_or_503(
             surface,
             &target,
@@ -316,8 +335,12 @@ fn handle_owo_ui_protocol_request(
     }
 
     match fetch_result {
-        Ok(resp) => build_http_response(resp.status, &resp.content_type, Some(resp.csp), resp.body),
+        Ok(resp) => {
+            state.set_last_owo_ui_offline(false);
+            build_http_response(resp.status, &resp.content_type, Some(resp.csp), resp.body)
+        }
         Err(err) => {
+            state.set_last_owo_ui_offline(true);
             render_offline_or_503(surface, &target, state.current_theme(), &err.to_string())
         }
     }
@@ -749,6 +772,33 @@ impl CenterStageWebViewHost {
         self.last_pushed_snapshot = None;
         self.protocol_state.clear_ipc_queue();
         Ok(())
+    }
+
+    /// Reloads the active `owo-ui://` surface when it last rendered offline or `ui.sock` is unavailable,
+    /// triggering lazy `owo ui serve-socket` spin-up on click/refocus.
+    pub(crate) fn reload_if_owo_ui_offline(&mut self) -> Result<bool, CoreError> {
+        self.reload_if_owo_ui_offline_with_socket(default_owo_ui_socket_path().as_deref())
+    }
+
+    fn reload_if_owo_ui_offline_with_socket(
+        &mut self,
+        socket_path: Option<&Path>,
+    ) -> Result<bool, CoreError> {
+        if !matches!(self.active_view, CenterStageView::WebViewSession { .. }) {
+            return Ok(false);
+        }
+        let socket_unavailable = match socket_path {
+            #[cfg(unix)]
+            Some(path) => validate_owo_ui_socket_path_before_connect(path).is_err(),
+            #[cfg(not(unix))]
+            Some(_) => false,
+            None => true,
+        };
+        if !self.protocol_state.was_last_owo_ui_offline() && !socket_unavailable {
+            return Ok(false);
+        }
+        self.reload()?;
+        Ok(true)
     }
 
     /// Updates modal/overlay occlusion state, immediately hiding the native `WKWebView` when occluded.
@@ -1745,5 +1795,47 @@ mod tests {
                 height: 600,
             },
         ));
+    }
+
+    #[test]
+    fn serve_socket_lazy_spawn_config_uses_realistic_budget_and_no_idle_timeout() {
+        const { assert!(super::SERVE_SOCKET_WAIT_BUDGET_MS >= 2_500) };
+        assert_eq!(
+            super::SERVE_SOCKET_ARGS,
+            &["ui", "serve-socket", "--idle-timeout-secs", "0"]
+        );
+    }
+
+    #[test]
+    fn reload_if_owo_ui_offline_reloads_when_socket_missing_or_last_request_offline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new("reload-offline")?;
+        let missing_sock = dir.path.join("missing.sock");
+
+        let mut host =
+            CenterStageWebViewHost::new(ThemeColors::from_preset(ThemePreset::Midnight), true);
+        // Terminal view never reloads.
+        assert!(!host.reload_if_owo_ui_offline_with_socket(Some(&missing_sock))?);
+
+        // Open owo-ui://config/ surface.
+        host.show_webview_session(
+            SessionId::new(21),
+            OwOUiWebViewTarget::new(OwOUiSurface::Config, None)?,
+        )?;
+        // Missing socket triggers reload.
+        assert!(host.reload_if_owo_ui_offline_with_socket(Some(&missing_sock))?);
+
+        // Protocol request against missing socket sets last_owo_ui_offline = true.
+        let req = Request::builder().uri("owo-ui://config/").body(Vec::new())?;
+        let resp =
+            handle_owo_ui_protocol_request(&req, Some(&missing_sock), false, &host.protocol_state);
+        assert_eq!(resp.status().as_u16(), 200);
+        assert!(host.protocol_state.was_last_owo_ui_offline());
+        assert!(host.reload_if_owo_ui_offline_with_socket(None)?);
+
+        // Built-in owo-mux:// surface is not an owo-ui:// surface, so never reloads via this hook.
+        host.show_built_in_webview_session(SessionId::new(22), MuxBuiltInSurface::Kanban)?;
+        assert!(!host.reload_if_owo_ui_offline_with_socket(Some(&missing_sock))?);
+        Ok(())
     }
 }
