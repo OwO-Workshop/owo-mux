@@ -1,5 +1,8 @@
 use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
-use owo_mux_core::{AuditUrgency, StatusBarSegment, StatusBarTone, StatusBarView, ThemeColors};
+use owo_mux_core::{
+    AuditUrgency, EcosystemStatusBadge, StatusBarSegment, StatusBarTone, StatusBarView,
+    ThemeColors, parse_hex_rgb_color, summary_state_color_hex, summary_state_priority,
+};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
@@ -15,6 +18,8 @@ const STATUS_BAR_LINE_HEIGHT_PX: f32 = 13.0;
 const STATUS_BAR_PILL_HEIGHT_PX: f32 = 16.0;
 /// Maximum logical width in pixels for the leading active Host name inside the telemetry pill so narrow viewports never clip CPU / RAM / Disk.
 const STATUS_BAR_HOST_LABEL_MAX_WIDTH_PX: f32 = 112.0;
+/// Diameter in logical pixels of the live ecosystem status dot inside the bottom status bar pill.
+const ECOSYSTEM_STATUS_DOT_PX: f32 = 6.0;
 /// Maximum logical width in pixels for the center active folder basename so long directory names truncate cleanly without squeezing `<system>`.
 const STATUS_BAR_FOLDER_LABEL_MAX_WIDTH_PX: f32 = 180.0;
 
@@ -138,12 +143,54 @@ fn render_status_bar_segment(segment: &StatusBarSegment, colors: ThemeColors) ->
         })
 }
 
+/// Compact status-bar HUD pill summarizing open-world live `owod` ecosystem status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EcosystemStatusBarPill {
+    /// Concise pill label (single service name when 1 service, or `"N OwO"` when multiple).
+    pub(crate) label: String,
+    /// Canonical hex color for the highest-priority `summary_state` across live services.
+    pub(crate) dot_color_hex: &'static str,
+    /// Multi-service tooltip enumerating every live component and its `summary_state`.
+    pub(crate) tooltip: String,
+}
+
+/// Projects open-world [`EcosystemStatusBadge`] entries into an optional compact status-bar pill.
+///
+/// Returns `None` in Pillar 1 standalone mode when no live sibling services are cached.
+pub(crate) fn project_ecosystem_status_bar_pill(
+    badges: &[EcosystemStatusBadge],
+) -> Option<EcosystemStatusBarPill> {
+    if badges.is_empty() {
+        return None;
+    }
+    let top_state = badges
+        .iter()
+        .map(|badge| badge.summary_state)
+        .max_by_key(|state| summary_state_priority(*state))?;
+    let label = if badges.len() == 1 {
+        badges[0].display_label.clone()
+    } else {
+        format!("{} OwO", badges.len())
+    };
+    let tooltip = badges
+        .iter()
+        .map(|badge| badge.tooltip.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Some(EcosystemStatusBarPill {
+        label,
+        dot_color_hex: summary_state_color_hex(top_state),
+        tooltip,
+    })
+}
+
 /// Renders the condensed 24 px Bottom Status Bar strictly beneath the center Terminal column.
 ///
 /// Clicking the optional breathing Daily Audit button nudges the active agent Session to run
 /// the next due audit; clicking any of the right-hand CPU / RAM / Disk stats toggles `⌘S`.
 pub(crate) fn render_status_bar(
     view: &StatusBarView,
+    ecosystem_badges: &[EcosystemStatusBadge],
     colors: ThemeColors,
     debug_mode: bool,
     debug_hud_open: bool,
@@ -413,6 +460,42 @@ pub(crate) fn render_status_bar(
         }),
     });
 
+    let ecosystem_pill = project_ecosystem_status_bar_pill(ecosystem_badges).map(|pill| {
+        let dot_color = parse_hex_rgb_color(pill.dot_color_hex).unwrap_or(colors.text_muted);
+        div()
+            .id("status-bar-ecosystem-pill")
+            .flex_shrink_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .h(px(STATUS_BAR_PILL_HEIGHT_PX))
+            .px_1p5()
+            .rounded_sm()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .bg(rgb(colors.bg_surface))
+            .tooltip(simple_tooltip_builder(pill.tooltip, colors))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(ECOSYSTEM_STATUS_DOT_PX))
+                    .h(px(ECOSYSTEM_STATUS_DOT_PX))
+                    .rounded_full()
+                    .bg(rgb(dot_color)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.text_secondary))
+                    .child(pill.label),
+            )
+    });
+
     let right_group = div()
         .id("status-bar-right-group")
         .flex_shrink_0()
@@ -420,6 +503,7 @@ pub(crate) fn render_status_bar(
         .flex_row()
         .items_center()
         .gap_1p5()
+        .when_some(ecosystem_pill, |el, pill| el.child(pill))
         .when_some(debug_badge, |el, badge| el.child(badge))
         .when_some(system_pill, |el, pill| el.child(pill));
 
@@ -894,6 +978,57 @@ mod tests {
                 "Click to open System Monitor (⌘S) · Keep Alive Off"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ecosystem_status_bar_pill_projects_arbitrary_unknown_services_and_omits_when_empty()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use owo_mux_core::{
+            EcosystemStateCache, EcosystemStateEntry, MUX_STATE_TABLE_KEY, OWO_TOKEN_ALERT_HEX,
+            OWO_TOKEN_WORKING_HEX, OwOAvatarState,
+        };
+
+        assert_eq!(super::project_ecosystem_status_bar_pill(&[]), None);
+
+        let mut cache = EcosystemStateCache::new();
+        cache.apply_snapshot(vec![EcosystemStateEntry {
+            service_id: "print".into(),
+            key: MUX_STATE_TABLE_KEY.into(),
+            summary_state: Some(OwOAvatarState::Working),
+            display_label: Some("OwO Print".into()),
+            updated_at_unix_ms: 1_000,
+        }]);
+        let single_badges = cache.project_badges(Some("mux"));
+        let single_pill = super::project_ecosystem_status_bar_pill(&single_badges)
+            .ok_or("expected single service pill")?;
+        assert_eq!(single_pill.label, "OwO Print");
+        assert_eq!(single_pill.dot_color_hex, OWO_TOKEN_WORKING_HEX);
+        assert_eq!(single_pill.tooltip, "OwO Print · working");
+
+        cache.apply_snapshot(vec![
+            EcosystemStateEntry {
+                service_id: "print".into(),
+                key: MUX_STATE_TABLE_KEY.into(),
+                summary_state: Some(OwOAvatarState::Working),
+                display_label: Some("OwO Print".into()),
+                updated_at_unix_ms: 1_000,
+            },
+            EcosystemStateEntry {
+                service_id: "custom-plugin".into(),
+                key: "status".into(),
+                summary_state: Some(OwOAvatarState::Alert),
+                display_label: None,
+                updated_at_unix_ms: 2_000,
+            },
+        ]);
+        let multi_badges = cache.project_badges(Some("mux"));
+        let multi_pill = super::project_ecosystem_status_bar_pill(&multi_badges)
+            .ok_or("expected multi service pill")?;
+        assert_eq!(multi_pill.label, "2 OwO");
+        assert_eq!(multi_pill.dot_color_hex, OWO_TOKEN_ALERT_HEX);
+        assert!(multi_pill.tooltip.contains("Custom Plugin · alert"));
+        assert!(multi_pill.tooltip.contains("OwO Print · working"));
         Ok(())
     }
 }

@@ -8,8 +8,9 @@ use gpui::{
     relative, rgb, rgba,
 };
 use owo_mux_core::{
-    CockpitController, ContextUsageLevel, HostId, HostKind, PanelSlot, Session, SessionId,
-    SessionStatus, SidebarMenuItem, SidebarMenuTarget, SidebarMode, ThemeColors,
+    CockpitController, ContextUsageLevel, EcosystemStatusBadge, HostId, HostKind, PanelSlot,
+    Session, SessionId, SessionStatus, SidebarMenuItem, SidebarMenuTarget, SidebarMode,
+    ThemeColors, parse_hex_rgb_color,
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
@@ -2293,6 +2294,7 @@ fn render_condensed_sidebar_panel(
     display_items: &[SidebarDisplayItem],
     menu_items: &[SidebarMenuItem],
     app_menu_items: &[SidebarMenuItem],
+    ecosystem_badges: &[EcosystemStatusBadge],
     active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
@@ -2828,6 +2830,12 @@ fn render_condensed_sidebar_panel(
                 ),
         )
         .child(session_list)
+        .when(!ecosystem_badges.is_empty(), |el| {
+            el.child(render_condensed_ecosystem_status_strip(
+                ecosystem_badges,
+                colors,
+            ))
+        })
         .child(footer_controls);
 
     div()
@@ -2857,6 +2865,105 @@ fn render_condensed_sidebar_panel(
         ))
 }
 
+/// Diameter in logical pixels of live ecosystem status dots in the sidebar strip.
+const ECOSYSTEM_STATUS_DOT_PX: f32 = 6.0;
+
+/// Renders the open-world live ecosystem status strip above the expanded sidebar shortcut strip.
+fn render_expanded_ecosystem_status_strip(
+    badges: &[EcosystemStatusBadge],
+    colors: ThemeColors,
+) -> impl IntoElement + use<> {
+    let mut strip = div()
+        .id("sidebar-ecosystem-status-strip")
+        .flex_shrink_0()
+        .w_full()
+        .px_2()
+        .py_1p5()
+        .border_t_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1();
+
+    for badge in badges {
+        let dot_color = parse_hex_rgb_color(badge.dot_color_hex).unwrap_or(colors.text_muted);
+        let id = SharedString::from(format!("sidebar-ecosystem-badge-{}", badge.service_id));
+        strip = strip.child(
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(colors.bg_surface))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .tooltip(simple_tooltip_builder(badge.tooltip.clone(), colors))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(ECOSYSTEM_STATUS_DOT_PX))
+                        .h(px(ECOSYSTEM_STATUS_DOT_PX))
+                        .rounded_full()
+                        .bg(rgb(dot_color)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_secondary))
+                        .child(badge.display_label.clone()),
+                ),
+        );
+    }
+
+    strip
+}
+
+/// Renders compact live ecosystem status dots above the condensed sidebar footer controls.
+fn render_condensed_ecosystem_status_strip(
+    badges: &[EcosystemStatusBadge],
+    colors: ThemeColors,
+) -> impl IntoElement + use<> {
+    let mut strip = div()
+        .id("sidebar-condensed-ecosystem-strip")
+        .flex_shrink_0()
+        .w_full()
+        .px_1()
+        .py_1()
+        .border_t_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap_1();
+
+    for badge in badges.iter().take(6) {
+        let dot_color = parse_hex_rgb_color(badge.dot_color_hex).unwrap_or(colors.text_muted);
+        let id = SharedString::from(format!(
+            "sidebar-condensed-ecosystem-dot-{}",
+            badge.service_id
+        ));
+        strip = strip.child(
+            div()
+                .id(id)
+                .w(px(ECOSYSTEM_STATUS_DOT_PX))
+                .h(px(ECOSYSTEM_STATUS_DOT_PX))
+                .rounded_full()
+                .bg(rgb(dot_color))
+                .tooltip(simple_tooltip_builder(badge.tooltip.clone(), colors)),
+        );
+    }
+
+    strip
+}
+
 /// Maps `CloseButtonHoldState::progress_at` (`0.5..=1.0`) to a full-tile `0.0..=1.0` sweep.
 fn normalize_session_close_hold_fill(progress: f32) -> f32 {
     ((progress - 0.5) * 2.0).clamp(0.0, 1.0)
@@ -2870,6 +2977,7 @@ pub(crate) fn render_sidebar_panel(
     sidebar_mode: SidebarMode,
     menu_items: &[SidebarMenuItem],
     app_menu_items: &[SidebarMenuItem],
+    ecosystem_badges: &[EcosystemStatusBadge],
     active_rename: Option<&InlineSidebarRename>,
     active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
@@ -2906,6 +3014,7 @@ pub(crate) fn render_sidebar_panel(
             &display_items,
             menu_items,
             app_menu_items,
+            ecosystem_badges,
             active_picker_session_id,
             active_drag,
             item_spans,
@@ -3107,9 +3216,7 @@ pub(crate) fn render_sidebar_panel(
         let is_dragged_item =
             active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
         let close_glyph_color = match close_hold_tile_fill {
-            Some(fill) if fill >= 0.85 => {
-                theme::contrasting_foreground_for_bg(colors.status_error)
-            }
+            Some(fill) if fill >= 0.85 => theme::contrasting_foreground_for_bg(colors.status_error),
             Some(_) => colors.text_primary,
             None => colors.text_muted,
         };
@@ -3847,6 +3954,12 @@ pub(crate) fn render_sidebar_panel(
                 ),
         )
         .child(session_list)
+        .when(!ecosystem_badges.is_empty(), |el| {
+            el.child(render_expanded_ecosystem_status_strip(
+                ecosystem_badges,
+                colors,
+            ))
+        })
         .child(render_shortcut_strip(
             right_drawer_hidden,
             now_ms,
@@ -3900,9 +4013,8 @@ mod tests {
         compute_sidebar_folder_drop_target, count_sidebar_sessions, drop_slot_to_target_index,
         format_condensed_folder_tooltip, format_condensed_session_tooltip,
         format_quick_new_session_tooltip, format_sidebar_subagent_badge,
-        group_sidebar_display_items, is_local_host_target,
-        normalize_sidebar_note, resolve_default_spawn_host, resolve_session_item_palette,
-        sidebar_edge_toggle_tooltip,
+        group_sidebar_display_items, is_local_host_target, normalize_sidebar_note,
+        resolve_default_spawn_host, resolve_session_item_palette, sidebar_edge_toggle_tooltip,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
     use crate::theme::{self, session_status_label};
@@ -5295,13 +5407,8 @@ mod tests {
             stopped_palette
         );
 
-        let active_focused_attention = resolve_session_item_palette(
-            true,
-            false,
-            SessionStatus::NeedsAttention,
-            false,
-            colors,
-        );
+        let active_focused_attention =
+            resolve_session_item_palette(true, false, SessionStatus::NeedsAttention, false, colors);
         assert_eq!(
             active_focused_attention,
             SessionItemPalette {
@@ -5684,7 +5791,10 @@ mod tests {
             .find("for group in group_sidebar_display_items")
             .map(|offset| row_fn_idx + offset)
             .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing end of build_expanded_session_row")
+                owo_mux_core::CoreError::backend(
+                    "test",
+                    "missing end of build_expanded_session_row",
+                )
             })?;
         let row_fn = &sidebar_prod[row_fn_idx..row_fn_end];
 
@@ -5750,11 +5860,11 @@ mod tests {
     #[test]
     fn session_corner_micro_badge_maps_kinds_and_keeps_terminal_clean()
     -> Result<(), owo_mux_core::CoreError> {
-        use std::collections::HashSet;
         use owo_mux_core::{
             ExternalAppTarget, MuxBuiltInSurface, OwOUiSurface, OwOUiWebViewTarget,
             SidebarMenuTarget,
         };
+        use std::collections::HashSet;
 
         let terminal = make_test_session(1);
         assert_eq!(super::session_corner_micro_badge(&terminal), None);
@@ -5768,7 +5878,10 @@ mod tests {
         let control_spec = super::session_corner_micro_badge(&control).ok_or_else(|| {
             owo_mux_core::CoreError::backend("test", "control session must map to a micro-badge")
         })?;
-        assert_eq!(control_spec.kind, super::SessionCornerMicroBadgeKind::Control);
+        assert_eq!(
+            control_spec.kind,
+            super::SessionCornerMicroBadgeKind::Control
+        );
 
         let mut kanban = make_test_session(4);
         kanban.built_in_webview = Some(MuxBuiltInSurface::Kanban);
@@ -5806,22 +5919,20 @@ mod tests {
             Some(super::SessionCornerMicroBadgeKind::Control)
         );
 
-        let artifact_spec = super::sidebar_menu_corner_micro_badge(
-            &SidebarMenuTarget::ActiveArtifact {
+        let artifact_spec =
+            super::sidebar_menu_corner_micro_badge(&SidebarMenuTarget::ActiveArtifact {
                 path: "/tmp/arch.html".into(),
                 title: "Architecture.html".into(),
-            },
-        );
+            });
         assert_eq!(
             artifact_spec.kind,
             super::SessionCornerMicroBadgeKind::Artifact
         );
 
-        let configured_app_spec = super::sidebar_menu_corner_micro_badge(
-            &SidebarMenuTarget::ConfiguredApp {
+        let configured_app_spec =
+            super::sidebar_menu_corner_micro_badge(&SidebarMenuTarget::ConfiguredApp {
                 app_id: "osrs".into(),
-            },
-        );
+            });
         assert_eq!(
             configured_app_spec.kind,
             super::SessionCornerMicroBadgeKind::ExternalApp
@@ -5896,10 +6007,7 @@ mod tests {
             .find("tile = match effective_border")
             .map(|offset| condensed_end + offset)
             .ok_or_else(|| {
-                owo_mux_core::CoreError::backend(
-                    "test",
-                    "missing condensed tile border match",
-                )
+                owo_mux_core::CoreError::backend("test", "missing condensed tile border match")
             })?;
         assert!(
             sidebar_prod[condensed_idx..condensed_tile_end]

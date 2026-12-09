@@ -32,8 +32,8 @@ use owo_mux_core::{
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
 use crate::macos_window::StageRectHub;
 use crate::owod_client::{
-    ConfigChangedCallback, EchoSuppressor, OwodClientConfig, OwodClientHandle,
-    should_auto_connect_owod,
+    ConfigChangedCallback, EchoSuppressor, EcosystemStateCallback, OwodClientConfig,
+    OwodClientHandle, should_auto_connect_owod,
 };
 
 /// Strict POSIX file permissions for `control.sock` (`rw-------`, user-only).
@@ -383,12 +383,14 @@ impl UnixControlListener {
             on_card_staged,
             Arc::new(Mutex::new(EchoSuppressor::new())),
             None,
+            None,
             dispatcher,
         )
     }
 
     /// Binds a user-only `0o600` Unix domain socket and wires shared `(file, blake3)` echo
-    /// suppression and `config.changed` hot-reload callbacks into the background `owod.sock` client.
+    /// suppression, `config.changed` hot-reload, and `state.watch` ecosystem callbacks into the
+    /// background `owod.sock` client.
     #[allow(clippy::too_many_arguments)]
     pub fn bind_with_approvals_and_config<F>(
         socket_path: PathBuf,
@@ -399,6 +401,7 @@ impl UnixControlListener {
         on_card_staged: Option<ApprovalStagedCallback>,
         echo_suppressor: Arc<Mutex<EchoSuppressor>>,
         on_config_changed: Option<ConfigChangedCallback>,
+        on_ecosystem_state: Option<EcosystemStateCallback>,
         dispatcher: F,
     ) -> Result<Self, ControlError>
     where
@@ -464,6 +467,7 @@ impl UnixControlListener {
             );
             owod_config.echo_suppressor = echo_suppressor;
             owod_config.on_config_changed = on_config_changed;
+            owod_config.on_ecosystem_state = on_ecosystem_state;
             match OwodClientHandle::spawn(owod_config) {
                 Ok(handle) => Some(handle),
                 Err(err) => {
@@ -515,6 +519,21 @@ impl UnixControlListener {
     /// Returns a shared handle to the listener's Pillar 5 `McpApprovalQueue`.
     pub fn approvals(&self) -> Arc<Mutex<McpApprovalQueue>> {
         Arc::clone(&self.approvals)
+    }
+
+    /// Returns `true` when the optional background `owod.sock` client is active.
+    pub fn has_owod_client(&self) -> bool {
+        self.owod_client.is_some()
+    }
+
+    /// Publishes a live [`owo_mux_core::MuxLiveStateSnapshot`] to `owod` `StateTable` when connected
+    /// (no-op in Pillar 1 standalone mode).
+    pub fn publish_mux_state(&self, snapshot: &owo_mux_core::MuxLiveStateSnapshot) {
+        if let Some(ref client) = self.owod_client
+            && let Err(err) = client.publish_state(snapshot)
+        {
+            eprintln!("owo-mux: skipped owod state.publish ({err})");
+        }
     }
 }
 

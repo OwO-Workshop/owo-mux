@@ -16,6 +16,7 @@ mod controller;
 mod daily_audit;
 mod debug_perf;
 mod domain;
+mod ecosystem_state;
 mod error;
 mod ghostty_config;
 mod host_config;
@@ -230,6 +231,13 @@ pub use domain::{
     SessionTelemetry, Ticket, TicketId, TicketState, validate_external_app_bundle_id,
     validate_external_app_name, validate_external_app_subtitle,
 };
+pub use ecosystem_state::{
+    ActiveWorkspaceMetadata, EcosystemServiceState, EcosystemStateCache, EcosystemStateDelta,
+    EcosystemStateEntry, EcosystemStatusBadge, MAX_STATE_PUBLISH_PAYLOAD_BYTES,
+    MUX_STATE_TABLE_KEY, MuxLiveStateSnapshot, format_service_display_label,
+    project_mux_live_state, project_mux_live_state_with_context, summary_state_color_hex,
+    summary_state_priority,
+};
 pub use error::CoreError;
 pub use ghostty_config::{
     DEFAULT_GHOSTTY_MACOS_RELATIVE_PATH, DEFAULT_GHOSTTY_XDG_RELATIVE_PATH, GhosttyConfigError,
@@ -244,16 +252,15 @@ pub use host_config::{
     MAX_OWO_SHARED_CONFIG_BYTES, MUX_CONFIG_FILE_NAME, OWO_SHARED_CONFIG_FILE_NAME, OwoMuxConfig,
     REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, add_remote_host_to_config_path,
     add_remote_host_to_config_path_with_hash, add_remote_host_to_config_path_with_hook,
-    add_remote_host_to_config_path_with_legacy,
-    add_remote_host_to_toml, build_remote_tmux_command, build_ssh_control_args,
-    build_ssh_multiplexed_command_args, command_control_socket_path_checked,
-    default_control_socket_path, default_control_socket_path_checked, default_owo_config_dir,
-    default_owo_shared_config_path, is_valid_absolute_remote_dir,
-    load_shared_theme_preset_from_path, load_theme_preset_from_config_dir,
-    mux_config_path_for_home, parse_shared_theme_preset_toml, prepare_ssh_control_socket_dir,
-    read_config_file_blake3_bounded, read_default_config_file, remove_remote_host_from_config_path,
-    remove_remote_host_from_config_path_with_hash, remove_remote_host_from_config_path_with_hook,
-    remove_remote_host_from_config_path_with_legacy,
+    add_remote_host_to_config_path_with_legacy, add_remote_host_to_toml, build_remote_tmux_command,
+    build_ssh_control_args, build_ssh_multiplexed_command_args,
+    command_control_socket_path_checked, default_control_socket_path,
+    default_control_socket_path_checked, default_owo_config_dir, default_owo_shared_config_path,
+    is_valid_absolute_remote_dir, load_shared_theme_preset_from_path,
+    load_theme_preset_from_config_dir, mux_config_path_for_home, parse_shared_theme_preset_toml,
+    prepare_ssh_control_socket_dir, read_config_file_blake3_bounded, read_default_config_file,
+    remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_hash,
+    remove_remote_host_from_config_path_with_hook, remove_remote_host_from_config_path_with_legacy,
     remove_remote_host_from_toml, resolve_control_socket_path, resolve_owo_config_dir_from_env,
     resolve_owo_shared_config_path_from_env,
 };

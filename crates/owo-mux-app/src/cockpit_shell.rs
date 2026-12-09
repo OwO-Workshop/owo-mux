@@ -30,18 +30,18 @@ use owo_mux_core::{
     DEFAULT_AGENT_FALLBACK, DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX,
     DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode, DetectedAgentKind,
     DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan,
-    DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, ExternalAppTarget, FocusTarget,
-    FrameTimingRingBuffer, Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue,
-    KeepAliveController, KeyModifiers, LayoutPreset, LocalBuddyPack, LocalBuddyPackAsset,
-    MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION,
-    MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, MUX_CONFIG_FILE_NAME, McpConfig, McpPolicy,
-    McpPolicyLoadOutcome, MuxBuiltInSurface, NotificationSettingsUpdate,
-    OWO_SHARED_CONFIG_FILE_NAME, OwOAddonId, OwOUiSurface, OwOUiWebViewTarget, OwoMuxConfig,
-    PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind,
-    PaletteKeyAction, PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState,
-    PowerAssertion, PowerSource, PtyThroughputTracker, PumpOutcome, QuotaProvider,
-    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact, RightDrawerTab,
-    SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
+    DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, EcosystemStatusBadge,
+    ExternalAppTarget, FocusTarget, FrameTimingRingBuffer, Host, HostConnectionStatus, HostId,
+    HostKind, IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
+    LocalBuddyPack, LocalBuddyPackAsset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
+    MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS,
+    MUX_CONFIG_FILE_NAME, McpConfig, McpPolicy, McpPolicyLoadOutcome, MuxBuiltInSurface,
+    MuxLiveStateSnapshot, NotificationSettingsUpdate, OWO_SHARED_CONFIG_FILE_NAME, OwOAddonId, OwOUiSurface,
+    OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction, PaletteCategory,
+    PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot,
+    PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource, PtyThroughputTracker,
+    PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
+    RightDrawerTab, SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
     SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
     SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
     SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
@@ -80,12 +80,12 @@ use owo_mux_core::{
     normalize_html_artifact_path, open_artifact_in_browser_response, open_ui_surface_response,
     parse_local_pack_character_id, persisted_adoption_target_index,
     plan_worktree_dispatch_with_registry, probe_speak_store_fingerprint,
-    project_status_bar_audit_pill, project_status_bar_folder_name, project_status_bar_for_agent,
-    quota_provider_for_agent, record_dismissed_remote_pane,
-    remove_remote_host_from_config_path_with_hook, resolve_active_context_plugin,
-    resolve_active_session_repo, resolve_addon_lifecycle_command, resolve_and_parse_ghostty_import,
-    resolve_cmd_hover_link, resolve_launch_invocation, resolve_owo_cli_binary,
-    resolve_relative_artifact_path, resolve_restored_working_directory,
+    project_mux_live_state_with_context, project_status_bar_audit_pill,
+    project_status_bar_folder_name, project_status_bar_for_agent, quota_provider_for_agent,
+    record_dismissed_remote_pane, remove_remote_host_from_config_path_with_hook,
+    resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
+    resolve_and_parse_ghostty_import, resolve_cmd_hover_link, resolve_launch_invocation,
+    resolve_owo_cli_binary, resolve_relative_artifact_path, resolve_restored_working_directory,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
     resolve_target_session_id, sanitize_speak_terminal_insert_text,
     select_agy_quota_pool_for_model, serialize_ambient_state, serialize_ambients_list_payload,
@@ -150,7 +150,7 @@ use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_enviro
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
 use crate::mouse_coalesce::{MouseReport, MouseReportCoalescer};
-use crate::owod_client::{ConfigChangedCallback, EchoSuppressor};
+use crate::owod_client::{ConfigChangedCallback, EchoSuppressor, EcosystemStateCallback};
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::panels::ArtifactPreviewStatus;
 use crate::panels::{
@@ -1144,6 +1144,12 @@ pub struct CockpitShell {
     echo_suppressor: Arc<Mutex<EchoSuppressor>>,
     /// Receiving end of non-echo `owo.toml` / `mux.toml` reload notifications.
     config_reload_rx: Option<mpsc::Receiver<ConfigReloadEvent>>,
+    /// Receiving end of live open-world `owod` `state.watch` / `state.delta` ecosystem badge updates.
+    ecosystem_state_rx: Option<mpsc::Receiver<Vec<EcosystemStatusBadge>>>,
+    /// Cached live sibling OwO product badges rendered generically in sidebar and status bar.
+    ecosystem_badges: Vec<EcosystemStatusBadge>,
+    /// Last `MuxLiveStateSnapshot` handed to `owod` `state.publish`, avoiding hot-path JSON/lock work on unchanged ticks.
+    last_owod_live_state: Option<MuxLiveStateSnapshot>,
     /// Owned Pillar 1 `QOS_CLASS_UTILITY` `kqueue` (`EVFILT_VNODE`) watcher on `~/.config/owo/`.
     _config_watcher: Option<ConfigDirWatcher>,
     /// Shared set of active OwO Helper `SessionId`s read by `control.sock` `LOCAL_PEERPID` ancestry verification.
@@ -1811,6 +1817,12 @@ impl CockpitShell {
             });
             owod_reload_wakeup.signal();
         });
+        let (ecosystem_state_tx, ecosystem_state_rx) = mpsc::channel::<Vec<EcosystemStatusBadge>>();
+        let owod_ecosystem_wakeup = control_wakeup_signal.clone();
+        let on_ecosystem_state: EcosystemStateCallback = Arc::new(move |cache| {
+            let _ = ecosystem_state_tx.send(cache.project_badges(Some("mux")));
+            owod_ecosystem_wakeup.signal();
+        });
         let (control_rx, control_listener, control_error) = start_control_socket_listener(
             &options,
             Arc::clone(&ui_heartbeat),
@@ -1819,6 +1831,7 @@ impl CockpitShell {
             control_wakeup_signal.clone(),
             Arc::clone(&echo_suppressor),
             Some(on_config_changed),
+            Some(on_ecosystem_state),
         );
         let config_watcher = default_owo_config_dir().and_then(|config_dir| {
             let kq_reload_tx = config_reload_tx.clone();
@@ -2050,6 +2063,9 @@ impl CockpitShell {
             _control_listener: control_listener,
             echo_suppressor,
             config_reload_rx: Some(config_reload_rx),
+            ecosystem_state_rx: Some(ecosystem_state_rx),
+            ecosystem_badges: Vec::new(),
+            last_owod_live_state: None,
             _config_watcher: config_watcher,
             helper_session_ids,
             stage_rect_hub,
@@ -2556,6 +2572,9 @@ impl CockpitShell {
             _control_listener: None,
             echo_suppressor: Arc::new(Mutex::new(EchoSuppressor::new())),
             config_reload_rx: None,
+            ecosystem_state_rx: None,
+            ecosystem_badges: Vec::new(),
+            last_owod_live_state: None,
             _config_watcher: None,
             helper_session_ids: Arc::new(Mutex::new(HashSet::new())),
             stage_rect_hub: sim_stage_rect_hub,
@@ -3259,8 +3278,10 @@ impl CockpitShell {
         true
     }
 
-    /// Mirrors aggregated cockpit session state to the optional OwO Terminal hardware bridge (no-op when disabled).
+    /// Mirrors aggregated cockpit session state to `owod` `StateTable` (`state.publish`) and the
+    /// optional OwO Terminal hardware bridge (no-op when standalone/disabled).
     fn sync_terminal_bridge(&mut self, now_ms: u64) {
+        self.sync_owod_live_state(now_ms);
         let Some(bridge) = self.terminal_bridge.as_mut() else {
             return;
         };
@@ -3272,6 +3293,31 @@ impl CockpitShell {
             active_phase,
             now_ms,
         );
+    }
+
+    /// Projects current `CockpitController` state and publishes it to `owod` `StateTable` when changed.
+    fn sync_owod_live_state(&mut self, now_ms: u64) {
+        if !self
+            ._control_listener
+            .as_ref()
+            .is_some_and(UnixControlListener::has_owod_client)
+        {
+            return;
+        }
+        let active_phase = Some(self.runtime.active_session_running_phase(now_ms));
+        let snapshot = project_mux_live_state_with_context(
+            self.runtime.controller(),
+            active_phase,
+            false,
+            false,
+        );
+        if self.last_owod_live_state.as_ref() == Some(&snapshot) {
+            return;
+        }
+        self.last_owod_live_state = Some(snapshot.clone());
+        if let Some(listener) = self._control_listener.as_ref() {
+            listener.publish_mux_state(&snapshot);
+        }
     }
 
     /// Re-arms `deadline_timer_task` only when a newly active timer deadline precedes the currently scheduled wakeup.
@@ -4269,6 +4315,7 @@ impl CockpitShell {
             }
         }
         let mut ui_changed = self.drain_config_reload_events(cx);
+        ui_changed |= self.drain_ecosystem_state_events(cx);
         for request in pending {
             if self.control_rx.is_none() {
                 break;
@@ -5558,6 +5605,7 @@ impl CockpitShell {
                     return (Err(ControlError::Core(err)), false);
                 }
                 self.sync_stage_rect_sessions();
+                self.sync_terminal_bridge(self.elapsed_ms());
                 self.reschedule_deadline_timer(cx);
                 let result = execute_get_session_status(
                     self.runtime.controller(),
@@ -6173,6 +6221,7 @@ impl CockpitShell {
                         self.last_error = None;
                         self.snapshot_dirty = true;
                         self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
                         let mut out = BTreeMap::new();
                         out.insert(
                             "session_id".into(),
@@ -7969,6 +8018,7 @@ impl CockpitShell {
             Ok(folder) => {
                 self.last_error = None;
                 self.persist_sessions_now();
+                self.sync_owod_live_state(self.elapsed_ms());
                 self.start_folder_rename(&folder.id, window, cx);
             }
             Err(err) => {
@@ -8001,6 +8051,7 @@ impl CockpitShell {
                 }
                 self.last_error = None;
                 self.persist_sessions_now();
+                self.sync_owod_live_state(self.elapsed_ms());
                 self.start_folder_rename(&folder.id, window, cx);
             }
             Err(err) => {
@@ -8049,6 +8100,7 @@ impl CockpitShell {
                 self.last_error = None;
                 if changed || expanded_changed {
                     self.persist_sessions_now();
+                    self.sync_owod_live_state(self.elapsed_ms());
                 }
             }
             Err(err) => {
@@ -8065,6 +8117,7 @@ impl CockpitShell {
             Ok(_) => {
                 self.last_error = None;
                 self.persist_sessions_now();
+                self.sync_owod_live_state(self.elapsed_ms());
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -11166,6 +11219,7 @@ impl CockpitShell {
                     Ok(()) => {
                         self.last_error = None;
                         self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
                         self.maybe_offer_agent_rename_sync_toast(session_id, cx);
                     }
                     Err(CoreError::EmptySessionTitle) => {}
@@ -11181,6 +11235,7 @@ impl CockpitShell {
                     Ok(()) => {
                         self.last_error = None;
                         self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
                     }
                     Err(CoreError::EmptyFolderName) => {}
                     Err(err) => {
@@ -14847,6 +14902,26 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Drains live `owod` `state.watch` / `state.delta` ecosystem badge snapshots onto the UI thread.
+    fn drain_ecosystem_state_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut latest: Option<Vec<EcosystemStatusBadge>> = None;
+        if let Some(rx) = &self.ecosystem_state_rx {
+            while let Ok(badges) = rx.try_recv() {
+                latest = Some(badges);
+            }
+        }
+        let Some(badges) = latest else {
+            return false;
+        };
+        if self.ecosystem_badges == badges {
+            return false;
+        }
+        self.ecosystem_badges = badges;
+        self.sidebar_view.update(cx, |_, cx| cx.notify());
+        self.status_bar_view.update(cx, |_, cx| cx.notify());
+        true
+    }
+
     /// Drains non-echo `owo.toml` / `mux.toml` reload events from `owod` or the standalone `kqueue` watcher.
     fn drain_config_reload_events(&mut self, cx: &mut Context<Self>) -> bool {
         let mut events = Vec::new();
@@ -15250,6 +15325,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.persist_sessions_now();
+            self.sync_terminal_bridge(self.elapsed_ms());
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
                     .union(PanelDirtyMask::TERMINAL)
@@ -21619,6 +21695,7 @@ impl CockpitShell {
             sidebar_mode,
             &menu_items,
             &app_menu_items,
+            &self.ecosystem_badges,
             active_sidebar_rename,
             active_buddy_picker_session_id,
             active_sidebar_drag,
@@ -22189,6 +22266,7 @@ impl CockpitShell {
         match self.build_status_bar_view() {
             Some(view) => render_status_bar(
                 &view,
+                &self.ecosystem_badges,
                 self.theme_colors,
                 self.app_settings.debug_mode,
                 self.debug_hud_open,
@@ -24437,6 +24515,7 @@ fn arm_next_frame_drain(
 
 /// Loads `[mcp]` config, resolves `control.sock`, and binds `UnixControlListener` forwarding requests into an `mpsc` channel.
 /// Returns `(receiver, listener, startup_error)`; if another live instance already owns the socket, returns `(None, None, None)`.
+#[allow(clippy::too_many_arguments)]
 fn start_control_socket_listener(
     options: &LaunchOptions,
     ui_heartbeat: Arc<UiHeartbeat>,
@@ -24445,6 +24524,7 @@ fn start_control_socket_listener(
     control_wakeup: WakeupSignal,
     echo_suppressor: Arc<Mutex<EchoSuppressor>>,
     on_config_changed: Option<ConfigChangedCallback>,
+    on_ecosystem_state: Option<EcosystemStateCallback>,
 ) -> (
     Option<mpsc::Receiver<PendingControlRequest>>,
     Option<UnixControlListener>,
@@ -24495,6 +24575,7 @@ fn start_control_socket_listener(
         Some(on_card_staged),
         echo_suppressor,
         on_config_changed,
+        on_ecosystem_state,
         move |command| {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let timed_out = Arc::new(AtomicBool::new(false));
