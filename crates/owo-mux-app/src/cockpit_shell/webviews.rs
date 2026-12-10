@@ -729,7 +729,10 @@ impl CockpitShell {
     }
 
     /// Shared state transition closing any open `owo-mux://system-monitor` built-in WebView Session (`RULE-027`).
-    pub(super) fn close_system_monitor_inner(&mut self, cx: &mut Context<Self>) -> Result<(), CoreError> {
+    pub(super) fn close_system_monitor_inner(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
         for id in built_in_surface_session_ids(
             self.runtime.controller(),
             MuxBuiltInSurface::SystemMonitor,
@@ -1044,6 +1047,4 @@ impl CockpitShell {
             }
         }
     }
-
 }
-

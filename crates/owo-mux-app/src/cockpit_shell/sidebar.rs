@@ -662,7 +662,10 @@ pub(super) fn estimate_sidebar_context_menu_height(entries: &[SidebarContextMenu
 }
 
 /// Returns `true` when `drag` still references a live, draggable Session or Folder in `controller` (`RULE-027`).
-pub(super) fn is_sidebar_drag_valid(controller: &CockpitController, drag: &SessionDragReorderState) -> bool {
+pub(super) fn is_sidebar_drag_valid(
+    controller: &CockpitController,
+    drag: &SessionDragReorderState,
+) -> bool {
     match &drag.source {
         SidebarDragSource::Session(session_id) => {
             (count_sidebar_sessions(controller.sessions()) > 1 || !controller.folders().is_empty())
@@ -1046,8 +1049,7 @@ impl CockpitShell {
         let drag_candidate = {
             let controller = self.runtime.controller();
             let sessions = controller.sessions();
-            let can_drag =
-                count_sidebar_sessions(sessions) > 1 || !controller.folders().is_empty();
+            let can_drag = count_sidebar_sessions(sessions) > 1 || !controller.folders().is_empty();
             can_drag
                 .then(|| {
                     sessions
@@ -1386,7 +1388,10 @@ impl CockpitShell {
     }
 
     /// Resolves a standalone custom Buddy or unlocked local-pack character by ID (`RULE-027`).
-    pub(super) fn resolve_custom_or_pack_character(&self, id: &str) -> Option<Arc<CustomBuddyCharacter>> {
+    pub(super) fn resolve_custom_or_pack_character(
+        &self,
+        id: &str,
+    ) -> Option<Arc<CustomBuddyCharacter>> {
         resolve_buddy_character_by_id(&self.custom_buddy_characters, &self.local_buddy_packs, id)
     }
 
@@ -1799,7 +1804,11 @@ impl CockpitShell {
 
     /// Applies `next_mode` via `apply_sidebar_mode_transition`, running shared side effects when the mode changed
     /// and recording any backend error in `last_error` (`RULE-027`). Returns `true` on success.
-    pub(super) fn set_sidebar_mode(&mut self, next_mode: SidebarMode, cx: &mut Context<Self>) -> bool {
+    pub(super) fn set_sidebar_mode(
+        &mut self,
+        next_mode: SidebarMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match apply_sidebar_mode_transition(&mut self.runtime, &mut self.sidebar_mode, next_mode) {
             Ok(changed) => {
                 self.last_error = None;
@@ -2340,6 +2349,4 @@ impl CockpitShell {
 
         menu
     }
-
 }
-

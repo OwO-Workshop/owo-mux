@@ -48,7 +48,9 @@ pub(super) struct TerminalErrorBannerSpec {
 }
 
 /// Builds the persistent terminal error banner spec for `session` when `session.status == SessionStatus::Error`.
-pub(super) fn build_terminal_error_banner_spec(session: &owo_mux_core::Session) -> Option<TerminalErrorBannerSpec> {
+pub(super) fn build_terminal_error_banner_spec(
+    session: &owo_mux_core::Session,
+) -> Option<TerminalErrorBannerSpec> {
     if session.status != SessionStatus::Error {
         return None;
     }
@@ -189,7 +191,10 @@ impl CockpitShell {
     }
 
     /// Returns the `(role, menu_state)` of whichever terminal pane currently has an open context menu, if any.
-    pub(super) fn open_terminal_context_menu(&self, cx: &App) -> Option<(TerminalPaneRole, TerminalContextMenuState)> {
+    pub(super) fn open_terminal_context_menu(
+        &self,
+        cx: &App,
+    ) -> Option<(TerminalPaneRole, TerminalContextMenuState)> {
         let center_id = self.pane_session_id(TerminalPaneRole::Center);
         if let Some(menu) = self
             .center_terminal_pane
@@ -227,7 +232,11 @@ impl CockpitShell {
     }
 
     /// Resets cursor blink to solid-visible on whichever terminal pane currently holds focus.
-    pub(super) fn reset_focused_pane_cursor_blink_solid(&self, now_ms: u64, cx: &mut Context<Self>) -> bool {
+    pub(super) fn reset_focused_pane_cursor_blink_solid(
+        &self,
+        now_ms: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let role = self.focused_terminal_role(cx);
         self.reset_pane_cursor_blink_solid(role, now_ms, cx)
     }
@@ -311,7 +320,10 @@ impl CockpitShell {
     }
 
     /// Builds the live per-frame `TerminalRenderConfig` reflecting `app_settings.terminal` and `cursor_blink_visible`.
-    pub(crate) fn terminal_render_config(&self, cursor_blink_visible: bool) -> TerminalRenderConfig {
+    pub(crate) fn terminal_render_config(
+        &self,
+        cursor_blink_visible: bool,
+    ) -> TerminalRenderConfig {
         TerminalRenderConfig::from_terminal_settings(
             &self.app_settings.terminal,
             cursor_blink_visible,
@@ -582,7 +594,11 @@ impl CockpitShell {
     }
 
     /// Refreshes `role`'s `cached_snapshot` from its terminal engine when marked dirty or uninitialized, returning `false` on error.
-    pub(super) fn ensure_fresh_pane_snapshot(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) -> bool {
+    pub(super) fn ensure_fresh_pane_snapshot(
+        &mut self,
+        role: TerminalPaneRole,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let needs_refresh = {
             let pane = self.pane_entity(role).read(cx);
             pane.snapshot_dirty || pane.cached_snapshot.is_none()
@@ -657,8 +673,8 @@ impl CockpitShell {
             })
             .flatten();
         let has_active_error_banner = active_error_banner.is_some();
-        let native_drag_hover = self.native_drag_hover_target
-            == Some(macos_window::TerminalDropTarget::CenterTerminal);
+        let native_drag_hover =
+            self.native_drag_hover_target == Some(macos_window::TerminalDropTarget::CenterTerminal);
         let active_drop_hosts: Vec<&str> = self
             .in_flight_remote_drops
             .values()
@@ -1007,6 +1023,4 @@ impl CockpitShell {
                 )
             })
     }
-
 }
-

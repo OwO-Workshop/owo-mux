@@ -808,7 +808,9 @@ impl CockpitShell {
     }
 
     /// Captures the active Session's `(SessionId, HostId, normalized_dir)` tuple for cwd change detection.
-    pub(super) fn active_session_cwd_snapshot(&self) -> Option<(SessionId, HostId, Option<String>)> {
+    pub(super) fn active_session_cwd_snapshot(
+        &self,
+    ) -> Option<(SessionId, HostId, Option<String>)> {
         let controller = self.runtime.controller();
         let active_id = controller.active_session_id()?;
         let session = controller.session(active_id)?;
@@ -820,7 +822,10 @@ impl CockpitShell {
     }
 
     /// Re-runs `sync_active_session_repo` only when the active Session or its working directory has changed; returns `true` if synced.
-    pub(super) fn sync_active_session_repo_if_cwd_changed(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn sync_active_session_repo_if_cwd_changed(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
         // Fast borrowed comparison avoids per-tick heap allocations during burst polling.
         let controller = self.runtime.controller();
         let active_borrowed = controller
@@ -1304,11 +1309,7 @@ impl CockpitShell {
             cx.notify();
             return;
         }
-        let snapshot = self
-            .center_terminal_pane
-            .read(cx)
-            .cached_snapshot
-            .clone();
+        let snapshot = self.center_terminal_pane.read(cx).cached_snapshot.clone();
         if let Some(snapshot) = snapshot.as_deref() {
             self.runtime.set_timestamp_ms(self.elapsed_ms());
             match self
@@ -1381,7 +1382,10 @@ impl CockpitShell {
     }
 
     /// Shared state transition closing any open `owo-mux://kanban` built-in WebView Session (`RULE-027`).
-    pub(super) fn close_tickets_kanban_inner(&mut self, cx: &mut Context<Self>) -> Result<(), CoreError> {
+    pub(super) fn close_tickets_kanban_inner(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
         self.tickets.cancel_dispatch();
         self.tickets.dismiss_runbook_popover();
         self.selected_kanban_ticket_id = None;
@@ -1462,6 +1466,4 @@ impl CockpitShell {
         self.tickets.section_collapse.toggle(session_id, is_active);
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
     }
-
 }
-

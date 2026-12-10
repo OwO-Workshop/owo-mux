@@ -144,7 +144,9 @@ pub(super) fn are_all_tmux_hosts_synced(
 
 /// Loads persisted closed-session history on startup, falling back to an empty `SessionHistory` on missing or corrupt files
 /// and disabling overwrite when an `UnsupportedVersion` file is encountered so downgrades never clobber newer data.
-pub(super) fn restore_startup_session_history(session_history_path: Option<&Path>) -> (SessionHistory, bool) {
+pub(super) fn restore_startup_session_history(
+    session_history_path: Option<&Path>,
+) -> (SessionHistory, bool) {
     let Some(path) = session_history_path else {
         return (SessionHistory::new(), true);
     };
@@ -1197,7 +1199,8 @@ impl CockpitShell {
         let terminal_drop_observer =
             macos_window::TerminalDropObserver::attach(window, Arc::clone(&terminal_drop_bridge));
         if terminal_drop_observer.is_none() {
-            let msg = "failed to attach macOS TerminalDropObserver; native drag-and-drop bridge disabled";
+            let msg =
+                "failed to attach macOS TerminalDropObserver; native drag-and-drop bridge disabled";
             owo_mux_core::log_session_error("dnd.attach", None, None, msg);
             eprintln!("owo-mux: warning: {msg}");
         }
@@ -1302,12 +1305,10 @@ impl CockpitShell {
         let terminal_view = cx.new(|_| TerminalPanelView {
             shell: weak_shell.clone(),
         });
-        let center_terminal_pane = cx.new(|cx| {
-            TerminalPane::new(TerminalPaneRole::Center, weak_shell.clone(), window, cx)
-        });
-        let helper_terminal_pane = cx.new(|cx| {
-            TerminalPane::new(TerminalPaneRole::Helper, weak_shell.clone(), window, cx)
-        });
+        let center_terminal_pane = cx
+            .new(|cx| TerminalPane::new(TerminalPaneRole::Center, weak_shell.clone(), window, cx));
+        let helper_terminal_pane = cx
+            .new(|cx| TerminalPane::new(TerminalPaneRole::Helper, weak_shell.clone(), window, cx));
         let ambient_view = cx.new(|_| AmbientPanelView {
             shell: weak_shell.clone(),
         });
@@ -1579,6 +1580,4 @@ impl CockpitShell {
         shell.refresh_tickets(cx);
         shell
     }
-
 }
-

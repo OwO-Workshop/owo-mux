@@ -41,7 +41,11 @@ impl CachedHostUsage {
     }
 
     /// Creates a fresh single-pool cache entry from a successful usage collection at `now`.
-    pub(super) fn from_collected(state: UsageCacheState, collected_at_epoch_secs: i64, now: Instant) -> Self {
+    pub(super) fn from_collected(
+        state: UsageCacheState,
+        collected_at_epoch_secs: i64,
+        now: Instant,
+    ) -> Self {
         let payload = CachedQuotaPayload::Single(state);
         let last_notified_stale = Self::is_payload_stale(&payload, collected_at_epoch_secs);
         Self {
@@ -67,7 +71,11 @@ impl CachedHostUsage {
     }
 
     /// Returns the remaining delay before `interval` has elapsed since `last_attempt_at`.
-    pub(super) fn remaining_throttle_delay(&self, interval: Duration, now: Instant) -> Option<Duration> {
+    pub(super) fn remaining_throttle_delay(
+        &self,
+        interval: Duration,
+        now: Instant,
+    ) -> Option<Duration> {
         interval.checked_sub(now.saturating_duration_since(self.last_attempt_at))
     }
 
@@ -304,13 +312,23 @@ pub(super) fn apply_local_harness_status_line(
 }
 
 pub(super) fn sync_last_error_toast_into<B: owo_mux_core::BellPlayer>(
-    last_error: &Option<String>, last_toasted_error: &mut Option<String>, toasts: &mut ToastCenter,
-    notifications: &owo_mux_core::NotificationSettings, now_ms: u64, bell: &mut B,
+    last_error: &Option<String>,
+    last_toasted_error: &mut Option<String>,
+    toasts: &mut ToastCenter,
+    notifications: &owo_mux_core::NotificationSettings,
+    now_ms: u64,
+    bell: &mut B,
 ) -> bool {
-    if last_error == last_toasted_error { return false; }
+    if last_error == last_toasted_error {
+        return false;
+    }
     *last_toasted_error = last_error.clone();
-    let Some(message) = last_error.clone() else { return false; };
-    let mut request = ToastRequest::new(ToastKind::Error, "Error").with_body(message.clone()).with_dedupe_key(format!("error:{message}"));
+    let Some(message) = last_error.clone() else {
+        return false;
+    };
+    let mut request = ToastRequest::new(ToastKind::Error, "Error")
+        .with_body(message.clone())
+        .with_dedupe_key(format!("error:{message}"));
     if error_should_offer_configure_hosts(&message) {
         request = request.with_action(ToastActionButton::configure_settings());
     }
@@ -318,7 +336,10 @@ pub(super) fn sync_last_error_toast_into<B: owo_mux_core::BellPlayer>(
 }
 
 /// Computes bottom-right toast clearance above the terminal-scoped status bar when no open Right Drawer covers the bottom-right corner.
-pub(super) const fn resolve_toast_bottom_inset_px(status_bar_visible: bool, right_drawer_open: bool) -> f32 {
+pub(super) const fn resolve_toast_bottom_inset_px(
+    status_bar_visible: bool,
+    right_drawer_open: bool,
+) -> f32 {
     if status_bar_visible && !right_drawer_open {
         STATUS_BAR_HEIGHT_PX
     } else {
@@ -1462,7 +1483,9 @@ impl CockpitShell {
     }
 
     /// Collects all unfocused local agent Sessions that support structured-store context probing.
-    pub(super) fn unfocused_local_structured_context_targets(&self) -> Vec<(SessionId, AgentProbeTarget)> {
+    pub(super) fn unfocused_local_structured_context_targets(
+        &self,
+    ) -> Vec<(SessionId, AgentProbeTarget)> {
         let controller = self.runtime.controller();
         let active_session_id = controller.active_session_id();
         let local_host_id = self.runtime.local_host_id();
@@ -1902,7 +1925,11 @@ impl CockpitShell {
     }
 
     /// Pushes a toast request through `ToastCenter`, rescheduling the 0 Hz deadline timer when an auto-dismiss deadline becomes active.
-    pub(super) fn push_toast(&mut self, request: ToastRequest, cx: &mut Context<Self>) -> ToastPushOutcome {
+    pub(super) fn push_toast(
+        &mut self,
+        request: ToastRequest,
+        cx: &mut Context<Self>,
+    ) -> ToastPushOutcome {
         let now_ms = self.elapsed_ms();
         let outcome = self.toasts.push(
             request,
@@ -1920,8 +1947,12 @@ impl CockpitShell {
     /// Surfaces any newly recorded `last_error` as a deduplicated bottom-right Error toast (attaching `"Configure"` on Host errors).
     pub(super) fn sync_last_error_toast(&mut self, now_ms: u64) -> bool {
         sync_last_error_toast_into(
-            &self.last_error, &mut self.last_toasted_error, &mut self.toasts,
-            &self.app_settings.notifications, now_ms, &mut self.bell_player,
+            &self.last_error,
+            &mut self.last_toasted_error,
+            &mut self.toasts,
+            &self.app_settings.notifications,
+            now_ms,
+            &mut self.bell_player,
         )
     }
 
@@ -2109,7 +2140,11 @@ impl CockpitShell {
     }
 
     /// Safely deletes `<slug>.toml`, refreshes the app menu & Manage view, and shows a toast.
-    pub(super) fn delete_workspace_preset_with_toast(&mut self, slug: &str, cx: &mut Context<Self>) {
+    pub(super) fn delete_workspace_preset_with_toast(
+        &mut self,
+        slug: &str,
+        cx: &mut Context<Self>,
+    ) {
         let result = match default_workspace_presets_dir() {
             Some(dir) => delete_workspace_preset(&dir, slug)
                 .map_err(|err| ControlError::ExecutionFailed(err.to_string())),
@@ -2519,6 +2554,4 @@ impl CockpitShell {
         .detach();
         cx.notify();
     }
-
 }
-

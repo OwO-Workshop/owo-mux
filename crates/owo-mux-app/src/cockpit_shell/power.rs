@@ -442,6 +442,4 @@ impl CockpitShell {
         })
         .detach();
     }
-
 }
-

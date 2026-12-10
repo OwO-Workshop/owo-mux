@@ -11,7 +11,10 @@ pub(super) struct PendingControlRequest {
 }
 
 /// Attaches durable `"tmux_pane_id"` (`String` or `Null`) onto a serialized Session JSON object.
-pub(super) fn attach_tmux_pane_id_to_session_object(payload: &mut JsonValue, tmux_pane_id: Option<String>) {
+pub(super) fn attach_tmux_pane_id_to_session_object(
+    payload: &mut JsonValue,
+    tmux_pane_id: Option<String>,
+) {
     if let JsonValue::Object(map) = payload {
         map.insert(
             "tmux_pane_id".into(),
@@ -3216,6 +3219,4 @@ impl CockpitShell {
             ),
         }
     }
-
 }
-

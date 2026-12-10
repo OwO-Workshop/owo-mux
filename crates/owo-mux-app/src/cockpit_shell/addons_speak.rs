@@ -890,6 +890,4 @@ impl CockpitShell {
             }
         }
     }
-
 }
-

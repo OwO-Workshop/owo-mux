@@ -479,7 +479,10 @@ impl CockpitShell {
     }
 
     /// Shared state transition closing any open `owo-mux://ambient` built-in WebView Session (`RULE-027`).
-    pub(super) fn close_ambient_picker_inner(&mut self, cx: &mut Context<Self>) -> Result<(), CoreError> {
+    pub(super) fn close_ambient_picker_inner(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
         if self.ambient_sliver.clear_preview() {
             self.notify_panels(PanelDirtyMask::AMBIENT, cx);
         }
@@ -524,6 +527,4 @@ impl CockpitShell {
         let payload = serialize_ambient_state(&self.ambient_sliver.state());
         self.persistence_worker.enqueue(path.to_path_buf(), payload);
     }
-
 }
-

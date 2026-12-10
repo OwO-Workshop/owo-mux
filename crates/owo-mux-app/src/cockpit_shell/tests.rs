@@ -90,8 +90,7 @@ fn non_session_switch_shortcuts_resolve_to_none() {
 /// Verifies end-to-end `Cmd+Up`/`Cmd+Down` and `Cmd+Option+Up`/`Cmd+Option+Down` Session wraparound,
 /// empty and single-session safety, and plain arrow forwarding to the active PTY without changing active focus.
 #[test]
-fn session_switch_shortcuts_wrap_and_plain_arrows_forward_to_active_pty()
--> Result<(), CoreError> {
+fn session_switch_shortcuts_wrap_and_plain_arrows_forward_to_active_pty() -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
 
     assert_eq!(
@@ -225,8 +224,8 @@ fn cmd_backslash_resolves_toggle_sidebar_shortcut_and_rejects_other_combinations
 /// Verifies `PanelSlot::Sidebar` cannot be hidden, `Expanded <-> Condensed` transitions dismiss incompatible
 /// overlays, and inline Buddy polling stays active while the Sidebar remains visible.
 #[test]
-fn sidebar_never_hides_and_mode_transitions_dismiss_incompatible_overlays()
--> Result<(), CoreError> {
+fn sidebar_never_hides_and_mode_transitions_dismiss_incompatible_overlays() -> Result<(), CoreError>
+{
     let mut runtime = build_sim_runtime()?;
     let mut buddies = BuddiesSliverState::new();
     let s1 = runtime.spawn_local_session("one".into(), None)?;
@@ -415,8 +414,7 @@ fn sort_discovered_panes_and_titles_preserve_persisted_order_and_clean_local_nam
 }
 
 #[test]
-fn attach_tmux_pane_id_enriches_list_sessions_and_single_session_json() -> Result<(), CoreError>
-{
+fn attach_tmux_pane_id_enriches_list_sessions_and_single_session_json() -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
     let s1 = runtime.spawn_local_session("Local".into(), None)?;
     let s2 = runtime.spawn_local_session("Fallback".into(), None)?;
@@ -478,9 +476,7 @@ fn are_all_tmux_hosts_synced_requires_every_configured_tmux_host() -> Result<(),
 
     struct IdleTmuxTransport;
     impl crate::remote_tmux::TmuxTransport for IdleTmuxTransport {
-        fn connect(
-            &mut self,
-        ) -> Result<crate::remote_tmux::TmuxTransportConnection, CoreError> {
+        fn connect(&mut self) -> Result<crate::remote_tmux::TmuxTransportConnection, CoreError> {
             Err(CoreError::backend("idle test transport", "offline"))
         }
     }
@@ -533,9 +529,7 @@ impl crate::remote_tmux::TmuxTransport for IdleTestTransport {
 }
 
 /// One-shot scripted `TmuxTransport` fixture backed by in-memory channels (`RULE-027`).
-struct OneShotTestTransport(
-    std::sync::Mutex<Option<crate::remote_tmux::TmuxTransportConnection>>,
-);
+struct OneShotTestTransport(std::sync::Mutex<Option<crate::remote_tmux::TmuxTransportConnection>>);
 
 impl OneShotTestTransport {
     /// Builds a one-shot transport together with `(wire_tx, cmd_rx)` channels for scripted `tmux -C` exchanges.
@@ -797,10 +791,8 @@ fn restore_startup_sessions_skips_default_local_zsh_when_remote_sessions_are_pen
 -> Result<(), CoreError> {
     let mbp = HostId::new("local");
     let mini = HostId::new("devbox");
-    let mut multi = MultiHostSessionBackend::new(
-        mbp.clone(),
-        crate::local_pty::LocalPtySessionBackend::new(),
-    );
+    let mut multi =
+        MultiHostSessionBackend::new(mbp.clone(), crate::local_pty::LocalPtySessionBackend::new());
     let remote_cfg = owo_mux_core::RemoteHostConfig::new(mini.clone(), "Dev Box", "devbox")
         .map_err(CoreError::from)?;
     let remote_tmux = RemoteTmuxSessionBackend::with_transport(
@@ -965,10 +957,8 @@ fn reconcile_remote_adoption_preserves_saved_order_skips_unrelated_and_supports_
         Duration::from_secs(30),
         Duration::from_secs(30),
     )?;
-    let mut multi = MultiHostSessionBackend::new(
-        mbp.clone(),
-        crate::local_pty::LocalPtySessionBackend::new(),
-    );
+    let mut multi =
+        MultiHostSessionBackend::new(mbp.clone(), crate::local_pty::LocalPtySessionBackend::new());
     multi.add_remote_host(mini.clone(), remote_tmux);
 
     let size = TerminalSize::new(80, 24, 8, 16)?;
@@ -1211,10 +1201,8 @@ fn reconcile_spawns_fallback_local_shell_when_remote_host_syncs_with_zero_sessio
         Duration::from_secs(30),
         Duration::from_secs(30),
     )?;
-    let mut multi = MultiHostSessionBackend::new(
-        mbp.clone(),
-        crate::local_pty::LocalPtySessionBackend::new(),
-    );
+    let mut multi =
+        MultiHostSessionBackend::new(mbp.clone(), crate::local_pty::LocalPtySessionBackend::new());
     multi.add_remote_host(mini.clone(), remote_tmux);
 
     let size = TerminalSize::new(80, 24, 8, 16)?;
@@ -1524,8 +1512,7 @@ fn compute_next_shell_deadline_ms_selects_earliest_due_or_idle_heartbeat_ceiling
 }
 
 #[test]
-fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_active_bindings()
-{
+fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_active_bindings() {
     let cmd_only = key_modifiers(true, false, false, false);
     let cmd_shift = key_modifiers(true, false, false, true);
 
@@ -1664,27 +1651,15 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
         DailyAuditNudgePlan::RejectPlainShell
     );
     assert_eq!(
-        plan_daily_audit_nudge_action(
-            false,
-            DetectedAgentKind::ClaudeCode,
-            SessionStatus::Stopped
-        ),
+        plan_daily_audit_nudge_action(false, DetectedAgentKind::ClaudeCode, SessionStatus::Stopped),
         DailyAuditNudgePlan::RejectStopped
     );
     assert_eq!(
-        plan_daily_audit_nudge_action(
-            false,
-            DetectedAgentKind::ClaudeCode,
-            SessionStatus::Running
-        ),
+        plan_daily_audit_nudge_action(false, DetectedAgentKind::ClaudeCode, SessionStatus::Running),
         DailyAuditNudgePlan::PasteOnlyBusy
     );
     assert_eq!(
-        plan_daily_audit_nudge_action(
-            false,
-            DetectedAgentKind::ClaudeCode,
-            SessionStatus::Error
-        ),
+        plan_daily_audit_nudge_action(false, DetectedAgentKind::ClaudeCode, SessionStatus::Error),
         DailyAuditNudgePlan::PasteAndSubmit
     );
     assert_eq!(
@@ -1892,9 +1867,7 @@ fn build_discovered_artifact_palette_items_projects_valid_html_artifacts_and_dro
             title: "...".into(),
             kind: owo_mux_core::DiscoveredArtifactKind::Html,
             source: owo_mux_core::DiscoveredArtifactSource::Text,
-            target: DiscoveredArtifactTarget::FilePath(
-                "/workspace/docs/degenerate.html".into(),
-            ),
+            target: DiscoveredArtifactTarget::FilePath("/workspace/docs/degenerate.html".into()),
             dedup_key: "file:/workspace/docs/degenerate.html".into(),
             last_seen_seq: 11,
             is_remote_file: false,
@@ -1989,8 +1962,7 @@ fn artifact_hover_preview_occlusion_gate_blocks_modals_picker_blur_and_hidden_ta
 }
 
 #[test]
-fn floating_picker_key_handler_dismisses_on_escape_blocks_pty_typing_and_passes_cmd_shortcuts()
-{
+fn floating_picker_key_handler_dismisses_on_escape_blocks_pty_typing_and_passes_cmd_shortcuts() {
     let plain = key_modifiers(false, false, false, false);
     let cmd_only = key_modifiers(true, false, false, false);
     let cmd_shift = key_modifiers(true, false, false, true);
@@ -2297,8 +2269,7 @@ fn resolve_next_theme_state_preserves_attention_override_and_detects_noops()
         })
     );
 
-    let parsed_args =
-        owo_mux_core::parse_json(r##"{"overrides":{"border_accent":"#123456"}}"##)?;
+    let parsed_args = owo_mux_core::parse_json(r##"{"overrides":{"border_accent":"#123456"}}"##)?;
     let owo_mux_core::ControlCommand::SetTheme { overrides, .. } =
         owo_mux_core::ControlCommand::from_tool_call("set_theme", &parsed_args)?
     else {
@@ -3125,9 +3096,7 @@ skip_permissions_flag = "--yolo"
     assert_eq!(claude_id, "claude");
     assert_eq!(claude_cmd.program.as_deref(), Some("/bin/zsh"));
     assert_eq!(claude_cmd.working_directory.as_deref(), Some("/work/repo"));
-    assert!(
-        claude_cmd.args.len() == 3 && claude_cmd.args[0] == "-l" && claude_cmd.args[1] == "-c"
-    );
+    assert!(claude_cmd.args.len() == 3 && claude_cmd.args[0] == "-l" && claude_cmd.args[1] == "-c");
     assert!(claude_cmd.args[2].contains("/opt/homebrew/bin"));
     assert!(claude_cmd.args[2].contains("'claude'"));
     assert!(claude_cmd.args[2].contains("exec '/bin/zsh' -l"));
@@ -3143,15 +3112,9 @@ skip_permissions_flag = "--yolo"
     .ok_or_else(|| CoreError::backend("test", "expected remote claude spawn command"))?;
     assert!(!format!("{:?}", remote_claude.args).contains("--session-id"));
 
-    let (skip_id, skip_cmd) = resolve_agent_profile_spawn_command(
-        &agents,
-        "mybot",
-        true,
-        None,
-        &remote_host,
-        "/bin/zsh",
-    )
-    .ok_or_else(|| CoreError::backend("test", "expected mybot spawn command"))?;
+    let (skip_id, skip_cmd) =
+        resolve_agent_profile_spawn_command(&agents, "mybot", true, None, &remote_host, "/bin/zsh")
+            .ok_or_else(|| CoreError::backend("test", "expected mybot spawn command"))?;
     assert_eq!(skip_id, "mybot");
     assert_eq!(skip_cmd.program, None);
     assert_eq!(skip_cmd.args.len(), 5);
@@ -3162,15 +3125,9 @@ skip_permissions_flag = "--yolo"
     assert!(skip_cmd.args[4].contains("'mybot' '--yolo'"));
     assert!(skip_cmd.args[4].contains("exec ${SHELL:-/bin/zsh} -l"));
 
-    let (zsh_id, zsh_cmd) = resolve_agent_profile_spawn_command(
-        &agents,
-        "zsh",
-        true,
-        None,
-        &local_host,
-        "/bin/zsh",
-    )
-    .ok_or_else(|| CoreError::backend("test", "expected zsh spawn command"))?;
+    let (zsh_id, zsh_cmd) =
+        resolve_agent_profile_spawn_command(&agents, "zsh", true, None, &local_host, "/bin/zsh")
+            .ok_or_else(|| CoreError::backend("test", "expected zsh spawn command"))?;
     assert_eq!(zsh_id, "zsh");
     assert_eq!(zsh_cmd.program, None);
     assert!(zsh_cmd.args.is_empty());
@@ -3341,25 +3298,24 @@ fn restore_startup_sessions_reopens_webview_sessions_without_a_pty_and_refocuses
     let mut buddies = BuddiesSliverState::new();
     let mut last_error = None;
     let agents = AgentRegistry::parse_toml("")?;
-    let webview_entry =
-        |title: &str, target: OwOUiWebViewTarget, active: bool| PersistedSession {
-            host_id: local_id.clone(),
-            title: title.into(),
-            user_named: false,
-            working_directory: None,
-            linked_ticket_id: None,
-            buddy_species: None,
-            buddy_icon: None,
-            custom_buddy_id: None,
-            buddy_note: None,
-            active,
-            tmux_pane_id: None,
-            folder_id: None,
-            agent_profile: None,
-            webview: Some(target),
-            built_in_webview: None,
-            is_helper: false,
-        };
+    let webview_entry = |title: &str, target: OwOUiWebViewTarget, active: bool| PersistedSession {
+        host_id: local_id.clone(),
+        title: title.into(),
+        user_named: false,
+        working_directory: None,
+        linked_ticket_id: None,
+        buddy_species: None,
+        buddy_icon: None,
+        custom_buddy_id: None,
+        buddy_note: None,
+        active,
+        tmux_pane_id: None,
+        folder_id: None,
+        agent_profile: None,
+        webview: Some(target),
+        built_in_webview: None,
+        is_helper: false,
+    };
     let mux = OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?;
     let jobs = OwOUiWebViewTarget::new(OwOUiSurface::Print, Some("jobs"))?;
     let mut shell_entry = webview_entry("zsh #1", mux.clone(), false);
@@ -3440,8 +3396,7 @@ fn commit_sidebar_drag_drop_moving_last_session_out_of_folder_prunes_empty_folde
     );
     let mut slots = HashMap::from([(s1, 0usize)]);
     let mut reordered = false;
-    let outcome =
-        commit_sidebar_drag_drop(&mut drag, &mut runtime, &mut slots, &mut reordered)?;
+    let outcome = commit_sidebar_drag_drop(&mut drag, &mut runtime, &mut slots, &mut reordered)?;
     assert_eq!(outcome, SidebarDragCommitOutcome::Moved);
     assert!(reordered);
     assert!(slots.is_empty());
@@ -3470,10 +3425,8 @@ fn deferred_external_app_activation_fires_only_on_sub_threshold_external_session
         surface: None,
     };
     let ext_id = runtime.register_external_app_session("OSRS".into(), ext_target, None)?;
-    let surface_target = ExternalAppTarget::from_surface(
-        ExternalAppTarget::parse_surface("print/jobs")?,
-        None,
-    )?;
+    let surface_target =
+        ExternalAppTarget::from_surface(ExternalAppTarget::parse_surface("print/jobs")?, None)?;
     let surface_id =
         runtime.register_external_app_session("Bambu X1C".into(), surface_target, None)?;
 
@@ -3502,10 +3455,7 @@ fn deferred_external_app_activation_fires_only_on_sub_threshold_external_session
     runtime.focus_session(ext_id)?;
     let mut armed_ext_drag = SessionDragReorderState::begin(ext_id, 1, 160.0);
     assert_eq!(
-        deferred_external_app_activation_on_mouse_up(
-            runtime.controller(),
-            armed_ext_drag.as_ref()
-        ),
+        deferred_external_app_activation_on_mouse_up(runtime.controller(), armed_ext_drag.as_ref()),
         Some(ext_id)
     );
 
@@ -3516,10 +3466,7 @@ fn deferred_external_app_activation_fires_only_on_sub_threshold_external_session
             .is_some_and(|drag| drag.update_pointer(110.0, &spans, 3))
     );
     assert_eq!(
-        deferred_external_app_activation_on_mouse_up(
-            runtime.controller(),
-            armed_ext_drag.as_ref()
-        ),
+        deferred_external_app_activation_on_mouse_up(runtime.controller(), armed_ext_drag.as_ref()),
         None
     );
 
@@ -3567,8 +3514,8 @@ fn is_sidebar_drag_valid_excludes_hidden_helper_sessions_from_drag_eligibility()
     // 1 visible session + 1 hidden helper session + 0 folders => NOT draggable.
     assert_eq!(runtime.controller().sessions().len(), 2);
     assert_eq!(count_sidebar_sessions(runtime.controller().sessions()), 1);
-    let s1_drag = SessionDragReorderState::begin(s1, 0, 120.0)
-        .ok_or("expected valid drag state for s1")?;
+    let s1_drag =
+        SessionDragReorderState::begin(s1, 0, 120.0).ok_or("expected valid drag state for s1")?;
     let helper_drag = SessionDragReorderState::begin(helper, 1, 160.0)
         .ok_or("expected valid drag state for helper")?;
     assert!(!is_sidebar_drag_valid(runtime.controller(), &s1_drag));
@@ -4756,9 +4703,7 @@ fn build_addon_lifecycle_process_disables_homebrew_auto_update_only_for_brew() {
             )
         })
         .collect();
-    assert!(
-        brew_envs.contains(&("HOMEBREW_NO_AUTO_UPDATE".to_string(), Some("1".to_string())))
-    );
+    assert!(brew_envs.contains(&("HOMEBREW_NO_AUTO_UPDATE".to_string(), Some("1".to_string()))));
     assert!(brew_envs.contains(&("HOMEBREW_NO_ENV_HINTS".to_string(), Some("1".to_string()))));
 
     let owo_cmd = build_addon_lifecycle_process(
@@ -4770,8 +4715,7 @@ fn build_addon_lifecycle_process_disables_homebrew_auto_update_only_for_brew() {
 }
 
 #[test]
-fn resolve_daily_audit_target_requires_detected_configured_tickets_repo()
--> Result<(), CoreError> {
+fn resolve_daily_audit_target_requires_detected_configured_tickets_repo() -> Result<(), CoreError> {
     let host_id = HostId::new("local");
     let slug = RepoSlug::parse("acme/widget")?;
 
@@ -5343,8 +5287,8 @@ fn dispatch_test_helper_scroll_wheel(
         return Ok(false);
     }
     if mouse_tracking_wheel {
-        if let Some((surface, surface_x_px, surface_y_px, cell)) = snapshot
-            .and_then(|snap| selection.mouse_surface_and_position(event.position, snap))
+        if let Some((surface, surface_x_px, surface_y_px, cell)) =
+            snapshot.and_then(|snap| selection.mouse_surface_and_position(event.position, snap))
         {
             let wheel_button = if delta_lines > 0 {
                 TerminalMouseButton::ScrollUp
@@ -5525,7 +5469,8 @@ fn helper_scroll_wheel_forwards_mouse_tracking_and_shift_bypasses_to_scrollback(
         .as_sim()
         .ok_or("expected sim backend")?;
     let helper_written = String::from_utf8_lossy(
-        sim.written_input(helper_id).ok_or("expected helper input")?,
+        sim.written_input(helper_id)
+            .ok_or("expected helper input")?,
     );
     assert!(
         helper_written.contains("\x1b[<64;"),
@@ -5644,7 +5589,9 @@ fn helper_scroll_wheel_forwards_alt_scroll_arrows_on_alternate_screen()
         .session_backend()
         .as_sim()
         .ok_or("expected sim backend")?;
-    let written = sim.written_input(helper_id).ok_or("expected helper input")?;
+    let written = sim
+        .written_input(helper_id)
+        .ok_or("expected helper input")?;
     assert!(
         written == b"\x1b[B" || written == b"\x1bOB",
         "expected Down arrow sequence for alt-scroll wheel down, got: {written:?}"
@@ -5653,8 +5600,8 @@ fn helper_scroll_wheel_forwards_alt_scroll_arrows_on_alternate_screen()
 }
 
 #[test]
-fn restore_startup_sessions_skips_helper_for_active_focus()
--> Result<(), Box<dyn std::error::Error>> {
+fn restore_startup_sessions_skips_helper_for_active_focus() -> Result<(), Box<dyn std::error::Error>>
+{
     let local_id = HostId::new("local");
     let size = TerminalSize::new(80, 24, 8, 16)?;
     let mut runtime = CockpitRuntime::new(
@@ -5897,13 +5844,14 @@ fn probe_fallback_remote_hosts_resolves_remote_repo_and_surfaces_all_error_failu
     assert!(all_err.is_err());
 
     // Returns Ok(None) when at least one host succeeded cleanly with no repo match.
-    let clean_none =
-        probe_fallback_remote_hosts("/Volumes/Data/not-a-repo", &hosts, |alias, _, _| {
-            match alias {
-                "offline" => Err(CoreError::backend("ssh offline", "timeout")),
-                _ => Ok(None),
-            }
-        })?;
+    let clean_none = probe_fallback_remote_hosts(
+        "/Volumes/Data/not-a-repo",
+        &hosts,
+        |alias, _, _| match alias {
+            "offline" => Err(CoreError::backend("ssh offline", "timeout")),
+            _ => Ok(None),
+        },
+    )?;
     assert_eq!(clean_none, None);
     Ok(())
 }
@@ -5947,11 +5895,7 @@ fn build_launch_owo_speak_command_uses_zero_shell_background_open() {
 fn terminal_error_banner_spec_formats_host_message_fallback_and_configure_flag()
 -> Result<(), CoreError> {
     let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
-    controller.register_host(Host::remote_ssh(
-        HostId::new("mini"),
-        "Mac mini",
-        "mini",
-    ))?;
+    controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac mini", "mini"))?;
     let local_id = controller.create_session(&HostId::new("local"), "Local".into(), None)?;
     let local_running = controller
         .session(local_id)
@@ -6064,11 +6008,7 @@ fn clear_all_sessions_closes_user_sessions_preserves_helper_and_tracker_prunes_f
 -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
     let remote_id = HostId::new("mini");
-    runtime.register_host(Host::remote_ssh(
-        remote_id.clone(),
-        "Mac mini",
-        "mini",
-    ))?;
+    runtime.register_host(Host::remote_ssh(remote_id.clone(), "Mac mini", "mini"))?;
 
     let folder_a = runtime.create_folder("Work")?;
     let folder_b = runtime.create_folder("Remote")?;
@@ -6314,7 +6254,11 @@ fn reconcile_adopted_tmux_windows_pins_custom_names_seeds_pane_title_and_recover
             .sessions()
             .iter()
             .find(|s| {
-                runtime.session_backend().session_tmux_pane_id(s.id).as_deref() == Some(pane_id)
+                runtime
+                    .session_backend()
+                    .session_tmux_pane_id(s.id)
+                    .as_deref()
+                    == Some(pane_id)
             })
             .map(|s| (s.id, s.title.clone(), s.user_named))
     };
@@ -6384,11 +6328,39 @@ fn dropped_paste_surfaces_unknown_session_and_re_toasts_on_retry() -> Result<(),
     let (mut last_error, mut last_toasted) = (None, None);
     let (mut toasts, mut bell) = (ToastCenter::new(), owo_mux_core::SimBellPlayer::new());
     let settings = owo_mux_core::NotificationSettings::default();
-    assert!(!deliver_dropped_paste_in_runtime(&mut runtime, missing, "'/tmp/a.png'", false, &mut last_error, &mut last_toasted));
+    assert!(!deliver_dropped_paste_in_runtime(
+        &mut runtime,
+        missing,
+        "'/tmp/a.png'",
+        false,
+        &mut last_error,
+        &mut last_toasted
+    ));
     assert!(last_error.as_deref().is_some_and(|m| m.contains("99999")));
-    assert!(sync_last_error_toast_into(&last_error, &mut last_toasted, &mut toasts, &settings, 1_000, &mut bell));
-    assert!(!deliver_dropped_paste_in_runtime(&mut runtime, missing, "'/tmp/a.png'", false, &mut last_error, &mut last_toasted));
+    assert!(sync_last_error_toast_into(
+        &last_error,
+        &mut last_toasted,
+        &mut toasts,
+        &settings,
+        1_000,
+        &mut bell
+    ));
+    assert!(!deliver_dropped_paste_in_runtime(
+        &mut runtime,
+        missing,
+        "'/tmp/a.png'",
+        false,
+        &mut last_error,
+        &mut last_toasted
+    ));
     assert!(last_toasted.is_none());
-    assert!(sync_last_error_toast_into(&last_error, &mut last_toasted, &mut toasts, &settings, 2_000, &mut bell));
+    assert!(sync_last_error_toast_into(
+        &last_error,
+        &mut last_toasted,
+        &mut toasts,
+        &settings,
+        2_000,
+        &mut bell
+    ));
     Ok(())
 }

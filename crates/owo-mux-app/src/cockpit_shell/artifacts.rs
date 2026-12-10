@@ -670,7 +670,11 @@ impl CockpitShell {
     }
 
     /// Reconciles active Session local and remote artifacts against disk/SSH existence, pruning confirmed missing files and auto-restoring archived files that reappear (`#284`).
-    pub(super) fn reconcile_active_session_artifacts(&mut self, force: bool, cx: &mut Context<Self>) {
+    pub(super) fn reconcile_active_session_artifacts(
+        &mut self,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.sim_mode {
             return;
         }
@@ -1448,7 +1452,11 @@ impl CockpitShell {
     }
 
     /// Expands `~/` on a local HTML artifact path and opens it in the system browser, surfacing any error in both `last_error` and the Artifacts tab banner.
-    pub(super) fn open_local_artifact_path_in_browser(&mut self, resolved_path: &str, cx: &mut Context<Self>) {
+    pub(super) fn open_local_artifact_path_in_browser(
+        &mut self,
+        resolved_path: &str,
+        cx: &mut Context<Self>,
+    ) {
         self.remote_artifact_fetch.invalidate();
         match expand_tilde_path(resolved_path) {
             Ok(expanded) => {
@@ -1702,6 +1710,4 @@ impl CockpitShell {
         }
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
     }
-
 }
-

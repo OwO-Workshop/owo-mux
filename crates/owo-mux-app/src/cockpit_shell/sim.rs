@@ -71,7 +71,9 @@ impl CockpitShell {
 
     /// Executes every fallible simulated setup step prior to GPUI entity construction (`RULE-025`, `RULE-027`).
     #[cfg(any(test, feature = "sim-harness"))]
-    pub(super) fn prepare_simulated_parts(fixture: SimFixture) -> Result<PreparedSimulatedShell, CoreError> {
+    pub(super) fn prepare_simulated_parts(
+        fixture: SimFixture,
+    ) -> Result<PreparedSimulatedShell, CoreError> {
         let initial_size = TerminalSize::new_clamped(
             INITIAL_TERMINAL_COLS,
             INITIAL_TERMINAL_ROWS,
@@ -242,12 +244,10 @@ impl CockpitShell {
         let terminal_view = cx.new(|_| TerminalPanelView {
             shell: weak_shell.clone(),
         });
-        let center_terminal_pane = cx.new(|cx| {
-            TerminalPane::new(TerminalPaneRole::Center, weak_shell.clone(), window, cx)
-        });
-        let helper_terminal_pane = cx.new(|cx| {
-            TerminalPane::new(TerminalPaneRole::Helper, weak_shell.clone(), window, cx)
-        });
+        let center_terminal_pane = cx
+            .new(|cx| TerminalPane::new(TerminalPaneRole::Center, weak_shell.clone(), window, cx));
+        let helper_terminal_pane = cx
+            .new(|cx| TerminalPane::new(TerminalPaneRole::Helper, weak_shell.clone(), window, cx));
         let ambient_view = cx.new(|_| AmbientPanelView {
             shell: weak_shell.clone(),
         });
@@ -849,6 +849,4 @@ impl CockpitShell {
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
         cx.notify();
     }
-
 }
-

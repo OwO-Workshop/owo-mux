@@ -20,19 +20,48 @@ pub(super) fn sync_drop_bridge_acceptance(
     bridge.set_can_accept_helper_drop(can_accept_helper_drop);
 }
 
-pub(super) fn record_drop_error(last_error: &mut Option<String>, last_toasted_error: &mut Option<String>, source: &str, session_id: Option<SessionId>, host_id: Option<&str>, message: String) {
+pub(super) fn record_drop_error(
+    last_error: &mut Option<String>,
+    last_toasted_error: &mut Option<String>,
+    source: &str,
+    session_id: Option<SessionId>,
+    host_id: Option<&str>,
+    message: String,
+) {
     owo_mux_core::log_session_error(source, session_id, host_id, &message);
     *last_error = Some(message);
     *last_toasted_error = None;
 }
 
-pub(super) fn deliver_dropped_paste_in_runtime<S: owo_mux_core::SessionBackend, T: owo_mux_core::TerminalBackend>(
-    runtime: &mut CockpitRuntime<S, T>, target_session_id: SessionId,
-    formatted_paths: &str, clear_error_on_success: bool, last_error: &mut Option<String>, last_toasted_error: &mut Option<String>,
+pub(super) fn deliver_dropped_paste_in_runtime<
+    S: owo_mux_core::SessionBackend,
+    T: owo_mux_core::TerminalBackend,
+>(
+    runtime: &mut CockpitRuntime<S, T>,
+    target_session_id: SessionId,
+    formatted_paths: &str,
+    clear_error_on_success: bool,
+    last_error: &mut Option<String>,
+    last_toasted_error: &mut Option<String>,
 ) -> bool {
     match runtime.send_paste_to_session(target_session_id, formatted_paths) {
-        Ok(_) => { if clear_error_on_success { *last_error = None; } true }
-        Err(err) => { record_drop_error(last_error, last_toasted_error, "dnd.deliver_paste", Some(target_session_id), None, err.to_string()); false }
+        Ok(_) => {
+            if clear_error_on_success {
+                *last_error = None;
+            }
+            true
+        }
+        Err(err) => {
+            record_drop_error(
+                last_error,
+                last_toasted_error,
+                "dnd.deliver_paste",
+                Some(target_session_id),
+                None,
+                err.to_string(),
+            );
+            false
+        }
     }
 }
 
@@ -238,7 +267,10 @@ pub(super) const fn is_cmd_link_modifier_active(modifiers: KeyModifiers) -> bool
 }
 
 /// Returns `true` when a left mouse-down event is a plain `Cmd+Click` gesture for opening URLs.
-pub(super) const fn is_cmd_click_open_url_gesture(click_count: usize, modifiers: KeyModifiers) -> bool {
+pub(super) const fn is_cmd_click_open_url_gesture(
+    click_count: usize,
+    modifiers: KeyModifiers,
+) -> bool {
     click_count >= 1 && is_cmd_link_modifier_active(modifiers)
 }
 
@@ -260,7 +292,10 @@ pub(super) fn arm_drag_autoscroll_frame(
 }
 
 /// Returns `true` when `Shift+Click` should extend an existing selection (disabled during Shift-bypass inside mouse-tracking TUIs).
-pub(super) const fn should_extend_selection_on_shift_click(shift: bool, mouse_tracking: bool) -> bool {
+pub(super) const fn should_extend_selection_on_shift_click(
+    shift: bool,
+    mouse_tracking: bool,
+) -> bool {
     shift && !mouse_tracking
 }
 
@@ -337,7 +372,11 @@ impl CockpitShell {
     }
 
     /// Writes `role`'s active terminal selection (if any) to the system clipboard and clears `last_error`.
-    pub(crate) fn copy_selected_pane_text(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) {
+    pub(crate) fn copy_selected_pane_text(
+        &mut self,
+        role: TerminalPaneRole,
+        cx: &mut Context<Self>,
+    ) {
         match self.selected_pane_text(role, cx) {
             Ok(Some(text)) => self.copy_text_to_clipboard(text, cx),
             Ok(None) => {}
@@ -507,7 +546,11 @@ impl CockpitShell {
     }
 
     /// Copies `role`'s full trimmed visible screen text via `CockpitRuntime::session_visible_text`.
-    pub(crate) fn copy_visible_pane_text(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) {
+    pub(crate) fn copy_visible_pane_text(
+        &mut self,
+        role: TerminalPaneRole,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session_id) = self.pane_session_id(role) else {
             return;
         };
@@ -622,13 +665,22 @@ impl CockpitShell {
     }
 
     /// Pastes clipboard into whichever terminal pane (`Center` or `Helper`) currently holds focus.
-    pub(super) fn paste_clipboard_to_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn paste_clipboard_to_active(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let role = self.focused_terminal_role(cx);
         self.paste_clipboard_to_pane(role, window, cx);
     }
 
     /// Sends `text` into `role`'s bound terminal PTY, clearing selection and refreshing snapshot/cursor blink.
-    pub(super) fn paste_text_to_pane(&mut self, role: TerminalPaneRole, text: &str, cx: &mut Context<Self>) {
+    pub(super) fn paste_text_to_pane(
+        &mut self,
+        role: TerminalPaneRole,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(target_id) = self.pane_session_id(role) else {
             return;
         };
@@ -799,10 +851,7 @@ impl CockpitShell {
         let Some(session_id) = session_id else {
             return;
         };
-        if !had_open_overlay
-            && self.query_pane_mouse_tracking(role, cx)
-            && !event.modifiers.shift
-        {
+        if !had_open_overlay && self.query_pane_mouse_tracking(role, cx) && !event.modifiers.shift {
             self.forward_pane_mouse_press(role, session_id, TerminalMouseButton::Middle, event, cx);
         } else {
             cx.notify();
@@ -851,48 +900,45 @@ impl CockpitShell {
             } else {
                 (None, None)
             };
-            let (target, word, line, output_block) =
-                if let (Some(snapshot), Some(clicked_cell)) = (snapshot.as_deref(), cell) {
-                    let osc8_hyperlink = self.runtime.terminal(session_id).and_then(|term| {
-                        match term.hyperlink_at(clicked_cell.col, clicked_cell.row) {
-                            Ok(uri) => uri,
-                            Err(err) => {
-                                self.last_error = Some(err.to_string());
-                                None
-                            }
+            let (target, word, line, output_block) = if let (Some(snapshot), Some(clicked_cell)) =
+                (snapshot.as_deref(), cell)
+            {
+                let osc8_hyperlink = self.runtime.terminal(session_id).and_then(|term| match term
+                    .hyperlink_at(clicked_cell.col, clicked_cell.row)
+                {
+                    Ok(uri) => uri,
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                        None
+                    }
+                });
+                let output_block = self.runtime.terminal(session_id).and_then(|term| {
+                    match term.output_block_at(Some(clicked_cell.row)) {
+                        Ok(output) => output,
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            None
                         }
-                    });
-                    let output_block = self.runtime.terminal(session_id).and_then(|term| {
-                        match term.output_block_at(Some(clicked_cell.row)) {
-                            Ok(output) => output,
-                            Err(err) => {
-                                self.last_error = Some(err.to_string());
-                                None
-                            }
+                    }
+                });
+                (
+                    resolve_smart_copy_target(snapshot, clicked_cell, osc8_hyperlink.as_deref()),
+                    extract_word_at(snapshot, clicked_cell),
+                    extract_logical_line_at(snapshot, clicked_cell),
+                    output_block,
+                )
+            } else {
+                let output_block = self.runtime.terminal(session_id).and_then(|term| {
+                    match term.output_block_at(None) {
+                        Ok(output) => output,
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            None
                         }
-                    });
-                    (
-                        resolve_smart_copy_target(
-                            snapshot,
-                            clicked_cell,
-                            osc8_hyperlink.as_deref(),
-                        ),
-                        extract_word_at(snapshot, clicked_cell),
-                        extract_logical_line_at(snapshot, clicked_cell),
-                        output_block,
-                    )
-                } else {
-                    let output_block = self.runtime.terminal(session_id).and_then(|term| {
-                        match term.output_block_at(None) {
-                            Ok(output) => output,
-                            Err(err) => {
-                                self.last_error = Some(err.to_string());
-                                None
-                            }
-                        }
-                    });
-                    (None, None, None, output_block)
-                };
+                    }
+                });
+                (None, None, None, output_block)
+            };
             let has_selection = self
                 .pane_entity(role)
                 .read(cx)
@@ -1023,8 +1069,9 @@ impl CockpitShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pane_entity(role)
-            .update(cx, |pane, _| pane.last_pointer_position = Some(event.position));
+        self.pane_entity(role).update(cx, |pane, _| {
+            pane.last_pointer_position = Some(event.position)
+        });
         self.update_pane_hovered_link(
             role,
             Some(event.position),
@@ -1208,7 +1255,11 @@ impl CockpitShell {
     }
 
     /// Runs one display-link autoscroll frame for `role` at the held pointer, returning `true` to keep the loop armed.
-    pub(super) fn drag_autoscroll_frame(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) -> bool {
+    pub(super) fn drag_autoscroll_frame(
+        &mut self,
+        role: TerminalPaneRole,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let session_id = self.pane_session_id(role);
         let Some((autoscroll, lines, before)) = ({
             let pane = self.pane_entity(role).read(cx);
@@ -1389,7 +1440,11 @@ impl CockpitShell {
     }
 
     /// Queries whether `role`'s bound Session terminal currently has mouse tracking enabled, recording any backend error.
-    pub(crate) fn query_pane_mouse_tracking(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn query_pane_mouse_tracking(
+        &mut self,
+        role: TerminalPaneRole,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(session_id) = self.pane_session_id(role) else {
             return false;
         };
@@ -1484,8 +1539,18 @@ impl CockpitShell {
         }
         for err in errors {
             let sid = self.runtime.controller().active_session_id();
-            record_drop_error(&mut self.last_error, &mut self.last_toasted_error, "dnd.native_drop", sid, None, err);
-            self.notify_panels(PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME), cx);
+            record_drop_error(
+                &mut self.last_error,
+                &mut self.last_toasted_error,
+                "dnd.native_drop",
+                sid,
+                None,
+                err,
+            );
+            self.notify_panels(
+                PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
         }
         if !dropped_batches.is_empty() {
             cx.spawn(async move |_this, cx| {
@@ -1617,14 +1682,28 @@ impl CockpitShell {
                     self.notify_panels(panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
                 }
                 Err(err) => {
-                    record_drop_error(&mut self.last_error, &mut self.last_toasted_error, "dnd.local_format", Some(target_session_id), Some(host_snapshot.id.as_str()), err.to_string());
+                    record_drop_error(
+                        &mut self.last_error,
+                        &mut self.last_toasted_error,
+                        "dnd.local_format",
+                        Some(target_session_id),
+                        Some(host_snapshot.id.as_str()),
+                        err.to_string(),
+                    );
                     self.notify_panels(panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
                 }
             },
             HostKind::RemoteSsh { alias } => {
                 let drop_seq = self.next_file_drop_sequence;
                 let Some(next_seq) = self.next_file_drop_sequence.checked_add(1) else {
-                    record_drop_error(&mut self.last_error, &mut self.last_toasted_error, "dnd.remote_stage", Some(target_session_id), Some(host_snapshot.id.as_str()), CoreError::ArithmeticOverflow.to_string());
+                    record_drop_error(
+                        &mut self.last_error,
+                        &mut self.last_toasted_error,
+                        "dnd.remote_stage",
+                        Some(target_session_id),
+                        Some(host_snapshot.id.as_str()),
+                        CoreError::ArithmeticOverflow.to_string(),
+                    );
                     self.notify_panels(panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
                     return;
                 };
@@ -1666,13 +1745,32 @@ impl CockpitShell {
                         };
                         match staging_result {
                             Ok(staged) => {
-                                let ok = shell.deliver_dropped_paste_to_session(target_session_id, &staged.formatted_paste, false, cx);
-                                let mask = if ok { target_panel_mask } else { target_panel_mask.union(PanelDirtyMask::SHELL_CHROME) };
+                                let ok = shell.deliver_dropped_paste_to_session(
+                                    target_session_id,
+                                    &staged.formatted_paste,
+                                    false,
+                                    cx,
+                                );
+                                let mask = if ok {
+                                    target_panel_mask
+                                } else {
+                                    target_panel_mask.union(PanelDirtyMask::SHELL_CHROME)
+                                };
                                 shell.notify_panels(mask, cx);
                             }
                             Err(err) => {
-                                record_drop_error(&mut shell.last_error, &mut shell.last_toasted_error, "dnd.remote_stage", Some(target_session_id), Some(&host_label_for_log), err.to_string());
-                                shell.notify_panels(target_panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
+                                record_drop_error(
+                                    &mut shell.last_error,
+                                    &mut shell.last_toasted_error,
+                                    "dnd.remote_stage",
+                                    Some(target_session_id),
+                                    Some(&host_label_for_log),
+                                    err.to_string(),
+                                );
+                                shell.notify_panels(
+                                    target_panel_mask.union(PanelDirtyMask::SHELL_CHROME),
+                                    cx,
+                                );
                             }
                         }
                     });
@@ -1693,7 +1791,14 @@ impl CockpitShell {
     ) -> bool {
         self.predictive_echo.rollback();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
-        let ok = deliver_dropped_paste_in_runtime(&mut self.runtime, target_session_id, formatted_paths, clear_error_on_success, &mut self.last_error, &mut self.last_toasted_error);
+        let ok = deliver_dropped_paste_in_runtime(
+            &mut self.runtime,
+            target_session_id,
+            formatted_paths,
+            clear_error_on_success,
+            &mut self.last_error,
+            &mut self.last_toasted_error,
+        );
         if ok {
             if self.runtime.controller().active_session_id() == Some(target_session_id) {
                 self.center_terminal_pane.update(cx, |pane, _| {
@@ -1969,7 +2074,11 @@ impl CockpitShell {
     }
 
     /// Writes a validated terminal keyboard input to the focused `TerminalPane` (`Helper` or `Center`), clearing selection and refreshing timers (`RULE-027`).
-    pub(super) fn send_terminal_key_input(&mut self, input: &TerminalKeyInput, cx: &mut Context<Self>) {
+    pub(super) fn send_terminal_key_input(
+        &mut self,
+        input: &TerminalKeyInput,
+        cx: &mut Context<Self>,
+    ) {
         let now_ms = self.elapsed_ms();
         self.runtime.set_timestamp_ms(now_ms);
         if self.focused_terminal_role(cx) == TerminalPaneRole::Helper {
@@ -1983,7 +2092,8 @@ impl CockpitShell {
                         pane.snapshot_dirty = true;
                         pane.selection.clear()
                     });
-                    let _ = self.reset_pane_cursor_blink_solid(TerminalPaneRole::Helper, now_ms, cx);
+                    let _ =
+                        self.reset_pane_cursor_blink_solid(TerminalPaneRole::Helper, now_ms, cx);
                     self.reschedule_deadline_timer_if_sooner(cx);
                     cx.stop_propagation();
                     if cleared_error || cleared_selection {
@@ -2028,11 +2138,7 @@ impl CockpitShell {
                 if title_changed {
                     self.persist_sessions_now();
                 }
-                let cached_snapshot = self
-                    .center_terminal_pane
-                    .read(cx)
-                    .cached_snapshot
-                    .clone();
+                let cached_snapshot = self.center_terminal_pane.read(cx).cached_snapshot.clone();
                 let prediction_changed = match (prediction, cached_snapshot.as_deref()) {
                     (Some((session_id, gate)), Some(snapshot)) => self
                         .predictive_echo
@@ -2356,6 +2462,4 @@ impl CockpitShell {
         let role = self.focused_terminal_role(cx);
         self.paste_text_to_pane(role, text, cx);
     }
-
 }
-

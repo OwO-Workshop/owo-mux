@@ -716,7 +716,10 @@ pub(super) fn clearable_user_session_ids(controller: &CockpitController) -> Vec<
 }
 
 /// Closes every Session ID in `session_ids` via `close_session`, continuing on errors and returning the first error string.
-pub(super) fn close_session_batch<F>(session_ids: Vec<SessionId>, mut close_session: F) -> Option<String>
+pub(super) fn close_session_batch<F>(
+    session_ids: Vec<SessionId>,
+    mut close_session: F,
+) -> Option<String>
 where
     F: FnMut(SessionId) -> Result<(), CoreError>,
 {
@@ -793,7 +796,10 @@ impl CockpitShell {
     }
 
     /// Adopts newly discovered local/remote `tmux` panes in saved order (rolling back on bind failure) and pumps all Session events at `now_ms`.
-    pub(super) fn poll_and_adopt_remote_events(&mut self, now_ms: u64) -> Result<PumpOutcome, CoreError> {
+    pub(super) fn poll_and_adopt_remote_events(
+        &mut self,
+        now_ms: u64,
+    ) -> Result<PumpOutcome, CoreError> {
         let active_before = self.runtime.controller().active_session_id();
         let mut outcome = PumpOutcome::default();
         let ReconcileDiscoveredOutcome {
@@ -1652,7 +1658,11 @@ impl CockpitShell {
     }
 
     /// Toggles non-native borderless full-screen mode on the active display's regular Desktop Space (`Cmd+Shift+F`).
-    pub(super) fn toggle_borderless_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_borderless_full_screen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let next_enabled = self.borderless_fullscreen.is_none();
         self.set_borderless_full_screen(next_enabled, window, cx);
     }
@@ -1691,7 +1701,11 @@ impl CockpitShell {
     }
 
     /// Assigns a newly spawned Session into `folder_id` and expands that folder, logging any controller error (`RULE-027`).
-    pub(super) fn attach_spawned_session_to_folder(&mut self, session_id: SessionId, folder_id: &str) {
+    pub(super) fn attach_spawned_session_to_folder(
+        &mut self,
+        session_id: SessionId,
+        folder_id: &str,
+    ) {
         if let Err(err) = self.runtime.set_session_folder(session_id, Some(folder_id)) {
             eprintln!("owo-mux failed to assign spawned session to folder {folder_id}: {err}");
         } else if let Err(err) = self.runtime.set_folder_collapsed(folder_id, false) {
@@ -2413,7 +2427,11 @@ impl CockpitShell {
                             &target_host,
                             &login_shell,
                         );
-                        (spawn_cmd.program, spawn_cmd.args, Some(agent_id.to_string()))
+                        (
+                            spawn_cmd.program,
+                            spawn_cmd.args,
+                            Some(agent_id.to_string()),
+                        )
                     }
                 } else {
                     (None, Vec::new(), None)
@@ -2569,7 +2587,10 @@ impl CockpitShell {
     }
 
     /// Shared state transition closing any open `owo-mux://session-tracker` built-in WebView Session (`RULE-027`).
-    pub(super) fn close_session_tracker_inner(&mut self, cx: &mut Context<Self>) -> Result<(), CoreError> {
+    pub(super) fn close_session_tracker_inner(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
         for id in built_in_surface_session_ids(
             self.runtime.controller(),
             MuxBuiltInSurface::SessionTracker,
@@ -2613,7 +2634,11 @@ impl CockpitShell {
     }
 
     /// Removes one closed Session entry from `session-history.json` and refreshes any active Session Tracker WebView Session.
-    pub(super) fn delete_session_history_entry(&mut self, entry: SessionHistoryEntry, cx: &mut Context<Self>) {
+    pub(super) fn delete_session_history_entry(
+        &mut self,
+        entry: SessionHistoryEntry,
+        cx: &mut Context<Self>,
+    ) {
         if self.session_history.remove_entry(&entry) {
             self.persist_session_history_now();
             self.refresh_open_session_tracker();
@@ -2866,6 +2891,4 @@ impl CockpitShell {
         }
         self.finish_session_spawn_with_optional_window(result, window, cx);
     }
-
 }
-

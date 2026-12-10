@@ -10,14 +10,14 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use gpui::{ScrollDelta, ScrollWheelEvent};
 use gpui::{
     AnyElement, AnyView, AnyWindowHandle, App, Bounds, Context, CursorStyle, DispatchPhase, Entity,
-    FocusHandle, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptLevel, Size,
-    StyleRefinement, Subscription, Task, WeakEntity, Window, canvas, div, prelude::*, px, rgb,
+    FocusHandle, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptLevel, Size, StyleRefinement, Subscription,
+    Task, WeakEntity, Window, canvas, div, prelude::*, px, rgb,
 };
+#[cfg(test)]
+use gpui::{ScrollDelta, ScrollWheelEvent};
 use owo_mux_core::{
     AMBIENT_TARGET_FPS, ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction,
     AgentContextSnapshot, AgentRegistry, AgyQuotaSnapshot, AmbientPreset, AmbientSliverState,
@@ -37,46 +37,44 @@ use owo_mux_core::{
     LocalBuddyPack, LocalBuddyPackAsset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS,
     MUX_CONFIG_FILE_NAME, McpConfig, McpPolicy, McpPolicyLoadOutcome, MuxBuiltInSurface,
-    MuxLiveStateSnapshot, NotificationSettingsUpdate, OWO_SHARED_CONFIG_FILE_NAME, OwOAddonId, OwOUiSurface,
-    OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction, PaletteCategory,
-    PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot,
-    PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource, PtyThroughputTracker,
-    PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
-    RightDrawerTab, SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
-    SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
-    SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
-    SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
-    SettingsTab, SidebarMenuTarget, SidebarMode, SmartCopyTarget, SpeakBridgeError,
-    SpeakBridgePort, SpeakRefreshDecision, SpeakStoreFingerprint, SpeakTabMode, StatusBarAuditPill,
-    StatusBarInput, StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
+    MuxLiveStateSnapshot, NotificationSettingsUpdate, OWO_SHARED_CONFIG_FILE_NAME, OwOAddonId,
+    OwOUiSurface, OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction,
+    PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter,
+    PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource,
+    PtyThroughputTracker, PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig,
+    RepoSlug, ResolvedArtifact, RightDrawerTab, SPEAK_BG_PROBE_INTERVAL_MS,
+    STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow,
+    SessionBackend, SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionId,
+    SessionStatus, SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem,
+    SettingsStateSnapshot, SettingsTab, SidebarMenuTarget, SidebarMode, SmartCopyTarget,
+    SpeakBridgeError, SpeakBridgePort, SpeakRefreshDecision, SpeakStoreFingerprint, SpeakTabMode,
+    StatusBarAuditPill, StatusBarInput, StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
     TerminalKeyInput, TerminalLinkSpan, TerminalMouseAction, TerminalMouseButton,
     TerminalMouseEvent, TerminalMouseSurface, TerminalScroll, TerminalSettings,
-    TerminalSettingsUpdate, TerminalSize, ThemeColors, ThemeOverrides,
-    ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase, TicketsConfig,
-    TicketsStateSnapshot, TmuxPaneInfo, ToastAction, ToastActionButton, ToastCenter,
-    ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
-    UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UnixSpeakBridgeClient,
-    UsageCacheState, WebViewBounds, WindowsStateSnapshot, add_remote_host_to_config_path_with_hook,
-    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    apply_restored_session_metadata, artifact_kind_wire_name,
-    auto_session_title_from_working_directory, build_ambient_webview_snapshot,
-    build_attach_pane_palette_item, build_daily_audit_nudge_prompt,
+    TerminalSettingsUpdate, TerminalSize, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter,
+    TicketId, TicketRecord, TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo,
+    ToastAction, ToastActionButton, ToastCenter, ToastClickOutcome, ToastId, ToastKind,
+    ToastPushOutcome, ToastRequest, UiHeartbeat, UiNavigationTarget, UiStateSnapshot,
+    UnattachedPaneItem, UnixSpeakBridgeClient, UsageCacheState, WebViewBounds,
+    WindowsStateSnapshot, add_remote_host_to_config_path_with_hook, apply_buddy_note_command,
+    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
+    artifact_kind_wire_name, auto_session_title_from_working_directory,
+    build_ambient_webview_snapshot, build_attach_pane_palette_item, build_daily_audit_nudge_prompt,
     build_reopen_session_palette_item, build_sidebar_app_menu_items, build_sidebar_menu_items,
     build_terminal_text_palette_items, build_ticket_dispatch_prompt,
     capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
     center_view_for_session, clamp_terminal_font_size_px, clear_dismissed_remote_pane,
-    current_epoch_ms,
-    debug_hud_next_deadline_ms, decode_working_directory_path, default_ambient_state_path,
-    default_assets_dir, default_owo_config_dir, default_session_history_path,
-    default_sessions_state_path, default_settings_path, detect_owo_speak_installed,
-    encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick, execute_get_session_status,
-    execute_list_sessions, execute_read_terminal, execute_send_keys, expand_tilde_path,
-    extract_logical_line_at, extract_word_at, file_url_to_html_path,
+    current_epoch_ms, debug_hud_next_deadline_ms, decode_working_directory_path,
+    default_ambient_state_path, default_assets_dir, default_owo_config_dir,
+    default_session_history_path, default_sessions_state_path, default_settings_path,
+    detect_owo_speak_installed, encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
     find_matching_session_for_configured_app, format_dropped_paths, format_shell_path,
     group_tickets, handle_removed_keep_alive_popover, is_bare_hostname_title,
-    is_custom_tmux_window_name, is_safe_openable_url, is_ticket_sync_stale,
-    is_unsafe_paste, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
+    is_custom_tmux_window_name, is_safe_openable_url, is_ticket_sync_stale, is_unsafe_paste,
+    is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
     load_default_configured_mux_apps, load_default_mcp_policy, load_session_history,
     load_sessions_state, load_theme_preset_from_config_dir, match_configured_repo_for_dir,
     merge_repo_ticket_records, merge_session_telemetry_with_structured,
@@ -88,10 +86,9 @@ use owo_mux_core::{
     record_dismissed_remote_pane, remove_remote_host_from_config_path_with_hook,
     resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
     resolve_and_parse_ghostty_import, resolve_cmd_hover_link, resolve_created_session_title,
-    resolve_launch_invocation,
-    resolve_owo_cli_binary, resolve_relative_artifact_path, resolve_restored_working_directory,
-    resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
-    resolve_target_session_id, sanitize_speak_terminal_insert_text,
+    resolve_launch_invocation, resolve_owo_cli_binary, resolve_relative_artifact_path,
+    resolve_restored_working_directory, resolve_session_tracker_action, resolve_smart_copy_target,
+    resolve_speak_tab_enabled, resolve_target_session_id, sanitize_speak_terminal_insert_text,
     select_agy_quota_pool_for_model, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
     serialize_close_result, serialize_cockpit_state, serialize_configured_apps_payload,
@@ -169,15 +166,15 @@ use crate::panels::{
     RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
     SessionSectionCollapseState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
     SidebarItemSpan, SpeakFilterTab, SystemMonitorState, TerminalPane, TerminalPaneRenderProps,
-    TerminalPaneRole, TicketsPanelState, TranscriptsPanelState,
-    active_builtin_icon_for_session, apply_buddy_picker_sprite, artifact_row_subtitle,
-    compute_artifact_preview_layout, count_sidebar_sessions, detect_completed_tickets,
-    detect_installed_agents, drag_autoscroll_tick, drop_slot_to_target_index,
-    error_should_offer_configure_hosts, filter_valid_artifacts, project_panel_tickets_status_bar,
-    render_ambient_sliver, render_buddy_character_picker, render_center_stage_webview_panel,
-    render_command_palette, render_debug_hud_left_overlay, render_debug_hud_right_overlay,
-    render_right_drawer, render_runbook_step_popover, render_sidebar_panel, render_status_bar,
-    render_toast_overlay, sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
+    TerminalPaneRole, TicketsPanelState, TranscriptsPanelState, active_builtin_icon_for_session,
+    apply_buddy_picker_sprite, artifact_row_subtitle, compute_artifact_preview_layout,
+    count_sidebar_sessions, detect_completed_tickets, detect_installed_agents,
+    drag_autoscroll_tick, drop_slot_to_target_index, error_should_offer_configure_hosts,
+    filter_valid_artifacts, project_panel_tickets_status_bar, render_ambient_sliver,
+    render_buddy_character_picker, render_center_stage_webview_panel, render_command_palette,
+    render_debug_hud_left_overlay, render_debug_hud_right_overlay, render_right_drawer,
+    render_runbook_step_popover, render_sidebar_panel, render_status_bar, render_toast_overlay,
+    sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
     select_buddy_picker_local_pack, select_buddy_picker_pack,
     toggle_buddy_character_picker_with_local_pack, uses_link_card_preview,
 };
@@ -238,28 +235,27 @@ use owo_mux_core::{
     resolve_harness_status_line_script, selection_to_markdown,
 };
 
-
-mod startup;
-mod sim;
+mod addons_speak;
+mod ambient_theme;
+mod artifacts;
+mod command_palette;
 mod control;
+mod power;
 mod sessions;
 mod sidebar;
+mod sim;
+mod startup;
 mod status_bar;
-mod artifacts;
-mod tickets;
-mod webviews;
-mod command_palette;
-mod ambient_theme;
-mod addons_speak;
-mod power;
-mod terminal_surface;
 mod terminal_input;
+mod terminal_surface;
 #[cfg(test)]
 mod tests;
+mod tickets;
+mod webviews;
 
+pub(crate) use self::sidebar::CloseHoldTarget;
 #[cfg(any(test, feature = "sim-harness"))]
 pub use self::sim::SimArtifactPreviewState;
-pub(crate) use self::sidebar::CloseHoldTarget;
 pub(crate) use self::terminal_input::to_key_modifiers;
 pub(crate) use self::terminal_surface::should_blink_terminal_cursor;
 
@@ -1458,16 +1454,10 @@ impl CockpitShell {
             tick_inputs.tickets_status_tick_changed = true;
         }
 
-        dirty_mask = dirty_mask.union(self.tick_pane_cursor_blink(
-            TerminalPaneRole::Center,
-            now_ms,
-            cx,
-        ));
-        dirty_mask = dirty_mask.union(self.tick_pane_cursor_blink(
-            TerminalPaneRole::Helper,
-            now_ms,
-            cx,
-        ));
+        dirty_mask =
+            dirty_mask.union(self.tick_pane_cursor_blink(TerminalPaneRole::Center, now_ms, cx));
+        dirty_mask =
+            dirty_mask.union(self.tick_pane_cursor_blink(TerminalPaneRole::Helper, now_ms, cx));
 
         if self.predictive_echo.expire_due(now_ms) {
             dirty_mask = dirty_mask.union(PanelDirtyMask::TERMINAL);
@@ -2150,7 +2140,6 @@ impl CockpitShell {
         }
         cx.notify();
     }
-
 }
 
 impl Render for CockpitShell {
@@ -2535,7 +2524,12 @@ impl Render for CockpitShell {
             .when_some(
                 self.open_terminal_context_menu(cx),
                 |el, (role, menu_state)| {
-                    el.child(self.render_terminal_context_menu(role, &menu_state, viewport_size, cx))
+                    el.child(self.render_terminal_context_menu(
+                        role,
+                        &menu_state,
+                        viewport_size,
+                        cx,
+                    ))
                 },
             )
             .when_some(sidebar_context_menu, |el, (target, click_pos)| {
@@ -2674,4 +2668,3 @@ fn resolve_right_drawer_layout_widths(
         artifact_right_inset_px,
     }
 }
-
