@@ -2,33 +2,23 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui::{DevicePixels, size};
-use owo_mux_app::buddy_sprites::BuddySpriteAtlas;
+use owo_mux_app::buddy_sprites::{BUDDY_SPRITE_LOGICAL_PX, BuddySpriteAtlas};
 use owo_mux_app::standard_pack::{
-    OWO_SHEET_HEIGHT, OWO_SHEET_WIDTH, OWO_SNOOZING_LUMA_SCALE, STANDARD_SPRITE_PIXEL_DIM,
-    render_standard_buddy_bgra,
+    OWO_SHEET_HEIGHT, OWO_SHEET_WIDTH, OWO_WARM_WHITE_SOFT_RGB, STANDARD_SPRITE_PIXEL_DIM,
+    render_standard_buddy_bgra, render_standard_buddy_themed_bgra,
 };
-use owo_mux_core::{BuddyIconId, BuddyPose, IconPackId, STANDARD_BUDDY_FRAME_COUNT, StandardBuddy};
+use owo_mux_core::{
+    BuddyIconId, BuddyPose, IconPackId, STANDARD_BUDDY_FRAME_COUNT, StandardBuddy, ThemeColors,
+    ThemePreset,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Uniformly dims an RGB triplet by `OWO_SNOOZING_LUMA_SCALE` and returns BGRA channel order.
-fn expected_snoozing_bgr(rgb: [u8; 3]) -> [u8; 3] {
-    let r = (f32::from(rgb[0]) * OWO_SNOOZING_LUMA_SCALE)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    let g = (f32::from(rgb[1]) * OWO_SNOOZING_LUMA_SCALE)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    let b = (f32::from(rgb[2]) * OWO_SNOOZING_LUMA_SCALE)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    [b, g, r]
-}
-
 #[test]
-fn owo_standard_pack_renders_two_color_64x64_bgra_frames_for_all_16_characters_poses_and_frames()
+fn owo_standard_pack_renders_anodized_vector_64x64_bgra_frames_for_all_16_characters_poses_and_frames()
 -> TestResult {
     assert_eq!(StandardBuddy::ALL.len(), 16);
+    assert_eq!(BUDDY_SPRITE_LOGICAL_PX, 24.0);
     assert_eq!(STANDARD_SPRITE_PIXEL_DIM, 64);
     assert_eq!(OWO_SHEET_WIDTH, 512);
     assert_eq!(OWO_SHEET_HEIGHT, 4096);
@@ -39,17 +29,15 @@ fn owo_standard_pack_renders_two_color_64x64_bgra_frames_for_all_16_characters_p
 
     for buddy in StandardBuddy::ALL {
         let mut pose_frame_zeros = HashSet::new();
-        let sig_rgb = buddy.signature_rgb();
-        let full_bgr = [sig_rgb[2], sig_rgb[1], sig_rgb[0]];
-        let white_bgr = [255u8, 255, 255];
-        let dim_bgr = expected_snoozing_bgr(sig_rgb);
-        let dim_white_bgr = expected_snoozing_bgr([255, 255, 255]);
-
         for pose in BuddyPose::ALL {
-            let expected_bgr: HashSet<[u8; 3]> = if pose == BuddyPose::Snoozing {
-                HashSet::from([dim_bgr, dim_white_bgr])
+            let expected_eye_bgr = if pose == BuddyPose::Snoozing {
+                [
+                    OWO_WARM_WHITE_SOFT_RGB[2],
+                    OWO_WARM_WHITE_SOFT_RGB[1],
+                    OWO_WARM_WHITE_SOFT_RGB[0],
+                ]
             } else {
-                HashSet::from([full_bgr, white_bgr])
+                [255u8, 255, 255]
             };
 
             let mut frames_for_pose = HashSet::new();
@@ -60,15 +48,17 @@ fn owo_standard_pack_renders_two_color_64x64_bgra_frames_for_all_16_characters_p
 
                 let mut visible_pixels = 0usize;
                 let mut transparent_pixels = 0usize;
-                let mut observed_bgr = HashSet::new();
+                let mut warm_white_eye_pixels = 0usize;
+                let mut black_opaque_pixels = 0usize;
                 for px in bgra.as_chunks::<4>().0 {
-                    assert!(
-                        px[3] == 0 || px[3] == 255,
-                        "{buddy:?} {pose:?} frame {frame_index} must have crisp opaque or transparent pixels"
-                    );
-                    if px[3] == 255 {
+                    if px[3] > 0 {
                         visible_pixels += 1;
-                        observed_bgr.insert([px[0], px[1], px[2]]);
+                        if px[3] == 255 && [px[0], px[1], px[2]] == expected_eye_bgr {
+                            warm_white_eye_pixels += 1;
+                        }
+                        if px[3] == 255 && px[0] == 0 && px[1] == 0 && px[2] == 0 {
+                            black_opaque_pixels += 1;
+                        }
                     } else {
                         transparent_pixels += 1;
                     }
@@ -81,9 +71,13 @@ fn owo_standard_pack_renders_two_color_64x64_bgra_frames_for_all_16_characters_p
                     transparent_pixels >= 256,
                     "{buddy:?} {pose:?} frame {frame_index} must sit on a transparent RGBA background ({transparent_pixels} transparent)"
                 );
+                assert!(
+                    warm_white_eye_pixels > 0,
+                    "{buddy:?} {pose:?} frame {frame_index} must render warm-white eyes/markers"
+                );
                 assert_eq!(
-                    observed_bgr, expected_bgr,
-                    "{buddy:?} {pose:?} frame {frame_index} violated strict 2-color BGRA palette"
+                    black_opaque_pixels, 0,
+                    "{buddy:?} {pose:?} frame {frame_index} must never render black eyes or opaque black pixels"
                 );
 
                 if frame_index == 0 {
@@ -115,6 +109,73 @@ fn owo_standard_pack_renders_two_color_64x64_bgra_frames_for_all_16_characters_p
         StandardBuddy::ALL.len(),
         "all 16 OwOStandard companions must render distinct artwork"
     );
+    Ok(())
+}
+
+#[test]
+fn all_16_vector_buddies_reharmonize_across_all_9_themes_with_warm_white_eyes_and_top_specular()
+-> TestResult {
+    let owo_brass = ThemeColors::from_preset(ThemePreset::OwoBrass);
+    let slate_light = ThemeColors::from_preset(ThemePreset::SlateLight);
+
+    for buddy in StandardBuddy::ALL {
+        assert!(
+            matches!(
+                buddy.semantic_slot_name(),
+                "accent_primary"
+                    | "border_accent"
+                    | "helper_accent"
+                    | "status_running"
+                    | "status_attention"
+                    | "status_error"
+                    | "text_muted"
+            ),
+            "{buddy:?} must bind to a canonical semantic slot"
+        );
+
+        let brass_frame =
+            render_standard_buddy_themed_bgra(buddy, BuddyPose::Typing, 0, &owo_brass)?;
+        let light_frame =
+            render_standard_buddy_themed_bgra(buddy, BuddyPose::Typing, 0, &slate_light)?;
+        assert_ne!(
+            brass_frame, light_frame,
+            "{buddy:?} must re-harmonize when switching between owo_brass and slate_light"
+        );
+
+        for preset in ThemePreset::ALL {
+            let colors = ThemeColors::from_preset(preset);
+            let frame = render_standard_buddy_themed_bgra(buddy, BuddyPose::Typing, 0, &colors)?;
+            let mut has_warm_white = false;
+            let mut has_opaque_black = false;
+            for px in frame.as_chunks::<4>().0 {
+                if px[3] == 255 {
+                    if px[0] == 255 && px[1] == 255 && px[2] == 255 {
+                        has_warm_white = true;
+                    }
+                    if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+                        has_opaque_black = true;
+                    }
+                }
+            }
+            assert!(
+                has_warm_white,
+                "{buddy:?} on {preset:?} must render warm-white eyes"
+            );
+            assert!(
+                !has_opaque_black,
+                "{buddy:?} on {preset:?} must never render black eyes"
+            );
+        }
+    }
+
+    let mut atlas = BuddySpriteAtlas::new();
+    let before = atlas.builtin_image(StandardBuddy::OwoBot, BuddyPose::Typing, 0)?;
+    assert!(atlas.set_theme(slate_light));
+    let after = atlas.builtin_image(StandardBuddy::OwoBot, BuddyPose::Typing, 0)?;
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert_ne!(before.as_bytes(0), after.as_bytes(0));
+    drop(before);
+    assert_eq!(atlas.drain_droppable_custom_images().len(), 1);
     Ok(())
 }
 

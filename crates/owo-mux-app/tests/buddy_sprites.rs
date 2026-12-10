@@ -11,7 +11,7 @@ use owo_mux_app::buddy_sprites::{
 };
 use owo_mux_app::standard_pack::{
     OWO_MARKER_CELL_DIM, OWO_MARKER_COUNT, OWO_MARKERS_HEIGHT, OWO_MARKERS_WIDTH, OWO_SHEET_HEIGHT,
-    OWO_SHEET_WIDTH, OWO_SNOOZING_LUMA_SCALE, STANDARD_SPRITE_PIXEL_DIM, render_marker_rgba,
+    OWO_SHEET_WIDTH, OWO_WARM_WHITE_SOFT_RGB, STANDARD_SPRITE_PIXEL_DIM, render_marker_rgba,
 };
 use owo_mux_core::{
     BUDDY_SPRITE_GRID_SIZE, BuddyPose, BuddySpecies, CustomSpriteGrid, STANDARD_BUDDY_FRAME_COUNT,
@@ -20,23 +20,8 @@ use owo_mux_core::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Uniformly dims an RGB triplet by `OWO_SNOOZING_LUMA_SCALE` matching `generate_owo_buddies.py`.
-fn expected_snoozing_rgb(rgb: [u8; 3]) -> [u8; 3] {
-    [
-        (f32::from(rgb[0]) * OWO_SNOOZING_LUMA_SCALE)
-            .round()
-            .clamp(0.0, 255.0) as u8,
-        (f32::from(rgb[1]) * OWO_SNOOZING_LUMA_SCALE)
-            .round()
-            .clamp(0.0, 255.0) as u8,
-        (f32::from(rgb[2]) * OWO_SNOOZING_LUMA_SCALE)
-            .round()
-            .clamp(0.0, 255.0) as u8,
-    ]
-}
-
 #[test]
-fn renders_all_16_owo_buddies_with_strict_2_color_invariant_and_4x_logical_blocks() -> TestResult {
+fn renders_all_16_owo_buddies_with_anodized_vector_edges_and_warm_white_eyes() -> TestResult {
     assert_eq!(StandardBuddy::ALL.len(), 16);
     assert_eq!(BUDDY_SPRITE_GRID_SIZE, 16);
     assert_eq!(BUDDY_SPRITE_UPSCALE_FACTOR, 4);
@@ -45,23 +30,18 @@ fn renders_all_16_owo_buddies_with_strict_2_color_invariant_and_4x_logical_block
     assert_eq!(OWO_SHEET_HEIGHT, 4096);
 
     let dim = STANDARD_SPRITE_PIXEL_DIM as usize;
-    let scale = BUDDY_SPRITE_UPSCALE_FACTOR as usize;
     let expected_len = dim * dim * 4;
     let mut typing_frame_zero_by_species = HashSet::new();
     let mut total_frames = 0usize;
 
     for species in BuddySpecies::ALL {
         let mut pose_frame_zeros = HashSet::new();
-        let full_sig = species.signature_rgb();
-        let full_white = [255u8, 255, 255];
-        let dim_sig = expected_snoozing_rgb(full_sig);
-        let dim_white = expected_snoozing_rgb(full_white);
 
         for pose in BuddyPose::ALL {
-            let expected_colors: HashSet<[u8; 3]> = if pose == BuddyPose::Snoozing {
-                HashSet::from([dim_sig, dim_white])
+            let expected_eye = if pose == BuddyPose::Snoozing {
+                OWO_WARM_WHITE_SOFT_RGB
             } else {
-                HashSet::from([full_sig, full_white])
+                [255u8, 255, 255]
             };
 
             let mut frames_for_pose = HashSet::new();
@@ -72,44 +52,38 @@ fn renders_all_16_owo_buddies_with_strict_2_color_invariant_and_4x_logical_block
                 assert_eq!(sprite.rgba.len(), expected_len);
                 total_frames += 1;
 
-                let mut opaque_pixels = 0usize;
-                let mut observed_colors = HashSet::new();
+                let mut visible_pixels = 0usize;
+                let mut warm_white_pixels = 0usize;
+                let mut anti_aliased_edge_pixels = 0usize;
                 for px in sprite.rgba.as_chunks::<4>().0 {
-                    assert!(
-                        px[3] == 0 || px[3] == 255,
-                        "{species:?} {pose:?} frame {frame_index} had semi-transparent alpha {}",
-                        px[3]
-                    );
-                    if px[3] == 255 {
-                        opaque_pixels += 1;
-                        observed_colors.insert([px[0], px[1], px[2]]);
-                    }
-                }
-                assert!(
-                    opaque_pixels >= 256,
-                    "{species:?} {pose:?} frame {frame_index} had too few visible pixels ({opaque_pixels})"
-                );
-                assert_eq!(
-                    observed_colors, expected_colors,
-                    "{species:?} {pose:?} frame {frame_index} violated strict 2-color invariant"
-                );
-
-                for ly in 0..BUDDY_SPRITE_GRID_SIZE {
-                    for lx in 0..BUDDY_SPRITE_GRID_SIZE {
-                        let base_off = ((ly * scale) * dim + (lx * scale)) * 4;
-                        let block_px = &sprite.rgba[base_off..base_off + 4];
-                        for dy in 0..scale {
-                            for dx in 0..scale {
-                                let off = ((ly * scale + dy) * dim + (lx * scale + dx)) * 4;
-                                assert_eq!(
-                                    &sprite.rgba[off..off + 4],
-                                    block_px,
-                                    "{species:?} {pose:?} frame {frame_index} logical pixel ({lx},{ly}) was not a crisp 4x4 block"
-                                );
+                    if px[3] > 0 {
+                        visible_pixels += 1;
+                        if px[3] < 255 {
+                            anti_aliased_edge_pixels += 1;
+                        } else {
+                            assert_ne!(
+                                [px[0], px[1], px[2]],
+                                [0, 0, 0],
+                                "{species:?} {pose:?} frame {frame_index} must never render black eyes"
+                            );
+                            if [px[0], px[1], px[2]] == expected_eye {
+                                warm_white_pixels += 1;
                             }
                         }
                     }
                 }
+                assert!(
+                    visible_pixels >= 256,
+                    "{species:?} {pose:?} frame {frame_index} had too few visible pixels ({visible_pixels})"
+                );
+                assert!(
+                    warm_white_pixels > 0,
+                    "{species:?} {pose:?} frame {frame_index} must render warm-white eyes"
+                );
+                assert!(
+                    anti_aliased_edge_pixels > 0,
+                    "{species:?} {pose:?} frame {frame_index} must render anti-aliased vector corners"
+                );
 
                 if frame_index == 0 {
                     pose_frame_zeros.insert(sprite.rgba.clone());
@@ -550,7 +524,7 @@ fn direct_bgra_render_image_swizzles_rb_channels_and_upscales_nearest_neighbor()
 
 #[test]
 fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_lru() -> TestResult {
-    assert_eq!(BUDDY_SPRITE_LOGICAL_PX, 32.0);
+    assert_eq!(BUDDY_SPRITE_LOGICAL_PX, 24.0);
     assert_eq!(BUDDY_SPRITE_UPSCALE_FACTOR, 4);
 
     let mut atlas = BuddySpriteAtlas::new();

@@ -10,6 +10,7 @@ use crate::json::{JsonValue, parse_json};
 use crate::session_persistence::{
     legacy_app_support_fallback_path, read_regular_text_file_if_exists, write_text_file_atomic,
 };
+use crate::theme::ThemeColors;
 
 /// Relative path under `$HOME` for the persisted ambient sliver state file on macOS.
 pub const DEFAULT_AMBIENT_STATE_RELATIVE_PATH: &str =
@@ -395,6 +396,197 @@ impl AmbientPreset {
             Self::GravityOrbits => Self::AntColony,
         }
     }
+
+    /// Renders a theme-harmonized 6-state Vector Ambient BGRA8 frame driven solely by `colors` semantic slots.
+    pub fn render_themed_frame_bgra(
+        self,
+        colors: &ThemeColors,
+        state: &str,
+        width: usize,
+        height: usize,
+        phase_ms: u64,
+        out_bgra: &mut [u8],
+    ) -> Option<usize> {
+        if width == 0 || height == 0 || width > MAX_AMBIENT_WIDTH || height > MAX_AMBIENT_HEIGHT {
+            return None;
+        }
+        let byte_count = width.checked_mul(height)?.checked_mul(BYTES_PER_PIXEL)?;
+        if out_bgra.len() < byte_count {
+            return None;
+        }
+        let use_neon = cfg!(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ));
+        let mut row = RgbRow::zeroed();
+        let height_f32 = height as f32;
+        for y in 0..height {
+            let v = (y as f32 + 0.5) / height_f32;
+            synthesize_themed_vector_row(self.id() % 6, colors, state, v, width, phase_ms, &mut row);
+            let row_start = y * width * BYTES_PER_PIXEL;
+            let row_out = &mut out_bgra[row_start..row_start + width * BYTES_PER_PIXEL];
+            pack_rgb_row_u8(&row, width, row_out, true, use_neon);
+        }
+        Some(byte_count)
+    }
+
+    /// Renders a theme-harmonized 6-state Vector Ambient full-range NV12 (`420f`) frame into strided Y/CbCr planes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_themed_nv12_planes(
+        self,
+        colors: &ThemeColors,
+        state: &str,
+        width: usize,
+        height: usize,
+        phase_ms: u64,
+        y_plane: &mut [u8],
+        y_stride: usize,
+        cbcr_plane: &mut [u8],
+        cbcr_stride: usize,
+    ) -> Option<()> {
+        if width == 0
+            || height == 0
+            || width > MAX_AMBIENT_WIDTH
+            || height > MAX_AMBIENT_HEIGHT
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+        {
+            return None;
+        }
+        if y_stride < width || cbcr_stride < width {
+            return None;
+        }
+        let chroma_height = height / 2;
+        let required_y_bytes = y_stride.checked_mul(height)?;
+        let required_cbcr_bytes = cbcr_stride.checked_mul(chroma_height)?;
+        if y_plane.len() < required_y_bytes || cbcr_plane.len() < required_cbcr_bytes {
+            return None;
+        }
+        let use_neon = cfg!(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ));
+        let mut row0 = RgbRow::zeroed();
+        let mut row1 = RgbRow::zeroed();
+        let height_f32 = height as f32;
+        let style_id = self.id() % 6;
+        for cy in 0..chroma_height {
+            let y0 = cy * 2;
+            let y1 = y0 + 1;
+            let v0 = (y0 as f32 + 0.5) / height_f32;
+            let v1 = (y1 as f32 + 0.5) / height_f32;
+            synthesize_themed_vector_row(style_id, colors, state, v0, width, phase_ms, &mut row0);
+            synthesize_themed_vector_row(style_id, colors, state, v1, width, phase_ms, &mut row1);
+
+            let y0_start = y0 * y_stride;
+            let y1_start = y1 * y_stride;
+            let (head_y, tail_y) = y_plane.split_at_mut(y1_start);
+            let y0_row = &mut head_y[y0_start..y0_start + width];
+            let y1_row = &mut tail_y[..width];
+            let cbcr_row = &mut cbcr_plane[cy * cbcr_stride..cy * cbcr_stride + width];
+            pack_nv12_row_pair(&row0, &row1, width, y0_row, y1_row, cbcr_row, use_neon);
+        }
+        Some(())
+    }
+}
+
+/// Converts an `[r, g, b]` byte triplet into normalized `[0.0, 1.0]` floats.
+#[inline]
+fn rgb_bytes_to_f32(rgb: [u8; 3]) -> (f32, f32, f32) {
+    (
+        f32::from(rgb[0]) / MAX_CHANNEL_F32,
+        f32::from(rgb[1]) / MAX_CHANNEL_F32,
+        f32::from(rgb[2]) / MAX_CHANNEL_F32,
+    )
+}
+
+/// Synthesizes one row of a theme-harmonized 6-state Vector Ambient Top Bar into `row` with zero heap allocations.
+fn synthesize_themed_vector_row(
+    style_id: u32,
+    colors: &ThemeColors,
+    state: &str,
+    v: f32,
+    width: usize,
+    phase_ms: u64,
+    row: &mut RgbRow,
+) {
+    let (bg_u8, state_u8, accent_u8) = AmbientSliverState::state_palette_rgb(state, colors);
+    let bg = rgb_bytes_to_f32(bg_u8);
+    let panel = rgb_bytes_to_f32(unpack_rgb(colors.bg_panel));
+    let state_col = rgb_bytes_to_f32(state_u8);
+    let accent_col = rgb_bytes_to_f32(accent_u8);
+    let (speed, amp, intensity) = match state.as_bytes() {
+        b"thinking" => (1.20_f32, 0.22_f32, 0.72_f32),
+        b"working" => (1.45_f32, 0.26_f32, 0.80_f32),
+        b"happy" => (1.05_f32, 0.24_f32, 0.78_f32),
+        b"alert" => (1.75_f32, 0.28_f32, 0.88_f32),
+        b"sleeping" => (0.30_f32, 0.10_f32, 0.35_f32),
+        _ => (0.65_f32, 0.18_f32, 0.55_f32),
+    };
+    let t = ((phase_ms % PHASE_WRAP_MS) as f32) * AMBIENT_PHASE_SPEED * speed;
+    let base_grad = lerp_rgb(bg, panel, smoothstep(0.0, 1.0, v) * 0.45);
+    let inv_w = 1.0 / (width as f32);
+
+    for x in 0..width {
+        let u = (x as f32 + 0.5) * inv_w;
+        let ax = u * WIDE_BAR_ASPECT;
+        let (primary_w, accent_w) = match style_id {
+            1 => {
+                let field = fast_sin(ax * 2.1 + t * 0.65) * 0.55
+                    + fast_cos((v - 0.5) * 6.5 - t * 0.45) * 0.45;
+                let contour = 1.0 - (fast_sin(field * 6.0).abs()).clamp(0.0, 1.0);
+                let secondary = 1.0 - (fast_cos(field * 4.5 + u * 2.0).abs()).clamp(0.0, 1.0);
+                (contour * contour * 0.68, secondary * secondary * 0.36)
+            }
+            2 => {
+                let horizon = 0.52 + amp * 0.55 * fast_sin(u * 5.2 + t * 0.60);
+                let band = 1.0 / (1.0 + 36.0 * (v - horizon) * (v - horizon));
+                let node_wave = (0.5 + 0.5 * fast_sin(ax * 3.8 - t * 0.85)).powi(4);
+                (band * 0.70, band * node_wave * 0.65)
+            }
+            3 => {
+                let env = 0.08 + amp * (0.5 + 0.5 * fast_sin(u * 8.5 + t * 1.15));
+                let center_d = (v - 0.5).abs();
+                let core = 1.0 / (1.0 + 48.0 * (center_d - env * 0.55).powi(2));
+                let fill = smoothstep(env, 0.0, center_d) * 0.35;
+                (fill + core * 0.55, core * 0.45)
+            }
+            4 => {
+                let h_d = (v - 0.58).abs();
+                let horizon_glow = 1.0 / (1.0 + 40.0 * h_d * h_d);
+                let grid = (0.5 + 0.5 * fast_cos(ax * 5.0 + t * 0.50)).powi(3);
+                (horizon_glow * 0.62, horizon_glow * grid * 0.42)
+            }
+            5 => {
+                let dx = ax - 2.25;
+                let dy = (v - 0.5) * 2.2;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let arc1 = (0.5 + 0.5 * fast_sin(dist * 7.5 - t * 0.90)).powi(3);
+                let arc2 = (0.5 + 0.5 * fast_cos(dist * 5.0 + t * 0.65)).powi(4);
+                (arc1 * 0.60, arc2 * 0.38)
+            }
+            _ => {
+                let w1 = 0.48
+                    + amp * fast_sin(u * 4.6 + t * 0.75)
+                    + amp * 0.45 * fast_sin(u * 8.8 - t * 0.48);
+                let w2 = 0.54
+                    + amp * 0.85 * fast_cos(u * 3.5 - t * 0.55 + 1.7)
+                    + amp * 0.35 * fast_sin(u * 7.0 + t * 0.36);
+                let d1 = v - w1;
+                let d2 = v - w2;
+                let g1 = 1.0 / (1.0 + 30.0 * d1 * d1);
+                let g2 = 1.0 / (1.0 + 26.0 * d2 * d2);
+                (g1 * 0.72, g2 * 0.46)
+            }
+        };
+        let with_state = lerp_rgb(base_grad, state_col, (primary_w * intensity).clamp(0.0, 0.88));
+        let final_rgb = lerp_rgb(with_state, accent_col, (accent_w * intensity).clamp(0.0, 0.65));
+        row.r[x] = final_rgb.0.clamp(0.0, 1.0);
+        row.g[x] = final_rgb.1.clamp(0.0, 1.0);
+        row.b[x] = final_rgb.2.clamp(0.0, 1.0);
+    }
 }
 
 /// Pure-Rust visibility and preset selection state for the top-middle ambient visualization sliver.
@@ -479,6 +671,47 @@ impl AmbientSliverState {
     pub const fn should_animate(&self, window_is_active: bool) -> bool {
         self.visible && window_is_active
     }
+
+    /// Canonical 6 ambient telemetry state slugs matching `themes/themes.json` (`states`).
+    pub const AMBIENT_STATES: [&'static str; 6] = [
+        "idle", "thinking", "working", "happy", "alert", "sleeping",
+    ];
+
+    /// Resolves `(bg_rgb, state_primary_rgb, accent_rgb)` for one of the 6 canonical ambient states
+    /// strictly from the active `ThemeColors` semantic slots (zero hardcoded theme hexes).
+    pub const fn state_palette_rgb(state: &str, colors: &ThemeColors) -> ([u8; 3], [u8; 3], [u8; 3]) {
+        let bg = unpack_rgb(colors.bg_window);
+        let accent = unpack_rgb(colors.accent_primary);
+        let primary = match state.as_bytes() {
+            b"thinking" => unpack_rgb(colors.border_accent),
+            b"working" => unpack_rgb(colors.status_attention),
+            b"happy" => unpack_rgb(colors.status_running),
+            b"alert" => unpack_rgb(colors.status_error),
+            b"sleeping" => blend_rgb_u8(bg, unpack_rgb(colors.border_subtle)),
+            _ => unpack_rgb(colors.status_stopped),
+        };
+        (bg, primary, accent)
+    }
+}
+
+/// Unpacks a `0xRRGGBB` theme color integer into `[r, g, b]` bytes.
+#[inline]
+const fn unpack_rgb(color: u32) -> [u8; 3] {
+    [
+        ((color >> 16) & 0xFF) as u8,
+        ((color >> 8) & 0xFF) as u8,
+        (color & 0xFF) as u8,
+    ]
+}
+
+/// Computes a 50/50 midpoint blend between two RGB byte triplets for recessed `sleeping` ambient contrast.
+#[inline]
+const fn blend_rgb_u8(a: [u8; 3], b: [u8; 3]) -> [u8; 3] {
+    [
+        ((a[0] as u16 + b[0] as u16) / 2) as u8,
+        ((a[1] as u16 + b[1] as u16) / 2) as u8,
+        ((a[2] as u16 + b[2] as u16) / 2) as u8,
+    ]
 }
 
 /// Typed domain errors returned while loading, parsing, or atomically saving `ambient.json`.

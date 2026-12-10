@@ -109,11 +109,15 @@ impl CockpitShell {
             }
             self.app_settings.attention_color = target_attention;
             self.theme_colors = next_colors;
+            self.buddies.sprites.set_theme(next_colors);
+            self.ambient_sliver.set_theme(next_colors);
             self.center_webview.set_theme(next_colors);
             self.push_built_in_webview_snapshot_if_active(true);
             self.sync_terminal_vt_config();
             self.invalidate_all_pane_snapshots(cx);
             self.clear_all_shaped_row_caches(cx);
+            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+            self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
             if attention_changed {
                 self.persist_settings_now();
             }
@@ -139,10 +143,14 @@ impl CockpitShell {
                     next_colors = next_colors.with_overrides(ov);
                 }
                 self.theme_colors = next_colors;
+                self.buddies.sprites.set_theme(next_colors);
+                self.ambient_sliver.set_theme(next_colors);
                 self.center_webview.set_theme(next_colors);
                 self.sync_terminal_vt_config();
                 self.invalidate_all_pane_snapshots(cx);
                 self.clear_all_shaped_row_caches(cx);
+                self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+            self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
                 self.persist_asset_selections_now();
                 cx.notify();
                 return true;
@@ -151,6 +159,8 @@ impl CockpitShell {
         };
         self.theme_preset = transition.preset;
         self.theme_colors = transition.colors;
+        self.buddies.sprites.set_theme(transition.colors);
+        self.ambient_sliver.set_theme(transition.colors);
         self.center_webview.set_theme(transition.colors);
         self.push_built_in_webview_snapshot_if_active(true);
         self.app_settings.theme_preset = transition.preset;
@@ -158,6 +168,8 @@ impl CockpitShell {
         self.sync_terminal_vt_config();
         self.invalidate_all_pane_snapshots(cx);
         self.clear_all_shaped_row_caches(cx);
+        self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
         if transition.settings_changed {
             self.persist_settings_now();
         }
@@ -182,11 +194,15 @@ impl CockpitShell {
         }
         self.custom_palette_id = Some(palette_id.to_string());
         self.theme_colors = next_colors;
+        self.buddies.sprites.set_theme(next_colors);
+        self.ambient_sliver.set_theme(next_colors);
         self.center_webview.set_theme(next_colors);
         self.push_built_in_webview_snapshot_if_active(true);
         self.sync_terminal_vt_config();
         self.invalidate_all_pane_snapshots(cx);
         self.clear_all_shaped_row_caches(cx);
+        self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
         self.persist_asset_selections_now();
         cx.notify();
     }

@@ -11,9 +11,11 @@ use gpui::{
 use image::{Frame, RgbaImage};
 use owo_mux_core::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AmbientPreset,
-    AmbientSliverState, CoreError, CustomAmbientSpec, ThemeColors, render_ambient_frame_bgra,
+    AmbientSliverState, CoreError, CustomAmbientSpec, ThemeColors,
     render_custom_ambient_frame_bgra,
 };
+#[cfg(test)]
+use owo_mux_core::render_ambient_frame_bgra;
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
@@ -26,6 +28,10 @@ const MAX_AMBIENT_STEP_MS: u64 = 250;
 const AMBIENT_BAR_HOVER_OPACITY: f32 = 0.96;
 /// Hover tooltip copy explaining that clicking the ambient bar opens the Ambient configuration Session.
 const AMBIENT_BAR_TOOLTIP: &str = "Click to configure ambient style or visibility";
+/// Corner radius in logical pixels of the Row 1 Col 2 Live Ambient Bar inset card (`ui-grid-and-chrome.md` Section 2).
+pub const AMBIENT_CARD_RADIUS_PX: f32 = 10.0;
+/// Height in logical pixels of the active `var(--accent)` bottom indicator strip inside the Live Ambient Bar.
+pub const AMBIENT_ACTIVE_ACCENT_BAR_HEIGHT_PX: f32 = 2.0;
 /// Tight downward contact drop-shadow tint beneath `#ambient-wasm-sliver` (`#000000` at 35% opacity).
 const AMBIENT_SHADOW_PRIMARY_RGBA: u32 = 0x0000_0059;
 /// Vertical offset in logical pixels of the primary downward contact shadow beneath `#ambient-wasm-sliver`.
@@ -58,6 +64,10 @@ pub enum AmbientPreviewTarget {
 pub struct AmbientSliverHost {
     /// Pure-Rust visibility and preset selection persisted to `ambient.json`.
     state: AmbientSliverState,
+    /// Active theme palette harmonizing the 6-state Vector Ambient Top Bar surface.
+    theme_colors: ThemeColors,
+    /// Active telemetry ambient state (`idle`, `thinking`, `working`, `happy`, `alert`, `sleeping`).
+    ambient_state: &'static str,
     /// Optional active declarative custom ambient specification overriding `state.preset()`.
     custom_spec: Option<Arc<CustomAmbientSpec>>,
     /// Optional transient hover-preview target rendered live without mutating `state` or `ambient.json`.
@@ -91,6 +101,8 @@ impl AmbientSliverHost {
     pub fn new(initial_state: AmbientSliverState, window_is_active: bool) -> Self {
         Self {
             state: initial_state,
+            theme_colors: ThemeColors::default(),
+            ambient_state: "idle",
             custom_spec: None,
             preview_target: None,
             window_is_active,
@@ -106,6 +118,43 @@ impl AmbientSliverHost {
             cached_frame_presented: false,
             retired_frames: Vec::new(),
         }
+    }
+
+    /// Returns the active `ThemeColors` currently harmonizing the ambient bar.
+    #[cfg(test)]
+    pub const fn theme_colors(&self) -> ThemeColors {
+        self.theme_colors
+    }
+
+    /// Returns the active 6-state ambient telemetry slug (`idle`, `thinking`, `working`, `happy`, `alert`, `sleeping`).
+    #[cfg(test)]
+    pub const fn ambient_state(&self) -> &'static str {
+        self.ambient_state
+    }
+
+    /// Updates the active theme palette and immediately re-renders the ambient frame when visible.
+    pub fn set_theme(&mut self, colors: ThemeColors) -> bool {
+        if self.theme_colors == colors {
+            return false;
+        }
+        self.theme_colors = colors;
+        if self.state.is_visible() {
+            self.render_and_store_frame();
+        }
+        true
+    }
+
+    /// Updates the active 6-state ambient telemetry slug and immediately re-renders when visible.
+    #[cfg(test)]
+    pub fn set_ambient_state(&mut self, state: &'static str) -> bool {
+        if self.ambient_state == state {
+            return false;
+        }
+        self.ambient_state = state;
+        if self.state.is_visible() {
+            self.render_and_store_frame();
+        }
+        true
     }
 
     /// Returns a cloned snapshot of the current visibility and preset state.
@@ -497,18 +546,29 @@ impl AmbientSliverHost {
     fn render_and_store_frame(&mut self) {
         let preset = self.effective_preset();
         let custom_spec = self.effective_custom_spec_arc();
+        let theme_colors = self.theme_colors;
+        let ambient_state = self.ambient_state;
         #[cfg(target_os = "macos")]
         if !self.surface_fallback_active {
-            let result =
-                self.render_into_surface_ring(preset, custom_spec.as_deref(), self.phase_ms);
+            let result = self.render_into_surface_ring(
+                preset,
+                custom_spec.as_deref(),
+                &theme_colors,
+                ambient_state,
+                self.phase_ms,
+            );
             if self.handle_surface_render_result(result) {
                 return;
             }
         }
 
-        let Some(next_frame) =
-            build_ambient_frame_image(preset, custom_spec.as_deref(), self.phase_ms)
-        else {
+        let Some(next_frame) = build_themed_ambient_frame_image(
+            preset,
+            custom_spec.as_deref(),
+            &theme_colors,
+            ambient_state,
+            self.phase_ms,
+        ) else {
             return;
         };
         self.retire_cached_frame(Some(next_frame));
@@ -520,6 +580,8 @@ impl AmbientSliverHost {
         &mut self,
         preset: AmbientPreset,
         custom_spec: Option<&CustomAmbientSpec>,
+        theme_colors: &ThemeColors,
+        ambient_state: &str,
         phase_ms: u64,
     ) -> Result<(), CoreError> {
         let ring = match self.surface_ring.as_mut() {
@@ -532,11 +594,44 @@ impl AmbientSliverHost {
                 self.surface_ring.insert(created)
             }
         };
-        ring.render_next_frame(preset, custom_spec, phase_ms)
+        ring.render_next_frame(preset, custom_spec, theme_colors, ambient_state, phase_ms)
     }
 }
 
+/// Renders one `AMBIENT_FRAME_WIDTH x AMBIENT_FRAME_HEIGHT` theme-harmonized 6-state ambient frame into BGRA8 bytes.
+pub(crate) fn render_themed_ambient_bgra_bytes(
+    preset: AmbientPreset,
+    custom_spec: Option<&CustomAmbientSpec>,
+    theme_colors: &ThemeColors,
+    ambient_state: &str,
+    phase_ms: u64,
+) -> Option<Vec<u8>> {
+    let mut buffer = vec![0u8; AMBIENT_FRAME_BYTES];
+    let written = match custom_spec {
+        Some(spec) => render_custom_ambient_frame_bgra(
+            spec,
+            AMBIENT_FRAME_WIDTH,
+            AMBIENT_FRAME_HEIGHT,
+            phase_ms,
+            &mut buffer,
+        )?,
+        None => preset.render_themed_frame_bgra(
+            theme_colors,
+            ambient_state,
+            AMBIENT_FRAME_WIDTH,
+            AMBIENT_FRAME_HEIGHT,
+            phase_ms,
+            &mut buffer,
+        )?,
+    };
+    if written != AMBIENT_FRAME_BYTES {
+        return None;
+    }
+    Some(buffer)
+}
+
 /// Renders one `AMBIENT_FRAME_WIDTH x AMBIENT_FRAME_HEIGHT` ambient frame directly into BGRA8 bytes in a single pass.
+#[cfg(test)]
 fn render_ambient_bgra_bytes(
     preset: AmbientPreset,
     custom_spec: Option<&CustomAmbientSpec>,
@@ -579,7 +674,7 @@ mod macos_surface {
     };
     use core_video::r#return::{CVReturn, kCVReturnSuccess};
     use owo_mux_core::{
-        AmbientPreset, CoreError, CustomAmbientSpec, render_ambient_nv12_planes,
+        AmbientPreset, CoreError, CustomAmbientSpec, ThemeColors,
         render_custom_ambient_nv12_planes,
     };
 
@@ -864,11 +959,13 @@ mod macos_surface {
             self.active_slot.map(|slot| self.buffers[slot].clone())
         }
 
-        /// Locks the next ring slot, synthesizes NV12 planes in place, unlocks, and publishes the slot.
+        /// Locks the next ring slot, synthesizes theme-harmonized NV12 planes in place, unlocks, and publishes the slot.
         pub(super) fn render_next_frame(
             &mut self,
             preset: AmbientPreset,
             custom_spec: Option<&CustomAmbientSpec>,
+            theme_colors: &ThemeColors,
+            ambient_state: &str,
             phase_ms: u64,
         ) -> Result<(), CoreError> {
             let slot = self.next_write_slot;
@@ -877,6 +974,8 @@ mod macos_surface {
                 buffer,
                 preset,
                 custom_spec,
+                theme_colors,
+                ambient_state,
                 self.width,
                 self.height,
                 phase_ms,
@@ -892,10 +991,13 @@ mod macos_surface {
     /// # Safety
     /// Plane slices are created only while `PixelBufferWriteLock` holds the CoreVideo base-address lock,
     /// after verifying non-null pointers, exact plane dimensions, minimum row strides, and disjoint address ranges.
+    #[allow(clippy::too_many_arguments)]
     fn write_nv12_frame_to_buffer(
         buffer: &CVPixelBuffer,
         preset: AmbientPreset,
         custom_spec: Option<&CustomAmbientSpec>,
+        theme_colors: &ThemeColors,
+        ambient_state: &str,
         width: usize,
         height: usize,
         phase_ms: u64,
@@ -977,8 +1079,16 @@ mod macos_surface {
             Some(spec) => render_custom_ambient_nv12_planes(
                 spec, width, height, phase_ms, y_slice, y_stride, c_slice, c_stride,
             ),
-            None => render_ambient_nv12_planes(
-                preset, width, height, phase_ms, y_slice, y_stride, c_slice, c_stride,
+            None => preset.render_themed_nv12_planes(
+                theme_colors,
+                ambient_state,
+                width,
+                height,
+                phase_ms,
+                y_slice,
+                y_stride,
+                c_slice,
+                c_stride,
             ),
         };
         rendered.ok_or_else(|| {
@@ -992,7 +1102,29 @@ mod macos_surface {
     }
 }
 
+/// Wraps a rendered theme-harmonized BGRA8 ambient frame into a single-frame GPUI `RenderImage` (`RULE-027`).
+pub(crate) fn build_themed_ambient_frame_image(
+    preset: AmbientPreset,
+    custom_spec: Option<&CustomAmbientSpec>,
+    theme_colors: &ThemeColors,
+    ambient_state: &str,
+    phase_ms: u64,
+) -> Option<Arc<RenderImage>> {
+    let bgra = render_themed_ambient_bgra_bytes(
+        preset,
+        custom_spec,
+        theme_colors,
+        ambient_state,
+        phase_ms,
+    )?;
+    let width = u32::try_from(AMBIENT_FRAME_WIDTH).ok()?;
+    let height = u32::try_from(AMBIENT_FRAME_HEIGHT).ok()?;
+    let image = RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
+}
+
 /// Wraps a rendered BGRA8 ambient frame into a single-frame GPUI `RenderImage` (`RULE-027`).
+#[cfg(test)]
 pub(crate) fn build_ambient_frame_image(
     preset: AmbientPreset,
     custom_spec: Option<&CustomAmbientSpec>,
@@ -1023,12 +1155,8 @@ fn ambient_bar_drop_shadows() -> Vec<BoxShadow> {
     ]
 }
 
-/// Renders the full-width `56 px` native GPUI ambient top bar inside `AmbientPanelView`'s
-/// `AnyView::cached` bounds.
-///
-/// The root `#ambient-sliver-layer` stays `.relative().size_full()` (never `.absolute()`) so
-/// GPUI's `AnyView::cached` `layout_as_root(bounds.size)` fills the full cached width and height.
-/// Clicking `#ambient-wasm-sliver` opens or focuses the built-in `owo-mux://ambient` WebView Session.
+/// Renders the full-bleed `56 px` Row 1 Col 2 Live Ambient Bar inside its `10 px`-radius card with
+/// zero text/title/badge overlay and a `2 px` bottom `accent_primary` active indicator bar.
 pub(crate) fn render_ambient_sliver(
     host: &AmbientSliverHost,
     colors: ThemeColors,
@@ -1037,6 +1165,7 @@ pub(crate) fn render_ambient_sliver(
     #[cfg(target_os = "macos")]
     let surface_frame = host.current_surface();
     let frame_source = host.current_frame().map(ImageSource::Render);
+    let active_bar_visible = host.is_visible() && !host.is_occluded();
 
     let mut canvas_slot = div()
         .id("ambient-wasm-canvas-slot")
@@ -1062,10 +1191,13 @@ pub(crate) fn render_ambient_sliver(
     let bar = div()
         .id("ambient-wasm-sliver")
         .relative()
-        .size_full()
+        .w_full()
+        .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX))
+        .rounded(px(AMBIENT_CARD_RADIUS_PX))
+        .overflow_hidden()
         .bg(rgb(colors.bg_window))
-        .border_b_1()
-        .border_color(rgb(crate::theme::top_bar_hairline_color(colors)))
+        .border_1()
+        .border_color(rgb(colors.border_subtle))
         .shadow(ambient_bar_drop_shadows())
         .cursor_pointer()
         .hover(|style| style.opacity(AMBIENT_BAR_HOVER_OPACITY))
@@ -1077,23 +1209,25 @@ pub(crate) fn render_ambient_sliver(
                 shell.toggle_ambient_picker(window, cx);
             }),
         )
-        .child(canvas_slot);
+        .child(canvas_slot)
+        .when(active_bar_visible, |el| {
+            el.child(
+                div()
+                    .id("ambient-active-accent-bar")
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(AMBIENT_ACTIVE_ACCENT_BAR_HEIGHT_PX))
+                    .bg(rgb(colors.accent_primary)),
+            )
+        });
 
     div()
         .id("ambient-sliver-layer")
         .relative()
         .size_full()
         .child(bar)
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right_3()
-                .flex()
-                .items_center()
-                .child(super::render_top_right_product_badge(colors)),
-        )
 }
 
 #[cfg(test)]
@@ -1541,5 +1675,92 @@ mod tests {
                 "expected valid RenderImage frame for {preset:?}"
             );
         }
+    }
+
+    #[test]
+    fn themed_vector_ambient_reharmonizes_all_6_states_across_all_9_themes_and_locks_56px_card_contract()
+    -> TestResult {
+        use owo_mux_core::ThemePreset;
+        use std::collections::HashSet;
+
+        assert_eq!(crate::theme::AMBIENT_SLIVER_HEIGHT_PX, 56.0);
+        assert_eq!(AMBIENT_CARD_RADIUS_PX, 10.0);
+        assert_eq!(AMBIENT_ACTIVE_ACCENT_BAR_HEIGHT_PX, 2.0);
+
+        let mean_luma = |bgra: &[u8]| -> f64 {
+            let mut sum = 0.0_f64;
+            let mut count = 0.0_f64;
+            for px in bgra.as_chunks::<4>().0 {
+                sum += f64::from(px[0]) + f64::from(px[1]) + f64::from(px[2]);
+                count += 3.0;
+            }
+            sum / count.max(1.0)
+        };
+
+        for preset in ThemePreset::ALL {
+            let colors = ThemeColors::from_preset(preset);
+            let mut state_frames = HashSet::new();
+            for state in AmbientSliverState::AMBIENT_STATES {
+                let frame = render_themed_ambient_bgra_bytes(
+                    AmbientPreset::AuroraDrift,
+                    None,
+                    &colors,
+                    state,
+                    4_200,
+                )
+                .ok_or("expected valid themed ambient frame")?;
+                assert_eq!(frame.len(), AMBIENT_FRAME_BYTES);
+                state_frames.insert(frame);
+            }
+            assert_eq!(
+                state_frames.len(),
+                AmbientSliverState::AMBIENT_STATES.len(),
+                "all 6 ambient states must render distinct frames on {preset:?}"
+            );
+        }
+
+        let brass = ThemeColors::from_preset(ThemePreset::OwoBrass);
+        let slate_light = ThemeColors::from_preset(ThemePreset::SlateLight);
+        let brass_frame = render_themed_ambient_bgra_bytes(
+            AmbientPreset::AuroraDrift,
+            None,
+            &brass,
+            "working",
+            4_200,
+        )
+        .ok_or("expected owo_brass themed ambient frame")?;
+        let light_frame = render_themed_ambient_bgra_bytes(
+            AmbientPreset::AuroraDrift,
+            None,
+            &slate_light,
+            "working",
+            4_200,
+        )
+        .ok_or("expected slate_light themed ambient frame")?;
+        assert_ne!(brass_frame, light_frame);
+        assert!(
+            mean_luma(&light_frame) > mean_luma(&brass_frame) + 100.0,
+            "slate_light ambient bar must harmonize to light theme luminance"
+        );
+
+        let mut host = AmbientSliverHost::new(
+            AmbientSliverState::new(true, AmbientPreset::AuroraDrift),
+            true,
+        );
+        #[cfg(target_os = "macos")]
+        {
+            host.surface_fallback_active = true;
+        }
+        host.prepare_frame_for_render(100);
+        let first = host.current_frame().ok_or("expected initial frame")?;
+        assert!(host.set_theme(slate_light));
+        let second = host.current_frame().ok_or("expected re-themed frame")?;
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(host.set_ambient_state("alert"));
+        let third = host.current_frame().ok_or("expected alert-state frame")?;
+        assert!(!Arc::ptr_eq(&second, &third));
+        assert_eq!(host.ambient_state(), "alert");
+        assert_eq!(host.theme_colors(), slate_light);
+        Ok(())
     }
 }
