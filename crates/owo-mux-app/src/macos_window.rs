@@ -1325,7 +1325,8 @@ impl<T> PromiseBatchCoordinator<T> {
                 on_timeout(expired);
             })
         {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Warn,
                 "dnd.file_promise",
                 None,
                 None,
@@ -1371,7 +1372,8 @@ impl TerminalDropObserver {
             let window_handle = match HasWindowHandle::window_handle(window) {
                 Ok(handle) => handle,
                 Err(err) => {
-                    owo_mux_core::log_session_error(
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Warn,
                         "dnd.attach",
                         None,
                         None,
@@ -1385,7 +1387,8 @@ impl TerminalDropObserver {
                     Self::attach_ns_view_ptr(appkit_handle.ns_view.as_ptr(), bridge)
                 }
                 _ => {
-                    owo_mux_core::log_session_error(
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Warn,
                         "dnd.attach",
                         None,
                         None,
@@ -1959,7 +1962,7 @@ mod macos_ffi {
                 "zero-swizzle attach skipped {}: class already defines selector",
                 sel.name().to_string_lossy()
             );
-            owo_mux_core::log_session_error("dnd.hook", None, None, &msg);
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "dnd.hook", None, None, &msg);
         }
     }
 
@@ -1972,7 +1975,7 @@ mod macos_ffi {
         let cls: *const AnyClass = unsafe { msg_send![view_obj, class] };
         if cls.is_null() {
             let msg = "NSView returned null class while installing zero-swizzle drag hooks";
-            owo_mux_core::log_session_error("dnd.hook", None, None, msg);
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "dnd.hook", None, None, msg);
             return;
         }
         let cls_key = cls as usize;
@@ -2125,22 +2128,25 @@ mod macos_ffi {
         }
         *guard = Some((reason.to_string(), now));
         drop(guard);
-        owo_mux_core::log_session_error("dnd.drag_hover", None, None, reason);
+        owo_mux_core::log_event(
+            owo_mux_core::LogLevel::Debug,
+            "dnd.drag_hover",
+            None,
+            None,
+            reason,
+        );
     }
 
     /// Resolves a local `file://` `NSURL` (including macOS `file:///.file/id=...` file reference URLs)
     /// to a real POSIX `PathBuf`, logging and returning `None` for non-file or unresolvable reference URLs.
     fn resolve_local_file_url_path(url: &NSURL) -> Option<PathBuf> {
         if !url.isFileURL() {
-            let desc = url
-                .absoluteString()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "<unknown>".to_string());
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.file_url",
                 None,
                 None,
-                &format!("ignoring non-file URL on pasteboard: {desc}"),
+                "ignoring non-file URL on pasteboard",
             );
             return None;
         }
@@ -2148,15 +2154,12 @@ mod macos_ffi {
             match url.filePathURL() {
                 Some(path_url) => path_url,
                 None => {
-                    let desc = url
-                        .absoluteString()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "<unknown>".to_string());
-                    owo_mux_core::log_session_error(
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Debug,
                         "dnd.file_url",
                         None,
                         None,
-                        &format!("unresolvable fileReferenceURL on pasteboard: {desc}"),
+                        "unresolvable fileReferenceURL on pasteboard",
                     );
                     return None;
                 }
@@ -2165,21 +2168,19 @@ mod macos_ffi {
             url.filePathURL().unwrap_or_else(|| Retained::from(url))
         };
         let Some(path_ns) = resolved.path() else {
-            let desc = resolved
-                .absoluteString()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "<unknown>".to_string());
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.file_url",
                 None,
                 None,
-                &format!("file URL yielded no POSIX path: {desc}"),
+                "file URL yielded no POSIX path",
             );
             return None;
         };
         let path_str = path_ns.to_string();
         if path_str.is_empty() {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.file_url",
                 None,
                 None,
@@ -2232,11 +2233,12 @@ mod macos_ffi {
                     continue;
                 };
                 let Some(url) = NSURL::URLWithString(&url_str) else {
-                    owo_mux_core::log_session_error(
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Debug,
                         "dnd.file_url",
                         None,
                         None,
-                        &format!("malformed file URL string on pasteboard: {url_str}"),
+                        "malformed file URL string on pasteboard",
                     );
                     continue;
                 };
@@ -2398,7 +2400,8 @@ mod macos_ffi {
                         retained.release_on_main_queue();
                     }
                     let timeout_secs = FILE_PROMISE_TIMEOUT.as_secs();
-                    owo_mux_core::log_session_error(
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Warn,
                         "dnd.file_promise",
                         None,
                         None,
@@ -2470,7 +2473,8 @@ mod macos_ffi {
                     }
                     PromiseBatchOutcome::Overflow(None) => {}
                     PromiseBatchOutcome::ExpiredIgnored => {
-                        owo_mux_core::log_session_error(
+                        owo_mux_core::log_event(
+                            owo_mux_core::LogLevel::Debug,
                             "dnd.file_promise",
                             None,
                             None,
@@ -2675,7 +2679,8 @@ mod macos_ffi {
             "dnd.drag_updated"
         };
         let Some(bridge) = lookup_bridge(this) else {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 source,
                 None,
                 None,
@@ -2684,7 +2689,8 @@ mod macos_ffi {
             return NSDragOperation::None;
         };
         let Some(pasteboard) = (unsafe { dragging_pasteboard(dragging_info) }) else {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 source,
                 None,
                 None,
@@ -2711,7 +2717,8 @@ mod macos_ffi {
         if is_entry {
             let _ = record_drag_update_transition(this, accepted, hit_target);
             if accepted {
-                owo_mux_core::log_session_error(
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Debug,
                     source,
                     None,
                     None,
@@ -2733,7 +2740,8 @@ mod macos_ffi {
                 log_drag_hover_entry_rejection(&reason);
             }
         } else if record_drag_update_transition(this, accepted, hit_target) {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 source,
                 None,
                 None,
@@ -2780,7 +2788,8 @@ mod macos_ffi {
         dragging_info: *mut AnyObject,
     ) -> Bool {
         let Some(bridge) = lookup_bridge(this) else {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.prepare_drop",
                 None,
                 None,
@@ -2789,7 +2798,8 @@ mod macos_ffi {
             return Bool::NO;
         };
         let Some(pasteboard) = (unsafe { dragging_pasteboard(dragging_info) }) else {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.prepare_drop",
                 None,
                 None,
@@ -2798,7 +2808,8 @@ mod macos_ffi {
             return Bool::NO;
         };
         if !pasteboard_has_supported_payload(&pasteboard) {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.prepare_drop",
                 None,
                 None,
@@ -2814,7 +2825,8 @@ mod macos_ffi {
             .and_then(|(x, y)| bridge.hit_test_target(x, y))
             .is_none()
         {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.prepare_drop",
                 None,
                 None,
@@ -2834,7 +2846,8 @@ mod macos_ffi {
     ) -> Bool {
         clear_drag_update_state(this);
         let Some(bridge) = lookup_bridge(this) else {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.perform_drop",
                 None,
                 None,
@@ -2843,7 +2856,8 @@ mod macos_ffi {
             return Bool::NO;
         };
         let Some(pasteboard) = (unsafe { dragging_pasteboard(dragging_info) }) else {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.perform_drop",
                 None,
                 None,
@@ -2855,7 +2869,8 @@ mod macos_ffi {
         bridge.set_drag_hover_target(None);
         let location = unsafe { drag_location_in_view_top_left(this, dragging_info) };
         let Some(target) = location.and_then(|(x, y)| bridge.hit_test_target(x, y)) else {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.perform_drop",
                 None,
                 None,
@@ -2883,7 +2898,8 @@ mod macos_ffi {
                 file_url_paths.clone(),
             ) {
                 Ok(true) => {
-                    owo_mux_core::log_session_error(
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Info,
                         "dnd.perform_drop",
                         None,
                         None,
@@ -2895,7 +2911,8 @@ mod macos_ffi {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    owo_mux_core::log_session_error(
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Warn,
                         "dnd.perform_drop",
                         None,
                         None,
@@ -2915,7 +2932,8 @@ mod macos_ffi {
         }
 
         if !file_url_paths.is_empty() {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Info,
                 "dnd.perform_drop",
                 None,
                 None,
@@ -2929,7 +2947,8 @@ mod macos_ffi {
 
         match materialize_pasteboard_images(&pasteboard, &bridge) {
             Ok(image_paths) if !image_paths.is_empty() => {
-                owo_mux_core::log_session_error(
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Info,
                     "dnd.perform_drop",
                     None,
                     None,
@@ -2943,7 +2962,8 @@ mod macos_ffi {
             }
             Ok(_) => {
                 let types = describe_pasteboard_types(&pasteboard);
-                owo_mux_core::log_session_error(
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Debug,
                     "dnd.perform_drop",
                     None,
                     None,
@@ -2954,7 +2974,8 @@ mod macos_ffi {
                 Bool::NO
             }
             Err(err) => {
-                owo_mux_core::log_session_error(
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Warn,
                     "dnd.perform_drop",
                     None,
                     None,
@@ -3001,7 +3022,8 @@ mod macos_ffi {
             bridge: Arc<TerminalDropBridge>,
         ) -> Option<Self> {
             let Some(_mtm) = MainThreadMarker::new() else {
-                owo_mux_core::log_session_error(
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Warn,
                     "dnd.attach",
                     None,
                     None,
@@ -3010,7 +3032,8 @@ mod macos_ffi {
                 return None;
             };
             let Some(view_ptr) = NonNull::new(ns_view_ptr.cast::<NSView>()) else {
-                owo_mux_core::log_session_error(
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Warn,
                     "dnd.attach",
                     None,
                     None,
@@ -3020,7 +3043,8 @@ mod macos_ffi {
             };
             let ns_view: &NSView = unsafe { view_ptr.as_ref() };
             let Some(ns_window) = ns_view.window() else {
-                owo_mux_core::log_session_error(
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Warn,
                     "dnd.attach",
                     None,
                     None,

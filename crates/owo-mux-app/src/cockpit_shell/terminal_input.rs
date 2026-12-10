@@ -1843,12 +1843,19 @@ impl CockpitShell {
                     } else {
                         "skipped center terminal drop: center stage is not showing a terminal"
                     };
-                    owo_mux_core::log_session_error("dnd.drop_skip", None, None, reason);
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Debug,
+                        "dnd.drop_skip",
+                        None,
+                        None,
+                        reason,
+                    );
                     self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                     return;
                 }
                 let Some(session_id) = self.runtime.controller().active_session_id() else {
-                    owo_mux_core::log_session_error(
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Debug,
                         "dnd.drop_skip",
                         None,
                         None,
@@ -1869,12 +1876,19 @@ impl CockpitShell {
                     } else {
                         "skipped helper terminal drop: docked helper panel is not visible"
                     };
-                    owo_mux_core::log_session_error("dnd.drop_skip", None, None, reason);
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Debug,
+                        "dnd.drop_skip",
+                        None,
+                        None,
+                        reason,
+                    );
                     self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                     return;
                 }
                 let Some(helper_id) = self.runtime.controller().helper_session_id() else {
-                    owo_mux_core::log_session_error(
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Debug,
                         "dnd.drop_skip",
                         None,
                         None,
@@ -1904,7 +1918,8 @@ impl CockpitShell {
             })
             .cloned()
         else {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.drop_skip",
                 Some(target_session_id),
                 None,

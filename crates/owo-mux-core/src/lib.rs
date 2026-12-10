@@ -257,11 +257,14 @@ pub use ecosystem_state::{
 pub use error::CoreError;
 pub use file_logger::{
     DEFAULT_LOG_MAX_BYTES, InputDebugEvent, InputKeyKind, LOG_PATH_ENV_VAR, LOG_STDERR_ENV_VAR,
-    LogLevel, RECENT_LOG_CAPACITY, REPEAT_SUPPRESS_WINDOW, RollingFileLogger, current_log_path,
-    default_log_path, error_count, format_input_debug_line, format_log_line,
-    format_log_line_with_level, format_utc_timestamp, init_default_file_logger, init_file_logger,
+    LogLevel, MUX_SERVICE_ID, RECENT_LOG_CAPACITY, REPEAT_SUPPRESS_WINDOW, RollingFileLogger,
+    configured_log_level, current_log_path, default_log_path, effective_log_level, error_count,
+    format_input_debug_line, format_jsonl_record, format_log_line, format_log_line_with_level,
+    format_utc_timestamp, init_default_file_logger, init_file_logger,
     is_input_debug_logging_enabled, is_owo_log_debug_enabled_value, log_event, log_input_debug,
-    log_session_error, recent_log_lines, resolve_log_path_from,
+    log_session_error, log_structured, parse_owo_log_env_for_mux, parse_owo_toml_logging_level,
+    recent_log_lines, reload_log_level_from_default_owo_toml, reload_log_level_from_owo_toml,
+    resolve_log_path_from, set_log_level,
 };
 pub use ghostty_config::{
     DEFAULT_GHOSTTY_MACOS_RELATIVE_PATH, DEFAULT_GHOSTTY_XDG_RELATIVE_PATH, GhosttyConfigError,

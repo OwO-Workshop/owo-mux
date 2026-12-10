@@ -25,10 +25,10 @@ use owo_ctl::{
 };
 use owo_mux_app::control_socket::UnixControlListener;
 use owo_mux_app::owod_client::{
-    EchoSuppressor, MuxSessionAttentionEvent, OwodClientConfig, OwodClientHandle, OwodClientState,
-    SPEAK_EVENT_SUBSCRIPTION_TOPIC, build_mux_session_attention_event,
-    build_mux_state_publish_params, contains_secret_in_json, is_data_plane_forbidden_action,
-    mux_ability_manifest, should_auto_connect_owod,
+    EchoSuppressor, LOGGING_CHANGED_TOPIC, MuxSessionAttentionEvent, OwodClientConfig,
+    OwodClientHandle, OwodClientState, SPEAK_EVENT_SUBSCRIPTION_TOPIC,
+    build_mux_session_attention_event, build_mux_state_publish_params, contains_secret_in_json,
+    is_data_plane_forbidden_action, mux_ability_manifest, should_auto_connect_owod,
 };
 use owo_mux_core::{
     ActivePtyPidSnapshot, ActiveWorkspaceMetadata, ApprovalDecision, ControlCommand, JsonValue,
@@ -115,7 +115,10 @@ fn accept_and_register_with_state_snapshot(
         Envelope::Req { id, method, params } => {
             assert_eq!(method, "event.subscribe");
             let parsed: EventSubscribeParams = serde_json::from_value(Value::Object(params))?;
-            assert_eq!(parsed.topics, vec![SPEAK_EVENT_SUBSCRIPTION_TOPIC]);
+            assert_eq!(
+                parsed.topics,
+                vec![SPEAK_EVENT_SUBSCRIPTION_TOPIC, LOGGING_CHANGED_TOPIC]
+            );
             (id, parsed)
         }
         other => return Err(format!("expected event.subscribe Req, got {other:?}").into()),
@@ -1962,5 +1965,117 @@ fn owod_client_degrades_cleanly_to_standalone_on_incompatible_or_malformed_negot
         drop(handle);
     }
 
+    Ok(())
+}
+
+#[test]
+fn owod_logging_state_and_events_reload_mux_level_live() -> Result<(), Box<dyn Error>> {
+    owo_mux_core::set_log_level(owo_mux_core::LogLevel::Info);
+    let dir = TempDirGuard(temp_test_dir("logging-reload")?);
+    let sock_path = dir.0.join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let server = thread::spawn(move || -> Result<(), String> {
+        let mut initial_services = Map::new();
+        initial_services.insert("mux".into(), Value::String("debug".into()));
+        let mut initial_logging_payload = Map::new();
+        initial_logging_payload.insert("level".into(), Value::String("info".into()));
+        initial_logging_payload.insert("services".into(), Value::Object(initial_services));
+        let initial_entries = vec![StateEntry {
+            service_id: "control".into(),
+            key: "logging".into(),
+            summary_state: None,
+            payload: initial_logging_payload,
+            updated_at_unix_ms: 1_767_323_000_000,
+        }];
+        let (mut stream, _, _) =
+            accept_and_register_with_state_snapshot(&listener, initial_entries)
+                .map_err(|err| err.to_string())?;
+
+        let mut delta_payload = Map::new();
+        delta_payload.insert("level".into(), Value::String("warn".into()));
+        let delta = StateDeltaParams {
+            service_id: "control".into(),
+            key: "logging".into(),
+            removed: false,
+            summary_state: None,
+            payload: Some(delta_payload),
+            updated_at_unix_ms: 1_767_323_001_000,
+        };
+        let Value::Object(delta_map) = serde_json::to_value(&delta).map_err(|e| e.to_string())?
+        else {
+            return Err("delta did not serialize to object".into());
+        };
+        thread::sleep(Duration::from_millis(60));
+        write_frame(
+            &mut stream,
+            &Envelope::Notify {
+                method: "state.delta".into(),
+                params: delta_map,
+                seq: Some(1),
+                ts_ms: Some(1_767_323_001_000),
+            },
+            MAX_FRAME_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut evt_services = Map::new();
+        evt_services.insert("mux".into(), Value::String("trace".into()));
+        let mut evt_payload = Map::new();
+        evt_payload.insert("level".into(), Value::String("info".into()));
+        evt_payload.insert("services".into(), Value::Object(evt_services));
+        let emit = EventEmitParams {
+            topic: LOGGING_CHANGED_TOPIC.into(),
+            source_service: "control".into(),
+            payload: evt_payload,
+        };
+        let Value::Object(emit_map) = serde_json::to_value(&emit).map_err(|e| e.to_string())?
+        else {
+            return Err("event.emit did not serialize to object".into());
+        };
+        thread::sleep(Duration::from_millis(60));
+        write_frame(
+            &mut stream,
+            &Envelope::Notify {
+                method: "event.emit".into(),
+                params: emit_map,
+                seq: Some(2),
+                ts_ms: Some(1_767_323_002_000),
+            },
+            MAX_FRAME_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+
+        thread::sleep(Duration::from_millis(120));
+        Ok(())
+    });
+
+    let config = make_test_config(
+        sock_path,
+        McpPolicy::default(),
+        dir.0.join("approvals"),
+        Arc::new(Mutex::new(Vec::new())),
+        HashSet::new(),
+    );
+    let handle = OwodClientHandle::spawn(config)?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while owo_mux_core::configured_log_level() != owo_mux_core::LogLevel::Trace
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        owo_mux_core::configured_log_level(),
+        owo_mux_core::LogLevel::Trace
+    );
+    assert!(owo_mux_core::is_input_debug_logging_enabled());
+
+    drop(handle);
+    server
+        .join()
+        .map_err(|_| "server panicked")?
+        .map_err(std::io::Error::other)?;
+    owo_mux_core::set_log_level(owo_mux_core::LogLevel::Info);
     Ok(())
 }

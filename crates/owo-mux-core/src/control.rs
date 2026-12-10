@@ -3043,7 +3043,7 @@ impl ControlCommand {
                         None => {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
-                                message: "`level` must be one of `error`, `warn`, or `info`".into(),
+                                message: "`level` must be one of `trace`, `debug`, `info`, `warn`, `error`, or `off`".into(),
                             });
                         }
                     },

@@ -3685,7 +3685,9 @@ dependencies = [
 name = "owo-mux-core"
 version = "0.2.0"
 dependencies = [
+ "owo-ctl",
  "owo-mux-core",
+ "serde_json",
 ]
 
 [[package]]

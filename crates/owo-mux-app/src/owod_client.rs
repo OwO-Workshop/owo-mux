@@ -68,6 +68,29 @@ const MAX_OUTBOUND_EVENTS: usize = 64;
 /// Default topic pattern subscribed on `owod.sock` for event-driven Dictation tab updates.
 pub const SPEAK_EVENT_SUBSCRIPTION_TOPIC: &str = "speak.*";
 
+/// Topic subscribed on `owod.sock` for live `[logging]` level reload notifications (`policies/logging.md`).
+pub const LOGGING_CHANGED_TOPIC: &str = "logging.changed";
+
+/// `StateTable` owner service ID for centralized `[logging]` state published by `owod`.
+const LOGGING_STATE_SERVICE_ID: &str = "control";
+
+/// `StateTable` key for centralized `[logging]` state published by `owod`.
+const LOGGING_STATE_KEY: &str = "logging";
+
+/// Applies an `owod` `("control", "logging")` `StateTable` or `logging.changed` payload
+/// to `owo_mux_core::set_log_level` using `services.mux` -> `level` precedence.
+pub fn apply_logging_state_payload(payload: &Map<String, Value>) -> Option<owo_mux_core::LogLevel> {
+    let raw = payload
+        .get("services")
+        .and_then(Value::as_object)
+        .and_then(|svcs| svcs.get(owo_mux_core::MUX_SERVICE_ID))
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("level").and_then(Value::as_str))?;
+    let parsed = owo_mux_core::LogLevel::parse(raw)?;
+    owo_mux_core::set_log_level(parsed);
+    Some(parsed)
+}
+
 /// Maximum `DirWatcher` wait slice so `Drop`/shutdown joins promptly when `owod.sock` is absent.
 const WATCHER_WAIT_SLICE: Duration = Duration::from_millis(250);
 
@@ -890,7 +913,10 @@ fn run_connected_session(
     }
 
     let subscribe = EventSubscribeParams {
-        topics: vec![SPEAK_EVENT_SUBSCRIPTION_TOPIC.into()],
+        topics: vec![
+            SPEAK_EVENT_SUBSCRIPTION_TOPIC.into(),
+            LOGGING_CHANGED_TOPIC.into(),
+        ],
     };
     if subscribe.validate().is_ok()
         && let Ok(Value::Object(sub_params)) = serde_json::to_value(&subscribe)
@@ -931,6 +957,13 @@ fn run_connected_session(
             Ok(res_map) => {
                 match serde_json::from_value::<StateWatchResult>(Value::Object(res_map)) {
                     Ok(parsed) if parsed.subscribed && parsed.validate().is_ok() => {
+                        for entry in &parsed.snapshot {
+                            if entry.service_id == LOGGING_STATE_SERVICE_ID
+                                && entry.key == LOGGING_STATE_KEY
+                            {
+                                let _ = apply_logging_state_payload(&entry.payload);
+                            }
+                        }
                         let entries = project_state_watch_entries(&parsed.snapshot);
                         let snapshot_clone = {
                             let mut cache = lock_unpoisoned(ecosystem_state);
@@ -1178,8 +1211,13 @@ fn handle_inbound_notify(
                     .lock()
                     .map(|mut sup| sup.should_apply(&parsed.file, &parsed.blake3))
                     .unwrap_or(true);
-                if should_reload && let Some(ref callback) = config.on_config_changed {
-                    callback(&parsed);
+                if should_reload {
+                    if parsed.file == owo_mux_core::OWO_SHARED_CONFIG_FILE_NAME {
+                        let _ = owo_mux_core::reload_log_level_from_default_owo_toml();
+                    }
+                    if let Some(ref callback) = config.on_config_changed {
+                        callback(&parsed);
+                    }
                 }
             }
             InboundAction::Continue
@@ -1191,6 +1229,8 @@ fn handle_inbound_notify(
                         owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "owod_client", None, None, &format!("owo-mux: dropped invalid owod event.emit ({err})"));
                     } else if contains_secret_in_json(&Value::Object(parsed.payload.clone())) {
                         owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "owod_client", None, None, "owo-mux: dropped owod event.emit rejected by RULE-036 secret scanner");
+                    } else if parsed.topic == LOGGING_CHANGED_TOPIC {
+                        let _ = apply_logging_state_payload(&parsed.payload);
                     } else if let Some(update) = project_speak_event_update(&parsed)
                         && let Some(ref callback) = config.on_speak_event
                     {
@@ -1234,6 +1274,12 @@ fn handle_inbound_notify(
                     {
                         owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "owod_client", None, None, "owo-mux: dropped owod state.delta rejected by RULE-036 secret scanner");
                     } else {
+                        if parsed.service_id == LOGGING_STATE_SERVICE_ID
+                            && parsed.key == LOGGING_STATE_KEY
+                            && let Some(ref payload) = parsed.payload
+                        {
+                            let _ = apply_logging_state_payload(payload);
+                        }
                         let delta = project_state_delta(&parsed);
                         let updated_snapshot = {
                             let mut cache = lock_unpoisoned(ecosystem_state);
@@ -2346,5 +2392,50 @@ fn project_state_delta(delta: &StateDeltaParams) -> EcosystemStateDelta {
             .as_ref()
             .and_then(extract_display_label_from_payload),
         updated_at_unix_ms: delta.updated_at_unix_ms,
+    }
+}
+
+#[cfg(test)]
+mod logging_reload_tests {
+    use super::*;
+
+    #[test]
+    fn apply_logging_state_payload_prefers_mux_service_override_over_global_level() {
+        let mut services = Map::new();
+        services.insert("mux".into(), Value::String("trace".into()));
+        services.insert("owod".into(), Value::String("warn".into()));
+        let mut payload = Map::new();
+        payload.insert("level".into(), Value::String("info".into()));
+        payload.insert("services".into(), Value::Object(services));
+
+        assert_eq!(
+            apply_logging_state_payload(&payload),
+            Some(owo_mux_core::LogLevel::Trace)
+        );
+        assert_eq!(
+            owo_mux_core::configured_log_level(),
+            owo_mux_core::LogLevel::Trace
+        );
+
+        let mut fallback_payload = Map::new();
+        fallback_payload.insert("level".into(), Value::String("debug".into()));
+        assert_eq!(
+            apply_logging_state_payload(&fallback_payload),
+            Some(owo_mux_core::LogLevel::Debug)
+        );
+        assert_eq!(
+            owo_mux_core::configured_log_level(),
+            owo_mux_core::LogLevel::Debug
+        );
+
+        let mut invalid_payload = Map::new();
+        invalid_payload.insert("level".into(), Value::String("loud".into()));
+        assert_eq!(apply_logging_state_payload(&invalid_payload), None);
+        assert_eq!(
+            owo_mux_core::configured_log_level(),
+            owo_mux_core::LogLevel::Debug
+        );
+
+        owo_mux_core::set_log_level(owo_mux_core::LogLevel::Info);
     }
 }

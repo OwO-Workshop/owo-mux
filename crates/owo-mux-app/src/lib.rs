@@ -311,6 +311,7 @@ fn install_panic_log_hook() {
 /// `control.sock` cleanup on app quit, and exits if window creation fails.
 pub fn launch_app_with_options(options: LaunchOptions) {
     let _ = owo_mux_core::init_default_file_logger();
+    let _ = owo_mux_core::reload_log_level_from_default_owo_toml();
     install_panic_log_hook();
     owo_mux_core::log_event(
         owo_mux_core::LogLevel::Info,

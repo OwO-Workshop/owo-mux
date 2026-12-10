@@ -380,6 +380,9 @@ fn scan_config_dir(
                     .map(|mut sup| sup.should_apply(file_name, &effective))
                     .unwrap_or(false);
                 if should_reload {
+                    if file_name == OWO_SHARED_CONFIG_FILE_NAME {
+                        let _ = owo_mux_core::reload_log_level_from_owo_toml(config_dir);
+                    }
                     on_reload(ConfigReloadEvent {
                         file: file_name.into(),
                         blake3: effective,
