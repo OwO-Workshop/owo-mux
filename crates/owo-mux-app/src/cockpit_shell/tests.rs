@@ -6078,6 +6078,33 @@ fn ime_delegated_keystroke_gate_passes_printable_and_dead_keys_only() {
 }
 
 #[test]
+fn terminal_key_ime_route_restores_focus_when_pane_blurred_and_delegates_only_when_focused() {
+    let plain = key_modifiers(false, false, false, false);
+    let ctrl = key_modifiers(false, true, false, false);
+
+    assert_eq!(
+        resolve_terminal_key_ime_route("a", plain, true, 0, true, false),
+        TerminalKeyImeRoute::DelegateToIme
+    );
+    assert_eq!(
+        resolve_terminal_key_ime_route("a", plain, true, 0, false, false),
+        TerminalKeyImeRoute::RestorePaneFocusAndSendDirectly
+    );
+    assert_eq!(
+        resolve_terminal_key_ime_route("a", plain, true, 0, true, true),
+        TerminalKeyImeRoute::SendDirectly
+    );
+    assert_eq!(
+        resolve_terminal_key_ime_route("backspace", plain, true, 0, false, false),
+        TerminalKeyImeRoute::SendDirectly
+    );
+    assert_eq!(
+        resolve_terminal_key_ime_route("c", ctrl, true, 0, true, false),
+        TerminalKeyImeRoute::SendDirectly
+    );
+}
+
+#[test]
 fn clear_all_sessions_closes_user_sessions_preserves_helper_and_tracker_prunes_folders_and_clears_pending()
 -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;

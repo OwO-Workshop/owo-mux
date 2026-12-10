@@ -364,6 +364,40 @@ pub(super) fn is_ime_delegated_keystroke(
     )
 }
 
+/// Decision for routing a `KeyDownEvent` between GPUI's `EntityInputHandler` and direct PTY encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TerminalKeyImeRoute {
+    /// Target `TerminalPane` holds GPUI focus with no blocking overlay; delegate to `EntityInputHandler`.
+    DelegateToIme,
+    /// Printable/IME keystroke arrived while the target `TerminalPane` lacked GPUI focus; restore focus and send directly.
+    RestorePaneFocusAndSendDirectly,
+    /// Non-IME keystroke or overlay blocking `EntityInputHandler`; send directly to the PTY.
+    SendDirectly,
+}
+
+/// Resolves whether `CockpitShell::handle_key_down` should delegate to `EntityInputHandler`,
+/// restore pane focus and send directly so the first keystroke is not dropped, or send directly.
+pub(super) fn resolve_terminal_key_ime_route(
+    key: &str,
+    modifiers: KeyModifiers,
+    option_as_alt: bool,
+    kitty_flags: u8,
+    pane_is_focused: bool,
+    has_open_overlay: bool,
+) -> TerminalKeyImeRoute {
+    if !is_ime_delegated_keystroke(key, modifiers, option_as_alt, kitty_flags) {
+        return TerminalKeyImeRoute::SendDirectly;
+    }
+    if has_open_overlay {
+        return TerminalKeyImeRoute::SendDirectly;
+    }
+    if pane_is_focused {
+        TerminalKeyImeRoute::DelegateToIme
+    } else {
+        TerminalKeyImeRoute::RestorePaneFocusAndSendDirectly
+    }
+}
+
 /// Terminal font-size zoom actions matched from macOS `Cmd` keyboard shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TerminalZoomShortcut {
@@ -683,6 +717,7 @@ impl CockpitShell {
         ) {
             ClipboardPasteDecision::FileUrls(paths) => {
                 self.handle_terminal_file_drop_paths(drop_target, paths, false, cx);
+                self.focus_pane(role, window, cx);
                 return;
             }
             ClipboardPasteDecision::PlainText(text) => text,
@@ -692,6 +727,7 @@ impl CockpitShell {
                 ) {
                     Ok(paths) if !paths.is_empty() => {
                         self.handle_terminal_file_drop_paths(drop_target, paths, false, cx);
+                        self.focus_pane(role, window, cx);
                         return;
                     }
                     Ok(_) => {
@@ -736,6 +772,7 @@ impl CockpitShell {
             || !is_unsafe_paste(&text, bracketed)
         {
             self.paste_text_to_pane(role, &text, cx);
+            self.focus_pane(role, window, cx);
             return;
         }
         if self.paste_confirm_pending {
@@ -753,15 +790,15 @@ impl CockpitShell {
             let confirmed = matches!(answer.await, Ok(0));
             let _ = this.update(cx, |shell, cx| {
                 shell.paste_confirm_pending = false;
+                shell.schedule_pane_focus(role, cx);
                 if !confirmed {
                     return;
                 }
-                let current_target = shell.pane_session_id(shell.focused_terminal_role(cx));
+                let current_target = shell.pane_session_id(role);
                 if current_target == Some(target_id) {
                     shell.paste_text_to_pane(role, &text, cx);
                 } else {
                     shell.last_error = Some("Paste cancelled: the active Session changed".into());
-                    cx.notify();
                 }
             });
         })
@@ -1552,8 +1589,8 @@ impl CockpitShell {
         }
     }
 
-    /// Focuses `role`'s terminal pane via its native GPUI `FocusHandle`, dismisses non-terminal overlays, and stops event propagation.
-    pub(super) fn focus_pane_from_pointer(
+    /// Focuses `role`'s terminal pane (`Center` or `Helper`) via its native GPUI `FocusHandle`.
+    pub(crate) fn focus_pane(
         &mut self,
         role: TerminalPaneRole,
         window: &mut Window,
@@ -1563,6 +1600,31 @@ impl CockpitShell {
             TerminalPaneRole::Center => self.focus_center_terminal(window, cx),
             TerminalPaneRole::Helper => self.focus_docked_helper_pane(window, cx),
         }
+    }
+
+    /// Schedules `role`'s terminal pane to receive GPUI focus on the next `render` pass.
+    pub(super) fn schedule_pane_focus(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) {
+        match role {
+            TerminalPaneRole::Center => {
+                self.pending_terminal_focus = true;
+                self.pending_helper_focus = false;
+            }
+            TerminalPaneRole::Helper => {
+                self.pending_helper_focus = true;
+                self.pending_terminal_focus = false;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Focuses `role`'s terminal pane via its native GPUI `FocusHandle`, dismisses non-terminal overlays, and stops event propagation.
+    pub(super) fn focus_pane_from_pointer(
+        &mut self,
+        role: TerminalPaneRole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_pane(role, window, cx);
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
@@ -2208,13 +2270,24 @@ impl CockpitShell {
             .and_then(|sid| self.runtime.terminal(sid))
             .and_then(|term| term.kitty_keyboard_flags().ok())
             .unwrap_or(0);
-        if is_ime_delegated_keystroke(
+        let pane_is_focused = self
+            .pane_entity(focused_role)
+            .read(cx)
+            .focus_handle()
+            .is_focused(window);
+        match resolve_terminal_key_ime_route(
             keystroke.key.as_str(),
             to_key_modifiers(modifiers),
             self.app_settings.terminal.macos_option_as_alt,
             kitty_flags,
+            pane_is_focused,
+            self.has_open_overlay(cx),
         ) {
-            return;
+            TerminalKeyImeRoute::DelegateToIme => return,
+            TerminalKeyImeRoute::RestorePaneFocusAndSendDirectly => {
+                self.focus_pane(focused_role, window, cx);
+            }
+            TerminalKeyImeRoute::SendDirectly => {}
         }
 
         let input = TerminalKeyInput {

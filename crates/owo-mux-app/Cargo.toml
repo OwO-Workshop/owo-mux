@@ -51,6 +51,11 @@ name = "synthetic_cmd_v_paste_headless"
 harness = false
 required-features = ["sim-harness"]
 
+[[test]]
+name = "terminal_focus_typing_headless"
+harness = false
+required-features = ["sim-harness"]
+
 [[bench]]
 name = "vt_pipeline"
 harness = false

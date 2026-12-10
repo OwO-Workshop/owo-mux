@@ -854,4 +854,72 @@ impl CockpitShell {
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
         cx.notify();
     }
+
+    /// Focuses `CockpitShell`'s root `FocusHandle`, blurring the child `TerminalPane` handles (`#665`).
+    pub fn sim_focus_shell_root(&self, window: &mut Window) {
+        self.focus_handle.focus(window);
+    }
+
+    /// Returns whether the center `TerminalPane`'s native GPUI `FocusHandle` currently holds window focus (`#665`).
+    pub fn sim_is_center_pane_focused(&self, window: &Window, cx: &App) -> bool {
+        self.center_terminal_pane
+            .read(cx)
+            .focus_handle()
+            .is_focused(window)
+    }
+
+    /// Dispatches a `KeyDownEvent` directly into `CockpitShell::handle_key_down` for headless GPUI regression tests (`#665`).
+    pub fn sim_dispatch_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_key_down(event, window, cx);
+    }
+
+    /// Sets or clears IME marked composition text on the center `TerminalPane` via `EntityInputHandler` (`#665`).
+    pub fn sim_set_center_ime_marked_text(
+        &mut self,
+        text: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui::EntityInputHandler;
+        self.center_terminal_pane.update(cx, |pane, pane_cx| {
+            if let Some(marked) = text {
+                pane.replace_and_mark_text_in_range(None, marked, None, window, pane_cx);
+            } else {
+                pane.unmark_text(window, pane_cx);
+            }
+        });
+    }
+
+    /// Delivers committed text into the center `TerminalPane` via `EntityInputHandler::replace_text_in_range` (`#665`).
+    pub fn sim_replace_center_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui::EntityInputHandler;
+        self.center_terminal_pane.update(cx, |pane, pane_cx| {
+            pane.replace_text_in_range(None, text, window, pane_cx);
+        });
+    }
+
+    /// Returns `(pending_terminal_focus, pending_helper_focus)` for deferred focus restoration tests (`#665`).
+    pub fn sim_pending_focus_flags(&self) -> (bool, bool) {
+        (self.pending_terminal_focus, self.pending_helper_focus)
+    }
+
+    /// Schedules deferred focus restoration for either the center (`false`) or helper (`true`) pane (`#665`).
+    pub fn sim_schedule_pane_focus(&mut self, helper: bool, cx: &mut Context<Self>) {
+        let role = if helper {
+            TerminalPaneRole::Helper
+        } else {
+            TerminalPaneRole::Center
+        };
+        self.schedule_pane_focus(role, cx);
+    }
 }
