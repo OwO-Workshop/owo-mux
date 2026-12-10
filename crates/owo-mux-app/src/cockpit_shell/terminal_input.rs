@@ -257,10 +257,10 @@ pub(super) fn resolve_plain_command_shortcut(
         "w" => Some(PlainCommandShortcut::CloseSession),
         "b" | "B" => Some(PlainCommandShortcut::CyclePanelLayout),
         "k" | "K" => Some(PlainCommandShortcut::ClearScrollback),
-        "a" => Some(PlainCommandShortcut::SelectAll),
-        "c" => Some(PlainCommandShortcut::Copy),
-        "x" => Some(PlainCommandShortcut::Cut),
-        "v" => Some(PlainCommandShortcut::Paste),
+        "a" | "A" => Some(PlainCommandShortcut::SelectAll),
+        "c" | "C" => Some(PlainCommandShortcut::Copy),
+        "x" | "X" => Some(PlainCommandShortcut::Cut),
+        "v" | "V" => Some(PlainCommandShortcut::Paste),
         _ => None,
     }
 }
@@ -2486,7 +2486,7 @@ impl CockpitShell {
     }
 
     /// Executes `Edit -> Paste` from the macOS menu bar when a terminal target is active.
-    pub(crate) fn menu_edit_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn menu_edit_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.should_route_edit_shortcut_to_webview(cx) {
             return;
         }
