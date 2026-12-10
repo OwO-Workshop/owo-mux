@@ -1,68 +1,73 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
 use owo_mux_core::{
-    OwOAddonId, SpeakSnippet, SpeakSpeaker, SpeakStatus, SpeakTranscriptDetail,
-    SpeakTranscriptMode, SpeakTranscriptSummary, ThemeColors, format_speak_duration,
-    format_speak_timestamp_ms,
+    CmdODoubleTapDetector, OwOAddonId, SpeakSnippet, SpeakSpeaker, SpeakStatus,
+    SpeakTranscriptDetail, SpeakTranscriptMode, SpeakTranscriptSummary, ThemeColors,
+    format_speak_duration, format_speak_timestamp_ms,
 };
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::{AddonLifecycleState, render_speak_install_card, simple_tooltip_builder};
+use crate::theme::ROW2_SUB_BAR_HEIGHT_PX;
 
 /// Upper cap on transcript utterance rows rendered in one GPUI pass to preserve 120 Hz frame budgets.
 const MAX_RENDERED_TRANSCRIPT_SEGMENTS: usize = 400;
-/// Compact font size in logical pixels for filter-bar chips so all four segments fit cleanly inside the 296 px right drawer.
+/// Compact font size in logical pixels for segmented tab buttons inside the 304 px right drawer.
 const FILTER_CHIP_FONT_PX: f32 = 11.0;
+/// Compact metadata font size in logical pixels for shortcut badges, section headers, and timestamps.
+const META_LABEL_FONT_PX: f32 = 10.0;
+/// Deterministic baseline bar heights (in logical pixels) for the live dictation waveform indicator.
+const WAVEFORM_BAR_HEIGHTS_PX: [f32; 17] = [
+    6.0, 12.0, 22.0, 14.0, 28.0, 18.0, 32.0, 24.0, 16.0, 30.0, 20.0, 14.0, 26.0, 12.0, 18.0, 10.0,
+    6.0,
+];
 
-/// Active category filter inside the `OwO Speak` `Dictation` right-drawer tab.
+/// Canonical sub-view tabs inside the `OwO Speak` `Dictation` right-drawer card (`Figma 41:6371`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SpeakFilterTab {
-    /// Shows both dictations and meetings in newest-first order.
+    /// Live `⌘O ×2` voice dictation card plus recent dictations with relative timestamps.
     #[default]
-    All,
-    /// Shows only push-to-talk / hands-free dictations.
-    Dictations,
-    /// Shows only dual-stream (`Me` / `Others`) meeting transcripts.
+    Dictation,
+    /// Dual-stream (`Me` / `Others`) meeting transcripts with timestamps.
     Meetings,
-    /// Shows configured Sentinel Snippets (`trigger` -> `payload`).
+    /// Configured Sentinel Snippets (`trigger` -> `payload`) with Copy and Insert actions.
     Snippets,
 }
 
 impl SpeakFilterTab {
-    /// Canonical ordered list of segmented filter tabs inside the `Dictation` drawer.
-    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Dictations, Self::Meetings, Self::Snippets];
+    /// Canonical ordered list of the three segmented sub-view tabs inside the `Dictation` drawer.
+    pub(crate) const ALL: [Self; 3] = [Self::Dictation, Self::Meetings, Self::Snippets];
 
-    /// Short segmented button label rendered in the filter bar.
+    /// Short segmented button label rendered in the tab strip.
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Dictations => "Dictations",
+            Self::Dictation => "Dictation",
             Self::Meetings => "Meetings",
             Self::Snippets => "Snippets",
         }
     }
 
-    /// Stable GPUI element identifier for this filter button.
+    /// Stable GPUI element identifier for this segmented tab button.
     pub(crate) const fn element_id(self) -> &'static str {
         match self {
-            Self::All => "speak-filter-all",
-            Self::Dictations => "speak-filter-dictations",
+            Self::Dictation => "speak-filter-dictation",
             Self::Meetings => "speak-filter-meetings",
             Self::Snippets => "speak-filter-snippets",
         }
     }
 
-    /// Returns `true` when `mode` matches this transcript list filter.
+    /// Returns `true` when `mode` belongs to this transcript sub-view.
     pub(crate) const fn matches_mode(self, mode: SpeakTranscriptMode) -> bool {
         match self {
-            Self::All => true,
-            Self::Dictations => matches!(mode, SpeakTranscriptMode::Dictation),
+            Self::Dictation => matches!(mode, SpeakTranscriptMode::Dictation),
             Self::Meetings => matches!(mode, SpeakTranscriptMode::Meeting),
             Self::Snippets => false,
         }
     }
 }
 
-/// Cached read-only state for the `OwO Speak` `Dictation` right-drawer tab.
+/// Cached state for the `OwO Speak` `Dictation` right-drawer panel and `⌘O ×2` chord detector.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TranscriptsPanelState {
     /// True while an initial or explicit disconnected `control.sock` fetch is in flight.
@@ -73,7 +78,7 @@ pub(crate) struct TranscriptsPanelState {
     pub(crate) transcripts: Vec<SpeakTranscriptSummary>,
     /// Bounded list of Sentinel Snippets received over `control.sock`.
     pub(crate) snippets: Vec<SpeakSnippet>,
-    /// Active segmented filter tab (`All`, `Dictations`, `Meetings`, `Snippets`).
+    /// Active segmented sub-view tab (`Dictation`, `Meetings`, `Snippets`).
     pub(crate) filter_tab: SpeakFilterTab,
     /// Full read-only transcript detail fetched over `control.sock`.
     pub(crate) selected_detail: Option<SpeakTranscriptDetail>,
@@ -83,6 +88,14 @@ pub(crate) struct TranscriptsPanelState {
     pub(crate) security_error: Option<String>,
     /// Monotonic generation counter discarding stale background responses.
     pub(crate) generation: u64,
+    /// Pure-Rust `⌘O` double-tap chord detector (hosted here to keep `cockpit_shell/mod.rs` untouched).
+    pub(crate) cmd_o_detector: CmdODoubleTapDetector,
+    /// True while live voice dictation is armed/listening via `⌘O ×2` or the Start button.
+    pub(crate) listening: bool,
+    /// Monotonic `elapsed_ms` when the active listening session started.
+    pub(crate) listening_started_ms: Option<u64>,
+    /// Optional live partial dictation text captured while listening.
+    pub(crate) live_preview: Option<String>,
 }
 
 impl TranscriptsPanelState {
@@ -100,10 +113,13 @@ impl TranscriptsPanelState {
         self.selected_detail = None;
         self.unavailable_message = None;
         self.security_error = None;
+        self.listening = false;
+        self.listening_started_ms = None;
+        self.live_preview = None;
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// Switches the active filter tab and exits any open transcript detail view.
+    /// Switches the active sub-view tab and exits any open transcript detail view.
     pub(crate) fn set_filter_tab(&mut self, tab: SpeakFilterTab) {
         self.filter_tab = tab;
         self.selected_detail = None;
@@ -113,6 +129,33 @@ impl TranscriptsPanelState {
     pub(crate) fn close_detail(&mut self) {
         self.selected_detail = None;
         self.unavailable_message = None;
+    }
+
+    /// Toggles the live `⌘O ×2` listening state, returning the new `listening` value.
+    pub(crate) fn toggle_listening(&mut self, now_ms: u64) -> bool {
+        if self.listening {
+            self.listening = false;
+            self.listening_started_ms = None;
+            false
+        } else {
+            self.listening = true;
+            self.listening_started_ms = Some(now_ms);
+            self.live_preview = None;
+            true
+        }
+    }
+
+    /// Stops live listening and returns any accumulated live preview text for insertion.
+    pub(crate) fn stop_listening(&mut self) -> Option<String> {
+        self.listening = false;
+        self.listening_started_ms = None;
+        self.live_preview.take()
+    }
+
+    /// Computes elapsed listening milliseconds relative to monotonic `now_ms`.
+    pub(crate) fn listening_elapsed_ms(&self, now_ms: u64) -> u64 {
+        self.listening_started_ms
+            .map_or(0, |started| now_ms.saturating_sub(started))
     }
 }
 
@@ -137,10 +180,56 @@ pub(crate) fn format_speak_summary_title(item: &SpeakTranscriptSummary) -> Strin
     format!("{} · {}", item.mode.label(), item.id)
 }
 
-/// Renders the read-only `OwO Speak` `Dictation` panel (or inline install card when `OwO Speak` is not installed).
+/// Formats elapsed listening milliseconds as `MM:SS.t` (e.g. `00:04.2`) for the live Dictation card.
+pub(crate) fn format_listening_elapsed(elapsed_ms: u64) -> String {
+    let total_tenths = elapsed_ms / 100;
+    let tenths = total_tenths % 10;
+    let total_secs = total_tenths / 10;
+    let secs = total_secs % 60;
+    let mins = total_secs / 60;
+    format!("{mins:02}:{secs:02}.{tenths}")
+}
+
+/// Formats a Unix epoch timestamp (`updated_at_unix_ms`) as a compact relative timestamp (`just now`, `2m ago`, `3h ago`, `2d ago`).
+pub(crate) fn format_relative_timestamp(updated_at_unix_ms: u64, now_unix_ms: u64) -> String {
+    if updated_at_unix_ms == 0 || now_unix_ms <= updated_at_unix_ms {
+        return "just now".to_string();
+    }
+    let delta_secs = now_unix_ms.saturating_sub(updated_at_unix_ms) / 1_000;
+    if delta_secs < 60 {
+        "just now".to_string()
+    } else if delta_secs < 3_600 {
+        format!("{}m ago", delta_secs / 60)
+    } else if delta_secs < 86_400 {
+        format!("{}h ago", delta_secs / 3_600)
+    } else {
+        format!("{}d ago", delta_secs / 86_400)
+    }
+}
+
+/// Returns the ordered slice of recent transcript summaries matching `tab`.
+pub(crate) fn recent_transcripts_for_tab(
+    transcripts: &[SpeakTranscriptSummary],
+    tab: SpeakFilterTab,
+) -> Vec<&SpeakTranscriptSummary> {
+    transcripts
+        .iter()
+        .filter(|item| tab.matches_mode(item.mode))
+        .collect()
+}
+
+/// Returns the current wall-clock Unix epoch timestamp in milliseconds (or `0` if the system clock precedes the epoch).
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Renders the `OwO Speak` `Dictation` right-drawer panel (`40px` sub-bar, `Dictation / Meetings / Snippets` tabs, live card, and `Recents`).
 pub(crate) fn render_transcripts_tab_content(
     state: &TranscriptsPanelState,
     addons: &AddonLifecycleState,
+    now_ms: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -148,65 +237,91 @@ pub(crate) fn render_transcripts_tab_content(
         return render_speak_install_card(addons, colors, cx).into_any_element();
     }
 
-    let status_text = if state.loading && !state.has_loaded_data() {
-        "Querying OwO Speak…".to_string()
-    } else if let Some(status) = &state.status {
-        let enc_label = if status.encrypted {
-            "Encrypted"
-        } else {
-            "Local"
-        };
-        if state.snippets.is_empty() {
-            format!("{enc_label} · {} items", status.transcript_count)
-        } else {
-            format!(
-                "{enc_label} · {} items · {} snippets",
-                status.transcript_count,
-                state.snippets.len()
-            )
-        }
-    } else {
-        "OwO Speak socket off".to_string()
-    };
-
     let status_dot_color = if state.security_error.is_some() {
         colors.status_error
-    } else if state.status.is_some() {
+    } else if state.listening || state.status.is_some() {
         colors.status_running
     } else {
         colors.text_muted
     };
 
-    let header = div()
+    let sub_bar = div()
+        .id("dictation-drawer-sub-bar")
         .flex_shrink_0()
-        .px_2p5()
-        .py_2()
+        .h(px(ROW2_SUB_BAR_HEIGHT_PX))
+        .px_3()
         .border_b_1()
         .border_color(rgb(colors.border_subtle))
+        .bg(rgb(colors.bg_panel))
         .flex()
         .items_center()
-        .gap_1p5()
+        .justify_between()
+        .gap_2()
         .child(
             div()
-                .size(px(6.0))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(rgb(status_dot_color)),
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(status_dot_color))
+                        .child("◎"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .child("Dictation"),
+                )
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(rgb(status_dot_color)),
+                ),
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_xs()
-                .text_color(rgb(colors.text_secondary))
-                .child(status_text),
+                .id("dictation-cmd-o-hint-badge")
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(rgb(colors.bg_surface))
+                .border_1()
+                .border_color(rgb(if state.listening {
+                    colors.status_running
+                } else {
+                    colors.border_subtle
+                }))
+                .text_size(px(META_LABEL_FONT_PX))
+                .text_color(rgb(if state.listening {
+                    colors.status_running
+                } else {
+                    colors.text_muted
+                }))
+                .tooltip(simple_tooltip_builder(
+                    "Double-tap ⌘O to arm or stop voice dictation",
+                    colors,
+                ))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.trigger_cmd_o_dictation(window, cx);
+                    }),
+                )
+                .child("⌘O ×2"),
         );
 
     let filter_strip = if state.selected_detail.is_none()
         && state.security_error.is_none()
-        && state.status.is_some()
+        && (state.status.is_some() || state.listening)
     {
         Some(render_speak_filter_strip(state, colors, cx).into_any_element())
     } else {
@@ -246,7 +361,7 @@ pub(crate) fn render_transcripts_tab_content(
                     ),
             )
             .into_any_element()
-    } else if state.status.is_none() && !state.loading {
+    } else if state.status.is_none() && !state.loading && !state.listening {
         let message = state
             .unavailable_message
             .clone()
@@ -329,24 +444,15 @@ pub(crate) fn render_transcripts_tab_content(
     } else if state.filter_tab == SpeakFilterTab::Snippets {
         render_snippets_list_view(&state.snippets, colors, cx).into_any_element()
     } else {
-        let filtered: Vec<&SpeakTranscriptSummary> = state
-            .transcripts
-            .iter()
-            .filter(|item| state.filter_tab.matches_mode(item.mode))
-            .collect();
-        if filtered.is_empty() && !state.loading {
-            let empty_copy = match state.filter_tab {
-                SpeakFilterTab::Dictations => "No dictations recorded yet.",
-                SpeakFilterTab::Meetings => "No meetings recorded yet.",
-                SpeakFilterTab::All | SpeakFilterTab::Snippets => {
-                    "Connected to OwO Speak · No dictations or meetings recorded yet."
-                }
-            };
+        let filtered = recent_transcripts_for_tab(&state.transcripts, state.filter_tab);
+        let now_unix_ms = current_unix_ms();
+        let show_live_card = state.filter_tab == SpeakFilterTab::Dictation;
+        if filtered.is_empty() && !state.loading && !show_live_card {
             super::render_empty_state_panel(
                 super::EmptyStatePanelSpec {
                     id: "speak-transcripts-empty-state",
                     heading: None,
-                    body: gpui::SharedString::from(empty_copy),
+                    body: gpui::SharedString::from("No meetings recorded yet."),
                     action_id: "speak-transcripts-empty-refresh-button",
                     action_label: "Refresh",
                     action_tooltip: "Refresh OwO Speak transcripts",
@@ -377,7 +483,37 @@ pub(crate) fn render_transcripts_tab_content(
                 .flex()
                 .flex_col()
                 .when_some(inline_banner, |el, banner| el.child(banner))
-                .child(render_transcript_list_view(&filtered, colors, cx))
+                .when(show_live_card, |el| {
+                    el.child(render_live_dictation_card(state, now_ms, colors, cx))
+                })
+                .child(if filtered.is_empty() && !state.loading {
+                    super::render_empty_state_panel(
+                        super::EmptyStatePanelSpec {
+                            id: "speak-transcripts-empty-state",
+                            heading: None,
+                            body: gpui::SharedString::from(
+                                "No recent dictations yet · Double-tap ⌘O to speak.",
+                            ),
+                            action_id: "speak-transcripts-empty-refresh-button",
+                            action_label: "Refresh",
+                            action_tooltip: "Refresh OwO Speak transcripts",
+                            action_border_color: None,
+                        },
+                        colors,
+                        |shell, _window, cx| shell.refresh_speak_transcripts(cx),
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    render_transcript_list_view(
+                        &filtered,
+                        state.filter_tab,
+                        now_unix_ms,
+                        colors,
+                        cx,
+                    )
+                    .into_any_element()
+                })
                 .into_any_element()
         }
     };
@@ -389,19 +525,18 @@ pub(crate) fn render_transcripts_tab_content(
         .w_full()
         .flex()
         .flex_col()
-        .child(header)
+        .child(sub_bar)
         .when_some(filter_strip, |el, strip| el.child(strip))
         .child(body)
         .into_any_element()
 }
 
-/// Renders the compact rounded-rectangle segmented filter strip (`All`, `Dictations`, `Meetings`, `Snippets`).
+/// Renders the compact 3-tab segmented bar (`Dictation`, `Meetings`, `Snippets`) with zero routing pills.
 fn render_speak_filter_strip(
     state: &TranscriptsPanelState,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let total_count = state.transcripts.len();
     let dictations_count = state
         .transcripts
         .iter()
@@ -415,21 +550,20 @@ fn render_speak_filter_strip(
     let snippets_count = state.snippets.len();
 
     let mut strip = div()
+        .id("speak-filter-strip")
         .flex_shrink_0()
         .px_2p5()
         .py_1p5()
         .border_b_1()
         .border_color(rgb(colors.border_subtle))
         .flex()
-        .flex_wrap()
         .items_center()
-        .gap_1();
+        .gap_1p5();
 
     for tab in SpeakFilterTab::ALL {
         let active = state.filter_tab == tab;
         let count = match tab {
-            SpeakFilterTab::All => total_count,
-            SpeakFilterTab::Dictations => dictations_count,
+            SpeakFilterTab::Dictation => dictations_count,
             SpeakFilterTab::Meetings => meetings_count,
             SpeakFilterTab::Snippets => snippets_count,
         };
@@ -441,7 +575,7 @@ fn render_speak_filter_strip(
         strip = strip.child(
             div()
                 .id(tab.element_id())
-                .px_1p5()
+                .px_2()
                 .py_0p5()
                 .rounded_sm()
                 .cursor_pointer()
@@ -458,10 +592,7 @@ fn render_speak_filter_strip(
                 })
                 .border_1()
                 .border_color(if active {
-                    rgb(crate::theme::contrasting_accent_ui(
-                        colors,
-                        colors.bg_surface_active,
-                    ))
+                    rgb(colors.status_running)
                 } else {
                     rgb(colors.border_subtle)
                 })
@@ -490,9 +621,219 @@ fn render_speak_filter_strip(
     strip
 }
 
-/// Renders the scrollable list of decrypted `OwO Speak` dictation and meeting summaries.
+/// Renders the live `⌘O ×2` Dictation card (listening waveform + `Done ⏎` when active, or calm ready card when idle).
+fn render_live_dictation_card(
+    state: &TranscriptsPanelState,
+    now_ms: u64,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    if !state.listening {
+        let status_summary = if let Some(status) = &state.status {
+            let mode = if status.encrypted {
+                "Encrypted"
+            } else {
+                "Local"
+            };
+            format!("READY · {mode} · ⌘O ×2")
+        } else {
+            "READY · ⌘O ×2 to dictate".to_string()
+        };
+        return div()
+            .id("speak-live-dictation-card-idle")
+            .flex_shrink_0()
+            .mx_2p5()
+            .mt_2p5()
+            .px_2p5()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(colors.bg_surface))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(colors.status_running)),
+                    )
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(META_LABEL_FONT_PX))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(colors.text_secondary))
+                            .child(status_summary),
+                    ),
+            )
+            .child(
+                div()
+                    .id("speak-dictation-start-btn")
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(colors.bg_surface_active))
+                    .border_1()
+                    .border_color(rgb(colors.status_running))
+                    .text_size(px(META_LABEL_FONT_PX))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.text_primary))
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .tooltip(simple_tooltip_builder(
+                        "Arm voice dictation (same as ⌘O ×2)",
+                        colors,
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.trigger_cmd_o_dictation(window, cx);
+                        }),
+                    )
+                    .child("Dictate"),
+            )
+            .into_any_element();
+    }
+
+    let elapsed_ms = state.listening_elapsed_ms(now_ms);
+    let elapsed_label = format_listening_elapsed(elapsed_ms);
+    let phase = ((elapsed_ms / 120) as usize) % WAVEFORM_BAR_HEIGHTS_PX.len();
+    let mut waveform = div()
+        .id("speak-live-waveform")
+        .h(px(36.0))
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0));
+
+    for idx in 0..WAVEFORM_BAR_HEIGHTS_PX.len() {
+        let h_px = WAVEFORM_BAR_HEIGHTS_PX[(idx + phase) % WAVEFORM_BAR_HEIGHTS_PX.len()];
+        waveform = waveform.child(
+            div()
+                .w(px(3.0))
+                .h(px(h_px))
+                .rounded_full()
+                .bg(rgb(colors.status_running)),
+        );
+    }
+
+    let preview_copy = state
+        .live_preview
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map_or_else(
+            || "Speak now — inserts directly into the active terminal…".to_string(),
+            |text| format!("“{text}”"),
+        );
+
+    div()
+        .id("speak-live-dictation-card")
+        .flex_shrink_0()
+        .mx_2p5()
+        .mt_2p5()
+        .p_2p5()
+        .rounded_md()
+        .bg(rgb(colors.bg_surface))
+        .border_1()
+        .border_color(rgb(colors.status_running))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(META_LABEL_FONT_PX))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.status_running))
+                        .child("● LISTENING · ⌘O (double-tap)"),
+                )
+                .child(
+                    div()
+                        .text_size(px(META_LABEL_FONT_PX))
+                        .text_color(rgb(colors.text_muted))
+                        .child(elapsed_label),
+                ),
+        )
+        .child(waveform)
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(rgb(colors.text_primary))
+                .child(preview_copy),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(META_LABEL_FONT_PX))
+                        .text_color(rgb(colors.text_muted))
+                        .child("⌘O again to stop & insert"),
+                )
+                .child(
+                    div()
+                        .id("speak-dictation-done-btn")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface_active))
+                        .border_1()
+                        .border_color(rgb(colors.status_running))
+                        .text_size(px(META_LABEL_FONT_PX))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.status_running))
+                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                        .tooltip(simple_tooltip_builder(
+                            "Stop listening and insert into focused terminal",
+                            colors,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.stop_cmd_o_dictation_and_insert(window, cx);
+                            }),
+                        )
+                        .child("Done ⏎"),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Renders the scrollable `RECENTS` list with relative timestamps (`2m ago`, `6m ago`) and zero routing pills.
 fn render_transcript_list_view(
     transcripts: &[&SpeakTranscriptSummary],
+    tab: SpeakFilterTab,
+    now_unix_ms: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -504,20 +845,48 @@ fn render_transcript_list_view(
         .p_2p5()
         .flex()
         .flex_col()
-        .gap_1p5();
+        .gap_1p5()
+        .child(
+            div()
+                .id("speak-recents-header")
+                .w_full()
+                .px_0p5()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(META_LABEL_FONT_PX))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_muted))
+                        .child("RECENTS"),
+                )
+                .child(
+                    div()
+                        .text_size(px(META_LABEL_FONT_PX))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_muted))
+                        .child("TIMESTAMP"),
+                ),
+        );
 
     for (idx, item) in transcripts.iter().enumerate() {
-        let title = format_speak_summary_title(item);
+        let raw_title = format_speak_summary_title(item);
+        let display_title = if tab == SpeakFilterTab::Dictation {
+            format!("“{raw_title}”")
+        } else {
+            raw_title
+        };
         let secondary_preview = item
             .title
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .and_then(|_| {
+            .and_then(|title_trimmed| {
                 item.preview
                     .as_deref()
                     .map(str::trim)
-                    .filter(|p| !p.is_empty())
+                    .filter(|p| !p.is_empty() && *p != title_trimmed)
                     .map(str::to_string)
             });
         let duration = format_speak_duration(item.duration_ms);
@@ -526,26 +895,27 @@ fn render_transcript_list_view(
         } else {
             format!("{} segs", item.segment_count)
         };
-        let meta_line = match &item.app_name {
-            Some(app) => format!("{duration} · {seg_label} · {app}"),
-            None => format!("{duration} · {seg_label}"),
-        };
-        let transcript_id = item.id.clone();
-        let mode_border = match item.mode {
-            SpeakTranscriptMode::Meeting => {
-                crate::theme::contrasting_accent_ui(colors, colors.bg_surface)
+        let left_meta = if item.mode == SpeakTranscriptMode::Dictation {
+            match item.app_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(app) => format!("✓ inserted · {app}"),
+                None => format!("✓ inserted · {duration}"),
             }
-            SpeakTranscriptMode::Dictation => colors.border_subtle,
+        } else {
+            match item.app_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(app) => format!("{duration} · {seg_label} · {app}"),
+                None => format!("{duration} · {seg_label}"),
+            }
         };
-        let mode_text_color = match item.mode {
-            SpeakTranscriptMode::Meeting => colors.text_primary,
-            SpeakTranscriptMode::Dictation => colors.text_secondary,
-        };
+        let timestamp_label = format_relative_timestamp(
+            item.updated_at_unix_ms.max(item.created_at_unix_ms),
+            now_unix_ms,
+        );
+        let transcript_id = item.id.clone();
 
         list = list.child(
             div()
                 .id(("speak-transcript-row", idx))
-                .p_2()
+                .p_2p5()
                 .rounded_md()
                 .cursor_pointer()
                 .bg(rgb(colors.bg_surface))
@@ -570,34 +940,12 @@ fn render_transcript_list_view(
                     div()
                         .w_full()
                         .min_w_0()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(colors.text_primary))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(colors.bg_window))
-                                .border_1()
-                                .border_color(rgb(mode_border))
-                                .text_size(px(FILTER_CHIP_FONT_PX))
-                                .text_color(rgb(mode_text_color))
-                                .child(item.mode.label()),
-                        ),
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_primary))
+                        .child(display_title),
                 )
                 .when_some(secondary_preview, |el, preview_text| {
                     el.child(
@@ -615,11 +963,32 @@ fn render_transcript_list_view(
                     div()
                         .w_full()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .child(meta_line),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(META_LABEL_FONT_PX))
+                                .text_color(rgb(if item.mode == SpeakTranscriptMode::Dictation {
+                                    colors.status_running
+                                } else {
+                                    colors.text_muted
+                                }))
+                                .child(left_meta),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(META_LABEL_FONT_PX))
+                                .text_color(rgb(colors.text_muted))
+                                .child(timestamp_label),
+                        ),
                 ),
         );
     }
@@ -1045,7 +1414,24 @@ fn render_transcript_detail_view(
 mod tests {
     use owo_mux_core::{SpeakTranscriptMode, SpeakTranscriptSummary};
 
-    use super::{SpeakFilterTab, TranscriptsPanelState, format_speak_summary_title};
+    use super::{
+        SpeakFilterTab, TranscriptsPanelState, format_listening_elapsed, format_relative_timestamp,
+        format_speak_summary_title, recent_transcripts_for_tab,
+    };
+
+    fn sample_summary(id: &str, mode: SpeakTranscriptMode, updated_ms: u64) -> SpeakTranscriptSummary {
+        SpeakTranscriptSummary {
+            id: id.into(),
+            mode,
+            created_at_unix_ms: updated_ms,
+            updated_at_unix_ms: updated_ms,
+            title: Some(format!("Title {id}")),
+            preview: Some(format!("Preview {id}")),
+            app_name: Some("owo-mux".into()),
+            segment_count: 2,
+            duration_ms: 15_000,
+        }
+    }
 
     #[test]
     fn speak_summary_title_prefers_title_then_preview_then_mode_id_fallback() {
@@ -1074,18 +1460,62 @@ mod tests {
     }
 
     #[test]
-    fn speak_filter_tab_matches_modes_and_resets_detail_selection() {
-        assert!(SpeakFilterTab::All.matches_mode(SpeakTranscriptMode::Dictation));
-        assert!(SpeakFilterTab::All.matches_mode(SpeakTranscriptMode::Meeting));
-        assert!(SpeakFilterTab::Dictations.matches_mode(SpeakTranscriptMode::Dictation));
-        assert!(!SpeakFilterTab::Dictations.matches_mode(SpeakTranscriptMode::Meeting));
+    fn speak_filter_tab_exposes_three_canonical_views_and_filters_recents() {
+        assert_eq!(
+            SpeakFilterTab::ALL,
+            [
+                SpeakFilterTab::Dictation,
+                SpeakFilterTab::Meetings,
+                SpeakFilterTab::Snippets,
+            ]
+        );
+        assert_eq!(SpeakFilterTab::default(), SpeakFilterTab::Dictation);
+        assert!(SpeakFilterTab::Dictation.matches_mode(SpeakTranscriptMode::Dictation));
+        assert!(!SpeakFilterTab::Dictation.matches_mode(SpeakTranscriptMode::Meeting));
         assert!(SpeakFilterTab::Meetings.matches_mode(SpeakTranscriptMode::Meeting));
         assert!(!SpeakFilterTab::Meetings.matches_mode(SpeakTranscriptMode::Dictation));
         assert!(!SpeakFilterTab::Snippets.matches_mode(SpeakTranscriptMode::Dictation));
+
+        let items = vec![
+            sample_summary("d1", SpeakTranscriptMode::Dictation, 1_000),
+            sample_summary("m1", SpeakTranscriptMode::Meeting, 2_000),
+            sample_summary("d2", SpeakTranscriptMode::Dictation, 3_000),
+        ];
+        let dictations = recent_transcripts_for_tab(&items, SpeakFilterTab::Dictation);
+        assert_eq!(dictations.len(), 2);
+        assert_eq!(dictations[0].id, "d1");
+        assert_eq!(dictations[1].id, "d2");
+        let meetings = recent_transcripts_for_tab(&items, SpeakFilterTab::Meetings);
+        assert_eq!(meetings.len(), 1);
+        assert_eq!(meetings[0].id, "m1");
+        assert!(recent_transcripts_for_tab(&items, SpeakFilterTab::Snippets).is_empty());
 
         let mut state = TranscriptsPanelState::default();
         assert!(!state.has_loaded_data());
         state.set_filter_tab(SpeakFilterTab::Snippets);
         assert_eq!(state.filter_tab, SpeakFilterTab::Snippets);
+    }
+
+    #[test]
+    fn listening_state_elapsed_and_relative_timestamps_format_cleanly() {
+        let mut state = TranscriptsPanelState::default();
+        assert!(!state.listening);
+        assert!(state.toggle_listening(5_000));
+        assert_eq!(state.listening_elapsed_ms(9_250), 4_250);
+        assert_eq!(format_listening_elapsed(4_250), "00:04.2");
+        assert_eq!(format_listening_elapsed(65_400), "01:05.4");
+        state.live_preview = Some("Run workspace tests".into());
+        assert_eq!(
+            state.stop_listening().as_deref(),
+            Some("Run workspace tests")
+        );
+        assert!(!state.listening);
+
+        let now = 1_700_000_000_000;
+        assert_eq!(format_relative_timestamp(now, now), "just now");
+        assert_eq!(format_relative_timestamp(now - 30_000, now), "just now");
+        assert_eq!(format_relative_timestamp(now - 120_000, now), "2m ago");
+        assert_eq!(format_relative_timestamp(now - 7_200_000, now), "2h ago");
+        assert_eq!(format_relative_timestamp(now - 172_800_000, now), "2d ago");
     }
 }

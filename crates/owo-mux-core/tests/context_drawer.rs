@@ -184,12 +184,16 @@ fn build_context_plugin_tiles_renders_dictation_and_helper_tiles_across_states()
     assert_eq!(four_default.len(), 4);
     assert_eq!(four_default[2].id, ContextPluginId::Dictation);
     assert_eq!(four_default[2].title, "Dictation");
+    assert_eq!(four_default[2].shortcut_hint, Some("⌘O ×2"));
     assert_eq!(four_default[2].subtitle, "Install OwO Speak");
     assert_eq!(four_default[2].glyph, "◎");
     assert_eq!(four_default[2].kind, ContextPluginKind::SiblingApp);
     assert_eq!(four_default[2].count, None);
     assert_eq!(four_default[2].status_dot, None);
-    assert_eq!(four_default[2].tooltip, "Dictation · Install OwO Speak");
+    assert_eq!(
+        four_default[2].tooltip,
+        "Dictation · Install OwO Speak · ⌘O ×2"
+    );
 
     assert_eq!(four_default[3].id, ContextPluginId::Helper);
     assert_eq!(four_default[3].title, "Helper");
@@ -208,7 +212,7 @@ fn build_context_plugin_tiles_renders_dictation_and_helper_tiles_across_states()
         Some(ContextPluginStatusDot::Syncing)
     );
     assert_eq!(busy_tiles[2].count, None);
-    assert_eq!(busy_tiles[2].tooltip, "Dictation · Installing…");
+    assert_eq!(busy_tiles[2].tooltip, "Dictation · Installing… · ⌘O ×2");
     assert_eq!(busy_tiles[3].id, ContextPluginId::Helper);
     assert_eq!(busy_tiles[3].title, "Helper");
     assert_eq!(busy_tiles[3].glyph, "\u{2726}");
@@ -239,7 +243,10 @@ fn build_context_plugin_tiles_renders_dictation_and_helper_tiles_across_states()
         Some(ContextPluginStatusDot::Active)
     );
     assert!(connected[2].selected);
-    assert_eq!(connected[2].tooltip, "Dictation · OwO Speak · Live (4)");
+    assert_eq!(
+        connected[2].tooltip,
+        "Dictation · OwO Speak · Live (4) · ⌘O ×2"
+    );
     assert_eq!(connected[3].id, ContextPluginId::Helper);
     assert_eq!(connected[3].title, "Helper");
     assert_eq!(connected[3].subtitle, "Live");
@@ -265,14 +272,20 @@ fn build_context_plugin_tiles_renders_dictation_and_helper_tiles_across_states()
         ..installed_base
     });
     assert_eq!(connected_empty[2].count, None);
-    assert_eq!(connected_empty[2].tooltip, "Dictation · OwO Speak · Live");
+    assert_eq!(
+        connected_empty[2].tooltip,
+        "Dictation · OwO Speak · Live · ⌘O ×2"
+    );
 
     let offline_with_count = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_connected: false,
         ..installed_base
     });
     assert_eq!(offline_with_count[2].count, Some(4));
-    assert_eq!(offline_with_count[2].tooltip, "Dictation · OwO Speak (4)");
+    assert_eq!(
+        offline_with_count[2].tooltip,
+        "Dictation · OwO Speak (4) · ⌘O ×2"
+    );
 
     let offline = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_count: 0,
@@ -281,14 +294,17 @@ fn build_context_plugin_tiles_renders_dictation_and_helper_tiles_across_states()
     });
     assert_eq!(offline[2].count, None);
     assert_eq!(offline[2].status_dot, Some(ContextPluginStatusDot::Offline));
-    assert_eq!(offline[2].tooltip, "Dictation · OwO Speak");
+    assert_eq!(offline[2].tooltip, "Dictation · OwO Speak · ⌘O ×2");
 
     let loading = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_loading: true,
         ..installed_base
     });
     assert_eq!(loading[2].status_dot, Some(ContextPluginStatusDot::Syncing));
-    assert_eq!(loading[2].tooltip, "Dictation · OwO Speak · Live (4)");
+    assert_eq!(
+        loading[2].tooltip,
+        "Dictation · OwO Speak · Live (4) · ⌘O ×2"
+    );
 
     let errored = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_loading: true,
@@ -296,7 +312,7 @@ fn build_context_plugin_tiles_renders_dictation_and_helper_tiles_across_states()
         ..installed_base
     });
     assert_eq!(errored[2].status_dot, Some(ContextPluginStatusDot::Error));
-    assert_eq!(errored[2].tooltip, "Dictation · OwO Speak (4)");
+    assert_eq!(errored[2].tooltip, "Dictation · OwO Speak (4) · ⌘O ×2");
 }
 
 #[test]

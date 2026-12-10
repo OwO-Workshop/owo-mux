@@ -542,10 +542,14 @@ pub(crate) fn render_right_drawer(
                 render_artifact_tab_content(controller, props.artifact_list, colors, cx)
                     .into_any_element()
             }
-            ContextPluginId::Dictation => {
-                render_transcripts_tab_content(props.transcripts, props.addons, colors, cx)
-                    .into_any_element()
-            }
+            ContextPluginId::Dictation => render_transcripts_tab_content(
+                props.transcripts,
+                props.addons,
+                props.now_ms,
+                colors,
+                cx,
+            )
+            .into_any_element(),
             ContextPluginId::Helper => {
                 render_helper_context_panel(controller, props.helper_panel, colors, cx)
                     .into_any_element()
@@ -574,7 +578,7 @@ pub(crate) fn render_right_drawer(
                 ),
                 ContextPluginId::Tickets => ("Tickets · synced".to_string(), "⌘B"),
                 ContextPluginId::Artifacts => ("Artifacts · local".to_string(), "⌘B"),
-                ContextPluginId::Dictation => ("Dictation · ⌘O".to_string(), "⌘B"),
+                ContextPluginId::Dictation => ("Dictation · ⌘O ×2".to_string(), "⌘B"),
                 ContextPluginId::Wasm(_) => ("WASM · sandbox".to_string(), "⌘B"),
             }
         };

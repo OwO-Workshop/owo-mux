@@ -297,11 +297,12 @@ pub use icon_packs::{
     BuddyIconId, IconPackId, STANDARD_BUDDY_FRAME_COUNT, SessionIconContext, StandardBuddy,
 };
 pub use input::{
-    ClickCursorContext, ClickCursorTrigger, DropPathError, KITTY_FLAG_DISAMBIGUATE,
-    KITTY_FLAG_REPORT_ALL_KEYS, KITTY_FLAG_REPORT_EVENTS, KITTY_FLAGS_MASK, KeyModifiers,
-    MAX_ALT_SCROLL_STEPS, MAX_CLICK_CURSOR_ARROW_STEPS, TerminalKeyAction, TerminalKeyEvent,
-    TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
-    TerminalMouseFormat, TerminalMouseSurface, TerminalMouseTrackingMode, encode_alt_scroll_bytes,
+    CMD_O_DOUBLE_TAP_WINDOW_MS, ClickCursorContext, ClickCursorTrigger, CmdODoubleTapDetector,
+    CmdODoubleTapOutcome, DropPathError, KITTY_FLAG_DISAMBIGUATE, KITTY_FLAG_REPORT_ALL_KEYS,
+    KITTY_FLAG_REPORT_EVENTS, KITTY_FLAGS_MASK, KeyModifiers, MAX_ALT_SCROLL_STEPS,
+    MAX_CLICK_CURSOR_ARROW_STEPS, TerminalKeyAction, TerminalKeyEvent, TerminalKeyInput,
+    TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalMouseFormat,
+    TerminalMouseSurface, TerminalMouseTrackingMode, encode_alt_scroll_bytes,
     encode_key_event_with_options, encode_key_input, encode_key_input_with_options,
     encode_mouse_event_pure, encode_paste_bytes, encode_primary_screen_cmd_shortcut,
     format_dropped_paths, format_shell_path, is_unsafe_paste, plan_click_to_cursor_bytes,
