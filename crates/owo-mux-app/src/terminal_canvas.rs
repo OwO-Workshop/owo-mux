@@ -3073,7 +3073,7 @@ fn emit_glyph_or_emoji<S: TerminalPaintSurface>(
         surface.paint_glyph(origin, font_id, glyph_id, font_size, color)
     };
     if let Err(err) = result {
-        eprintln!("owo-mux failed to paint terminal glyph: {err}");
+        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "terminal_canvas", None, None, &format!("owo-mux failed to paint terminal glyph: {err}"));
     }
 }
 

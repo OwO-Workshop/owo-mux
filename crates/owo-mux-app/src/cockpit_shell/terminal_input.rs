@@ -577,7 +577,7 @@ impl CockpitShell {
             Ok(Some(text)) => self.copy_text_to_clipboard(text, cx),
             Ok(None) => {}
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
             }
         }
@@ -595,7 +595,7 @@ impl CockpitShell {
             Ok(Some(text)) => text,
             Ok(None) => return,
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
                 return;
             }
@@ -628,7 +628,7 @@ impl CockpitShell {
         let selected = match self.selected_pane_text(role, cx) {
             Ok(selected) => selected,
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
                 return;
             }
@@ -641,7 +641,7 @@ impl CockpitShell {
             Ok(Some(text)) => self.copy_text_to_clipboard(text, cx),
             Ok(None) => {}
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
             }
         }
@@ -660,7 +660,7 @@ impl CockpitShell {
             Ok(text) if !text.is_empty() => self.copy_text_to_clipboard(text, cx),
             Ok(_) => {}
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
             }
         }
@@ -747,7 +747,7 @@ impl CockpitShell {
                             None,
                             &err,
                         );
-                        self.last_error = Some(err);
+                        self.set_last_error("cockpit.terminal_input", err);
                         cx.notify();
                         return;
                     }
@@ -763,7 +763,7 @@ impl CockpitShell {
         let bracketed = match self.runtime.session_terminal_modes(target_id) {
             Ok((bracketed, _)) => bracketed,
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
                 return;
             }
@@ -798,7 +798,11 @@ impl CockpitShell {
                 if current_target == Some(target_id) {
                     shell.paste_text_to_pane(role, &text, cx);
                 } else {
-                    shell.last_error = Some("Paste cancelled: the active Session changed".into());
+                    shell.set_last_error(
+                        "cockpit.terminal_input",
+                        "Paste cancelled: the active Session changed",
+                    );
+                    cx.notify();
                 }
             });
         })
@@ -841,7 +845,7 @@ impl CockpitShell {
             }
             Ok(_) => {}
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
             }
         }
@@ -1071,24 +1075,30 @@ impl CockpitShell {
             let (target, word, line, output_block) = if let (Some(snapshot), Some(clicked_cell)) =
                 (snapshot.as_deref(), cell)
             {
-                let osc8_hyperlink = self.runtime.terminal(session_id).and_then(|term| match term
-                    .hyperlink_at(clicked_cell.col, clicked_cell.row)
-                {
-                    Ok(uri) => uri,
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
+                let osc8_result = self
+                    .runtime
+                    .terminal(session_id)
+                    .map(|term| term.hyperlink_at(clicked_cell.col, clicked_cell.row));
+                let osc8_hyperlink = match osc8_result {
+                    Some(Ok(uri)) => uri,
+                    Some(Err(err)) => {
+                        self.set_last_error("cockpit.terminal_input", err.to_string());
                         None
                     }
-                });
-                let output_block = self.runtime.terminal(session_id).and_then(|term| {
-                    match term.output_block_at(Some(clicked_cell.row)) {
-                        Ok(output) => output,
-                        Err(err) => {
-                            self.last_error = Some(err.to_string());
-                            None
-                        }
+                    None => None,
+                };
+                let output_result = self
+                    .runtime
+                    .terminal(session_id)
+                    .map(|term| term.output_block_at(Some(clicked_cell.row)));
+                let output_block = match output_result {
+                    Some(Ok(output)) => output,
+                    Some(Err(err)) => {
+                        self.set_last_error("cockpit.terminal_input", err.to_string());
+                        None
                     }
-                });
+                    None => None,
+                };
                 (
                     resolve_smart_copy_target(snapshot, clicked_cell, osc8_hyperlink.as_deref()),
                     extract_word_at(snapshot, clicked_cell),
@@ -1096,15 +1106,18 @@ impl CockpitShell {
                     output_block,
                 )
             } else {
-                let output_block = self.runtime.terminal(session_id).and_then(|term| {
-                    match term.output_block_at(None) {
-                        Ok(output) => output,
-                        Err(err) => {
-                            self.last_error = Some(err.to_string());
-                            None
-                        }
+                let output_result = self
+                    .runtime
+                    .terminal(session_id)
+                    .map(|term| term.output_block_at(None));
+                let output_block = match output_result {
+                    Some(Ok(output)) => output,
+                    Some(Err(err)) => {
+                        self.set_last_error("cockpit.terminal_input", err.to_string());
+                        None
                     }
-                });
+                    None => None,
+                };
                 (None, None, None, output_block)
             };
             let has_selection = self
@@ -1119,7 +1132,7 @@ impl CockpitShell {
                     || match self.selected_pane_text(role, cx) {
                         Ok(text) => text.is_some_and(|text| has_markdown_structure(&text)),
                         Err(err) => {
-                            self.last_error = Some(err.to_string());
+                            self.set_last_error("cockpit.terminal_input", err.to_string());
                             false
                         }
                     });
@@ -1172,7 +1185,7 @@ impl CockpitShell {
             match term.hyperlink_at(col, row) {
                 Ok(uri) => uri,
                 Err(err) => {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.terminal_input", err.to_string());
                     None
                 }
             }
@@ -1463,7 +1476,7 @@ impl CockpitShell {
             .runtime
             .scroll_session_viewport(sid, TerminalScroll::Delta(lines))
         {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.terminal_input", err.to_string());
             self.pane_entity(role)
                 .update(cx, |pane, _| pane.drag_autoscroll = None);
             cx.notify();
@@ -1583,7 +1596,7 @@ impl CockpitShell {
             Ok(Some(text)) => self.clipboard_writer.write(text),
             Ok(None) => {}
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
             }
         }
@@ -1644,7 +1657,7 @@ impl CockpitShell {
         match self.runtime.session_mouse_tracking_enabled(session_id) {
             Ok(enabled) => enabled,
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
                 false
             }
@@ -2285,6 +2298,13 @@ impl CockpitShell {
         ) {
             TerminalKeyImeRoute::DelegateToIme => return,
             TerminalKeyImeRoute::RestorePaneFocusAndSendDirectly => {
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Warn,
+                    "input.focus_recover",
+                    self.pane_session_id(focused_role),
+                    None,
+                    "restored unfocused TerminalPane focus on key_down",
+                );
                 self.focus_pane(focused_role, window, cx);
             }
             TerminalKeyImeRoute::SendDirectly => {}
@@ -2348,7 +2368,7 @@ impl CockpitShell {
             }
             Ok(_) => {}
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
             }
         }
@@ -2398,7 +2418,7 @@ impl CockpitShell {
                 }
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
             }
         }
@@ -2425,7 +2445,7 @@ impl CockpitShell {
                 self.notify_panels(role.dirty_mask(), cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
             }
         }
@@ -2471,7 +2491,7 @@ impl CockpitShell {
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.terminal_input", err.to_string());
                     cx.notify();
                 }
             }
@@ -2528,7 +2548,7 @@ impl CockpitShell {
             }
             Ok(false) => {}
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_input", err.to_string());
                 cx.notify();
             }
         }

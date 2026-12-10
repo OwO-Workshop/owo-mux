@@ -239,7 +239,13 @@ pub fn on_window_action<A, V>(
             if let Err(err) = window_handle.update(cx, update)
                 && cx.windows().contains(&main_handle)
             {
-                eprintln!("owo-mux menu action {} failed: {err}", A::name_for_type());
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Error,
+                    "menu.action",
+                    None,
+                    None,
+                    &format!("menu action {} failed: {err}", A::name_for_type()),
+                );
             }
         });
     });
@@ -250,6 +256,53 @@ pub fn launch_app() {
     launch_app_with_options(LaunchOptions::default());
 }
 
+/// Installs a panic hook that logs `ERROR source=panic` with thread, location, payload, and a compact backtrace before chaining the prior hook.
+fn install_panic_log_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| {
+                    info.payload()
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                })
+                .unwrap_or("non-string panic payload");
+            let bt_raw = std::backtrace::Backtrace::force_capture().to_string();
+            let compact_bt: String = bt_raw
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .take(12)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let message = format!(
+                "thread={thread_name} location={location} payload={payload} backtrace={compact_bt}"
+            );
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Error,
+                "panic",
+                None,
+                None,
+                &message,
+            );
+            previous(info);
+        }));
+    });
+}
+
 /// Launches the native macOS GPUI OwO Mux desktop window with explicit `LaunchOptions`.
 ///
 /// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+Shift+P`, `Cmd+Shift+K`, `Cmd+Option+S`, `Cmd+Shift+0`), opens a centered
@@ -258,10 +311,29 @@ pub fn launch_app() {
 /// `control.sock` cleanup on app quit, and exits if window creation fails.
 pub fn launch_app_with_options(options: LaunchOptions) {
     let _ = owo_mux_core::init_default_file_logger();
+    install_panic_log_hook();
+    owo_mux_core::log_event(
+        owo_mux_core::LogLevel::Info,
+        "startup",
+        None,
+        None,
+        &format!(
+            "version={} pid={} headless={}",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            options.headless
+        ),
+    );
     agent_shim::install_local_agent_shims();
     let headless = options.headless;
     if headless && let Err(err) = macos_capture::set_headless_activation_policy() {
-        eprintln!("owo-mux failed to set headless activation policy: {err}");
+        owo_mux_core::log_event(
+            owo_mux_core::LogLevel::Error,
+            "startup.headless_policy",
+            None,
+            None,
+            &format!("failed to set headless activation policy: {err}"),
+        );
         return;
     }
     let app = if headless {
@@ -402,9 +474,15 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                             shell.launch_workspace_preset_with_toast(&slug, cx);
                         }) && cx.windows().contains(&main_handle)
                         {
-                            eprintln!(
-                                "owo-mux menu action {} failed: {err}",
-                                LaunchWorkspacePresetAction::name_for_type()
+                            owo_mux_core::log_event(
+                                owo_mux_core::LogLevel::Error,
+                                "menu.action",
+                                None,
+                                None,
+                                &format!(
+                                    "menu action {} failed: {err}",
+                                    LaunchWorkspacePresetAction::name_for_type()
+                                ),
                             );
                         }
                     });
@@ -468,7 +546,13 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                 .detach();
             }
             Err(err) => {
-                eprintln!("owo-mux failed to open GPUI window: {err}");
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Error,
+                    "startup.window",
+                    None,
+                    None,
+                    &format!("failed to open GPUI window: {err}"),
+                );
                 cx.quit();
             }
         }

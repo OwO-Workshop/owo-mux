@@ -299,7 +299,7 @@ impl GhosttyTerminalBackend {
     /// Runs `track_scrollback_origin`, logging a failure and dropping the pin so the next update invalidates old selections.
     fn refresh_scrollback_origin(&mut self, invalidate: bool) {
         if let Err(err) = self.track_scrollback_origin(invalidate) {
-            eprintln!("owo-mux failed to track ghostty scrollback origin: {err}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "ghostty_backend", None, None, &format!("owo-mux failed to track ghostty scrollback origin: {err}"));
             self.row_sentinel = None;
         }
     }
@@ -498,7 +498,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
             if held_since.elapsed() >= RENDER_HOLD_TIMEOUT {
                 self.render_hold_since = None;
                 if let Err(err) = self.terminal.set_mode(Mode::SYNC_OUTPUT, false) {
-                    eprintln!("owo-mux failed to clear expired mode 2026 render hold: {err}");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "ghostty_backend", None, None, &format!("owo-mux failed to clear expired mode 2026 render hold: {err}"));
                 }
             } else if let Some(backing) = self.backing_snapshot.as_ref() {
                 return Ok(Arc::clone(backing));
@@ -1248,10 +1248,10 @@ impl TerminalBackend for GhosttyTerminalBackend {
             .terminal
             .set_default_cursor_style(Some(to_ghostty_cursor_style(config.cursor_style)))
         {
-            eprintln!("owo-mux failed to set ghostty default cursor style: {err}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "ghostty_backend", None, None, &format!("owo-mux failed to set ghostty default cursor style: {err}"));
         }
         if let Err(err) = self.terminal.set_default_cursor_blink(config.cursor_blink) {
-            eprintln!("owo-mux failed to set ghostty default cursor blink: {err}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "ghostty_backend", None, None, &format!("owo-mux failed to set ghostty default cursor blink: {err}"));
         }
 
         let mut palette = GhosttyPalette::default();
@@ -1270,7 +1270,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
             );
         }
         if let Err(err) = self.terminal.set_default_color_palette(Some(palette)) {
-            eprintln!("owo-mux failed to set ghostty default color palette: {err}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "ghostty_backend", None, None, &format!("owo-mux failed to set ghostty default color palette: {err}"));
         }
         if let Err(err) =
             self.terminal
@@ -1278,7 +1278,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
                     config.default_fg,
                 ))))
         {
-            eprintln!("owo-mux failed to set ghostty default fg color: {err}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "ghostty_backend", None, None, &format!("owo-mux failed to set ghostty default fg color: {err}"));
         }
         if let Err(err) =
             self.terminal
@@ -1286,20 +1286,20 @@ impl TerminalBackend for GhosttyTerminalBackend {
                     config.default_bg,
                 ))))
         {
-            eprintln!("owo-mux failed to set ghostty default bg color: {err}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "ghostty_backend", None, None, &format!("owo-mux failed to set ghostty default bg color: {err}"));
         }
         if let Err(err) = self.terminal.set_default_cursor_color(
             config
                 .cursor_color
                 .map(|rgb| to_ghostty_rgb(TerminalRgb::from_u32(rgb))),
         ) {
-            eprintln!("owo-mux failed to set ghostty default cursor color: {err}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "ghostty_backend", None, None, &format!("owo-mux failed to set ghostty default cursor color: {err}"));
         }
         if let Err(err) = self
             .terminal
             .set_scrollback_max_bytes(Some(config.scrollback_limit_bytes))
         {
-            eprintln!("owo-mux failed to set ghostty scrollback limit: {err}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "ghostty_backend", None, None, &format!("owo-mux failed to set ghostty scrollback limit: {err}"));
         }
         self.terminal
             .set_clipboard_write_policy(to_ghostty_clipboard_write_policy(

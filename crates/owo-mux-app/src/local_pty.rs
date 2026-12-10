@@ -269,7 +269,7 @@ impl LocalPtySessionBackend {
                 self.probe_thread = Some(handle);
             }
             Err(err) => {
-                eprintln!("owo-mux failed to spawn local pty probe thread: {err}");
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "local_pty", None, None, &format!("owo-mux failed to spawn local pty probe thread: {err}"));
             }
         }
     }
@@ -690,9 +690,7 @@ impl SessionBackend for LocalPtySessionBackend {
                         }
                     }
                     Err(bounce_err) => {
-                        eprintln!(
-                            "owo-mux local pty redraw bounce resize failed for {session_id}: {bounce_err}"
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "local_pty", None, None, &format!("owo-mux local pty redraw bounce resize failed for {session_id}: {bounce_err}"));
                         master.resize(to_pty_size(size)).map_err(|err| {
                             CoreError::backend("force redraw local pty", err.to_string())
                         })
@@ -953,13 +951,13 @@ impl Drop for LocalPtySessionBackend {
         if let Some(handle) = self.probe_thread.take()
             && handle.join().is_err()
         {
-            eprintln!("owo-mux local pty probe thread panicked on shutdown");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "local_pty", None, None, "owo-mux local pty probe thread panicked on shutdown");
         }
         for (session_id, mut session) in std::mem::take(&mut self.sessions) {
             drop(session.write_tx);
             drop(session.output_rx);
             if let Err(err) = terminate_child(&mut *session.killer) {
-                eprintln!("owo-mux failed to terminate local session {session_id}: {err}");
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "local_pty", None, None, &format!("owo-mux failed to terminate local session {session_id}: {err}"));
             }
         }
     }
@@ -1187,15 +1185,11 @@ fn run_pty_probe_loop(
             match restore.master.lock() {
                 Ok(master) => {
                     if let Err(err) = master.resize(to_pty_size(restore.target_size)) {
-                        eprintln!(
-                            "owo-mux local pty redraw restore resize failed for {session_id}: {err}"
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "local_pty", None, None, &format!("owo-mux local pty redraw restore resize failed for {session_id}: {err}"));
                     }
                 }
                 Err(_) => {
-                    eprintln!(
-                        "owo-mux local pty redraw restore skipped for {session_id}: pty master lock poisoned"
-                    );
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "local_pty", None, None, &format!("owo-mux local pty redraw restore skipped for {session_id}: pty master lock poisoned"));
                 }
             }
         }

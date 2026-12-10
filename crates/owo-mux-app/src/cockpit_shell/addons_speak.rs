@@ -200,7 +200,7 @@ impl CockpitShell {
                 .runtime
                 .select_right_drawer_tab(RightDrawerTab::Tickets)
             {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.addons_speak", err.to_string());
             } else {
                 self.sync_right_drawer_side_effects(cx);
             }
@@ -318,7 +318,7 @@ impl CockpitShell {
                     }
                 }
                 Err(err) => {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.addons_speak", err.to_string());
                 }
             }
         } else if self.should_probe_speak_bridge() {
@@ -855,7 +855,7 @@ impl CockpitShell {
                         .runtime
                         .select_right_drawer_tab(RightDrawerTab::Tickets)
                 {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.addons_speak", err.to_string());
                     cx.notify();
                     return;
                 }
@@ -878,7 +878,7 @@ impl CockpitShell {
                         .runtime
                         .select_right_drawer_tab(RightDrawerTab::Artifact)
                 {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.addons_speak", err.to_string());
                     cx.notify();
                     return;
                 }

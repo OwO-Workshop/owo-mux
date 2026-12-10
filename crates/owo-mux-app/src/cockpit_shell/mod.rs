@@ -1076,19 +1076,8 @@ impl CockpitShell {
                 }
             }
             Err(err) => {
-                let err_message = err.to_string();
-                let active_session_id = self.runtime.controller().active_session_id();
-                let active_host_id = active_session_id
-                    .and_then(|id| self.runtime.controller().session(id))
-                    .map(|session| session.host_id.as_str().to_string());
-                owo_mux_core::log_session_error(
-                    "pump_runtime_and_side_effects",
-                    active_session_id,
-                    active_host_id.as_deref(),
-                    &err_message,
-                );
                 self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
-                self.last_error = Some(err_message);
+                self.set_last_error("pump_runtime_and_side_effects", err.to_string());
                 inputs.error_changed = true;
                 self.check_sessions_cwd_dirty(now_ms);
             }
@@ -1594,7 +1583,7 @@ impl CockpitShell {
     /// Restores the default Panel visibility layout, Expanded Sidebar mode, and right-drawer width (`Cmd+Shift+0`).
     pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self.apply_reset_layout(cx) {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.reset_layout", err.to_string());
         } else {
             self.focus_center_terminal(window, cx);
         }
@@ -1780,7 +1769,7 @@ impl CockpitShell {
                     if surface_in_artifacts {
                         shell.artifact_panel.set_error(message.clone());
                     }
-                    shell.last_error = Some(message);
+                    shell.set_last_error("cockpit.open_path", message);
                     cx.notify();
                 });
             }
@@ -2083,7 +2072,7 @@ impl CockpitShell {
                 self.reschedule_deadline_timer(cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.close_session", err.to_string());
             }
         }
         cx.notify();

@@ -356,7 +356,7 @@ impl CockpitShell {
             }
             Err(err) => {
                 self.keep_alive_error = Some(err.to_string());
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.power", err.to_string());
                 cx.notify();
                 Err(err)
             }

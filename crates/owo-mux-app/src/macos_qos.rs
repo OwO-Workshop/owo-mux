@@ -167,9 +167,7 @@ mod macos_ffi {
         unsafe {
             let queue = dispatch_get_global_queue(identifier, DISPATCH_GLOBAL_QUEUE_FLAGS_ZERO);
             if queue.is_null() {
-                eprintln!(
-                    "owo-mux dispatch_get_global_queue returned null for {qos:?}; falling back to thread"
-                );
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "macos_qos", None, None, &format!("owo-mux dispatch_get_global_queue returned null for {qos:?}; falling back to thread"));
                 spawn_fallback_thread(qos, work, state);
                 return;
             }
@@ -222,7 +220,7 @@ where
     let outcome = match catch_unwind(AssertUnwindSafe(work)) {
         Ok(value) => QosTaskOutcome::Ready(value),
         Err(payload) => {
-            eprintln!("owo-mux QoS queue task panicked");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "macos_qos", None, None, "owo-mux QoS queue task panicked");
             QosTaskOutcome::Panicked(payload)
         }
     };
@@ -254,7 +252,7 @@ where
             }
         })
     {
-        eprintln!("owo-mux failed to spawn QoS fallback thread ({qos:?}): {err}; running inline");
+        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "macos_qos", None, None, &format!("owo-mux failed to spawn QoS fallback thread ({qos:?}): {err}; running inline"));
         if let Some(work_fn) = lock_unpoisoned(&work_slot).take() {
             complete_qos_work(work_fn, &state);
         }
@@ -294,7 +292,7 @@ impl<T> Future for QosQueueTask<T> {
             QosTaskOutcome::Consumed => {
                 drop(guard);
                 debug_assert!(false, "QosQueueTask polled after completion");
-                eprintln!("owo-mux QosQueueTask polled after completion");
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "macos_qos", None, None, "owo-mux QosQueueTask polled after completion");
                 Poll::Pending
             }
         }
@@ -383,7 +381,7 @@ pub fn set_current_thread_qos(qos: ThreadQosClass) -> Result<(), CoreError> {
 /// Applies `qos` to the calling thread, logging any unexpected OS failure to stderr (`RULE-025`).
 pub fn apply_thread_qos(qos: ThreadQosClass) {
     if let Err(err) = set_current_thread_qos(qos) {
-        eprintln!("owo-mux failed to apply thread QoS ({qos:?}): {err}");
+        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "macos_qos", None, None, &format!("owo-mux failed to apply thread QoS ({qos:?}): {err}"));
     }
 }
 
@@ -433,7 +431,7 @@ impl ScopedThreadQos {
                 };
             }
             if let Err(err) = macos_ffi::set_raw_qos(target) {
-                eprintln!("owo-mux failed to set scoped thread QoS ({qos:?}): {err}");
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "macos_qos", None, None, &format!("owo-mux failed to set scoped thread QoS ({qos:?}): {err}"));
                 return Self {
                     previous_raw: None,
                     _not_send_sync: PhantomData,
@@ -462,7 +460,7 @@ impl Drop for ScopedThreadQos {
         if let Some(previous) = self.previous_raw
             && let Err(err) = macos_ffi::set_raw_qos(previous)
         {
-            eprintln!("owo-mux failed to restore scoped thread QoS (0x{previous:02x}): {err}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "macos_qos", None, None, &format!("owo-mux failed to restore scoped thread QoS (0x{previous:02x}): {err}"));
         }
     }
 }

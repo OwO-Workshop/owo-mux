@@ -91,9 +91,7 @@ impl PersistenceWorker {
         {
             Ok(handle) => Some(handle),
             Err(err) => {
-                eprintln!(
-                    "owo-mux failed to spawn persistence worker thread: {err}; falling back to synchronous writes"
-                );
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "persistence_worker", None, None, &format!("owo-mux failed to spawn persistence worker thread: {err}; falling back to synchronous writes"));
                 let mut guard = lock_state(&state.0);
                 guard.shutdown = true;
                 None
@@ -145,7 +143,7 @@ impl PersistenceWorker {
         if let Some(handle) = self.thread.take()
             && handle.join().is_err()
         {
-            eprintln!("owo-mux persistence worker thread panicked during shutdown");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "persistence_worker", None, None, "owo-mux persistence worker thread panicked during shutdown");
         }
         let remaining = std::mem::take(&mut lock_state(&self.state.0).pending);
         for (path, op) in remaining {
@@ -177,7 +175,7 @@ fn apply_and_log(writer: &AtomicWriterFn, path: &Path, op: &PendingOp) {
         PendingOp::Change(change) => change.apply().map_err(|err| err.to_string()),
     };
     if let Err(err) = result {
-        eprintln!("owo-mux failed to persist {} ({err})", path.display());
+        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "persistence_worker", None, None, &format!("owo-mux failed to persist {} ({err})", path.display()));
     }
 }
 
@@ -211,10 +209,8 @@ fn run_worker_loop(state: Arc<(Mutex<WorkerState>, Condvar)>, writer: Arc<Atomic
             }))
             .is_err()
             {
-                eprintln!(
-                    "owo-mux persistence writer panicked while saving {}; continuing",
-                    path.display()
-                );
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "persistence_worker", None, None, &format!("owo-mux persistence writer panicked while saving {}; continuing",
+                    path.display()));
             }
         }
     }

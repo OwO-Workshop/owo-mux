@@ -37,6 +37,9 @@ use crate::domain::{
     validate_external_app_subtitle,
 };
 use crate::error::CoreError;
+use crate::file_logger::{
+    LogLevel, RECENT_LOG_CAPACITY, current_log_path, error_count, recent_log_lines,
+};
 use crate::ghostty_config::{
     GhosttyImportReport, MAX_GHOSTTY_CONFIG_BYTES, default_ghostty_config_paths,
     load_ghostty_config_file, parse_ghostty_config,
@@ -385,6 +388,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
     match strip_mcp_tool_prefix(tool_name) {
         "get_state"
         | "get_settings"
+        | "get_recent_logs"
         | "list_terminal_themes"
         | "list_panels"
         | "get_keep_alive_status"
@@ -2084,6 +2088,13 @@ pub enum ControlCommand {
     GetState,
     /// Reads all live `AppSettings` and ambient bar preferences alongside per-Session Buddy override count.
     GetSettings,
+    /// Reads recent structured log entries from the in-memory ring buffer alongside the active log path and error count.
+    GetRecentLogs {
+        /// Maximum number of recent log lines to return (`1..=200`, default `50`).
+        limit: Option<usize>,
+        /// Optional severity filter (`error`, `warn`, or `info`).
+        level: Option<LogLevel>,
+    },
     /// Updates and persists one or more `AppSettings` or ambient bar preferences live across all windows.
     UpdateSettings {
         /// Optional Theme Preset update.
@@ -2738,6 +2749,7 @@ impl ControlCommand {
         match self {
             Self::GetState
             | Self::GetSettings
+            | Self::GetRecentLogs { .. }
             | Self::ListTerminalThemes
             | Self::ListPanels
             | Self::GetKeepAliveStatus
@@ -2865,6 +2877,7 @@ impl ControlCommand {
         match self {
             Self::GetState => "get_state",
             Self::GetSettings => "get_settings",
+            Self::GetRecentLogs { .. } => "get_recent_logs",
             Self::UpdateSettings { .. } => "update_settings",
             Self::AddRemoteHost { .. } => "add_remote_host",
             Self::RemoveRemoteHost { .. } => "remove_remote_host",
@@ -3008,6 +3021,40 @@ impl ControlCommand {
             "get_settings" => {
                 reject_unknown_keys(name, args, &[])?;
                 Ok(Self::GetSettings)
+            }
+            "get_recent_logs" => {
+                reject_unknown_keys(name, args, &["limit", "level"])?;
+                let limit = match args.get("limit") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Integer(n)) if *n >= 1 => {
+                        Some((*n as usize).min(RECENT_LOG_CAPACITY))
+                    }
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`limit` must be a positive integer".into(),
+                        });
+                    }
+                };
+                let level = match args.get("level") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(raw)) => match LogLevel::parse(raw) {
+                        Some(parsed) => Some(parsed),
+                        None => {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`level` must be one of `error`, `warn`, or `info`".into(),
+                            });
+                        }
+                    },
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`level` must be a string".into(),
+                        });
+                    }
+                };
+                Ok(Self::GetRecentLogs { limit, level })
             }
             "update_settings" => {
                 reject_unknown_keys(
@@ -5019,6 +5066,17 @@ impl ControlCommand {
             | Self::ListAmbients
             | Self::ListBuddySprites
             | Self::RunDebugBenchmark => {}
+            Self::GetRecentLogs { limit, level } => {
+                if let Some(n) = limit {
+                    map.insert("limit".into(), JsonValue::Integer(*n as i64));
+                }
+                if let Some(lvl) = level {
+                    map.insert(
+                        "level".into(),
+                        JsonValue::String(lvl.as_str().to_ascii_lowercase()),
+                    );
+                }
+            }
             Self::ToggleDebugHud { open } => {
                 if let Some(flag) = open {
                     map.insert("open".into(), JsonValue::Bool(*flag));
@@ -11434,6 +11492,27 @@ fn build_initialize_result() -> JsonValue {
     JsonValue::Object(result)
 }
 
+/// Serializes the read-only `get_recent_logs` RPC payload (`{ log_path, error_count, lines }`).
+#[must_use]
+pub fn build_recent_logs_payload(limit: Option<usize>, level: Option<LogLevel>) -> JsonValue {
+    let effective_limit = limit.unwrap_or(50).min(RECENT_LOG_CAPACITY);
+    let log_path = current_log_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let lines = recent_log_lines(effective_limit, level)
+        .into_iter()
+        .map(JsonValue::String)
+        .collect();
+    let mut payload = BTreeMap::new();
+    payload.insert("log_path".into(), JsonValue::String(log_path));
+    payload.insert(
+        "error_count".into(),
+        JsonValue::Integer(error_count().min(i64::MAX as u64) as i64),
+    );
+    payload.insert("lines".into(), JsonValue::Array(lines));
+    JsonValue::Object(payload)
+}
+
 /// Builds the MCP `tools/list` catalog with canonical `owo_mux_<action>` wire names filtered by `policy`.
 fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
     if policy.tier == McpPolicyTier::Off {
@@ -11451,6 +11530,25 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "get_settings",
             "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, terminal, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, debug_mode, notifications, status_bar, session_override_count, speak_tab_mode, control_tile_hidden, active_local_pack_id, and installed_addons).",
             json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "get_recent_logs",
+            "Read recent structured log lines from the in-memory ring buffer alongside the active log file path and total runtime error count.",
+            json_object_schema(
+                &[
+                    (
+                        "limit",
+                        SchemaType::Scalar("integer"),
+                        "Maximum number of recent log lines to return (default 50, max 200)",
+                    ),
+                    (
+                        "level",
+                        SchemaType::Scalar("string"),
+                        "Optional severity filter: error, warn, or info",
+                    ),
+                ],
+                &[],
+            ),
         ),
         tool_descriptor(
             "update_settings",
@@ -14275,6 +14373,9 @@ impl ControlServer for SimControlServer {
             ControlCommand::GetSettings => Ok(serialize_settings_state_payload(
                 &self.settings_state_snapshot(),
             )),
+            ControlCommand::GetRecentLogs { limit, level } => {
+                Ok(build_recent_logs_payload(limit, level))
+            }
             ControlCommand::UpdateSettings {
                 theme_preset,
                 custom_palette_id,

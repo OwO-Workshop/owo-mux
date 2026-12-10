@@ -306,10 +306,11 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 85);
+    assert_eq!(tool_names.len(), 86);
     for expected in [
         "owo_mux_get_state",
         "owo_mux_get_settings",
+        "owo_mux_get_recent_logs",
         "owo_mux_update_settings",
         "owo_mux_list_terminal_themes",
         "owo_mux_import_ghostty_config",
@@ -406,7 +407,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 113);
+    assert_eq!(opt_in_names.len(), 114);
     for orchestrate_tool in [
         "owo_mux_create_session",
         "owo_mux_dispatch_ticket",
@@ -9937,9 +9938,9 @@ fn mcp_action_parity_tool_catalog_and_ability_manifest_match_exact_counts()
         .and_then(JsonValue::as_array)
         .ok_or("missing manifest commands")?;
 
-    assert_eq!(default_tools.len(), 85);
-    assert_eq!(full_tools.len(), 113);
-    assert_eq!(manifest_cmds.len(), 117);
+    assert_eq!(default_tools.len(), 86);
+    assert_eq!(full_tools.len(), 114);
+    assert_eq!(manifest_cmds.len(), 118);
 
     assert_eq!(tool_tier_by_name("set_keep_alive_popover"), None);
     assert!(!full_tools.iter().any(|t| {
@@ -10644,5 +10645,71 @@ fn pty_agent_default_open_mcp_rename_buddy_species_packs_and_folders_parity() ->
         JsonValue::Object(ungroup_args),
     )?;
 
+    Ok(())
+}
+
+#[test]
+fn get_recent_logs_rpc_returns_log_path_error_count_and_lines()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut server = McpServer::new(
+        McpPolicy::default(),
+        SimControlServer::new_with_local_session()?,
+    );
+    assert_eq!(
+        tool_tier_by_name("get_recent_logs"),
+        Some(CapabilityTier::Read)
+    );
+    let parsed = ControlCommand::from_tool_call(
+        "get_recent_logs",
+        &json_args(&[
+            ("limit", JsonValue::Integer(10)),
+            ("level", JsonValue::String("error".into())),
+        ]),
+    )?;
+    assert_eq!(
+        parsed,
+        ControlCommand::GetRecentLogs {
+            limit: Some(10),
+            level: Some(owo_mux_core::LogLevel::Error),
+        }
+    );
+    assert_eq!(
+        parsed.to_wire_params().get("limit"),
+        Some(&JsonValue::Integer(10))
+    );
+    assert_eq!(
+        parsed.to_wire_params().get("level"),
+        Some(&JsonValue::String("error".into()))
+    );
+
+    assert!(
+        ControlCommand::from_tool_call(
+            "get_recent_logs",
+            &json_args(&[("limit", JsonValue::Integer(0))]),
+        )
+        .is_err()
+    );
+    assert!(
+        ControlCommand::from_tool_call(
+            "get_recent_logs",
+            &json_args(&[("level", JsonValue::String("verbose".into()))]),
+        )
+        .is_err()
+    );
+
+    let payload = extract_tool_payload(&call_tool(
+        &mut server,
+        77,
+        "get_recent_logs",
+        json_args(&[("limit", JsonValue::Integer(5))]),
+    )?)?;
+    assert!(payload.get("log_path").and_then(JsonValue::as_str).is_some());
+    assert!(
+        payload
+            .get("error_count")
+            .and_then(JsonValue::as_i64)
+            .is_some()
+    );
+    assert!(payload.get("lines").and_then(JsonValue::as_array).is_some());
     Ok(())
 }
