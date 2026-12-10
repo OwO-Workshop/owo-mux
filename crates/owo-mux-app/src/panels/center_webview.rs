@@ -1030,55 +1030,52 @@ fn live_window_pointer_logical(_window: &Window) -> Option<(f32, f32)> {
 /// Maps the current AppKit `[NSCursor currentCursor]` singleton onto the matching GPUI `CursorStyle`
 /// so GPUI's `MacPlatform::set_cursor_style` sees `new_cursor == old_cursor` and skips `[new_cursor set]`.
 #[cfg(target_os = "macos")]
+#[expect(
+    deprecated,
+    reason = "GPUI 0.2.2 and WebKit still set AppKit's resize*Cursor singletons on macOS 14/15"
+)]
 fn current_macos_cursor_style() -> Option<CursorStyle> {
-    use objc2::msg_send;
-    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSCursor;
 
-    let cls = AnyClass::get(c"NSCursor")?;
-    // SAFETY: `NSCursor` class methods return singleton `NSCursor` instances on the AppKit main thread.
-    unsafe {
-        let current: *const AnyObject = msg_send![cls, currentCursor];
-        if current.is_null() {
-            return None;
-        }
-        let check = |candidate: *const AnyObject| std::ptr::eq(current, candidate);
-        if check(msg_send![cls, arrowCursor]) {
-            Some(CursorStyle::Arrow)
-        } else if check(msg_send![cls, IBeamCursor]) {
-            Some(CursorStyle::IBeam)
-        } else if check(msg_send![cls, pointingHandCursor]) {
-            Some(CursorStyle::PointingHand)
-        } else if check(msg_send![cls, openHandCursor]) {
-            Some(CursorStyle::OpenHand)
-        } else if check(msg_send![cls, closedHandCursor]) {
-            Some(CursorStyle::ClosedHand)
-        } else if check(msg_send![cls, crosshairCursor]) {
-            Some(CursorStyle::Crosshair)
-        } else if check(msg_send![cls, resizeLeftRightCursor]) {
-            Some(CursorStyle::ResizeLeftRight)
-        } else if check(msg_send![cls, resizeUpDownCursor]) {
-            Some(CursorStyle::ResizeUpDown)
-        } else if check(msg_send![cls, resizeLeftCursor]) {
-            Some(CursorStyle::ResizeLeft)
-        } else if check(msg_send![cls, resizeRightCursor]) {
-            Some(CursorStyle::ResizeRight)
-        } else if check(msg_send![cls, resizeUpCursor]) {
-            Some(CursorStyle::ResizeUp)
-        } else if check(msg_send![cls, resizeDownCursor]) {
-            Some(CursorStyle::ResizeDown)
-        } else if check(msg_send![cls, IBeamCursorForVerticalLayout]) {
-            Some(CursorStyle::IBeamCursorForVerticalLayout)
-        } else if check(msg_send![cls, operationNotAllowedCursor]) {
-            Some(CursorStyle::OperationNotAllowed)
-        } else if check(msg_send![cls, dragLinkCursor]) {
-            Some(CursorStyle::DragLink)
-        } else if check(msg_send![cls, dragCopyCursor]) {
-            Some(CursorStyle::DragCopy)
-        } else if check(msg_send![cls, contextualMenuCursor]) {
-            Some(CursorStyle::ContextualMenu)
-        } else {
-            None
-        }
+    let current = NSCursor::currentCursor();
+    let check = |candidate: Retained<NSCursor>| Retained::as_ptr(&current) == Retained::as_ptr(&candidate);
+    if check(NSCursor::arrowCursor()) {
+        Some(CursorStyle::Arrow)
+    } else if check(NSCursor::IBeamCursor()) {
+        Some(CursorStyle::IBeam)
+    } else if check(NSCursor::pointingHandCursor()) {
+        Some(CursorStyle::PointingHand)
+    } else if check(NSCursor::openHandCursor()) {
+        Some(CursorStyle::OpenHand)
+    } else if check(NSCursor::closedHandCursor()) {
+        Some(CursorStyle::ClosedHand)
+    } else if check(NSCursor::crosshairCursor()) {
+        Some(CursorStyle::Crosshair)
+    } else if check(NSCursor::resizeLeftRightCursor()) {
+        Some(CursorStyle::ResizeLeftRight)
+    } else if check(NSCursor::resizeUpDownCursor()) {
+        Some(CursorStyle::ResizeUpDown)
+    } else if check(NSCursor::resizeLeftCursor()) {
+        Some(CursorStyle::ResizeLeft)
+    } else if check(NSCursor::resizeRightCursor()) {
+        Some(CursorStyle::ResizeRight)
+    } else if check(NSCursor::resizeUpCursor()) {
+        Some(CursorStyle::ResizeUp)
+    } else if check(NSCursor::resizeDownCursor()) {
+        Some(CursorStyle::ResizeDown)
+    } else if check(NSCursor::IBeamCursorForVerticalLayout()) {
+        Some(CursorStyle::IBeamCursorForVerticalLayout)
+    } else if check(NSCursor::operationNotAllowedCursor()) {
+        Some(CursorStyle::OperationNotAllowed)
+    } else if check(NSCursor::dragLinkCursor()) {
+        Some(CursorStyle::DragLink)
+    } else if check(NSCursor::dragCopyCursor()) {
+        Some(CursorStyle::DragCopy)
+    } else if check(NSCursor::contextualMenuCursor()) {
+        Some(CursorStyle::ContextualMenu)
+    } else {
+        None
     }
 }
 

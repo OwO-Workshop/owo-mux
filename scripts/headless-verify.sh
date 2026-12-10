@@ -137,7 +137,7 @@ if [[ -n "${BIN_OVERRIDE}" ]]; then
 else
     CARGO_BIN="$(resolve_cargo_bin)"
     if [[ "${NO_BUILD}" -eq 0 ]]; then
-        build_args=(build -p owo-mux-app --bin owo-mux)
+        build_args=(build -p owo-mux-app --bin owo-mux --features test-capture)
         if [[ "${PROFILE}" == "release" ]]; then
             build_args+=(--release)
         fi

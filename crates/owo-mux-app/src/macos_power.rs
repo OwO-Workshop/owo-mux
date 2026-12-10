@@ -24,10 +24,6 @@ const DISPATCH_QOS_CLASS_UTILITY: isize = 0x11;
 #[cfg(target_os = "macos")]
 const DISPATCH_GLOBAL_QUEUE_FLAGS_ZERO: usize = 0;
 
-/// Apple Block ABI `BLOCK_IS_GLOBAL` flag (`1 << 28`) marking an immutable static global block with no captures (`PROG-051`).
-#[cfg(target_os = "macos")]
-const BLOCK_IS_GLOBAL: std::ffi::c_int = 1 << 28;
-
 /// Maximum UTF-8 byte length for the IOKit `IOPMAssertionCreateWithDescription` `Name` parameter
 /// (leaves room for a NUL terminator inside `pmset`'s 128-byte display buffer without splitting UTF-8).
 #[cfg(target_os = "macos")]
@@ -289,22 +285,22 @@ impl Drop for MacOsPowerAssertion {
 mod macos_ffi {
     use std::collections::HashMap;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
-    use std::mem::size_of;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::ptr;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
+    use block2::{Block, RcBlock};
     use owo_mux_core::{CoreError, PowerSource};
 
     use crate::wakeup::WakeupSignal;
 
     use super::{
-        BLOCK_IS_GLOBAL, CF_BOOLEAN_FALSE, CF_STRING_ENCODING_UTF8,
-        CG_DISPLAY_BEGIN_CONFIGURATION_FLAG, CG_DISPLAY_IS_EXTERNAL, CG_QUERY_DISPLAY_COUNT_MAX,
-        DISPATCH_GLOBAL_QUEUE_FLAGS_ZERO, DISPATCH_QOS_CLASS_UTILITY, DISPLAY_HOTPLUG_HEADROOM,
-        IO_RETURN_NOT_FOUND, IOPM_NO_TIMEOUT_SECONDS, IOPS_AC_POWER_KEY, IOPS_BATTERY_POWER_KEY,
-        IOPS_UPS_POWER_KEY, MACOS_SUCCESS, MAX_IOPM_ASSERTION_NAME_BYTES,
-        MacOsPowerEnvironmentObserver, NOTIFY_STATUS_OK, POWER_SOURCE_CSTRING_BUF_LEN,
+        CF_BOOLEAN_FALSE, CF_STRING_ENCODING_UTF8, CG_DISPLAY_BEGIN_CONFIGURATION_FLAG,
+        CG_DISPLAY_IS_EXTERNAL, CG_QUERY_DISPLAY_COUNT_MAX, DISPATCH_GLOBAL_QUEUE_FLAGS_ZERO,
+        DISPATCH_QOS_CLASS_UTILITY, DISPLAY_HOTPLUG_HEADROOM, IO_RETURN_NOT_FOUND,
+        IOPM_NO_TIMEOUT_SECONDS, IOPS_AC_POWER_KEY, IOPS_BATTERY_POWER_KEY, IOPS_UPS_POWER_KEY,
+        MACOS_SUCCESS, MAX_IOPM_ASSERTION_NAME_BYTES, MacOsPowerEnvironmentObserver,
+        NOTIFY_STATUS_OK, POWER_SOURCE_CSTRING_BUF_LEN,
     };
 
     type CFTypeRef = *const c_void;
@@ -377,9 +373,6 @@ mod macos_ffi {
     }
 
     unsafe extern "C" {
-        /// Apple runtime global-block `isa` pointer from `libSystem` (`<Block.h>`).
-        static _NSConcreteGlobalBlock: c_void;
-
         /// Returns a global concurrent `libdispatch` queue for the requested QoS class (`<dispatch/queue.h>`).
         fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
 
@@ -388,7 +381,7 @@ mod macos_ffi {
             name: *const c_char,
             out_token: *mut c_int,
             queue: *mut c_void,
-            handler: *const c_void,
+            handler: &Block<dyn Fn(c_int)>,
         ) -> u32;
 
         /// Cancels a previously registered Darwin notification token (`<notify.h>`).
@@ -398,36 +391,6 @@ mod macos_ffi {
         #[cfg(test)]
         fn notify_post(name: *const c_char) -> u32;
     }
-
-    /// Apple Block ABI descriptor for a capture-free global block (`Block_ABI.txt`).
-    #[repr(C)]
-    struct BlockDescriptor {
-        reserved: usize,
-        size: usize,
-    }
-
-    /// Apple Block ABI layout for a capture-free `_NSConcreteGlobalBlock` (`void (^)(int token)`).
-    #[repr(C)]
-    struct NotifyGlobalBlock {
-        isa: *const c_void,
-        flags: c_int,
-        reserved: c_int,
-        invoke: extern "C" fn(*mut c_void, c_int),
-        descriptor: *const BlockDescriptor,
-    }
-
-    /// Safety: `NotifyGlobalBlock` is immutable POD referencing static symbols and function pointers only.
-    unsafe impl Sync for NotifyGlobalBlock {}
-
-    /// Safety: `NotifyGlobalBlock` contains only `'static` symbol/function pointers and can be shared across threads.
-    unsafe impl Send for NotifyGlobalBlock {}
-
-    static NOTIFY_BLOCK_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
-        reserved: 0,
-        size: size_of::<NotifyGlobalBlock>(),
-    };
-
-    static POWER_NOTIFY_BLOCK: OnceLock<NotifyGlobalBlock> = OnceLock::new();
 
     /// Synchronized registry mapping active numeric observer IDs and Darwin notify tokens to `WakeupSignal`s.
     struct PowerObserverRegistry {
@@ -468,36 +431,26 @@ mod macos_ffi {
         }
     }
 
-    /// Returns the permanent `'static` pointer to the capture-free global block passed to `notify_register_dispatch`.
-    fn power_notify_block_ptr() -> *const c_void {
-        let block = POWER_NOTIFY_BLOCK.get_or_init(|| NotifyGlobalBlock {
-            isa: ptr::addr_of!(_NSConcreteGlobalBlock),
-            flags: BLOCK_IS_GLOBAL,
-            reserved: 0,
-            invoke: notify_dispatch_trampoline,
-            descriptor: ptr::addr_of!(NOTIFY_BLOCK_DESCRIPTOR),
-        });
-        ptr::from_ref(block).cast::<c_void>()
-    }
-
-    /// Darwin `notify_handler_t` block invoke trampoline running on `QOS_CLASS_UTILITY`.
+    /// Creates a `block2` Darwin `notify_handler_t` block running on `QOS_CLASS_UTILITY`.
     ///
     /// Contains all panics before returning across the C ABI and looks up `token` in the static
     /// registry so late callbacks after `Drop` are guaranteed safe no-ops.
-    extern "C" fn notify_dispatch_trampoline(_block: *mut c_void, token: c_int) {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let signal = {
-                let guard = lock_registry();
-                guard
-                    .id_by_notify_token
-                    .get(&token)
-                    .and_then(|id| guard.signals_by_id.get(id))
-                    .cloned()
-            };
-            if let Some(wakeup) = signal {
-                wakeup.signal();
-            }
-        }));
+    fn make_power_notify_block() -> RcBlock<dyn Fn(c_int)> {
+        RcBlock::new(|token: c_int| {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let signal = {
+                    let guard = lock_registry();
+                    guard
+                        .id_by_notify_token
+                        .get(&token)
+                        .and_then(|id| guard.signals_by_id.get(id))
+                        .cloned()
+                };
+                if let Some(wakeup) = signal {
+                    wakeup.signal();
+                }
+            }));
+        })
     }
 
     /// CoreGraphics display reconfiguration callback signaling `WakeupSignal` once reconfiguration finishes.
@@ -554,10 +507,10 @@ mod macos_ffi {
             id
         };
 
+        let notify_block = make_power_notify_block();
         let mut token: c_int = 0;
-        let notify_status = unsafe {
-            notify_register_dispatch(c_name.as_ptr(), &mut token, queue, power_notify_block_ptr())
-        };
+        let notify_status =
+            unsafe { notify_register_dispatch(c_name.as_ptr(), &mut token, queue, &notify_block) };
         if notify_status != NOTIFY_STATUS_OK {
             let mut guard = lock_registry();
             guard.signals_by_id.remove(&observer_id);

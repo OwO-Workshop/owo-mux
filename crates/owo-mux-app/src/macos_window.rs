@@ -85,6 +85,14 @@ pub struct BorderlessFullScreenState {
     pub saved_titlebar_transparent: bool,
     /// Raw `NSWindowTitleVisibility` value saved before entering borderless full screen.
     pub saved_title_visibility: isize,
+    /// Saved `hasShadow` flag.
+    pub saved_has_shadow: bool,
+    /// Saved `isHidden` state of `NSWindowButton::CloseButton`.
+    pub saved_close_button_hidden: bool,
+    /// Saved `isHidden` state of `NSWindowButton::MiniaturizeButton`.
+    pub saved_miniaturize_button_hidden: bool,
+    /// Saved `isHidden` state of `NSWindowButton::ZoomButton`.
+    pub saved_zoom_button_hidden: bool,
 }
 
 /// Converts an AppKit `NSWindow.windowNumber` (`NSInteger`) into a valid positive CoreGraphics `CGWindowID` (`u32`).
@@ -1373,7 +1381,7 @@ impl TerminalDropObserver {
 #[cfg(target_os = "macos")]
 mod macos_ffi {
     use std::collections::{HashMap, HashSet};
-    use std::ffi::{CStr, c_char, c_void};
+    use std::ffi::{CStr, c_void};
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::ptr::{self, NonNull};
@@ -1392,7 +1400,8 @@ mod macos_ffi {
         NSWindowDidChangeScreenNotification, NSWindowDidDeminiaturizeNotification,
         NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
         NSWindowDidMiniaturizeNotification, NSWindowDidMoveNotification,
-        NSWindowDidResizeNotification, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+        NSWindowDidResizeNotification, NSWindowStyleMask, NSWindowTitleVisibility,
+        NSWindowWillEnterFullScreenNotification, NSWorkspace,
         NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
         NSWorkspaceDidTerminateApplicationNotification,
         NSWorkspaceDidUnhideApplicationNotification,
@@ -1416,12 +1425,6 @@ mod macos_ffi {
         expected_promise_callbacks_for_file_names, filter_ready_file_url_paths,
         negotiate_drag_operation_bits, validate_cg_window_id,
     };
-
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn sel_registerName(name: *const c_char) -> *const c_void;
-        fn objc_msgSend();
-    }
 
     unsafe extern "C" {
         static _dispatch_main_q: c_void;
@@ -1451,29 +1454,8 @@ mod macos_ffi {
 
     /// Queries `[[ns_view window] windowNumber]` on the AppKit main thread and validates it as a `CGWindowID`.
     pub(super) fn cg_window_id_from_ns_view(ns_view: *mut c_void) -> Option<u32> {
-        if ns_view.is_null() {
-            return None;
-        }
-        unsafe {
-            let window_sel = sel_registerName(c"window".as_ptr());
-            if window_sel.is_null() {
-                return None;
-            }
-            let send_window: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            let ns_window = send_window(ns_view, window_sel);
-            if ns_window.is_null() {
-                return None;
-            }
-            let number_sel = sel_registerName(c"windowNumber".as_ptr());
-            if number_sel.is_null() {
-                return None;
-            }
-            let send_number: unsafe extern "C" fn(*mut c_void, *const c_void) -> isize =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            let window_number = send_number(ns_window, number_sel);
-            validate_cg_window_id(window_number)
-        }
+        let ns_window = ns_window_from_view_ptr(ns_view)?;
+        validate_cg_window_id(ns_window.windowNumber())
     }
 
     /// Resolves the owning `NSWindow` for a raw GPUI `NSView` pointer on the AppKit main thread.
@@ -1553,13 +1535,30 @@ mod macos_ffi {
         FrontmostAppInfo { pid, bundle_id }
     }
 
+    /// Standard macOS traffic-light buttons toggled during borderless full screen.
+    const STANDARD_WINDOW_BUTTONS: [NSWindowButton; 3] = [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ];
+
+    /// Reads the current `isHidden` state of the 3 standard macOS window traffic-light buttons.
+    fn read_standard_window_buttons_hidden(ns_window: &NSWindow) -> [bool; 3] {
+        STANDARD_WINDOW_BUTTONS.map(|button_kind| {
+            ns_window
+                .standardWindowButton(button_kind)
+                .is_some_and(|button| button.isHidden())
+        })
+    }
+
     /// Shows or hides the 3 standard macOS window traffic-light buttons on `ns_window`.
     fn set_standard_window_buttons_hidden(ns_window: &NSWindow, hidden: bool) {
-        for button_kind in [
-            NSWindowButton::CloseButton,
-            NSWindowButton::MiniaturizeButton,
-            NSWindowButton::ZoomButton,
-        ] {
+        restore_standard_window_buttons_hidden(ns_window, [hidden; 3]);
+    }
+
+    /// Restores per-button `isHidden` states for the 3 standard macOS window traffic-light buttons.
+    fn restore_standard_window_buttons_hidden(ns_window: &NSWindow, hidden_states: [bool; 3]) {
+        for (button_kind, hidden) in STANDARD_WINDOW_BUTTONS.into_iter().zip(hidden_states) {
             if let Some(button) = ns_window.standardWindowButton(button_kind) {
                 button.setHidden(hidden);
             }
@@ -1583,11 +1582,20 @@ mod macos_ffi {
         let Some(screen) = ns_window.screen().or_else(|| NSScreen::mainScreen(mtm)) else {
             return Ok(None);
         };
+        let [
+            saved_close_button_hidden,
+            saved_miniaturize_button_hidden,
+            saved_zoom_button_hidden,
+        ] = read_standard_window_buttons_hidden(&ns_window);
         let saved = BorderlessFullScreenState {
             saved_frame: cocoa_rect_from_ns_rect(ns_window.frame()),
             saved_style_mask: current_mask.bits(),
             saved_titlebar_transparent: ns_window.titlebarAppearsTransparent(),
             saved_title_visibility: ns_window.titleVisibility().0,
+            saved_has_shadow: ns_window.hasShadow(),
+            saved_close_button_hidden,
+            saved_miniaturize_button_hidden,
+            saved_zoom_button_hidden,
         };
 
         let app = NSApplication::sharedApplication(mtm);
@@ -1598,8 +1606,10 @@ mod macos_ffi {
         ns_window.setStyleMask(current_mask | NSWindowStyleMask::FullSizeContentView);
         ns_window.setTitlebarAppearsTransparent(true);
         ns_window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        ns_window.setHasShadow(false);
         set_standard_window_buttons_hidden(&ns_window, true);
         ns_window.setFrame_display(screen.frame(), true);
+        ns_window.makeKeyAndOrderFront(None);
 
         Ok(Some(saved))
     }
@@ -1624,8 +1634,17 @@ mod macos_ffi {
             ns_window.setStyleMask(NSWindowStyleMask::from_bits_retain(saved.saved_style_mask));
             ns_window.setTitlebarAppearsTransparent(saved.saved_titlebar_transparent);
             ns_window.setTitleVisibility(NSWindowTitleVisibility(saved.saved_title_visibility));
-            set_standard_window_buttons_hidden(&ns_window, false);
+            ns_window.setHasShadow(saved.saved_has_shadow);
+            restore_standard_window_buttons_hidden(
+                &ns_window,
+                [
+                    saved.saved_close_button_hidden,
+                    saved.saved_miniaturize_button_hidden,
+                    saved.saved_zoom_button_hidden,
+                ],
+            );
             ns_window.setFrame_display(ns_rect_from_cocoa_rect(saved.saved_frame), true);
+            ns_window.makeKeyAndOrderFront(None);
         }
         Ok(())
     }
@@ -1737,22 +1756,32 @@ mod macos_ffi {
                 blocks.push(block);
             }
 
-            let window_names: [&NSNotificationName; 7] = unsafe {
+            let window_names: [&NSNotificationName; 8] = unsafe {
                 [
                     NSWindowDidMoveNotification,
                     NSWindowDidResizeNotification,
                     NSWindowDidChangeScreenNotification,
                     NSWindowDidMiniaturizeNotification,
                     NSWindowDidDeminiaturizeNotification,
+                    NSWindowWillEnterFullScreenNotification,
                     NSWindowDidEnterFullScreenNotification,
                     NSWindowDidExitFullScreenNotification,
                 ]
             };
             let window_obj: &AnyObject = &ns_window;
-            for name in window_names {
+            for (idx, name) in window_names.into_iter().enumerate() {
+                let is_will_enter_fullscreen = idx == 5;
                 let win_ref = Retained::clone(&ns_window);
                 let hub_ref = Arc::clone(&hub);
                 let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+                    if is_will_enter_fullscreen
+                        && let Some(mtm) = MainThreadMarker::new()
+                    {
+                        let app = NSApplication::sharedApplication(mtm);
+                        if app.presentationOptions() != NSApplicationPresentationOptions::Default {
+                            app.setPresentationOptions(NSApplicationPresentationOptions::Default);
+                        }
+                    }
                     let frontmost = query_frontmost_application();
                     let metrics = MainThreadMarker::new()
                         .and_then(|mtm| query_metrics_for_ns_window(&win_ref, mtm));
@@ -3889,5 +3918,34 @@ trailer << /Size 4 /Root 1 0 R >>\nstartxref\n183\n%%EOF\n";
         let decoded_bytes = unsafe { decoded_png.as_bytes_unchecked() };
         assert!(decoded_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cg_window_id_from_ns_view_returns_none_for_null_ptr() {
+        assert_eq!(super::macos_ffi::cg_window_id_from_ns_view(std::ptr::null_mut()), None);
+    }
+
+    #[test]
+    fn borderless_fullscreen_state_preserves_shadow_and_per_button_hidden_flags() {
+        let state = super::BorderlessFullScreenState {
+            saved_frame: super::CocoaRect {
+                x: 100.0,
+                y: 200.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            saved_style_mask: 0x0f,
+            saved_titlebar_transparent: true,
+            saved_title_visibility: 1,
+            saved_has_shadow: true,
+            saved_close_button_hidden: false,
+            saved_miniaturize_button_hidden: true,
+            saved_zoom_button_hidden: false,
+        };
+        assert!(state.saved_has_shadow);
+        assert!(!state.saved_close_button_hidden);
+        assert!(state.saved_miniaturize_button_hidden);
+        assert!(!state.saved_zoom_button_hidden);
     }
 }

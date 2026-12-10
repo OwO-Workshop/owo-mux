@@ -414,6 +414,40 @@ test_rejects_frozen_identical_frames() {
     assert_contains "${out}" "pixel-diff gate failed" "reports pixel-diff failure"
 }
 
+test_build_enables_test_capture_feature() {
+    local dir="$1"
+    local fake_cargo="${dir}/fake-cargo"
+    local cargo_log="${dir}/cargo-args.log"
+    local target_dir="${dir}/target"
+    local out_dir="${dir}/out"
+    local tmp_dir="${dir}/tmp"
+    mkdir -p "${target_dir}/debug" "${tmp_dir}"
+
+    write_mock_owo_mux "${target_dir}/debug/owo-mux" "${dir}/record.json"
+
+    cat > "${fake_cargo}" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "metadata" ]]; then
+    printf '{"target_directory":"%s"}\n' "${target_dir}"
+    exit 0
+fi
+printf '%s\n' "\$*" >> "${cargo_log}"
+SH
+    chmod 0755 "${fake_cargo}"
+
+    OWO_MUX_CARGO_BIN="${fake_cargo}" \
+        "${REPO_ROOT}/scripts/headless-verify.sh" \
+        --tmp-root "${tmp_dir}" \
+        --out-dir "${out_dir}" \
+        --timeout 10 >/dev/null
+
+    assert_file_exists "${cargo_log}"
+    local logged
+    logged="$(cat "${cargo_log}")"
+    assert_contains "${logged}" "--features test-capture" "headless-verify build enables test-capture"
+}
+
 if [[ "${1:-}" == "--run-single" ]]; then
     shift
     test_name="$1"
@@ -431,6 +465,7 @@ run_test test_exec_mode_and_cleanup_on_failure
 run_test test_rejects_overlong_socket_path
 run_test test_rejects_monochrome_screenshot
 run_test test_rejects_frozen_identical_frames
+run_test test_build_enables_test_capture_feature
 
 printf '\nSummary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
 [[ "${FAIL_COUNT}" -eq 0 ]]
