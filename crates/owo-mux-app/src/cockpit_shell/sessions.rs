@@ -1550,6 +1550,9 @@ impl CockpitShell {
         }
         self.sync_stage_rect_sessions();
         self.sync_active_session_repo(cx);
+        if active_changed {
+            self.reload_status_bar_for_active_session(cx);
+        }
         self.sync_system_monitor_poll_lifecycle(cx);
         self.sync_terminal_bridge(self.elapsed_ms());
         if self.terminal_bridge.is_some() {
