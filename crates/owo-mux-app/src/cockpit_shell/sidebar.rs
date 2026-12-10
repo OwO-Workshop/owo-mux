@@ -1698,7 +1698,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Commits a manual Session rename (blank clears the user-chosen name) or non-blank Folder rename, persists `sessions.json`, and returns focus to the terminal.
+    /// Commits a non-blank manual Session or Folder rename (blank keeps the existing title), persists `sessions.json`, and returns focus to the terminal.
     pub(super) fn apply_inline_rename_outcome(
         &mut self,
         outcome: InlineSidebarRenameOutcome,

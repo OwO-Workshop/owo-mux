@@ -16,9 +16,11 @@ use crate::artifacts::{ArtifactError, ArtifactKind};
 use crate::artifacts::{ArtifactOpenRoute, ArtifactResolver};
 use crate::assets::{
     AssetError, AssetRegistry, CustomAmbientSpec, CustomBuddyAsset, CustomBuddyFrameInput,
-    CustomBuddyState, CustomPaletteAsset, validate_asset_id, validate_custom_ambient_id,
-    validate_custom_palette_id,
+    CustomBuddyState, CustomPaletteAsset, LOCAL_PACK_BUDDY_PREFIX, validate_asset_id,
+    validate_buddy_selection_id, validate_custom_ambient_id, validate_custom_palette_id,
 };
+#[cfg(any(test, feature = "sim"))]
+use crate::assets::{local_pack_character_id, parse_local_pack_character_id};
 use crate::bridges::{AddonLifecycleAction, OwOAddonId, SpeakTabMode};
 use crate::buddies::{
     BuddyError, BuddyStateController, BuddyViewState, CustomSpriteGrid, MAX_CUSTOM_NOTE_CHARS,
@@ -4031,11 +4033,30 @@ impl ControlCommand {
             "set_buddy_species" => {
                 reject_unknown_keys(name, args, &["session_id", "species"])?;
                 let session_id = require_session_id(name, args)?;
-                let species = require_buddy_species(name, args)?;
-                Ok(Self::SetBuddySprite {
-                    session_id,
-                    sprite: BuddySpriteCommand::Species(species),
-                })
+                let raw_species = require_non_empty_string(name, args, "species")?;
+                let sprite = if let Some(custom_id) = raw_species.strip_prefix("custom:") {
+                    let id = validate_buddy_selection_id(custom_id)?;
+                    BuddySpriteCommand::CustomBuddy { id }
+                } else if raw_species.starts_with(LOCAL_PACK_BUDDY_PREFIX) {
+                    let id = validate_buddy_selection_id(&raw_species)?;
+                    BuddySpriteCommand::CustomBuddy { id }
+                } else if raw_species.contains(':') {
+                    BuddySpriteCommand::Icon(BuddyIconId::parse_wire_id(&raw_species).map_err(
+                        |err| ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        },
+                    )?)
+                } else {
+                    let species = parse_species_name(&raw_species).map_err(|err| {
+                        ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        }
+                    })?;
+                    BuddySpriteCommand::Species(species)
+                };
+                Ok(Self::SetBuddySprite { session_id, sprite })
             }
             "set_buddy_sprite" => {
                 reject_unknown_keys(
@@ -4079,12 +4100,15 @@ impl ControlCommand {
                 } else if has_custom_buddy {
                     let raw_id = require_non_empty_string(name, args, "custom_buddy_id")?;
                     let stripped = raw_id.strip_prefix("custom:").unwrap_or(&raw_id);
-                    let id = validate_asset_id(stripped)?;
+                    let id = validate_buddy_selection_id(stripped)?;
                     BuddySpriteCommand::CustomBuddy { id }
                 } else if has_icon {
                     let raw_icon = require_non_empty_string(name, args, "icon")?;
                     if let Some(custom_id) = raw_icon.strip_prefix("custom:") {
-                        let id = validate_asset_id(custom_id)?;
+                        let id = validate_buddy_selection_id(custom_id)?;
+                        BuddySpriteCommand::CustomBuddy { id }
+                    } else if raw_icon.starts_with(LOCAL_PACK_BUDDY_PREFIX) {
+                        let id = validate_buddy_selection_id(&raw_icon)?;
                         BuddySpriteCommand::CustomBuddy { id }
                     } else {
                         BuddySpriteCommand::Icon(BuddyIconId::parse_wire_id(&raw_icon).map_err(
@@ -12183,7 +12207,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "set_buddy_species",
-            "Switch a Session's Buddy to a built-in OwO Standard pixel-art character.",
+            "Switch a Session's Buddy to a built-in OwO Standard character, cross-pack icon (\"<pack>:<slug>\"), custom Buddy (\"custom:<slug>\"), or local pack character (\"pack:<pack-id>:<char-id>\").",
             json_object_schema(
                 &[
                     (
@@ -12194,7 +12218,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "species",
                         SchemaType::Scalar("string"),
-                        BUILTIN_SPECIES_SCHEMA_HELP,
+                        "Built-in OwO Standard species slug/alias, cross-pack icon (\"<pack>:<slug>\"), custom Buddy (\"custom:<slug>\"), or local pack character (\"pack:<pack-id>:<char-id>\")",
                     ),
                 ],
                 &["session_id", "species"],
@@ -12202,7 +12226,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "set_buddy_sprite",
-            "Customize a Session's Buddy with a built-in species, cross-pack icon (\"<pack>:<slug>\"), custom RGBA base64 pixel grid, or clear: true.",
+            "Customize a Session's Buddy with a built-in species, cross-pack icon (\"<pack>:<slug>\"), custom Buddy (\"<slug>\" or \"custom:<slug>\"), local pack character (\"pack:<pack-id>:<char-id>\"), custom RGBA base64 pixel grid, or clear: true.",
             json_object_schema(
                 &[
                     (
@@ -12223,7 +12247,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "custom_buddy_id",
                         SchemaType::Scalar("string"),
-                        "Saved multi-state custom Buddy character id from assets/buddies/<id>/",
+                        "Saved custom Buddy id (\"<slug>\") or local pack character id (\"pack:<pack-id>:<char-id>\")",
                     ),
                     (
                         "custom_rgba",
@@ -13854,6 +13878,11 @@ impl SimControlServer {
         &self.buddies
     }
 
+    /// Returns a mutable reference to the simulated `AssetRegistry`.
+    pub fn assets_mut(&mut self) -> &mut AssetRegistry {
+        &mut self.assets
+    }
+
     /// Returns the currently active `ThemeColors`.
     pub const fn theme_colors(&self) -> ThemeColors {
         self.theme_colors
@@ -15210,13 +15239,25 @@ impl ControlServer for SimControlServer {
                     if self.runtime.controller().session(session_id).is_none() {
                         return Err(ControlError::Core(CoreError::UnknownSession(session_id)));
                     }
-                    let asset = self.assets.buddy(&id).ok_or_else(|| {
-                        ControlError::Asset(AssetError::NotFound {
+                    let character = if let Some(asset) = self.assets.buddy(&id) {
+                        asset.to_character(sim_decode_png_placeholder)?
+                    } else if let Some((pack_id, _)) = parse_local_pack_character_id(&id)
+                        && let Some(pack_asset) = self.assets.pack(pack_id)
+                        && (!pack_asset.hidden || self.app_settings.easter_egg_packs_unlocked)
+                    {
+                        let pack = pack_asset.to_pack(sim_decode_png_placeholder)?;
+                        pack.character_by_id(&id).cloned().ok_or_else(|| {
+                            ControlError::Asset(AssetError::NotFound {
+                                category: crate::assets::AssetCategory::Buddy,
+                                id: id.clone(),
+                            })
+                        })?
+                    } else {
+                        return Err(ControlError::Asset(AssetError::NotFound {
                             category: crate::assets::AssetCategory::Buddy,
-                            id: id.clone(),
-                        })
-                    })?;
-                    let character = asset.to_character(sim_decode_png_placeholder)?;
+                            id,
+                        }));
+                    };
                     self.buddies
                         .set_custom_character_override(session_id, character);
                     let mut out = BTreeMap::new();
@@ -16174,9 +16215,42 @@ impl ControlServer for SimControlServer {
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::ListLocalBuddyPacks => {
+                let active_id = self.buddies.active_local_pack_id();
+                let packs: Vec<JsonValue> = self
+                    .assets
+                    .visible_packs(self.app_settings.easter_egg_packs_unlocked)
+                    .into_iter()
+                    .map(|pack| {
+                        let characters: Vec<JsonValue> = pack
+                            .characters
+                            .iter()
+                            .map(|ch| {
+                                let mut ch_obj = BTreeMap::new();
+                                ch_obj.insert(
+                                    "id".into(),
+                                    JsonValue::String(local_pack_character_id(&pack.id, &ch.id)),
+                                );
+                                ch_obj.insert("label".into(), JsonValue::String(ch.label.clone()));
+                                JsonValue::Object(ch_obj)
+                            })
+                            .collect();
+                        let mut obj = BTreeMap::new();
+                        obj.insert("id".into(), JsonValue::String(pack.id.clone()));
+                        obj.insert("label".into(), JsonValue::String(pack.label.clone()));
+                        obj.insert(
+                            "active".into(),
+                            JsonValue::Bool(active_id == Some(pack.id.as_str())),
+                        );
+                        obj.insert("characters".into(), JsonValue::Array(characters));
+                        JsonValue::Object(obj)
+                    })
+                    .collect();
                 let mut out = BTreeMap::new();
-                out.insert("packs".into(), JsonValue::Array(Vec::new()));
-                out.insert("active_pack_id".into(), JsonValue::Null);
+                out.insert("packs".into(), JsonValue::Array(packs));
+                out.insert(
+                    "active_pack_id".into(),
+                    active_id.map_or(JsonValue::Null, |id| JsonValue::String(id.to_string())),
+                );
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::PreviewAmbient {

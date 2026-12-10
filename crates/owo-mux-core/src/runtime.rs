@@ -51,28 +51,7 @@ const ASCII_NUL: u8 = 0x00;
 const ASCII_BEL: u8 = 0x07;
 /// Maximum character count accepted for a Session title so Sidebar rows stay bounded (`PROG-051`).
 pub const MAX_SESSION_TITLE_CHARS: usize = 128;
-/// Maximum byte length retained per-Session while tracking typed input lines for `/rename` sync.
-const MAX_INPUT_LINE_BUFFER_BYTES: usize = 1024;
-/// Transient braille spinner frames and Claude Code's idle `✳` prefix stripped from the start of live terminal titles (`PROG-051`).
-const TRANSIENT_TITLE_BRAILLE_SPINNERS: [char; 11] =
-    ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '✳'];
-/// Lowercase DNS/mDNS hostname suffixes treated as bare default `tmux #{pane_title}` / OSC hostnames (`PROG-051`).
-const BARE_HOSTNAME_SUFFIXES: [&str; 13] = [
-    ".local",
-    ".localdomain",
-    ".lan",
-    ".internal",
-    ".home.arpa",
-    ".ts.net",
-    ".attlocal.net",
-    ".home",
-    ".fios-router.home",
-    ".fritz.box",
-    ".localnet",
-    ".home.local",
-    ".corp",
-];
-/// Generic shell/default window or Session titles that should auto-name from CWD and not be pinned on tmux adoption (`PROG-051`).
+/// Generic shell/default window titles that fall back to CWD basename on unpersisted tmux adoption (`PROG-051`).
 const GENERIC_SHELL_TITLES: [&str; 12] = [
     "zsh", "bash", "sh", "fish", "tcsh", "dash", "ksh", "csh", "tmux", "login", "shell",
     "terminal",
@@ -580,9 +559,6 @@ where
     shell_integration_sessions: HashSet<SessionId>,
     last_backend_working_directories: HashMap<SessionId, String>,
     last_backend_pane_titles: HashMap<SessionId, String>,
-    last_synced_pane_titles: HashMap<SessionId, String>,
-    last_terminal_normalized_title: HashMap<SessionId, String>,
-    input_line_buffers: HashMap<SessionId, String>,
     agent_enter_grace_until_ms: HashMap<SessionId, u64>,
     osc_telemetry: HashMap<SessionId, SessionTelemetry>,
     footer_telemetry: HashMap<SessionId, SessionTelemetry>,
@@ -635,9 +611,6 @@ where
             shell_integration_sessions: HashSet::new(),
             last_backend_working_directories: HashMap::new(),
             last_backend_pane_titles: HashMap::new(),
-            last_synced_pane_titles: HashMap::new(),
-            last_terminal_normalized_title: HashMap::new(),
-            input_line_buffers: HashMap::new(),
             agent_enter_grace_until_ms: HashMap::new(),
             osc_telemetry: HashMap::new(),
             footer_telemetry: HashMap::new(),
@@ -1084,9 +1057,6 @@ where
         self.shell_integration_sessions.remove(&session_id);
         self.last_backend_working_directories.remove(&session_id);
         self.last_backend_pane_titles.remove(&session_id);
-        self.last_synced_pane_titles.remove(&session_id);
-        self.last_terminal_normalized_title.remove(&session_id);
-        self.input_line_buffers.remove(&session_id);
         self.agent_enter_grace_until_ms.remove(&session_id);
         self.osc_telemetry.remove(&session_id);
         self.footer_telemetry.remove(&session_id);
@@ -1237,35 +1207,16 @@ where
         Ok(())
     }
 
-    /// Renames a Session via an explicit user-initiated action, pinning the title against auto-renames;
-    /// a blank title keeps the current title and returns the Session to terminal auto-naming.
+    /// Renames a Session via an explicit user UI or MCP action.
     pub fn rename_session(
         &mut self,
         session_id: SessionId,
         title: String,
     ) -> Result<(), CoreError> {
-        if title.trim().is_empty() {
-            self.controller.set_session_user_named(session_id, false)?;
-            self.last_terminal_normalized_title.remove(&session_id);
-            if let Some(pane_title) = self.session_backend.session_pane_title(session_id) {
-                self.sync_session_title_from_terminal(session_id, &pane_title, true)?;
-            }
-            return Ok(());
-        }
-        self.controller.set_session_title(session_id, title)?;
-        if let Some(pane_title) = self.session_backend.session_pane_title(session_id)
-            && self
-                .last_synced_pane_titles
-                .get(&session_id)
-                .map(String::as_str)
-                != Some(pane_title.as_str())
-        {
-            self.seed_terminal_title_baseline(session_id, &pane_title);
-        }
-        Ok(())
+        self.controller.set_session_title(session_id, title)
     }
 
-    /// Sets whether `session_id` is pinned by an explicit user-chosen title (`user_named = true`) or open to auto-naming (`false`).
+    /// Sets whether `session_id` was explicitly named by the user or MCP (`user_named = true`).
     pub fn set_session_user_named(
         &mut self,
         session_id: SessionId,
@@ -1273,69 +1224,6 @@ where
     ) -> Result<(), CoreError> {
         self.controller
             .set_session_user_named(session_id, user_named)
-    }
-
-    /// Recovers a persisted non-`user_named` Session title that was previously clobbered to a bare hostname
-    /// using the Session's or persisted `working_directory` basename, or `"shell"` when no usable CWD exists.
-    pub fn recover_clobbered_persisted_session_title(
-        &mut self,
-        session_id: SessionId,
-        persisted_title: &str,
-        persisted_working_directory: Option<&str>,
-    ) -> Result<bool, CoreError> {
-        let Some(session) = self.controller.session(session_id) else {
-            return Ok(false);
-        };
-        if session.user_named
-            || session.is_external_app()
-            || session.is_webview()
-            || session.is_helper
-        {
-            return Ok(false);
-        }
-        let host = self
-            .controller
-            .hosts()
-            .iter()
-            .find(|candidate| candidate.id == session.host_id);
-        let current_is_bare = is_bare_hostname_title(&session.title, host);
-        let persisted_is_bare = is_bare_hostname_title(persisted_title, host);
-        if !current_is_bare
-            && (!persisted_is_bare || !is_generic_placeholder_title(&session.title, host))
-        {
-            return Ok(false);
-        }
-        let recovered = session
-            .working_directory
-            .as_deref()
-            .and_then(auto_session_title_from_working_directory)
-            .or_else(|| {
-                persisted_working_directory.and_then(auto_session_title_from_working_directory)
-            });
-        if let Some(dir_name) = recovered {
-            return self
-                .controller
-                .apply_auto_session_title(session_id, dir_name);
-        }
-        if current_is_bare {
-            return self
-                .controller
-                .apply_auto_session_title(session_id, "shell".to_string());
-        }
-        Ok(false)
-    }
-
-    /// Seeds the last normalized terminal title baseline for `session_id` without changing its current Sidebar title.
-    ///
-    /// Keeps persisted titles intact across unchanged `tmux #{pane_title}` polls and spinner ticks
-    /// while still allowing Signal 2 agent detection and later terminal title changes on unnamed Sessions.
-    pub fn seed_terminal_title_baseline(&mut self, session_id: SessionId, raw_title: &str) {
-        if self.controller.session(session_id).is_some()
-            && let Some(normalized) = normalize_terminal_session_title(raw_title)
-        {
-            self.last_terminal_normalized_title
-                .insert(session_id, normalized);
-        }
     }
 
     /// Focuses a Session by 1-based shortcut number (`Cmd+1..9`).
@@ -2720,38 +2608,6 @@ where
                 let pane_title = metadata_snapshot
                     .as_ref()
                     .and_then(|snapshot| snapshot.pane_title.as_deref());
-                let had_previous_synced_pane_title =
-                    self.last_synced_pane_titles.contains_key(&session_id);
-                let synced_title_changed = match pane_title {
-                    Some(title) => {
-                        let is_new = self
-                            .last_synced_pane_titles
-                            .get(&session_id)
-                            .map(String::as_str)
-                            != Some(title);
-                        if is_new {
-                            self.last_synced_pane_titles
-                                .insert(session_id, title.to_string());
-                        }
-                        is_new
-                    }
-                    None => {
-                        self.last_synced_pane_titles.remove(&session_id);
-                        false
-                    }
-                };
-                let is_initial_idle_pane_title = !had_previous_synced_pane_title
-                    && self.idle_shell_sessions.contains(&session_id);
-                if synced_title_changed
-                    && !is_initial_idle_pane_title
-                    && let Some(title) = pane_title
-                {
-                    match self.sync_session_title_from_terminal(session_id, title, true) {
-                        Ok(updated) => changed |= updated,
-                        Err(err) if first_error.is_none() => first_error = Some(err),
-                        Err(_) => {}
-                    }
-                }
 
                 if liveness.is_some_and(|live| !live.foreground_job_active)
                     && !liveness_is_stale_pre_enter_false
@@ -2898,8 +2754,7 @@ where
         self.sync_session_working_directory(session_id, normalized)
     }
 
-    /// Writes `normalized` working directory into `CockpitController` if it differs from the stored path;
-    /// auto-names unnamed generic/bare-hostname Sessions from the directory basename, returning `true` when updated.
+    /// Writes `normalized` working directory into `CockpitController` if it differs from the stored path, returning `true` when updated.
     fn sync_session_working_directory(
         &mut self,
         session_id: SessionId,
@@ -2915,83 +2770,9 @@ where
         }
         ignore_unknown_session(
             self.controller
-                .set_session_working_directory(session_id, normalized.clone()),
+                .set_session_working_directory(session_id, normalized),
         )?;
-        let Some(session) = self.controller.session(session_id) else {
-            return Ok(false);
-        };
-        if !session.user_named
-            && !session.is_external_app()
-            && !session.is_webview()
-            && !session.is_helper
-        {
-            let host = self
-                .controller
-                .hosts()
-                .iter()
-                .find(|candidate| candidate.id == session.host_id);
-            if is_generic_placeholder_title(&session.title, host)
-                && let Some(dir_name) = auto_session_title_from_working_directory(&normalized)
-                && session.title != dir_name
-            {
-                ignore_unknown_session(
-                    self.controller
-                        .apply_auto_session_title(session_id, dir_name)
-                        .map(|_| ()),
-                )?;
-            }
-        }
         Ok(self.controller.session(session_id).is_some())
-    }
-
-    /// Normalizes a live terminal title and applies it to `CockpitController` only when it differs from both the previous normalized terminal title and the Session's current title.
-    fn sync_session_title_from_terminal(
-        &mut self,
-        session_id: SessionId,
-        raw_title: &str,
-        filter_bare_hostname: bool,
-    ) -> Result<bool, CoreError> {
-        let Some(normalized) = normalize_terminal_session_title(raw_title) else {
-            return Ok(false);
-        };
-        let Some(session) = self.controller.session(session_id) else {
-            return Ok(false);
-        };
-        if session.is_external_app() {
-            return Ok(false);
-        }
-        if filter_bare_hostname {
-            let host = self
-                .controller
-                .hosts()
-                .iter()
-                .find(|candidate| candidate.id == session.host_id);
-            if is_bare_hostname_pane_title(&normalized, host) {
-                return Ok(false);
-            }
-        }
-        if self
-            .last_terminal_normalized_title
-            .get(&session_id)
-            .map(String::as_str)
-            == Some(normalized.as_str())
-        {
-            return Ok(false);
-        }
-        let already_matches = session.title == normalized;
-        self.last_terminal_normalized_title
-            .insert(session_id, normalized.clone());
-        if already_matches {
-            return Ok(false);
-        }
-        match self
-            .controller
-            .apply_auto_session_title(session_id, normalized)
-        {
-            Ok(applied) => Ok(applied),
-            Err(CoreError::UnknownSession(_)) => Ok(false),
-            Err(err) => Err(err),
-        }
     }
 
     /// Returns `true` when `session_id` currently has Layer 1 OSC 7501 or Layer 2 terminal footer context %.
@@ -3348,20 +3129,6 @@ where
     /// Writes raw user bytes to `session_id`, snapping scrollback to the live prompt and clearing `NeedsAttention`.
     fn write_user_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
         self.session_backend.write_input(session_id, bytes)?;
-        let submitted_rename = {
-            let line_buffer = self.input_line_buffers.entry(session_id).or_default();
-            feed_input_line_buffer(line_buffer, bytes)
-        };
-        if let Some(new_title) = submitted_rename
-            && self.controller.session(session_id).is_some_and(|session| {
-                session
-                    .detected_agent
-                    .harness_profile()
-                    .supports_rename_slash_command
-            })
-        {
-            self.rename_session(session_id, new_title)?;
-        }
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             self.idle_shell_sessions.remove(&session_id);
             self.agent_enter_grace_until_ms.insert(
@@ -3536,11 +3303,7 @@ where
                         .entry(session_id)
                         .or_default()
                         .on_title(&title);
-                    let agent_changed =
-                        self.sync_session_detected_agent(session_id, detected_agent)?;
-                    let title_changed =
-                        self.sync_session_title_from_terminal(session_id, &title, true)?;
-                    Ok(agent_changed || title_changed)
+                    self.sync_session_detected_agent(session_id, detected_agent)
                 }
                 TerminalEvent::Bell
                 | TerminalEvent::DesktopNotification { .. }
@@ -3589,13 +3352,8 @@ fn ignore_unknown_session(result: Result<(), CoreError>) -> Result<(), CoreError
     }
 }
 
-/// Normalizes a live terminal title (`OSC 0/2` or `tmux #{pane_title}`) for display as a Session title.
-///
-/// Maps line breaks and tabs to spaces, strips other control characters, trims surrounding
-/// whitespace, strips leading transient braille spinner frames (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) and Claude Code's
-/// `✳` idle prefix plus following whitespace, truncates safely on a Unicode scalar boundary to
-/// `MAX_SESSION_TITLE_CHARS`, and returns `None` when nothing non-blank remains.
-pub fn normalize_terminal_session_title(raw: &str) -> Option<String> {
+/// Sanitizes a directory basename for use as an initial Session title, stripping control characters and clamping length.
+fn sanitize_initial_session_title(raw: &str) -> Option<String> {
     let mut cleaned = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -3611,13 +3369,11 @@ pub fn normalize_terminal_session_title(raw: &str) -> Option<String> {
             c => cleaned.push(c),
         }
     }
-    let stripped = cleaned.trim().trim_start_matches(|ch: char| {
-        TRANSIENT_TITLE_BRAILLE_SPINNERS.contains(&ch) || ch.is_whitespace()
-    });
-    if stripped.is_empty() {
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let truncated: String = stripped.chars().take(MAX_SESSION_TITLE_CHARS).collect();
+    let truncated: String = trimmed.chars().take(MAX_SESSION_TITLE_CHARS).collect();
     let normalized = truncated.trim_end();
     if normalized.is_empty() {
         None
@@ -3626,57 +3382,15 @@ pub fn normalize_terminal_session_title(raw: &str) -> Option<String> {
     }
 }
 
-/// Returns `true` when `raw` looks like a bare default hostname for `host` rather than a live session title.
-pub fn is_bare_hostname_title(raw: &str, host: Option<&Host>) -> bool {
-    is_bare_hostname_pane_title(raw.trim(), host)
+/// Returns `true` when `candidate` is a generic shell/default name (`zsh`, `bash`, `tmux`, etc.).
+pub fn is_generic_shell_title(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    GENERIC_SHELL_TITLES
+        .iter()
+        .any(|shell| trimmed.eq_ignore_ascii_case(shell))
 }
 
-/// Returns `true` when `title` is a generic shell/default label, generated `host #N` / `host session` placeholder,
-/// `tmux %N` fallback, remote `<session>:<shell>` default, or bare hostname.
-pub fn is_generic_placeholder_title(title: &str, host: Option<&Host>) -> bool {
-    let trimmed = title.trim();
-    if trimmed.is_empty() || is_bare_hostname_pane_title(trimmed, host) {
-        return true;
-    }
-    if is_generic_shell_title(trimmed) {
-        return true;
-    }
-    if let Some(rest) = trimmed.strip_prefix("tmux %")
-        && !rest.is_empty()
-        && rest.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return true;
-    }
-    if let Some(prefix) = trimmed.strip_suffix(" session")
-        && matches_generic_placeholder_prefix(prefix, host)
-    {
-        return true;
-    }
-    if let Some((prefix, num)) = trimmed.rsplit_once(" #")
-        && !num.is_empty()
-        && num.bytes().all(|byte| byte.is_ascii_digit())
-        && matches_generic_placeholder_prefix(prefix, host)
-    {
-        return true;
-    }
-    if let Some((session_part, window_part)) = trimmed.rsplit_once(':')
-        && !session_part.is_empty()
-        && !session_part.chars().any(char::is_whitespace)
-        && is_generic_shell_title(window_part.trim())
-    {
-        return true;
-    }
-    false
-}
-
-/// Returns `true` when a tmux `window_name` is an intentional custom name rather than empty, generic,
-/// generated `host #N` placeholder, or bare hostname.
-pub fn is_custom_tmux_window_name(window_name: &str, host: Option<&Host>) -> bool {
-    let trimmed = window_name.trim();
-    !trimmed.is_empty() && !is_generic_placeholder_title(trimmed, host)
-}
-
-/// Extracts a safe auto-generated Session title from `raw_dir`'s basename, skipping `/` and `$HOME`
+/// Extracts a safe initial Session title from `raw_dir`'s basename, skipping `/` and `$HOME`
 /// directories (including `/Users/<name>`, `/home/<name>`, `/root`, and `~`).
 pub fn auto_session_title_from_working_directory(raw_dir: &str) -> Option<String> {
     let home = std::env::var("HOME").ok();
@@ -3696,7 +3410,7 @@ pub fn auto_session_title_from_working_directory_with_home(
     if basename.is_empty() || basename == "." || basename == ".." {
         return None;
     }
-    normalize_terminal_session_title(basename)
+    sanitize_initial_session_title(basename)
 }
 
 /// Resolves `(session_title, user_named)` for `CreateSession`, pinning explicit non-blank titles
@@ -3713,29 +3427,6 @@ pub fn resolve_created_session_title(
         return (dir_title, false);
     }
     (default_title, false)
-}
-
-fn is_generic_shell_title(candidate: &str) -> bool {
-    GENERIC_SHELL_TITLES
-        .iter()
-        .any(|shell| candidate.eq_ignore_ascii_case(shell))
-}
-
-fn matches_generic_placeholder_prefix(prefix: &str, host: Option<&Host>) -> bool {
-    let trimmed = prefix.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if is_generic_shell_title(trimmed)
-        || trimmed.eq_ignore_ascii_case("local")
-        || is_bare_hostname_pane_title(trimmed, host)
-    {
-        return true;
-    }
-    host.is_some_and(|candidate| {
-        trimmed.eq_ignore_ascii_case(candidate.id.as_str())
-            || trimmed.eq_ignore_ascii_case(&candidate.label)
-    })
 }
 
 fn is_root_or_home_directory(normalized: &str, home_dir: Option<&str>) -> bool {
@@ -3758,184 +3449,4 @@ fn is_root_or_home_directory(normalized: &str, home_dir: Option<&str>) -> bool {
         }
     }
     false
-}
-
-/// Returns `true` when `normalized` looks like a bare default `tmux` hostname for `host` rather than a live session title.
-fn is_bare_hostname_pane_title(normalized: &str, host: Option<&Host>) -> bool {
-    if !is_valid_bare_hostname_syntax(normalized) {
-        return false;
-    }
-    if normalized.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let lower = normalized.to_ascii_lowercase();
-    if BARE_HOSTNAME_SUFFIXES
-        .iter()
-        .any(|suffix| lower.len() > suffix.len() && lower.ends_with(suffix))
-    {
-        return true;
-    }
-    let Some(host) = host else {
-        return false;
-    };
-    let first_label = lower.split('.').next().unwrap_or(&lower);
-    let matches_host_token = |token: &str| {
-        let host_part = token.rsplit_once('@').map_or(token, |(_, host)| host);
-        if host_part.is_empty() {
-            return false;
-        }
-        if lower.eq_ignore_ascii_case(host_part) || first_label.eq_ignore_ascii_case(host_part) {
-            return true;
-        }
-        let is_ipv4_literal = host_part
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.');
-        if is_ipv4_literal {
-            return false;
-        }
-        host_part
-            .split('.')
-            .next()
-            .filter(|label| !label.is_empty())
-            .is_some_and(|token_label| {
-                lower.eq_ignore_ascii_case(token_label)
-                    || first_label.eq_ignore_ascii_case(token_label)
-            })
-    };
-    match &host.kind {
-        crate::domain::HostKind::RemoteSsh { alias } => {
-            matches_host_token(alias) || matches_host_token(host.id.as_str())
-        }
-        crate::domain::HostKind::Local => {
-            !host.id.as_str().eq_ignore_ascii_case("local") && matches_host_token(host.id.as_str())
-        }
-    }
-}
-
-/// Returns `true` when `candidate` consists solely of ASCII hostname labels (`a-z`, `A-Z`, `0-9`, `-`, `.`) with no empty labels or leading/trailing hyphens.
-fn is_valid_bare_hostname_syntax(candidate: &str) -> bool {
-    !candidate.is_empty()
-        && candidate.split('.').all(|label| {
-            !label.is_empty()
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-}
-
-/// Parses a terminal `/rename <new name>` slash command into a sanitized, bounded Session title.
-///
-/// Matches case-insensitive `/rename` followed by whitespace and a non-empty title, strips
-/// control characters and matching outer quotes, trims whitespace, and clamps to
-/// `MAX_SESSION_TITLE_CHARS`. Returns `None` for non-`/rename` lines or blank titles.
-pub fn parse_rename_slash_command(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let rest = trimmed
-        .get(..7)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("/rename"))
-        .and_then(|_| trimmed.get(7..))?;
-    if !rest.chars().next().is_some_and(char::is_whitespace) {
-        return None;
-    }
-    let cleaned: String = rest
-        .chars()
-        .filter_map(|ch| match ch {
-            '\t' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect();
-    let trimmed_arg = cleaned.trim();
-    let unquoted = trimmed_arg
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| {
-            trimmed_arg
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-        })
-        .unwrap_or(trimmed_arg)
-        .trim();
-    let clamped: String = unquoted.chars().take(MAX_SESSION_TITLE_CHARS).collect();
-    let final_title = clamped.trim();
-    if final_title.is_empty() {
-        None
-    } else {
-        Some(final_title.to_string())
-    }
-}
-
-/// Feeds raw PTY input bytes into a per-Session line buffer, returning the last parsed `/rename`
-/// title when Enter (`\r` or `\n`) is submitted.
-fn feed_input_line_buffer(buffer: &mut String, bytes: &[u8]) -> Option<String> {
-    let mut last_rename = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            0x1b => {
-                // Skip ESC / CSI sequences (arrow keys, bracketed-paste markers, etc.).
-                i += 1;
-                if i < bytes.len() && bytes[i] == b'[' {
-                    i += 1;
-                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        i += 1;
-                    }
-                } else if i < bytes.len() {
-                    i += 1;
-                }
-            }
-            b'\r' | b'\n' => {
-                let submitted = std::mem::take(buffer);
-                if let Some(title) = parse_rename_slash_command(&submitted) {
-                    last_rename = Some(title);
-                }
-                i += 1;
-            }
-            0x7f | 0x08 => {
-                buffer.pop();
-                i += 1;
-            }
-            0x03 | 0x04 | 0x15 => {
-                buffer.clear();
-                i += 1;
-            }
-            b if b < 0x20 && b != b'\t' => {
-                i += 1;
-            }
-            _ => match std::str::from_utf8(&bytes[i..]) {
-                Ok(valid) => {
-                    if let Some(ch) = valid.chars().next() {
-                        let ch_len = ch.len_utf8();
-                        if buffer.len().saturating_add(ch_len) <= MAX_INPUT_LINE_BUFFER_BYTES {
-                            buffer.push(ch);
-                        }
-                        i += ch_len;
-                    } else {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0
-                        && let Ok(valid) = std::str::from_utf8(&bytes[i..i + valid_up_to])
-                        && let Some(ch) = valid.chars().next()
-                    {
-                        let ch_len = ch.len_utf8();
-                        if buffer.len().saturating_add(ch_len) <= MAX_INPUT_LINE_BUFFER_BYTES {
-                            buffer.push(ch);
-                        }
-                        i += ch_len;
-                        continue;
-                    }
-                    i += err.error_len().unwrap_or(1);
-                }
-            },
-        }
-    }
-    last_rename
 }

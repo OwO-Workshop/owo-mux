@@ -401,11 +401,9 @@ pub use prompt_edit::{PromptShellState, plan_shell_click_cursor_bytes};
 pub use runtime::{
     CockpitRuntime, MAX_SESSION_TITLE_CHARS, PTY_STREAM_SUBSCRIBER_QUEUE_CAPACITY, PtyStreamEvent,
     PtyStreamHub, PtyStreamSubscription, PtyStreamWakeCallback, PumpOutcome,
-    ShareModeChangedCallback, TerminalFactory,
-    WORKING_DIRECTORY_POLL_INTERVAL_MS, auto_session_title_from_working_directory,
-    auto_session_title_from_working_directory_with_home, is_bare_hostname_title,
-    is_custom_tmux_window_name, is_generic_placeholder_title, normalize_terminal_session_title,
-    parse_rename_slash_command, resolve_created_session_title,
+    ShareModeChangedCallback, TerminalFactory, WORKING_DIRECTORY_POLL_INTERVAL_MS,
+    auto_session_title_from_working_directory, auto_session_title_from_working_directory_with_home,
+    is_generic_shell_title, resolve_created_session_title,
 };
 pub use selection::{
     AnchoredSelection, SmartCopyTarget, TerminalCellPoint, TerminalGridGeometry,

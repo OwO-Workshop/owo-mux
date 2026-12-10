@@ -138,16 +138,9 @@ pub(super) fn reconcile_discovered_panes_into_runtime(
             continue;
         }
 
-        let host = runtime
-            .controller()
-            .hosts()
-            .iter()
-            .find(|candidate| candidate.id == pane.host_id)
-            .cloned();
         let (title, should_pin) = resolve_adopted_pane_title_and_pin(
             &pane,
             &local_host_id,
-            host.as_ref(),
             matched_persisted.as_ref().map(|(_, entry)| entry),
         );
         match runtime.adopt_session(&pane.host_id, title, pane.pane.working_directory.clone()) {
@@ -178,9 +171,6 @@ pub(super) fn reconcile_discovered_panes_into_runtime(
                             &pane.host_id,
                             &pane.pane.pane_id,
                         );
-                    }
-                    if let Some(pane_title) = pane.pane.pane_title.as_deref() {
-                        runtime.seed_terminal_title_baseline(session_id, pane_title);
                     }
                     if should_pin
                         && let Err(pin_err) = runtime.set_session_user_named(session_id, true)
@@ -338,14 +328,8 @@ pub(super) fn attach_unadopted_remote_pane_in_runtime(
             )
         })?;
     let pane = unadopted_remote_panes.remove(position);
-    let host = runtime
-        .controller()
-        .hosts()
-        .iter()
-        .find(|candidate| candidate.id == pane.host_id)
-        .cloned();
     let (title, should_pin) =
-        resolve_adopted_pane_title_and_pin(&pane, runtime.local_host_id(), host.as_ref(), None);
+        resolve_adopted_pane_title_and_pin(&pane, runtime.local_host_id(), None);
     let session_id =
         match runtime.adopt_session(&pane.host_id, title, pane.pane.working_directory.clone()) {
             Ok(id) => id,
@@ -366,9 +350,6 @@ pub(super) fn attach_unadopted_remote_pane_in_runtime(
         }
         unadopted_remote_panes.insert(position, pane);
         return Err(err);
-    }
-    if let Some(pane_title) = pane.pane.pane_title.as_deref() {
-        runtime.seed_terminal_title_baseline(session_id, pane_title);
     }
     if should_pin && let Err(pin_err) = runtime.set_session_user_named(session_id, true) {
         eprintln!("owo-mux failed to pin attached remote session: {pin_err}");

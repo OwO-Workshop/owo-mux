@@ -68,7 +68,7 @@ pub struct HarnessProfile {
     pub is_big_five: bool,
     /// Session (left panel): supports live `working` / `idle` / `needs_attention` status classification.
     pub supports_session_status: bool,
-    /// Session (left panel): supports session naming (OSC / auto-title / first prompt, respecting `user_named`).
+    /// Session (left panel): supports explicit UI and MCP session naming.
     pub supports_session_name: bool,
     /// Two-way rename sync: supports the `/rename <name>` slash command inside the agent TUI.
     pub supports_rename_slash_command: bool,

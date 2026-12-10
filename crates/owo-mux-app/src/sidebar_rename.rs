@@ -211,7 +211,7 @@ impl InlineSidebarRename {
 
     /// Finalizes editing: returns `Commit` with the trimmed text, except a blank Folder draft which returns `Cancel`.
     ///
-    /// A blank Session draft commits `""`, which clears the user-chosen name and returns the Session to auto-naming.
+    /// A blank Session draft commits `""`, which the shell treats as a no-op keeping the existing title.
     pub fn commit(&self) -> InlineSidebarRenameOutcome {
         let trimmed = self.draft.trim();
         if trimmed.is_empty() && matches!(self.target, SidebarRenameTarget::Folder(_)) {

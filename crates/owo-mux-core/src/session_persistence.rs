@@ -1090,12 +1090,6 @@ where
 
     if persisted.user_named {
         runtime.rename_session(session_id, persisted.title.clone())?;
-    } else {
-        runtime.recover_clobbered_persisted_session_title(
-            session_id,
-            &persisted.title,
-            persisted.working_directory.as_deref(),
-        )?;
     }
 
     if persisted.is_helper {

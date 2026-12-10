@@ -1,11 +1,9 @@
 #![cfg(feature = "sim")]
 
 use owo_mux_core::{
-    CockpitRuntime, CoreError, DetectedAgentKind, Host, HostId, KeyModifiers,
-    MAX_SESSION_TITLE_CHARS, SessionBackend, SessionId, SessionProcessLiveness, SessionStatus,
-    SimSessionBackend, SimTerminalBackend, TerminalKeyInput, TerminalSize,
-    WORKING_DIRECTORY_POLL_INTERVAL_MS, compute_redraw_bounce_size,
-    normalize_terminal_session_title,
+    CockpitRuntime, CoreError, DetectedAgentKind, Host, HostId, KeyModifiers, SessionBackend,
+    SessionId, SessionProcessLiveness, SessionStatus, SimSessionBackend, SimTerminalBackend,
+    TerminalKeyInput, TerminalSize, WORKING_DIRECTORY_POLL_INTERVAL_MS, compute_redraw_bounce_size,
 };
 
 type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
@@ -64,7 +62,7 @@ fn runtime_spawns_routes_output_syncs_osc_title_updates_pwd_forwards_input_and_h
             .controller()
             .session(session_id)
             .map(|s| s.title.as_str()),
-        Some("codex")
+        Some("zsh")
     );
     assert_eq!(
         runtime
@@ -101,8 +99,8 @@ fn session_user_named(runtime: &SimRuntime, session_id: SessionId) -> Option<boo
 }
 
 #[test]
-fn runtime_rename_session_pins_title_against_osc_and_blank_rename_returns_to_auto_naming()
--> Result<(), CoreError> {
+fn runtime_rename_session_pins_title_against_osc_and_rejects_blank_rename() -> Result<(), CoreError>
+{
     let mut runtime = build_sim_runtime()?;
     let session_id = runtime.spawn_local_session("zsh".into(), None)?;
     assert_eq!(session_user_named(&runtime, session_id), Some(false));
@@ -130,8 +128,11 @@ fn runtime_rename_session_pins_title_against_osc_and_blank_rename_returns_to_aut
         Some("My Build Agent")
     );
 
-    runtime.rename_session(session_id, "   \t ".into())?;
-    assert_eq!(session_user_named(&runtime, session_id), Some(false));
+    assert_eq!(
+        runtime.rename_session(session_id, "   \t ".into()),
+        Err(CoreError::EmptySessionTitle)
+    );
+    assert_eq!(session_user_named(&runtime, session_id), Some(true));
     assert_eq!(
         session_title(&runtime, session_id).as_deref(),
         Some("My Build Agent")
@@ -143,7 +144,7 @@ fn runtime_rename_session_pins_title_against_osc_and_blank_rename_returns_to_aut
     runtime.pump_events()?;
     assert_eq!(
         session_title(&runtime, session_id).as_deref(),
-        Some("codex")
+        Some("My Build Agent")
     );
     Ok(())
 }
@@ -1373,146 +1374,49 @@ fn runtime_unregister_remote_host_detaches_sessions_without_killing_backend_pane
 }
 
 #[test]
-fn normalize_terminal_session_title_cleans_controls_spinners_truncates_and_rejects_blank() {
-    assert_eq!(
-        normalize_terminal_session_title("  Auth Refactor  ").as_deref(),
-        Some("Auth Refactor")
-    );
-    assert_eq!(
-        normalize_terminal_session_title("\x00\x07\x1bAuth\x7f Refactor\r\n").as_deref(),
-        Some("Auth Refactor")
-    );
-    assert_eq!(
-        normalize_terminal_session_title("Claude\tCode").as_deref(),
-        Some("Claude Code")
-    );
-    assert_eq!(
-        normalize_terminal_session_title("Auth\r\nRefactor").as_deref(),
-        Some("Auth Refactor")
-    );
-    for spinner in ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] {
-        let framed = format!("  {spinner}  Auth Refactor  ");
-        assert_eq!(
-            normalize_terminal_session_title(&framed).as_deref(),
-            Some("Auth Refactor")
-        );
-    }
-    assert_eq!(
-        normalize_terminal_session_title("⠋⠙  Auth Refactor").as_deref(),
-        Some("Auth Refactor")
-    );
-    assert_eq!(
-        normalize_terminal_session_title("✳ Claude Code").as_deref(),
-        Some("Claude Code")
-    );
-    assert_eq!(normalize_terminal_session_title("✳  "), None);
-    assert_eq!(
-        normalize_terminal_session_title("✦ Antigravity").as_deref(),
-        Some("✦ Antigravity")
-    );
-
-    assert_eq!(normalize_terminal_session_title(""), None);
-    assert_eq!(normalize_terminal_session_title("   \t\r\n  "), None);
-    assert_eq!(normalize_terminal_session_title("\x00\x07\x1b\x7f"), None);
-    assert_eq!(normalize_terminal_session_title("⠋  "), None);
-    assert_eq!(normalize_terminal_session_title("⠙⠹"), None);
-
-    let exact_utf8 = "é".repeat(MAX_SESSION_TITLE_CHARS);
-    assert_eq!(
-        normalize_terminal_session_title(&exact_utf8).as_deref(),
-        Some(exact_utf8.as_str())
-    );
-    let overlong_utf8 = "é".repeat(MAX_SESSION_TITLE_CHARS + 5);
-    assert_eq!(
-        normalize_terminal_session_title(&overlong_utf8).as_deref(),
-        Some(exact_utf8.as_str())
-    );
-    let trailing_space_cut = format!("{}   overflow", "a".repeat(MAX_SESSION_TITLE_CHARS - 2));
-    assert_eq!(
-        normalize_terminal_session_title(&trailing_space_cut).as_deref(),
-        Some("a".repeat(MAX_SESSION_TITLE_CHARS - 2).as_str())
-    );
-}
-
-#[test]
-fn runtime_osc_title_syncs_session_title_and_avoids_chrome_dirty_thrashing_on_spinner_frames()
--> Result<(), CoreError> {
+fn runtime_osc_title_never_renames_session_but_still_detects_agent() -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
     let session_id = runtime.spawn_local_session("zsh".into(), None)?;
 
     runtime
         .session_backend_mut()
         .push_output(session_id, b"\x1b]2;Auth Refactor\x07".to_vec())?;
-    let renamed = runtime.pump_events_detailed_at(100)?;
-    assert!(renamed.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
-        Some("Auth Refactor")
-    );
-
-    for (idx, spinner) in ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
-        .into_iter()
-        .enumerate()
-    {
-        let seq = format!("\x1b]2;{spinner} Auth Refactor\x07");
-        runtime
-            .session_backend_mut()
-            .push_output(session_id, seq.into_bytes())?;
-        let outcome = runtime.pump_events_detailed_at(200 + idx as u64 * 10)?;
-        assert!(
-            !outcome.chrome_dirty,
-            "spinner frame {spinner} should not mark chrome_dirty"
-        );
-        assert_eq!(
-            runtime
-                .controller()
-                .session(session_id)
-                .map(|s| s.title.as_str()),
-            Some("Auth Refactor")
-        );
-    }
-
-    runtime
-        .session_backend_mut()
-        .push_output(session_id, b"\x1b]0;Auth Refactor\x07".to_vec())?;
-    let identical = runtime.pump_events_detailed_at(350)?;
-    assert!(!identical.chrome_dirty);
-
-    runtime.session_backend_mut().push_output(
-        session_id,
-        b"\x1b]2;\x07\x1b]2;   \x07\x1b]2;\xe2\xa0\xb9  \x07".to_vec(),
-    )?;
-    let blank = runtime.pump_events_detailed_at(400)?;
-    assert!(!blank.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
-        Some("Auth Refactor")
-    );
+    let outcome = runtime.pump_events_detailed_at(100)?;
+    assert!(!outcome.chrome_dirty);
+    assert_eq!(session_title(&runtime, session_id).as_deref(), Some("zsh"));
 
     runtime
         .session_backend_mut()
         .push_output(session_id, b"\x1b]0;Billing Fix\x07".to_vec())?;
-    let updated = runtime.pump_events_detailed_at(450)?;
-    assert!(updated.chrome_dirty);
+    let osc0 = runtime.pump_events_detailed_at(200)?;
+    assert!(!osc0.chrome_dirty);
+    assert_eq!(session_title(&runtime, session_id).as_deref(), Some("zsh"));
+
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]2;\xe2\xa0\x8b Claude Code\x07".to_vec())?;
+    let agent_outcome = runtime.pump_events_detailed_at(300)?;
+    assert!(agent_outcome.chrome_dirty);
     assert_eq!(
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.title.as_str()),
-        Some("Billing Fix")
+            .map(|s| s.detected_agent),
+        Some(DetectedAgentKind::ClaudeCode)
     );
+    assert_eq!(session_title(&runtime, session_id).as_deref(), Some("zsh"));
     Ok(())
 }
 
 #[test]
-fn runtime_tmux_pane_title_syncs_and_filters_bare_hostnames_and_blank_titles()
--> Result<(), CoreError> {
+fn runtime_tmux_pane_title_never_renames_session_but_still_detects_agent() -> Result<(), CoreError>
+{
     let mut runtime = build_sim_runtime()?;
     let devbox_id = HostId::new("devbox");
     runtime.register_host(Host::remote_ssh(devbox_id.clone(), "Dev Box", "devbox"))?;
@@ -1520,196 +1424,72 @@ fn runtime_tmux_pane_title_syncs_and_filters_bare_hostnames_and_blank_titles()
     let local_session = runtime.spawn_local_session("zsh".into(), None)?;
     let remote_session =
         runtime.spawn_session(&devbox_id, "devbox:shell".into(), None, Vec::new(), None)?;
-    let idle_local_session = runtime.spawn_local_session("shell #2".into(), None)?;
 
-    runtime
-        .session_backend_mut()
-        .set_pane_title(local_session, Some("Christians-Mac-mini.local".into()))?;
-    runtime
-        .session_backend_mut()
-        .set_pane_title(remote_session, Some("devbox".into()))?;
     runtime.session_backend_mut().set_liveness(
-        idle_local_session,
+        local_session,
         Some(SessionProcessLiveness {
-            foreground_job_active: false,
+            foreground_job_active: true,
         }),
     )?;
     runtime
         .session_backend_mut()
-        .set_pane_title(idle_local_session, Some("constdealserrno".into()))?;
+        .set_foreground_command(local_session, Some("node".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(local_session, Some("⠋ Claude Code".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(remote_session, Some("Deploy Box".into()))?;
 
-    let initial_poll = runtime.pump_events_detailed_at(500)?;
-    assert!(!initial_poll.chrome_dirty);
+    let poll = runtime.pump_events_detailed_at(500)?;
+    assert!(poll.chrome_dirty);
     assert_eq!(
         runtime
             .controller()
             .session(local_session)
-            .map(|s| s.title.as_str()),
+            .map(|s| s.detected_agent),
+        Some(DetectedAgentKind::ClaudeCode)
+    );
+    assert_eq!(
+        session_title(&runtime, local_session).as_deref(),
         Some("zsh")
     );
     assert_eq!(
-        runtime
-            .controller()
-            .session(remote_session)
-            .map(|s| s.title.as_str()),
+        session_title(&runtime, remote_session).as_deref(),
         Some("devbox:shell")
-    );
-    assert_eq!(
-        runtime
-            .controller()
-            .session(idle_local_session)
-            .map(|s| s.title.as_str()),
-        Some("shell #2")
-    );
-
-    runtime
-        .session_backend_mut()
-        .set_pane_title(remote_session, Some("   \x07\x1b ".into()))?;
-    let blank_poll = runtime.pump_events_detailed_at(1_000)?;
-    assert!(!blank_poll.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(remote_session)
-            .map(|s| s.title.as_str()),
-        Some("devbox:shell")
-    );
-
-    runtime
-        .session_backend_mut()
-        .set_pane_title(local_session, Some("⠋ Auth Refactor".into()))?;
-    runtime
-        .session_backend_mut()
-        .set_pane_title(remote_session, Some("✦ Antigravity".into()))?;
-    let renamed_poll = runtime.pump_events_detailed_at(1_500)?;
-    assert!(renamed_poll.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(local_session)
-            .map(|s| s.title.as_str()),
-        Some("Auth Refactor")
-    );
-    assert_eq!(
-        runtime
-            .controller()
-            .session(remote_session)
-            .map(|s| s.title.as_str()),
-        Some("✦ Antigravity")
-    );
-
-    runtime
-        .session_backend_mut()
-        .set_pane_title(local_session, Some("⠙ Auth Refactor".into()))?;
-    let spinner_poll = runtime.pump_events_detailed_at(2_000)?;
-    assert!(!spinner_poll.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(local_session)
-            .map(|s| s.title.as_str()),
-        Some("Auth Refactor")
-    );
-
-    runtime
-        .session_backend_mut()
-        .set_pane_title(idle_local_session, Some("Deploy Box".into()))?;
-    let idle_rename_poll = runtime.pump_events_detailed_at(2_500)?;
-    assert!(idle_rename_poll.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(idle_local_session)
-            .map(|s| s.title.as_str()),
-        Some("Deploy Box")
-    );
-
-    runtime
-        .session_backend_mut()
-        .set_pane_title(remote_session, Some("devbox.internal".into()))?;
-    let hostname_reset_poll = runtime.pump_events_detailed_at(3_000)?;
-    assert!(!hostname_reset_poll.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(remote_session)
-            .map(|s| s.title.as_str()),
-        Some("✦ Antigravity")
     );
     Ok(())
 }
 
 #[test]
-fn runtime_manual_sidebar_rename_survives_spinner_and_every_later_osc_or_pane_title()
--> Result<(), CoreError> {
+fn runtime_explicit_rename_updates_title_and_rejects_blank() -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
     let session_id = runtime.spawn_local_session("zsh".into(), None)?;
 
-    runtime
-        .session_backend_mut()
-        .set_pane_title(session_id, Some("⠋ Auth Refactor".into()))?;
-    runtime.session_backend_mut().push_output(
-        session_id,
-        b"\x1b]2;\xe2\xa0\x8b Auth Refactor\x07".to_vec(),
-    )?;
-    let first = runtime.pump_events_detailed_at(500)?;
-    assert!(first.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
-        Some("Auth Refactor")
-    );
-
     runtime.rename_session(session_id, "My Custom Tab".into())?;
     assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
+        session_title(&runtime, session_id).as_deref(),
         Some("My Custom Tab")
     );
+    assert_eq!(session_user_named(&runtime, session_id), Some(true));
 
-    runtime.session_backend_mut().push_output(
-        session_id,
-        b"\x1b]2;\xe2\xa0\x99 Auth Refactor\x07".to_vec(),
-    )?;
-    let spinner_after_manual = runtime.pump_events_detailed_at(1_000)?;
-    assert!(!spinner_after_manual.chrome_dirty);
+    let blank_err = runtime.rename_session(session_id, "   ".into());
+    assert!(matches!(blank_err, Err(CoreError::EmptySessionTitle)));
     assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
+        session_title(&runtime, session_id).as_deref(),
         Some("My Custom Tab")
     );
 
-    for (at_ms, raw) in [
-        (1_100, b"\x1b]2;Stage One\x07".to_vec()),
-        (1_700, b"\x1b]2;Payment Fix\x07".to_vec()),
-    ] {
-        runtime.session_backend_mut().push_output(session_id, raw)?;
-        runtime.pump_events_detailed_at(at_ms)?;
-        assert_eq!(
-            session_title(&runtime, session_id).as_deref(),
-            Some("My Custom Tab")
-        );
-    }
-
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]2;Payment Fix\x07".to_vec())?;
     runtime
         .session_backend_mut()
         .set_pane_title(session_id, Some("Release Prep".into()))?;
-    runtime.pump_events_detailed_at(2_300)?;
+    runtime.pump_events_detailed_at(1_000)?;
     assert_eq!(
         session_title(&runtime, session_id).as_deref(),
         Some("My Custom Tab")
-    );
-
-    runtime.rename_session(session_id, String::new())?;
-    assert_eq!(
-        session_title(&runtime, session_id).as_deref(),
-        Some("Release Prep")
     );
     Ok(())
 }
@@ -1745,10 +1525,7 @@ fn runtime_manual_rename_before_first_poll_preserves_signal2_agent_and_blocks_sp
         Some(DetectedAgentKind::ClaudeCode)
     );
     assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
+        session_title(&runtime, session_id).as_deref(),
         Some("Custom Claude Tab")
     );
 
@@ -1758,10 +1535,7 @@ fn runtime_manual_rename_before_first_poll_preserves_signal2_agent_and_blocks_sp
     let spinner_poll = runtime.pump_events_detailed_at(1_000)?;
     assert!(!spinner_poll.chrome_dirty);
     assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
+        session_title(&runtime, session_id).as_deref(),
         Some("Custom Claude Tab")
     );
 
@@ -1818,122 +1592,7 @@ fn runtime_idle_to_active_transition_preserves_signal2_agent_detection_for_uncha
             .map(|s| s.detected_agent),
         Some(DetectedAgentKind::ClaudeCode)
     );
-    Ok(())
-}
-
-#[test]
-fn runtime_seeded_persisted_session_preserves_title_on_restart_and_honors_later_rename()
--> Result<(), CoreError> {
-    let mut runtime = build_sim_runtime()?;
-    let devbox_id = HostId::new("devbox");
-    runtime.register_host(Host::remote_ssh(
-        devbox_id.clone(),
-        "Dev Box",
-        "dev@devbox.example.com",
-    ))?;
-    let ip_host_id = HostId::new("tailscale-ip");
-    runtime.register_host(Host::remote_ssh(
-        ip_host_id.clone(),
-        "Tailscale IP",
-        "100.64.0.10",
-    ))?;
-
-    let adopted_id = runtime.adopt_session(&devbox_id, "Frontend Tab".into(), None)?;
-    runtime
-        .session_backend_mut()
-        .spawn_session(owo_mux_core::SessionSpawnConfig {
-            session_id: adopted_id,
-            host_id: devbox_id.clone(),
-            title: Some("Frontend Tab".into()),
-            program: None,
-            args: Vec::new(),
-            working_directory: None,
-            initial_size: TerminalSize::new(40, 10, 8, 16)?,
-        })?;
-    runtime.session_backend_mut().set_liveness(
-        adopted_id,
-        Some(SessionProcessLiveness {
-            foreground_job_active: true,
-        }),
-    )?;
-    runtime
-        .session_backend_mut()
-        .set_foreground_command(adopted_id, Some("node".into()))?;
-    runtime
-        .session_backend_mut()
-        .set_pane_title(adopted_id, Some("✳ Claude Code".into()))?;
-    runtime.seed_terminal_title_baseline(adopted_id, "✳ Claude Code");
-
-    let first_poll = runtime.pump_events_detailed_at(500)?;
-    assert!(first_poll.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(adopted_id)
-            .map(|s| s.detected_agent),
-        Some(DetectedAgentKind::ClaudeCode)
-    );
-    assert_eq!(
-        runtime
-            .controller()
-            .session(adopted_id)
-            .map(|s| s.title.as_str()),
-        Some("Frontend Tab")
-    );
-
-    runtime
-        .session_backend_mut()
-        .set_pane_title(adopted_id, Some("⠋ ✳ Claude Code".into()))?;
-    let spinner_poll = runtime.pump_events_detailed_at(1_000)?;
-    assert!(!spinner_poll.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(adopted_id)
-            .map(|s| s.title.as_str()),
-        Some("Frontend Tab")
-    );
-
-    runtime
-        .session_backend_mut()
-        .set_pane_title(adopted_id, Some("devbox".into()))?;
-    let fqdn_alias_poll = runtime.pump_events_detailed_at(1_500)?;
-    assert!(!fqdn_alias_poll.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(adopted_id)
-            .map(|s| s.title.as_str()),
-        Some("Frontend Tab")
-    );
-
-    runtime
-        .session_backend_mut()
-        .set_pane_title(adopted_id, Some("Checkout Flow".into()))?;
-    let live_rename_poll = runtime.pump_events_detailed_at(2_000)?;
-    assert!(live_rename_poll.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(adopted_id)
-            .map(|s| s.title.as_str()),
-        Some("Checkout Flow")
-    );
-
-    let ip_session =
-        runtime.spawn_session(&ip_host_id, "ip:shell".into(), None, Vec::new(), None)?;
-    runtime
-        .session_backend_mut()
-        .set_pane_title(ip_session, Some("100".into()))?;
-    let ip_label_poll = runtime.pump_events_detailed_at(2_500)?;
-    assert!(ip_label_poll.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(ip_session)
-            .map(|s| s.title.as_str()),
-        Some("100")
-    );
+    assert_eq!(session_title(&runtime, session_id).as_deref(), Some("zsh"));
     Ok(())
 }
 
@@ -2071,7 +1730,7 @@ fn dirty_tracking_backend_skips_clean_idle_metadata_sweeps_and_reads_single_snap
         .ok_or(CoreError::UnknownSession(session_id))?;
     assert_eq!(session.working_directory.as_deref(), Some("/workspace/app"));
     assert_eq!(session.detected_agent, DetectedAgentKind::ClaudeCode);
-    assert_eq!(session.title, "Build Refactor");
+    assert_eq!(session.title, "idle");
 
     for step in 12..=20_u64 {
         let idle_again = runtime.pump_events_detailed_at(step * 1_000)?;
@@ -2085,13 +1744,13 @@ fn dirty_tracking_backend_skips_clean_idle_metadata_sweeps_and_reads_single_snap
         .inner
         .push_output(session_id, b"\x1b]2;Live OSC Title\x07".to_vec())?;
     let osc_outcome = runtime.pump_events_detailed_at(21_000)?;
-    assert!(osc_outcome.chrome_dirty);
+    assert!(!osc_outcome.chrome_dirty);
     assert_eq!(
         runtime
             .controller()
             .session(session_id)
             .map(|s| s.title.as_str()),
-        Some("Live OSC Title")
+        Some("idle")
     );
     assert_eq!(runtime.session_backend().snapshot_calls.get(), 1);
     Ok(())
@@ -3072,58 +2731,8 @@ fn non_zero_exit_populates_error_message_and_preserves_specific_backend_error()
 }
 
 #[test]
-fn parse_rename_slash_command_handles_valid_whitespace_quotes_control_chars_and_clamping() {
-    use owo_mux_core::parse_rename_slash_command;
-
-    assert_eq!(
-        parse_rename_slash_command("/rename Fix auth flow"),
-        Some("Fix auth flow".to_string())
-    );
-    assert_eq!(
-        parse_rename_slash_command("  /RENAME   Fix auth flow  "),
-        Some("Fix auth flow".to_string())
-    );
-    assert_eq!(
-        parse_rename_slash_command("/rename \"Quoted Title\""),
-        Some("Quoted Title".to_string())
-    );
-    assert_eq!(
-        parse_rename_slash_command("/rename 'Single Quoted'"),
-        Some("Single Quoted".to_string())
-    );
-    assert_eq!(
-        parse_rename_slash_command("/rename Fix\x07\x00auth\tflow"),
-        Some("Fixauth flow".to_string())
-    );
-
-    let overlong = format!("/rename {}", "a".repeat(MAX_SESSION_TITLE_CHARS + 12));
-    assert_eq!(
-        parse_rename_slash_command(&overlong).map(|s| s.chars().count()),
-        Some(MAX_SESSION_TITLE_CHARS)
-    );
-
-    for ignored in [
-        "",
-        "/rename",
-        "/rename   ",
-        "/rename \"   \"",
-        "/rename \x07\x1b",
-        "/rename-tab foo",
-        "/renamed foo",
-        "echo /rename foo",
-        "/clear",
-    ] {
-        assert_eq!(
-            parse_rename_slash_command(ignored),
-            None,
-            "expected {ignored:?} to be ignored"
-        );
-    }
-}
-
-#[test]
-fn runtime_terminal_rename_slash_command_renames_capable_agent_session_and_ignores_plain_shell()
--> Result<(), CoreError> {
+fn runtime_pty_rename_slash_command_never_renames_agent_or_shell_session() -> Result<(), CoreError>
+{
     let mut runtime = build_sim_runtime()?;
     let agent_session = runtime.spawn_local_session("claude".into(), None)?;
     runtime
@@ -3138,44 +2747,14 @@ fn runtime_terminal_rename_slash_command_renames_capable_agent_session_and_ignor
         Some(DetectedAgentKind::ClaudeCode)
     );
 
-    // Type `/rename Fix authx` + Backspace + ` flow` + Enter across multiple chunks.
-    runtime.send_raw_input(agent_session, b"/rename Fix authx")?;
-    runtime.send_raw_input(agent_session, &[0x7f])?;
-    runtime.send_raw_input(agent_session, b" flow\r")?;
-
+    runtime.send_raw_input(agent_session, b"/rename Fix auth flow\r")?;
     assert_eq!(
         session_title(&runtime, agent_session).as_deref(),
-        Some("Fix auth flow")
+        Some("claude")
     );
-    assert_eq!(session_user_named(&runtime, agent_session), Some(true));
+    assert_eq!(session_user_named(&runtime, agent_session), Some(false));
 
-    // Bracketed-paste `/rename` + Enter also works and pins against later OSC titles.
-    runtime.send_raw_input(
-        agent_session,
-        b"\x1b[200~/rename Pasted Name\x1b[201~\r",
-    )?;
-    assert_eq!(
-        session_title(&runtime, agent_session).as_deref(),
-        Some("Pasted Name")
-    );
-    runtime
-        .session_backend_mut()
-        .push_output(agent_session, b"\x1b]2;Transient Agent Title\x07".to_vec())?;
-    runtime.pump_events_detailed_at(1_000)?;
-    assert_eq!(
-        session_title(&runtime, agent_session).as_deref(),
-        Some("Pasted Name")
-    );
-
-    // Plain shell session ignores `/rename` so shell input never mutates the sidebar name.
     let shell_session = runtime.spawn_local_session("zsh".into(), None)?;
-    assert_eq!(
-        runtime
-            .controller()
-            .session(shell_session)
-            .map(|s| s.detected_agent),
-        Some(DetectedAgentKind::Shell)
-    );
     runtime.send_raw_input(shell_session, b"/rename Should Ignore\r")?;
     assert_eq!(
         session_title(&runtime, shell_session).as_deref(),
@@ -3232,222 +2811,71 @@ fn helper_stays_docked_when_idle_and_marks_pty_exited_only_on_process_exit()
 }
 
 #[test]
-fn runtime_filters_isp_bare_hostnames_on_both_osc_and_tmux_pane_titles() -> Result<(), CoreError> {
-    let mut runtime = build_sim_runtime()?;
-    let session_id = runtime.spawn_local_session("zsh".into(), None)?;
-
-    let bare_hostnames = [
-        "workstation.attlocal.net",
-        "macmini.home",
-        "gateway.fios-router.home",
-        "nas.fritz.box",
-        "worker.localnet",
-        "printer.home.local",
-        "devbox.corp",
-    ];
-
-    for (idx, hostname) in bare_hostnames.iter().enumerate() {
-        let osc = format!("\x1b]2;{hostname}\x07");
-        runtime
-            .session_backend_mut()
-            .push_output(session_id, osc.into_bytes())?;
-        let osc_poll = runtime.pump_events_detailed_at(500 + (idx as u64) * 100)?;
-        assert!(
-            !osc_poll.chrome_dirty,
-            "OSC title `{hostname}` must be filtered as bare hostname"
-        );
-        assert_eq!(session_title(&runtime, session_id).as_deref(), Some("zsh"));
-
-        runtime
-            .session_backend_mut()
-            .set_pane_title(session_id, Some((*hostname).into()))?;
-        let pane_poll = runtime.pump_events_detailed_at(2_000 + (idx as u64) * 500)?;
-        assert!(
-            !pane_poll.chrome_dirty,
-            "tmux pane_title `{hostname}` must be filtered as bare hostname"
-        );
-        assert_eq!(session_title(&runtime, session_id).as_deref(), Some("zsh"));
-    }
-
-    // Real non-hostname OSC title still applies when unnamed.
-    runtime
-        .session_backend_mut()
-        .push_output(session_id, b"\x1b]2;Auth Refactor\x07".to_vec())?;
-    let real_poll = runtime.pump_events_detailed_at(10_000)?;
-    assert!(real_poll.chrome_dirty);
-    assert_eq!(
-        session_title(&runtime, session_id).as_deref(),
-        Some("Auth Refactor")
-    );
-
-    // Subsequent bare-hostname OSC 0/2 cannot clobber the real title either.
-    runtime
-        .session_backend_mut()
-        .push_output(session_id, b"\x1b]0;workstation.attlocal.net\x07".to_vec())?;
-    let clobber_poll = runtime.pump_events_detailed_at(10_500)?;
-    assert!(!clobber_poll.chrome_dirty);
-    assert_eq!(
-        session_title(&runtime, session_id).as_deref(),
-        Some("Auth Refactor")
-    );
-    Ok(())
-}
-
-#[test]
-fn runtime_auto_names_unnamed_generic_sessions_from_working_directory_and_skips_home_and_root()
--> Result<(), CoreError> {
+fn runtime_working_directory_changes_update_cwd_without_renaming_sessions() -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
     let mini_id = HostId::new("mini");
     runtime.register_host(Host::remote_ssh(mini_id.clone(), "Mac mini", "mini"))?;
 
     let zsh_session = runtime.spawn_local_session("zsh".into(), None)?;
-    let zsh_num_session = runtime.spawn_local_session("zsh #2".into(), None)?;
-    let mini_num_session =
-        runtime.spawn_session(&mini_id, "mini #2".into(), None, Vec::new(), None)?;
-    let local_num_session = runtime.spawn_local_session("Local #3".into(), None)?;
-    let terminal_session = runtime.spawn_local_session("Terminal".into(), None)?;
-    let bare_host_session =
-        runtime.spawn_local_session("workstation.attlocal.net".into(), None)?;
+    let mini_session = runtime.spawn_session(&mini_id, "mini #2".into(), None, Vec::new(), None)?;
     let pinned_session = runtime.spawn_local_session("zsh".into(), None)?;
     runtime.rename_session(pinned_session, "Pinned Tab".into())?;
-    let custom_unpinned_session = runtime.spawn_local_session("codex".into(), None)?;
 
-    // Root and $HOME-like directories must be skipped for auto-naming.
-    for (at_ms, osc7) in [
-        (500, b"\x1b]7;file://local/\x07".to_vec()),
-        (600, b"\x1b]7;file://local/Users/tester\x07".to_vec()),
-        (700, b"\x1b]7;file://local/home/ubuntu\x07".to_vec()),
-    ] {
-        runtime
-            .session_backend_mut()
-            .push_output(zsh_session, osc7)?;
-        runtime.pump_events_detailed_at(at_ms)?;
-        assert_eq!(
-            session_title(&runtime, zsh_session).as_deref(),
-            Some("zsh")
-        );
-    }
-
-    // Real project CWD auto-names generic placeholder sessions while keeping user_named = false.
     runtime.session_backend_mut().push_output(
         zsh_session,
         b"\x1b]7;file://local/Volumes/Data/workspace/owo-mux\x07".to_vec(),
     )?;
     runtime
         .session_backend_mut()
-        .set_working_directory(zsh_num_session, Some("/Users/tester/projects/api".into()))?;
-    runtime
-        .session_backend_mut()
-        .set_working_directory(mini_num_session, Some("/home/ubuntu/wsd".into()))?;
-    runtime
-        .session_backend_mut()
-        .set_working_directory(local_num_session, Some("/workspace/blog".into()))?;
-    runtime
-        .session_backend_mut()
-        .set_working_directory(terminal_session, Some("/workspace/snake".into()))?;
-    runtime
-        .session_backend_mut()
-        .set_working_directory(bare_host_session, Some("/workspace/dnd".into()))?;
+        .set_working_directory(mini_session, Some("/home/ubuntu/wsd".into()))?;
     runtime
         .session_backend_mut()
         .set_working_directory(pinned_session, Some("/workspace/ignored".into()))?;
-    runtime
-        .session_backend_mut()
-        .set_working_directory(custom_unpinned_session, Some("/workspace/ignored".into()))?;
 
     let outcome = runtime.pump_events_detailed_at(2_000)?;
     assert!(outcome.chrome_dirty);
 
     assert_eq!(
-        session_title(&runtime, zsh_session).as_deref(),
-        Some("owo-mux")
+        runtime
+            .controller()
+            .session(zsh_session)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/Volumes/Data/workspace/owo-mux")
     );
-    assert_eq!(session_user_named(&runtime, zsh_session), Some(false));
+    assert_eq!(session_title(&runtime, zsh_session).as_deref(), Some("zsh"));
     assert_eq!(
-        session_title(&runtime, zsh_num_session).as_deref(),
-        Some("api")
+        runtime
+            .controller()
+            .session(mini_session)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/home/ubuntu/wsd")
     );
-    assert_eq!(session_user_named(&runtime, zsh_num_session), Some(false));
     assert_eq!(
-        session_title(&runtime, mini_num_session).as_deref(),
-        Some("wsd")
+        session_title(&runtime, mini_session).as_deref(),
+        Some("mini #2")
     );
-    assert_eq!(session_user_named(&runtime, mini_num_session), Some(false));
-    assert_eq!(
-        session_title(&runtime, local_num_session).as_deref(),
-        Some("blog")
-    );
-    assert_eq!(session_title(&runtime, terminal_session).as_deref(), Some("snake"));
-    assert_eq!(session_title(&runtime, bare_host_session).as_deref(), Some("dnd"));
     assert_eq!(
         session_title(&runtime, pinned_session).as_deref(),
         Some("Pinned Tab")
     );
-    assert_eq!(
-        session_title(&runtime, custom_unpinned_session).as_deref(),
-        Some("codex")
-    );
-
-    // Unnamed CWD-derived session can still be renamed by an agent OSC title later.
-    runtime
-        .session_backend_mut()
-        .push_output(zsh_session, b"\x1b]2;Claude Code\x07".to_vec())?;
-    runtime.pump_events_detailed_at(2_500)?;
-    assert_eq!(
-        session_title(&runtime, zsh_session).as_deref(),
-        Some("Claude Code")
-    );
-    assert_eq!(session_user_named(&runtime, zsh_session), Some(false));
     Ok(())
 }
 
 #[test]
-fn title_helpers_classify_custom_tmux_windows_generic_placeholders_and_cwd_basenames() {
+fn initial_title_helpers_classify_generic_shells_and_cwd_basenames() {
     use owo_mux_core::{
-        auto_session_title_from_working_directory_with_home, is_bare_hostname_title,
-        is_custom_tmux_window_name, is_generic_placeholder_title, resolve_created_session_title,
+        auto_session_title_from_working_directory_with_home, is_generic_shell_title,
+        resolve_created_session_title,
     };
-
-    let local_host = Host::local(HostId::new("local"), "Local");
-    let mini_host = Host::remote_ssh(HostId::new("mini"), "Mac mini", "mini");
 
     for generic_shell in ["zsh", "bash", "sh", "fish", "tcsh", "dash", "tmux", "login"] {
         assert!(
-            !is_custom_tmux_window_name(generic_shell, Some(&local_host)),
-            "{generic_shell} must not be treated as custom window_name"
+            is_generic_shell_title(generic_shell),
+            "{generic_shell} must be classified as a generic shell title"
         );
     }
-    assert!(!is_custom_tmux_window_name("", Some(&local_host)));
-    assert!(!is_custom_tmux_window_name("   ", Some(&local_host)));
-    assert!(!is_custom_tmux_window_name("mini #2", Some(&mini_host)));
-    assert!(!is_custom_tmux_window_name("Local #3", Some(&local_host)));
-    assert!(!is_custom_tmux_window_name(
-        "workstation.attlocal.net",
-        Some(&local_host)
-    ));
-    assert!(!is_custom_tmux_window_name("mini", Some(&mini_host)));
-
-    assert!(is_custom_tmux_window_name("api", Some(&local_host)));
-    assert!(is_custom_tmux_window_name("Auth Refactor", Some(&mini_host)));
-    assert!(is_custom_tmux_window_name("Issue #608", Some(&local_host)));
-
-    assert!(is_generic_placeholder_title("zsh #2", Some(&local_host)));
-    assert!(is_generic_placeholder_title("mini #4", Some(&mini_host)));
-    assert!(is_generic_placeholder_title("Local #1", Some(&local_host)));
-    assert!(is_generic_placeholder_title("Terminal", Some(&local_host)));
-    assert!(is_generic_placeholder_title("owo-mux:zsh", Some(&mini_host)));
-    assert!(!is_generic_placeholder_title("owo-mux", Some(&local_host)));
-
-    assert!(is_bare_hostname_title(
-        "workstation.attlocal.net",
-        Some(&local_host)
-    ));
-    assert!(is_bare_hostname_title("router.fios-router.home", None));
-    assert!(is_bare_hostname_title("nas.fritz.box", None));
-    assert!(is_bare_hostname_title("box.localnet", None));
-    assert!(is_bare_hostname_title("printer.home.local", None));
-    assert!(is_bare_hostname_title("laptop.corp", None));
-    assert!(is_bare_hostname_title("node.home", None));
+    assert!(!is_generic_shell_title("api"));
+    assert!(!is_generic_shell_title("Auth Refactor"));
 
     assert_eq!(
         auto_session_title_from_working_directory_with_home("/", Some("/var/home/dev")),
