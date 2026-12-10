@@ -3097,8 +3097,9 @@ impl CockpitShell {
             }
             ControlCommand::SelectSpeakTab { tab } => {
                 let panel_tab = match tab {
-                    SpeakTabTarget::All => crate::panels::SpeakFilterTab::All,
-                    SpeakTabTarget::Dictations => crate::panels::SpeakFilterTab::Dictations,
+                    SpeakTabTarget::All | SpeakTabTarget::Dictations => {
+                        crate::panels::SpeakFilterTab::Dictation
+                    }
                     SpeakTabTarget::Meetings => crate::panels::SpeakFilterTab::Meetings,
                     SpeakTabTarget::Snippets => crate::panels::SpeakFilterTab::Snippets,
                 };

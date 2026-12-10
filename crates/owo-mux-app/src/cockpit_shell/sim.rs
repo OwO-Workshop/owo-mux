@@ -982,7 +982,7 @@ impl CockpitShell {
         self.transcripts_panel.selected_detail = None;
         self.transcripts_panel.unavailable_message = None;
         self.transcripts_panel.security_error = None;
-        self.transcripts_panel.filter_tab = SpeakFilterTab::All;
+        self.transcripts_panel.filter_tab = SpeakFilterTab::Dictation;
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
         cx.notify();
     }

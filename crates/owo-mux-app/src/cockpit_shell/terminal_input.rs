@@ -1,7 +1,8 @@
 use super::*;
 use gpui::{KeyUpEvent, Modifiers};
 use owo_mux_core::{
-    KITTY_FLAG_REPORT_ALL_KEYS, KITTY_FLAG_REPORT_EVENTS, TerminalKeyAction, TerminalKeyEvent,
+    CmdODoubleTapOutcome, KITTY_FLAG_REPORT_ALL_KEYS, KITTY_FLAG_REPORT_EVENTS, TerminalKeyAction,
+    TerminalKeyEvent,
 };
 
 /// Computes and pushes center-terminal and docked-helper drop acceptance flags into `bridge`.
@@ -2157,10 +2158,12 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if self.pending_room_join.is_some() {
+            self.transcripts_panel.cmd_o_detector.reset();
             self.handle_room_join_key_down(event, window, cx);
             return;
         }
         if self.command_palette.is_some() {
+            self.transcripts_panel.cmd_o_detector.reset();
             self.handle_command_palette_key_down(event, window, cx);
             return;
         }
@@ -2196,6 +2199,7 @@ impl CockpitShell {
             if !rename_still_valid {
                 self.sidebar_rename = None;
             } else {
+                self.transcripts_panel.cmd_o_detector.reset();
                 if modifiers.platform {
                     if is_refresh_all_shortcut(
                         keystroke.key.as_str(),
@@ -2349,6 +2353,24 @@ impl CockpitShell {
             self.toggle_debug_hud(cx);
             cx.stop_propagation();
             return;
+        }
+
+        match self.transcripts_panel.cmd_o_detector.record_key_down(
+            keystroke.key.as_str(),
+            to_key_modifiers(modifiers),
+            event.is_held,
+            self.elapsed_ms(),
+        ) {
+            CmdODoubleTapOutcome::Triggered => {
+                self.trigger_cmd_o_dictation(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            CmdODoubleTapOutcome::FirstTapArmed => {
+                cx.stop_propagation();
+                return;
+            }
+            CmdODoubleTapOutcome::Ignored => {}
         }
 
         if modifiers.platform {

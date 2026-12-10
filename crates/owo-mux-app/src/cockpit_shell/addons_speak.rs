@@ -764,10 +764,74 @@ impl CockpitShell {
         }));
     }
 
-    /// Switches the active filter tab inside the `Dictation` drawer (`All`, `Dictations`, `Meetings`, `Snippets`).
+    /// Switches the active filter tab inside the `Dictation` drawer (`Dictation`, `Meetings`, `Snippets`).
     pub(crate) fn select_speak_filter_tab(&mut self, tab: SpeakFilterTab, cx: &mut Context<Self>) {
         self.transcripts_panel.set_filter_tab(tab);
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+    }
+
+    /// Handles a `⌘O` double-tap (`⌘O ×2`) or Dictate button click: opens the Dictation drawer on the `Dictation`
+    /// sub-view and arms or stops live voice dictation without stealing focus from the active terminal.
+    pub(crate) fn trigger_cmd_o_dictation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_context_override = None;
+        self.transcripts_panel.set_filter_tab(SpeakFilterTab::Dictation);
+        if let Err(err) = self
+            .runtime
+            .select_right_drawer_tab(RightDrawerTab::Transcripts)
+        {
+            self.set_last_error("cockpit.addons_speak", err.to_string());
+        } else {
+            self.last_error = None;
+        }
+        let now_ms = self.elapsed_ms();
+        let now_listening = self.transcripts_panel.toggle_listening(now_ms);
+        if now_listening {
+            if self.should_probe_speak_bridge() {
+                self.refresh_speak_transcripts_inner(true, false, cx);
+            }
+            self.push_toast(
+                ToastRequest::new(ToastKind::Info, "Dictation listening · ⌘O ×2 to stop & insert"),
+                cx,
+            );
+        } else if let Some(draft) = self.transcripts_panel.live_preview.take() {
+            self.insert_speak_text_into_active_terminal(
+                draft,
+                "Inserted dictation into terminal",
+                cx,
+            );
+        } else {
+            self.push_toast(ToastRequest::new(ToastKind::Info, "Dictation stopped"), cx);
+        }
+        self.sync_right_drawer_side_effects(cx);
+        self.sync_modal_webview_occlusion();
+        self.focus_center_terminal(window, cx);
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        cx.notify();
+    }
+
+    /// Stops active `⌘O ×2` listening and inserts any captured live preview directly into the focused terminal.
+    pub(crate) fn stop_cmd_o_dictation_and_insert(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self.transcripts_panel.stop_listening();
+        if let Some(text) = draft {
+            self.insert_speak_text_into_active_terminal(
+                text,
+                "Inserted dictation into terminal",
+                cx,
+            );
+        } else {
+            self.push_toast(ToastRequest::new(ToastKind::Info, "Dictation stopped"), cx);
+        }
+        self.focus_center_terminal(window, cx);
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        cx.notify();
     }
 
     /// Closes the open transcript detail viewer, cancels any in-flight detail fetch, and returns to the list.
@@ -792,7 +856,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Pre-types sanitized `OwO Speak` text into the active terminal via `execute_send_keys` with `enter: false` (never auto-executing).
+    /// Pre-types sanitized `OwO Speak` text into the currently focused terminal via `execute_send_keys` with `enter: false` (never auto-executing).
     pub(crate) fn insert_speak_text_into_active_terminal(
         &mut self,
         text: String,
@@ -808,9 +872,11 @@ impl CockpitShell {
             cx.notify();
             return;
         }
-        match execute_send_keys(&mut self.runtime, None, sanitized, &[], false, true) {
+        let target_role = self.focused_terminal_role(cx);
+        let target_session = self.pane_session_id(target_role);
+        match execute_send_keys(&mut self.runtime, target_session, sanitized, &[], false, true) {
             Ok(_) => {
-                self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
+                self.mark_pane_snapshot_dirty(target_role, cx);
                 self.push_toast(ToastRequest::new(ToastKind::Success, toast_title), cx);
             }
             Err(err) => {

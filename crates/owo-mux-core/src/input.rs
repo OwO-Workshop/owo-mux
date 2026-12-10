@@ -929,3 +929,156 @@ pub fn plan_click_to_cursor_bytes(
 ) -> Option<Vec<u8>> {
     plan_logical_line_click_bytes(snapshot, target, context)
 }
+
+/// Maximum interval in milliseconds between two plain `Cmd+O` presses to trigger voice dictation.
+pub const CMD_O_DOUBLE_TAP_WINDOW_MS: u64 = 400;
+
+/// Outcome returned by [`CmdODoubleTapDetector::record_key_down`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdODoubleTapOutcome {
+    /// Key event was not a plain `Cmd+O` press (or was an OS key repeat) and did not trigger dictation.
+    Ignored,
+    /// First plain `Cmd+O` tap was recorded; waiting for a second tap within the double-tap window.
+    FirstTapArmed,
+    /// Second plain `Cmd+O` tap landed within [`CMD_O_DOUBLE_TAP_WINDOW_MS`]; trigger Dictation drawer + voice toggle.
+    Triggered,
+}
+
+/// Stateful chord detector for double-tapping plain `Cmd+O` (`⌘O ×2`) without single-`Cmd+O` misfires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CmdODoubleTapDetector {
+    pending_tap_ms: Option<u64>,
+}
+
+impl CmdODoubleTapDetector {
+    /// Returns `true` when `(key, modifiers)` is an unmodified plain `Cmd+O` chord.
+    pub fn is_plain_cmd_o(key: &str, modifiers: KeyModifiers) -> bool {
+        modifiers.platform
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && key.eq_ignore_ascii_case("o")
+    }
+
+    /// Clears any armed first-tap timestamp (e.g. when focus shifts to a modal overlay).
+    pub fn reset(&mut self) {
+        self.pending_tap_ms = None;
+    }
+
+    /// Returns `true` when a first `Cmd+O` tap is armed and still within [`CMD_O_DOUBLE_TAP_WINDOW_MS`] of `now_ms`.
+    pub fn is_armed_at(&self, now_ms: u64) -> bool {
+        self.pending_tap_ms
+            .is_some_and(|prev_ms| now_ms.saturating_sub(prev_ms) <= CMD_O_DOUBLE_TAP_WINDOW_MS)
+    }
+
+    /// Feeds one keydown event into the `Cmd+O` double-tap detector using monotonic `now_ms`.
+    ///
+    /// Ignores OS key-repeat events (`is_repeat == true`), cancels any pending first tap on any
+    /// non-`Cmd+O` keystroke, and triggers only when two distinct plain `Cmd+O` presses arrive
+    /// within [`CMD_O_DOUBLE_TAP_WINDOW_MS`].
+    pub fn record_key_down(
+        &mut self,
+        key: &str,
+        modifiers: KeyModifiers,
+        is_repeat: bool,
+        now_ms: u64,
+    ) -> CmdODoubleTapOutcome {
+        if !Self::is_plain_cmd_o(key, modifiers) {
+            self.pending_tap_ms = None;
+            return CmdODoubleTapOutcome::Ignored;
+        }
+        if is_repeat {
+            return CmdODoubleTapOutcome::Ignored;
+        }
+        if let Some(prev_ms) = self.pending_tap_ms
+            && now_ms.saturating_sub(prev_ms) <= CMD_O_DOUBLE_TAP_WINDOW_MS
+        {
+            self.pending_tap_ms = None;
+            return CmdODoubleTapOutcome::Triggered;
+        }
+        self.pending_tap_ms = Some(now_ms);
+        CmdODoubleTapOutcome::FirstTapArmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CMD_O_DOUBLE_TAP_WINDOW_MS, CmdODoubleTapDetector, CmdODoubleTapOutcome, KeyModifiers,
+    };
+
+    fn cmd_only() -> KeyModifiers {
+        KeyModifiers {
+            platform: true,
+            ..KeyModifiers::default()
+        }
+    }
+
+    #[test]
+    fn cmd_o_double_tap_triggers_within_window_and_resets() {
+        let mut detector = CmdODoubleTapDetector::default();
+        assert_eq!(
+            detector.record_key_down("o", cmd_only(), false, 1_000),
+            CmdODoubleTapOutcome::FirstTapArmed
+        );
+        assert!(detector.is_armed_at(1_200));
+        assert_eq!(
+            detector.record_key_down("O", cmd_only(), false, 1_000 + CMD_O_DOUBLE_TAP_WINDOW_MS),
+            CmdODoubleTapOutcome::Triggered
+        );
+        assert!(!detector.is_armed_at(1_000 + CMD_O_DOUBLE_TAP_WINDOW_MS));
+        assert_eq!(
+            detector.record_key_down("o", cmd_only(), false, 1_500),
+            CmdODoubleTapOutcome::FirstTapArmed
+        );
+    }
+
+    #[test]
+    fn cmd_o_single_tap_timeout_and_repeats_never_misfire() {
+        let mut detector = CmdODoubleTapDetector::default();
+        assert_eq!(
+            detector.record_key_down("o", cmd_only(), false, 1_000),
+            CmdODoubleTapOutcome::FirstTapArmed
+        );
+        assert_eq!(
+            detector.record_key_down("o", cmd_only(), true, 1_050),
+            CmdODoubleTapOutcome::Ignored
+        );
+        assert_eq!(
+            detector.record_key_down(
+                "o",
+                cmd_only(),
+                false,
+                1_000 + CMD_O_DOUBLE_TAP_WINDOW_MS + 1,
+            ),
+            CmdODoubleTapOutcome::FirstTapArmed
+        );
+    }
+
+    #[test]
+    fn cmd_o_intervening_key_or_extra_modifiers_cancel_pending_tap() {
+        let mut detector = CmdODoubleTapDetector::default();
+        assert_eq!(
+            detector.record_key_down("o", cmd_only(), false, 1_000),
+            CmdODoubleTapOutcome::FirstTapArmed
+        );
+        assert_eq!(
+            detector.record_key_down("k", cmd_only(), false, 1_100),
+            CmdODoubleTapOutcome::Ignored
+        );
+        assert_eq!(
+            detector.record_key_down("o", cmd_only(), false, 1_200),
+            CmdODoubleTapOutcome::FirstTapArmed
+        );
+        let cmd_shift = KeyModifiers {
+            platform: true,
+            shift: true,
+            ..KeyModifiers::default()
+        };
+        assert_eq!(
+            detector.record_key_down("o", cmd_shift, false, 1_250),
+            CmdODoubleTapOutcome::Ignored
+        );
+        assert!(!detector.is_armed_at(1_260));
+    }
+}
