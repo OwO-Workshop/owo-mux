@@ -1,26 +1,19 @@
-use std::rc::Rc;
-
-use gpui::{Context, FontWeight, MouseButton, canvas, div, prelude::*, px, rgb};
+use gpui::{Context, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb};
 use owo_mux_core::{CockpitController, SessionStatus, ThemeColors};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::sidebar::HELPER_ACCENT_PURPLE;
-use crate::panels::{simple_tooltip_builder, status_color};
-use crate::terminal_canvas::{ShapedRowCache, paint_terminal_snapshot};
+use crate::panels::{TerminalPane, simple_tooltip_builder, status_color};
 
-/// Props for the docked always-on `OwO Helper` Right Panel body (`#515`).
+/// Props for the docked always-on `OwO Helper` Right Panel body (`#515`, `#618`).
 pub(crate) struct HelperPanelProps {
-    /// True when keyboard input is currently routed to the docked Helper PTY and the window is focused.
-    pub(crate) is_focused: bool,
-    /// True while a native AppKit drag is hovering over the docked Helper terminal pane.
-    pub(crate) drag_hover_active: bool,
-    /// Active terminal background color from user terminal settings.
-    pub(crate) terminal_bg: u32,
+    /// Unified GPUI terminal pane entity hosting the docked Helper PTY.
+    pub(crate) pane: Entity<TerminalPane>,
 }
 
 /// Renders the docked always-on `OwO Helper` panel inside the Right Drawer:
 /// compact header (`OwO Helper`, `+` fresh session button, `Open Control` button)
-/// and the live Helper PTY canvas.
+/// wrapping the unified `Entity<TerminalPane>`.
 pub(crate) fn render_helper_context_panel(
     controller: &CockpitController,
     props: HelperPanelProps,
@@ -162,82 +155,7 @@ pub(crate) fn render_helper_context_panel(
         );
 
     let body = if helper_running {
-        let shell_entity = cx.entity().clone();
-        let is_focused = props.is_focused;
-        let terminal_surface = canvas(
-            move |bounds, window, cx| {
-                shell_entity.update(cx, |shell, cx| {
-                    let cell_width = shell.cached_or_measure_cell_width(window);
-                    let (session_id, snapshot) =
-                        shell.resize_and_snapshot_helper(bounds, f32::from(cell_width), cx);
-                    let render_config = shell.active_terminal_render_config();
-                    let shaped_row_cache = Rc::clone(&shell.shaped_row_cache);
-                    (
-                        cell_width,
-                        session_id,
-                        snapshot,
-                        render_config,
-                        shaped_row_cache,
-                    )
-                })
-            },
-            move |bounds,
-                  (cell_width, session_id, snapshot, render_config, shaped_row_cache),
-                  window,
-                  cx| {
-                if let Some(snapshot) = snapshot {
-                    let mut fallback_cache = ShapedRowCache::new();
-                    let mut borrowed_cache = shaped_row_cache.try_borrow_mut().ok();
-                    let active_cache = borrowed_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
-                    paint_terminal_snapshot(
-                        bounds,
-                        session_id,
-                        &snapshot,
-                        colors,
-                        &render_config,
-                        cell_width,
-                        is_focused,
-                        None,
-                        None,
-                        None,
-                        active_cache,
-                        window,
-                        cx,
-                    );
-                }
-            },
-        )
-        .size_full();
-
-        div()
-            .id("right-drawer-helper-terminal")
-            .flex_1()
-            .w_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(rgb(props.terminal_bg))
-            .border_1()
-            .border_color(rgb(if props.drag_hover_active {
-                colors.border_accent
-            } else if props.is_focused {
-                HELPER_ACCENT_PURPLE
-            } else {
-                props.terminal_bg
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|shell, _, window, cx| {
-                    cx.stop_propagation();
-                    shell.focus_docked_helper_pane(window, cx);
-                }),
-            )
-            .on_scroll_wheel(cx.listener(|shell, event, _window, cx| {
-                cx.stop_propagation();
-                shell.handle_helper_scroll_wheel(event, cx);
-            }))
-            .child(terminal_surface)
-            .into_any_element()
+        props.pane.into_any_element()
     } else {
         let exited_helper = controller
             .sessions()
