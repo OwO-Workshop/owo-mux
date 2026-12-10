@@ -4,9 +4,9 @@ use crate::agent_detect::DetectedAgentKind;
 use crate::agents::is_valid_agent_id;
 use crate::domain::{
     Buddy, BuddyId, BuddySpecies, ExternalAppTarget, Host, HostId, KeepAliveState, Panel, PanelId,
-    PanelSlot, RightDrawerTab, Session, SessionFolder, SessionId, SessionIndicator, SessionStatus,
-    SessionTelemetry,
-    Ticket, TicketId, TicketState, sanitize_folder_name, validate_external_app_subtitle,
+    PanelSlot, RightDrawerTab, Session, SessionFolder, SessionId, SessionIndicator,
+    SessionShareMode, SessionStatus, SessionTelemetry, Ticket, TicketId, TicketState,
+    sanitize_folder_name, validate_external_app_subtitle,
 };
 use crate::error::CoreError;
 use crate::owo_ui::{MuxBuiltInSurface, OwOUiWebViewTarget};
@@ -619,6 +619,7 @@ impl CockpitController {
             working_directory,
             status: SessionStatus::Running,
             indicator: SessionIndicator::None,
+            share_mode: SessionShareMode::None,
             error_message: None,
             buddy_id,
             linked_ticket_id: None,
@@ -788,6 +789,7 @@ impl CockpitController {
             working_directory: None,
             status: SessionStatus::Running,
             indicator: SessionIndicator::None,
+            share_mode: SessionShareMode::None,
             error_message: None,
             buddy_id,
             linked_ticket_id: None,
@@ -1211,6 +1213,24 @@ impl CockpitController {
             .ok_or(CoreError::UnknownSession(session_id))?;
         session.indicator = indicator;
         Ok(())
+    }
+
+    /// Updates a Session's active external PTY share mode (`None`, `Watch`, or `Drive`), returning `true` when it changed.
+    pub fn set_session_share_mode(
+        &mut self,
+        session_id: SessionId,
+        share_mode: SessionShareMode,
+    ) -> Result<bool, CoreError> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        if session.share_mode == share_mode {
+            return Ok(false);
+        }
+        session.share_mode = share_mode;
+        Ok(true)
     }
 
     /// Records or clears the retained error message for `session_id`.

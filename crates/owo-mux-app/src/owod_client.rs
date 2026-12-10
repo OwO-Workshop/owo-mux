@@ -601,7 +601,13 @@ pub fn map_ctl_theme_preset(preset: CtlThemePreset) -> Option<ThemePreset> {
     }
 }
 
-fn default_approvals_dir() -> Option<PathBuf> {
+/// Resolves the default Pillar 5 on-disk approvals directory (`~/.owo/approvals`), respecting `OWO_APPROVALS_DIR` when set.
+pub(crate) fn default_approvals_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("OWO_APPROVALS_DIR")
+        && !override_dir.is_empty()
+    {
+        return Some(PathBuf::from(override_dir));
+    }
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(APPROVALS_RELATIVE_DIR))
 }
 
@@ -1786,6 +1792,66 @@ fn verify_and_consume_approval_token(
     )))
 }
 
+/// Verifies and consumes a single-use Pillar 5 `approval_id` for `ctl/pty_stream_attach` scoped to `(session_id, mode)`.
+pub(crate) fn verify_and_consume_pty_stream_approval(
+    token: &str,
+    session_id: owo_mux_core::SessionId,
+    mode: owo_mux_core::PtyStreamMode,
+    approvals: &Arc<Mutex<McpApprovalQueue>>,
+    approvals_dir: Option<&Path>,
+    consumed_tokens: &Mutex<HashSet<String>>,
+) -> Result<(), String> {
+    if !is_valid_approval_id(token) {
+        return Err("invalid approval_id format".into());
+    }
+    let mut consumed = consumed_tokens
+        .lock()
+        .map_err(|_| "approval token ledger unavailable".to_string())?;
+    if consumed.contains(token) {
+        return Err("approval_id already consumed (single-use)".into());
+    }
+
+    let now_ms = current_epoch_ms();
+    let full_command = "mux.pty_stream_attach";
+    let action = "pty_stream_attach";
+    let mut raw_arguments = Map::new();
+    raw_arguments.insert("mode".into(), Value::String(mode.as_str().into()));
+    raw_arguments.insert(
+        "session_id".into(),
+        Value::Number(serde_json::Number::from(session_id.raw())),
+    );
+    let expected_args_json = serde_json::to_string(&raw_arguments)
+        .map_err(|err| format!("failed serializing pty_stream_attach approval args: {err}"))?;
+    let expected_args_preview = format_args_preview(&expected_args_json);
+
+    if let Ok(mut queue) = approvals.lock()
+        && let Some(card) = queue.get_at(token, now_ms)
+        && card.status == ApprovalStatus::Approved
+        && card.expires_at_epoch_ms > now_ms
+        && approval_matches_command(&card.tool, full_command, action)
+        && card
+            .diff_lines
+            .iter()
+            .any(|line| line == &expected_args_preview)
+    {
+        consumed.insert(token.to_owned());
+        return Ok(());
+    }
+
+    if let Some(dir) = approvals_dir {
+        match verify_on_disk_approval(dir, token, full_command, action, &raw_arguments, now_ms) {
+            Ok(true) => {
+                consumed.insert(token.to_owned());
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(err) => return Err(err.message),
+        }
+    }
+
+    Err("approval_id is missing, unapproved, expired, or mismatched for (session_id, mode)".into())
+}
+
 fn format_args_preview(raw_json: &str) -> String {
     let truncated: String = raw_json.chars().take(240).collect();
     if raw_json.chars().count() > 240 {
@@ -1799,6 +1865,7 @@ fn approval_matches_command(recorded_tool: &str, full_command: &str, action: &st
     recorded_tool == full_command
         || recorded_tool == action
         || recorded_tool.strip_prefix("owo_mux_") == Some(action)
+        || recorded_tool.strip_prefix("ctl/") == Some(action)
 }
 
 fn current_euid() -> u32 {

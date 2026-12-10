@@ -1825,6 +1825,43 @@ pub(super) fn recording_indicator_opacity(now_ms: u64) -> f32 {
 }
 
 /// Renders a pulsing red (`colors.status_error`) top-left corner `●` dot when `SessionIndicator::Recording` is active.
+/// Returns the theme accent color for an active `SessionShareMode` (`context_warn` amber for `Watch`, `status_error` red for `Drive`).
+fn share_mode_badge_color(
+    share_mode: &owo_mux_core::SessionShareMode,
+    colors: ThemeColors,
+) -> Option<u32> {
+    match share_mode {
+        owo_mux_core::SessionShareMode::None => None,
+        owo_mux_core::SessionShareMode::Watch { .. } => Some(colors.context_warn),
+        owo_mux_core::SessionShareMode::Drive { .. } => Some(colors.status_error),
+    }
+}
+
+/// Renders the compact Sidebar `SHARED: WATCH · <peer>` (amber) / `SHARED: DRIVE · <peer>` (red) badge when shared.
+fn render_sidebar_share_badge(
+    share_mode: &owo_mux_core::SessionShareMode,
+    colors: ThemeColors,
+) -> Option<AnyElement> {
+    let label = share_mode.badge_text()?;
+    let accent = share_mode_badge_color(share_mode, colors)?;
+    let fg = theme::contrasting_foreground_for_bg(accent);
+    Some(
+        div()
+            .mt(px(2.0))
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(3.0))
+            .bg(rgb(accent))
+            .text_color(rgb(fg))
+            .text_size(px(9.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(label)
+            .into_any_element(),
+    )
+}
+
 fn render_recording_indicator_dot(
     row_bg_hex: u32,
     inset_px: f32,
@@ -3344,7 +3381,11 @@ pub(crate) fn render_sidebar_panel(
             .min_w_0()
             .overflow_hidden()
             .child(title_element)
-            .child(render_sidebar_row_subtitle(subtitle, colors));
+            .child(render_sidebar_row_subtitle(subtitle, colors))
+            .when_some(
+                render_sidebar_share_badge(&session.share_mode, colors),
+                |el, badge| el.child(badge),
+            );
 
         let is_dragged_item =
             active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
@@ -6073,6 +6114,7 @@ mod tests {
             working_directory: None,
             status: SessionStatus::Running,
             indicator: owo_mux_core::SessionIndicator::None,
+            share_mode: owo_mux_core::SessionShareMode::None,
             error_message: None,
             buddy_id: owo_mux_core::BuddyId::new(id),
             linked_ticket_id: None,
@@ -6295,5 +6337,30 @@ mod tests {
             "recording indicator dot must be defined and rendered in expanded (buddy + ring) and condensed modes"
         );
         Ok(())
+    }
+
+    #[test]
+    fn share_mode_badge_color_maps_watch_amber_and_drive_red() {
+        let colors = ThemeColors::default();
+        assert_eq!(
+            super::share_mode_badge_color(&owo_mux_core::SessionShareMode::None, colors),
+            None
+        );
+        assert_eq!(
+            super::share_mode_badge_color(
+                &owo_mux_core::SessionShareMode::Watch {
+                    peer_label: Some("alice".into()),
+                },
+                colors,
+            ),
+            Some(colors.context_warn)
+        );
+        assert_eq!(
+            super::share_mode_badge_color(
+                &owo_mux_core::SessionShareMode::Drive { peer_label: None },
+                colors,
+            ),
+            Some(colors.status_error)
+        );
     }
 }

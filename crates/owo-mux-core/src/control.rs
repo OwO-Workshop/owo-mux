@@ -31,7 +31,8 @@ use crate::debug_perf::{DEBUG_MODE_REQUIRED_ERROR, run_debug_benchmark_suite};
 use crate::domain::{ArtifactTarget, Host};
 use crate::domain::{
     ExternalAppTarget, HostId, HostKind, Panel, PanelSlot, RightDrawerTab, Session, SessionId,
-    SessionIndicator, SessionStatus, Ticket, TicketId, TicketState, validate_external_app_subtitle,
+    SessionIndicator, SessionShareMode, SessionStatus, Ticket, TicketId, TicketState,
+    validate_external_app_subtitle,
 };
 use crate::error::CoreError;
 use crate::ghostty_config::{
@@ -44,7 +45,7 @@ use crate::host_config::{
 };
 use crate::icon_packs::{BuddyIconId, IconPackId};
 use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
-use crate::json::{JsonValue, decode_base64, parse_json};
+use crate::json::{JsonValue, decode_base64, decode_base64_bounded, encode_base64, parse_json};
 use crate::mcp_policy::{
     ApprovalDecision, McpApprovalQueue, McpPolicyDecision, McpPolicyLoadOutcome, McpPolicyTier,
     StagedApprovalAction, StagedApprovalCard, is_valid_approval_id,
@@ -7399,6 +7400,17 @@ pub fn serialize_panels_payload(
     JsonValue::Object(root)
 }
 
+/// Serializes a Session's active external PTY share mode into a stable JSON object (`RULE-027`).
+fn serialize_session_share_mode(share_mode: &SessionShareMode) -> JsonValue {
+    let mut map = BTreeMap::new();
+    map.insert("mode".into(), JsonValue::String(share_mode.as_str().into()));
+    map.insert(
+        "peer_label".into(),
+        optional_str_to_json(share_mode.peer_label()),
+    );
+    JsonValue::Object(map)
+}
+
 /// Shared serializer for a single Session + Buddy status object (`RULE-027`).
 pub fn serialize_session_payload(
     session: &Session,
@@ -7426,6 +7438,10 @@ pub fn serialize_session_payload(
     obj.insert(
         "indicator".into(),
         JsonValue::String(session.indicator.as_str().into()),
+    );
+    obj.insert(
+        "share_mode".into(),
+        serialize_session_share_mode(&session.share_mode),
     );
     obj.insert(
         "error_message".into(),
@@ -9670,6 +9686,323 @@ pub fn encode_control_socket_request(id: i64, command: &ControlCommand) -> Strin
 /// Builds a compact JSON-RPC 2.0 `ctl/call` request line for `owo-mux ctl` over `control.sock`.
 pub fn encode_control_ctl_request(id: i64, command: &ControlCommand) -> String {
     encode_control_method_request("ctl/call", id, command)
+}
+
+/// Maximum decoded byte length accepted for a single `ctl/pty_stream_attach` `output` or `stdin` NDJSON frame (`PROG-051`).
+pub const MAX_PTY_STREAM_FRAME_BYTES: usize = 65_536;
+
+/// Requested attachment mode for `ctl/pty_stream_attach` over `mux/control.sock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PtyStreamMode {
+    /// Read-only PTY output/resize stream (`stdin` frames are hard-rejected).
+    Watch,
+    /// Interactive PTY stream (`stdin` frames are forwarded to `write_input`).
+    Drive,
+}
+
+impl PtyStreamMode {
+    /// Lowercase wire identifier used in JSON-RPC requests and Pillar 5 approval grants.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Watch => "watch",
+            Self::Drive => "drive",
+        }
+    }
+
+    /// Parses `"watch"` or `"drive"` into a `PtyStreamMode`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "watch" => Some(Self::Watch),
+            "drive" => Some(Self::Drive),
+            _ => None,
+        }
+    }
+
+    /// Converts this stream mode and optional sanitized peer label into a `SessionShareMode`.
+    pub fn into_share_mode(self, peer_label: Option<String>) -> SessionShareMode {
+        match self {
+            Self::Watch => SessionShareMode::Watch { peer_label },
+            Self::Drive => SessionShareMode::Drive { peer_label },
+        }
+    }
+}
+
+/// Validated `ctl/pty_stream_attach` request parameters parsed purely from a `control.sock` JSON-RPC line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtyStreamAttachRequest {
+    /// Target Session identifier whose PTY stream will be attached.
+    pub session_id: SessionId,
+    /// Requested attachment mode (`Watch` or `Drive`).
+    pub mode: PtyStreamMode,
+    /// Single-use Pillar 5 approval token (`apr_<32 lowercase hex>`) scoped to `(session_id, mode)`.
+    pub approval_id: String,
+    /// Optional bounded, sanitized peer display label for UI chrome.
+    pub peer_label: Option<String>,
+}
+
+/// Bidirectional NDJSON frame exchanged after a `ctl/pty_stream_attach` connection upgrades.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyStreamFrame {
+    /// Host -> peer PTY output bytes from the bounded non-blocking tap (base64 on the wire).
+    Output {
+        /// Raw PTY output bytes.
+        bytes: Vec<u8>,
+    },
+    /// Host -> peer initial `(cols, rows)` on attach and subsequent host-owned resize events.
+    Resize {
+        /// Terminal columns (`>= 1`).
+        cols: u16,
+        /// Terminal rows (`>= 1`).
+        rows: u16,
+    },
+    /// Peer -> host terminal input bytes (hard-rejected in `Watch` mode; forwarded in `Drive` mode).
+    Stdin {
+        /// Raw terminal input bytes.
+        bytes: Vec<u8>,
+    },
+    /// Host -> peer structured protocol, authorization, or backpressure error frame.
+    Error {
+        /// Machine-readable error code (for example `"stdin_forbidden"`, `"resize_forbidden"`, `"backpressure"`).
+        code: String,
+        /// Human-readable error detail.
+        message: String,
+    },
+}
+
+impl PtyStreamFrame {
+    /// Encodes this frame as a compact single-line JSON object suitable for NDJSON streaming.
+    pub fn to_json(&self) -> JsonValue {
+        let mut obj = BTreeMap::new();
+        match self {
+            Self::Output { bytes } => {
+                obj.insert("type".into(), JsonValue::String("output".into()));
+                obj.insert("data".into(), JsonValue::String(encode_base64(bytes)));
+            }
+            Self::Resize { cols, rows } => {
+                obj.insert("type".into(), JsonValue::String("resize".into()));
+                obj.insert("cols".into(), JsonValue::Integer(i64::from(*cols)));
+                obj.insert("rows".into(), JsonValue::Integer(i64::from(*rows)));
+            }
+            Self::Stdin { bytes } => {
+                obj.insert("type".into(), JsonValue::String("stdin".into()));
+                obj.insert("data".into(), JsonValue::String(encode_base64(bytes)));
+            }
+            Self::Error { code, message } => {
+                obj.insert("type".into(), JsonValue::String("error".into()));
+                obj.insert("code".into(), JsonValue::String(code.clone()));
+                obj.insert("message".into(), JsonValue::String(message.clone()));
+            }
+        }
+        JsonValue::Object(obj)
+    }
+
+    /// Encodes this frame as a single compact NDJSON line (without trailing newline).
+    pub fn to_ndjson_line(&self) -> String {
+        self.to_json().to_json_string()
+    }
+}
+
+/// Builds a compact JSON-RPC 2.0 `ctl/pty_stream_attach` streaming upgrade request line for `mux/control.sock`.
+pub fn encode_control_pty_stream_attach_request(
+    id: i64,
+    request: &PtyStreamAttachRequest,
+) -> String {
+    let mut params = BTreeMap::new();
+    params.insert(
+        "session_id".into(),
+        session_id_to_json(request.session_id),
+    );
+    params.insert(
+        "mode".into(),
+        JsonValue::String(request.mode.as_str().into()),
+    );
+    params.insert(
+        "approval_id".into(),
+        JsonValue::String(request.approval_id.clone()),
+    );
+    if let Some(label) = &request.peer_label {
+        params.insert("peer_label".into(), JsonValue::String(label.clone()));
+    }
+
+    let mut req = BTreeMap::new();
+    req.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+    req.insert("id".into(), JsonValue::Integer(id));
+    req.insert(
+        "method".into(),
+        JsonValue::String("ctl/pty_stream_attach".into()),
+    );
+    req.insert("params".into(), JsonValue::Object(params));
+    JsonValue::Object(req).to_json_string()
+}
+
+/// Inspects a raw `control.sock` JSON-RPC line and returns `Some(...)` only when `method == "ctl/pty_stream_attach"`.
+pub fn parse_control_pty_stream_attach_request(
+    line: &str,
+) -> Option<Result<(JsonValue, PtyStreamAttachRequest), (JsonValue, ControlError)>> {
+    let envelope = match parse_jsonrpc_envelope(line.trim()) {
+        Ok(env) => env,
+        Err(_) => return None,
+    };
+    if envelope.method != "ctl/pty_stream_attach" {
+        return None;
+    }
+    let response_id = envelope.id.unwrap_or(JsonValue::Null);
+    let Some(args) = envelope.params.as_object() else {
+        return Some(Err((
+            response_id,
+            ControlError::InvalidParams {
+                tool: "pty_stream_attach".into(),
+                message: "params must be a JSON object with `session_id`, `mode`, and `approval_id`"
+                    .into(),
+            },
+        )));
+    };
+    if let Err(err) = reject_unknown_keys(
+        "pty_stream_attach",
+        args,
+        &["session_id", "mode", "approval_id", "peer_label"],
+    ) {
+        return Some(Err((response_id, err)));
+    }
+    let session_id = match require_session_id("pty_stream_attach", args) {
+        Ok(id) => id,
+        Err(err) => return Some(Err((response_id, err))),
+    };
+    let mode_raw = match require_non_empty_string("pty_stream_attach", args, "mode") {
+        Ok(value) => value,
+        Err(err) => return Some(Err((response_id, err))),
+    };
+    let Some(mode) = PtyStreamMode::parse(&mode_raw) else {
+        return Some(Err((
+            response_id,
+            ControlError::InvalidParams {
+                tool: "pty_stream_attach".into(),
+                message: "mode must be \"watch\" or \"drive\"".into(),
+            },
+        )));
+    };
+    let approval_id = match require_non_empty_string("pty_stream_attach", args, "approval_id") {
+        Ok(value) => value,
+        Err(err) => return Some(Err((response_id, err))),
+    };
+    if !is_valid_approval_id(&approval_id) {
+        return Some(Err((
+            response_id,
+            ControlError::InvalidParams {
+                tool: "pty_stream_attach".into(),
+                message: "approval_id must match apr_<32 lowercase hex>".into(),
+            },
+        )));
+    }
+    let peer_label = match args.get("peer_label") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(raw)) => SessionShareMode::sanitize_peer_label(raw),
+        Some(_) => {
+            return Some(Err((
+                response_id,
+                ControlError::InvalidParams {
+                    tool: "pty_stream_attach".into(),
+                    message: "peer_label must be a string or null".into(),
+                },
+            )));
+        }
+    };
+    Some(Ok((
+        response_id,
+        PtyStreamAttachRequest {
+            session_id,
+            mode,
+            approval_id,
+            peer_label,
+        },
+    )))
+}
+
+/// Parses a single NDJSON `PtyStreamFrame` line (`output`, `resize`, `stdin`, or `error`) purely without I/O.
+pub fn parse_pty_stream_frame(line: &str) -> Result<PtyStreamFrame, ControlError> {
+    let value = parse_json(line.trim())?;
+    let Some(obj) = value.as_object() else {
+        return Err(ControlError::InvalidParams {
+            tool: "pty_stream_attach".into(),
+            message: "stream frame must be a JSON object".into(),
+        });
+    };
+    let frame_type = require_non_empty_string("pty_stream_attach", obj, "type")?;
+    match frame_type.as_str() {
+        "output" => {
+            reject_unknown_keys("pty_stream_attach", obj, &["type", "data"])?;
+            let encoded = match obj.get("data") {
+                Some(JsonValue::String(s)) => s.as_str(),
+                _ => {
+                    return Err(ControlError::InvalidParams {
+                        tool: "pty_stream_attach".into(),
+                        message: "output frame requires string `data`".into(),
+                    });
+                }
+            };
+            let bytes = decode_base64_bounded(encoded, MAX_PTY_STREAM_FRAME_BYTES, false)
+                .map_err(|message| ControlError::InvalidParams {
+                    tool: "pty_stream_attach".into(),
+                    message,
+                })?;
+            Ok(PtyStreamFrame::Output { bytes })
+        }
+        "resize" => {
+            reject_unknown_keys("pty_stream_attach", obj, &["type", "cols", "rows"])?;
+            let cols = require_positive_u16("pty_stream_attach", obj, "cols")?;
+            let rows = require_positive_u16("pty_stream_attach", obj, "rows")?;
+            Ok(PtyStreamFrame::Resize { cols, rows })
+        }
+        "stdin" => {
+            reject_unknown_keys("pty_stream_attach", obj, &["type", "data"])?;
+            let encoded = match obj.get("data") {
+                Some(JsonValue::String(s)) => s.as_str(),
+                _ => {
+                    return Err(ControlError::InvalidParams {
+                        tool: "pty_stream_attach".into(),
+                        message: "stdin frame requires string `data`".into(),
+                    });
+                }
+            };
+            let bytes = decode_base64_bounded(encoded, MAX_PTY_STREAM_FRAME_BYTES, false)
+                .map_err(|message| ControlError::InvalidParams {
+                    tool: "pty_stream_attach".into(),
+                    message,
+                })?;
+            Ok(PtyStreamFrame::Stdin { bytes })
+        }
+        "error" => {
+            reject_unknown_keys("pty_stream_attach", obj, &["type", "code", "message"])?;
+            let code = require_non_empty_string("pty_stream_attach", obj, "code")?;
+            let message = require_non_empty_string("pty_stream_attach", obj, "message")?;
+            Ok(PtyStreamFrame::Error { code, message })
+        }
+        other => Err(ControlError::InvalidParams {
+            tool: "pty_stream_attach".into(),
+            message: format!("unsupported stream frame type `{other}`"),
+        }),
+    }
+}
+
+/// Parses a required positive `u16` field (`1..=u16::MAX`) from a JSON object.
+fn require_positive_u16(
+    tool: &str,
+    obj: &BTreeMap<String, JsonValue>,
+    field: &str,
+) -> Result<u16, ControlError> {
+    let Some(JsonValue::Integer(value)) = obj.get(field) else {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("missing or non-integer `{field}`"),
+        });
+    };
+    if *value < 1 || *value > i64::from(u16::MAX) {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("`{field}` must be between 1 and {}", u16::MAX),
+        });
+    }
+    Ok(*value as u16)
 }
 
 /// Builds a compact JSON-RPC 2.0 `ctl/watch_stage` streaming subscription request line for `owo-mux ctl session watch-stage`.

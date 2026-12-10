@@ -17,24 +17,26 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use owo_mux_core::{
-    ActivePtyPidSnapshot, ControlCommand, ControlError, ControlPeerOrigin, ControlServer,
-    CoreError, HealthReport, HealthStatus, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue,
-    MAX_CONTROL_MESSAGE_BYTES, McpApprovalQueue, McpPolicy, McpPolicyTier, ScreenshotWindow,
-    SessionId,
-    StagedApprovalCard, UiHeartbeat, UiNavigationTarget, classify_peer_origin_with_session,
-    current_epoch_ms, decode_control_health_response, decode_control_socket_response,
-    encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
+    ActivePtyPidSnapshot, CapabilityTier, ControlCommand, ControlError, ControlPeerOrigin,
+    ControlServer, CoreError, HealthReport, HealthStatus, JSONRPC_INTERNAL_ERROR,
+    JSONRPC_PARSE_ERROR, JsonValue, MAX_CONTROL_MESSAGE_BYTES, McpApprovalQueue, McpPolicy,
+    McpPolicyTier, PtyStreamAttachRequest, PtyStreamEvent, PtyStreamFrame, PtyStreamHub,
+    PtyStreamMode, ScreenshotWindow, SessionId, StagedApprovalCard, UiHeartbeat,
+    UiNavigationTarget, classify_peer_origin_with_session, current_epoch_ms,
+    decode_control_health_response, decode_control_socket_response, encode_control_ctl_request,
+    encode_control_health_request, encode_control_socket_request,
     encode_control_watch_stage_request, ensure_private_directory_strict, expand_tilde_path,
     handle_control_socket_line_with_approvals_and_targets,
     handle_control_socket_line_with_health_origin_and_session, jsonrpc_error_line,
-    parse_control_watch_stage_request, parse_json, validate_unix_socket_path,
+    parse_control_pty_stream_attach_request, parse_control_watch_stage_request, parse_json,
+    parse_pty_stream_frame, validate_unix_socket_path,
 };
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
 use crate::macos_window::StageRectHub;
 use crate::owod_client::{
     ConfigChangedCallback, EchoSuppressor, EcosystemStateCallback, OwodClientConfig,
-    OwodClientHandle, should_auto_connect_owod,
+    OwodClientHandle, should_auto_connect_owod, verify_and_consume_pty_stream_approval,
 };
 
 /// Strict POSIX file permissions for `control.sock` (`rw-------`, user-only).
@@ -260,6 +262,21 @@ const MACOS_MAXCOMLEN: usize = 16;
 /// Optional callback invoked when a `prompt-user` Micro-Approval Card is staged over `control.sock`.
 pub type ApprovalStagedCallback = Arc<dyn Fn(&StagedApprovalCard) + Send + Sync>;
 
+/// Callback forwarding `Drive`-mode peer `stdin` bytes to the host Session's `write_input`.
+pub type PtyStreamStdinWriter =
+    Arc<dyn Fn(SessionId, Vec<u8>) -> Result<(), CoreError> + Send + Sync>;
+
+/// Host-side bridge wiring `UnixControlListener` to `PtyStreamHub`, `write_input`, and Pillar 5 approvals.
+#[derive(Clone)]
+pub struct PtyStreamBridge {
+    /// Non-blocking PTY output and host-resize fan-out hub owned by `CockpitRuntime`.
+    pub hub: Arc<PtyStreamHub>,
+    /// Callback forwarding `Drive`-mode `stdin` frames to the host Session's `write_input`.
+    pub write_stdin: PtyStreamStdinWriter,
+    /// Optional Pillar 5 on-disk approvals directory (`~/.owo/approvals` or test temp dir).
+    pub approvals_dir: Option<PathBuf>,
+}
+
 /// Running `0o600` Unix domain socket server hosted by the GPUI desktop app (and integration tests).
 ///
 /// Uses a blocking `UnixListener::accept` loop (zero idle battery wakeups), enforces server-side
@@ -483,6 +500,40 @@ impl UnixControlListener {
     where
         F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
     {
+        Self::bind_with_shared_policy_and_pty_stream(
+            socket_path,
+            policy,
+            heartbeat,
+            pty_sessions,
+            stage_hub,
+            None,
+            on_card_staged,
+            echo_suppressor,
+            on_config_changed,
+            on_ecosystem_state,
+            dispatcher,
+        )
+    }
+
+    /// Binds a user-only `0o600` Unix domain socket sharing a live hot-reloadable
+    /// `Arc<RwLock<McpPolicy>>` and an optional `PtyStreamBridge` backing direct `ctl/pty_stream_attach` streams.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_with_shared_policy_and_pty_stream<F>(
+        socket_path: PathBuf,
+        policy: Arc<RwLock<McpPolicy>>,
+        heartbeat: Arc<UiHeartbeat>,
+        pty_sessions: PtySessionPidProvider,
+        stage_hub: Option<Arc<StageRectHub>>,
+        pty_stream_bridge: Option<PtyStreamBridge>,
+        on_card_staged: Option<ApprovalStagedCallback>,
+        echo_suppressor: Arc<Mutex<EchoSuppressor>>,
+        on_config_changed: Option<ConfigChangedCallback>,
+        on_ecosystem_state: Option<EcosystemStateCallback>,
+        dispatcher: F,
+    ) -> Result<Self, ControlError>
+    where
+        F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
+    {
         validate_unix_socket_path(&socket_path)?;
         ensure_existing_path_not_unsafe(&socket_path)?;
         prepare_socket_directory(&socket_path)?;
@@ -525,11 +576,13 @@ impl UnixControlListener {
         let active_clients = Arc::new(AtomicUsize::new(0));
         let health_overflow_clients = Arc::new(AtomicUsize::new(0));
         let approvals = Arc::new(Mutex::new(McpApprovalQueue::new()));
+        let consumed_approval_tokens = Arc::new(Mutex::new(HashSet::<String>::new()));
         let dispatch_arc: DispatchFn = Arc::new(dispatcher);
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_socket_path = Arc::new(socket_path.clone());
         let thread_stage_hub = stage_hub.clone();
         let thread_approvals = Arc::clone(&approvals);
+        let thread_consumed_tokens = Arc::clone(&consumed_approval_tokens);
 
         let owod_client = if should_auto_connect_owod(&socket_path) {
             let owod_policy = Arc::clone(&policy);
@@ -567,7 +620,9 @@ impl UnixControlListener {
                     heartbeat,
                     pty_sessions,
                     thread_stage_hub,
+                    pty_stream_bridge,
                     thread_approvals,
+                    thread_consumed_tokens,
                     on_card_staged,
                     dispatch_arc,
                     thread_shutdown,
@@ -793,7 +848,9 @@ fn accept_loop(
     heartbeat: Arc<UiHeartbeat>,
     pty_sessions: PtySessionPidProvider,
     stage_hub: Option<Arc<StageRectHub>>,
+    pty_stream_bridge: Option<PtyStreamBridge>,
     approvals: Arc<Mutex<McpApprovalQueue>>,
+    consumed_approval_tokens: Arc<Mutex<HashSet<String>>>,
     on_card_staged: Option<ApprovalStagedCallback>,
     dispatcher: DispatchFn,
     shutdown: Arc<AtomicBool>,
@@ -823,7 +880,9 @@ fn accept_loop(
                     let client_socket_path = Arc::clone(&socket_path);
                     let client_heartbeat = Arc::clone(&heartbeat);
                     let client_stage_hub = stage_hub.clone();
+                    let client_pty_bridge = pty_stream_bridge.clone();
                     let client_approvals = Arc::clone(&approvals);
+                    let client_consumed_tokens = Arc::clone(&consumed_approval_tokens);
                     let client_on_card_staged = on_card_staged.clone();
                     let client_shutdown = Arc::clone(&shutdown);
                     let peer_token_verified = current_policy.verify_peer_token;
@@ -841,7 +900,9 @@ fn accept_loop(
                                 client_socket_path,
                                 client_heartbeat,
                                 client_stage_hub,
+                                client_pty_bridge,
                                 client_approvals,
+                                client_consumed_tokens,
                                 client_on_card_staged,
                                 client_shutdown,
                                 client_dispatch,
@@ -1249,6 +1310,15 @@ impl StageWakePipe {
             }
         }
     }
+
+    /// Writes a single non-blocking wake byte to `write_fd` to interrupt `poll(2)`.
+    fn poke(&self) {
+        unsafe extern "C" {
+            fn write(fildes: c_int, buf: *const c_void, nbyte: usize) -> isize;
+        }
+        let byte: u8 = 1;
+        let _ = unsafe { write(self.write_fd, (&byte as *const u8).cast::<c_void>(), 1) };
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1431,6 +1501,417 @@ fn handle_watch_stage_stream(
     }
 }
 
+/// Writes one NDJSON `PtyStreamFrame` line and flushes `writer`, returning `false` on I/O failure.
+fn write_pty_stream_frame(writer: &mut UnixStream, frame: &PtyStreamFrame) -> bool {
+    writeln!(writer, "{}", frame.to_ndjson_line()).is_ok() && writer.flush().is_ok()
+}
+
+/// Handles one incoming peer NDJSON line on an upgraded `ctl/pty_stream_attach` stream.
+#[allow(clippy::too_many_arguments)]
+fn process_pty_stream_peer_line(
+    line: &str,
+    session_id: SessionId,
+    current_mode: &mut PtyStreamMode,
+    subscription: &owo_mux_core::PtyStreamSubscription,
+    policy: &Arc<RwLock<McpPolicy>>,
+    approvals: &Arc<Mutex<McpApprovalQueue>>,
+    consumed_approval_tokens: &Arc<Mutex<HashSet<String>>>,
+    bridge: &PtyStreamBridge,
+    writer: &mut UnixStream,
+) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if let Some(upgrade_result) = parse_control_pty_stream_attach_request(trimmed) {
+        match upgrade_result {
+            Ok((_id, upgrade_req)) => {
+                if upgrade_req.session_id != session_id {
+                    return write_pty_stream_frame(
+                        writer,
+                        &PtyStreamFrame::Error {
+                            code: "invalid_upgrade".into(),
+                            message: "in-band elevation must target the attached session_id".into(),
+                        },
+                    );
+                }
+                let current_policy = read_policy_or_fail_closed(policy);
+                if !current_policy.allow_orchestrate {
+                    return write_pty_stream_frame(
+                        writer,
+                        &PtyStreamFrame::Error {
+                            code: "unauthorized".into(),
+                            message: "allow_orchestrate is required for pty_stream_attach".into(),
+                        },
+                    );
+                }
+                if let Err(reason) = verify_and_consume_pty_stream_approval(
+                    &upgrade_req.approval_id,
+                    upgrade_req.session_id,
+                    upgrade_req.mode,
+                    approvals,
+                    bridge.approvals_dir.as_deref(),
+                    consumed_approval_tokens,
+                ) {
+                    return write_pty_stream_frame(
+                        writer,
+                        &PtyStreamFrame::Error {
+                            code: "unauthorized".into(),
+                            message: reason,
+                        },
+                    );
+                }
+                if subscription.update_mode(upgrade_req.mode, upgrade_req.peer_label) {
+                    *current_mode = upgrade_req.mode;
+                }
+                return true;
+            }
+            Err((_id, err)) => {
+                return write_pty_stream_frame(
+                    writer,
+                    &PtyStreamFrame::Error {
+                        code: "invalid_frame".into(),
+                        message: err.to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    match parse_pty_stream_frame(trimmed) {
+        Ok(PtyStreamFrame::Stdin { bytes }) => {
+            if *current_mode != PtyStreamMode::Drive {
+                return write_pty_stream_frame(
+                    writer,
+                    &PtyStreamFrame::Error {
+                        code: "stdin_forbidden".into(),
+                        message: "stdin frames are hard-rejected in watch mode".into(),
+                    },
+                );
+            }
+            if let Err(err) = (bridge.write_stdin)(session_id, bytes) {
+                return write_pty_stream_frame(
+                    writer,
+                    &PtyStreamFrame::Error {
+                        code: "write_failed".into(),
+                        message: err.to_string(),
+                    },
+                );
+            }
+            true
+        }
+        Ok(PtyStreamFrame::Resize { .. }) => write_pty_stream_frame(
+            writer,
+            &PtyStreamFrame::Error {
+                code: "resize_forbidden".into(),
+                message: "peer resize frames are hard-rejected; host owns terminal dimensions"
+                    .into(),
+            },
+        ),
+        Ok(PtyStreamFrame::Output { .. }) | Ok(PtyStreamFrame::Error { .. }) => {
+            write_pty_stream_frame(
+                writer,
+                &PtyStreamFrame::Error {
+                    code: "invalid_frame".into(),
+                    message: "peers may only send stdin frames or in-band elevation requests"
+                        .into(),
+                },
+            )
+        }
+        Err(err) => write_pty_stream_frame(
+            writer,
+            &PtyStreamFrame::Error {
+                code: "invalid_frame".into(),
+                message: err.to_string(),
+            },
+        ),
+    }
+}
+
+/// Upgrades a validated `ctl/pty_stream_attach` socket to bidirectional NDJSON framing at 0% idle CPU using `poll(2)`.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn handle_pty_stream_attach(
+    writer: &mut UnixStream,
+    buffered_peer_bytes: Vec<u8>,
+    response_id: JsonValue,
+    request: PtyStreamAttachRequest,
+    policy: Arc<RwLock<McpPolicy>>,
+    approvals: Arc<Mutex<McpApprovalQueue>>,
+    consumed_approval_tokens: Arc<Mutex<HashSet<String>>>,
+    bridge: PtyStreamBridge,
+    shutdown: Arc<AtomicBool>,
+) {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+    const POLLIN: c_short = 0x0001;
+    const POLLERR: c_short = 0x0008;
+    const POLLHUP: c_short = 0x0010;
+    const POLLNVAL: c_short = 0x0020;
+    const MSG_DONTWAIT: c_int = 0x80;
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: c_uint, timeout: c_int) -> c_int;
+        fn recv(socket: c_int, buffer: *mut c_void, length: usize, flags: c_int) -> isize;
+    }
+
+    let Ok(wake_pipe) = StageWakePipe::new().map(Arc::new) else {
+        let err = ControlError::ExecutionFailed("failed to allocate pty stream wake pipe".into());
+        let line = jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+        let _ = writeln!(writer, "{line}");
+        let _ = writer.flush();
+        return;
+    };
+    let wake_pipe_cb = Arc::clone(&wake_pipe);
+    let wake_cb: owo_mux_core::PtyStreamWakeCallback = Arc::new(move || wake_pipe_cb.poke());
+
+    let Some((subscription, initial_size)) = bridge.hub.subscribe(
+        request.session_id,
+        request.mode,
+        request.peer_label.clone(),
+        Some(wake_cb),
+    ) else {
+        let err = ControlError::Core(CoreError::UnknownSession(request.session_id));
+        let line = jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+        let _ = writeln!(writer, "{line}");
+        let _ = writer.flush();
+        return;
+    };
+
+    if !write_pty_stream_frame(
+        writer,
+        &PtyStreamFrame::Resize {
+            cols: initial_size.cols(),
+            rows: initial_size.rows(),
+        },
+    ) {
+        return;
+    }
+
+    let mut current_mode = request.mode;
+    let mut incoming_buf = buffered_peer_bytes;
+    let process_complete_lines = |buf: &mut Vec<u8>,
+                                      mode: &mut PtyStreamMode,
+                                      writer: &mut UnixStream|
+     -> bool {
+        while let Some(newline_idx) = buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = buf.drain(..=newline_idx).collect();
+            let line = match String::from_utf8(raw_line) {
+                Ok(text) => text,
+                Err(_) => {
+                    if !write_pty_stream_frame(
+                        writer,
+                        &PtyStreamFrame::Error {
+                            code: "invalid_frame".into(),
+                            message: "stream frame must be valid UTF-8".into(),
+                        },
+                    ) {
+                        return false;
+                    }
+                    continue;
+                }
+            };
+            if !process_pty_stream_peer_line(
+                &line,
+                request.session_id,
+                mode,
+                &subscription,
+                &policy,
+                &approvals,
+                &consumed_approval_tokens,
+                &bridge,
+                writer,
+            ) {
+                return false;
+            }
+        }
+        true
+    };
+
+    if !process_complete_lines(&mut incoming_buf, &mut current_mode, writer) {
+        return;
+    }
+
+    let sock_fd = writer.as_raw_fd();
+    let mut read_chunk = [0u8; 4096];
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut fds = [
+            PollFd {
+                fd: sock_fd,
+                events: POLLIN | POLLHUP,
+                revents: 0,
+            },
+            PollFd {
+                fd: wake_pipe.read_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { poll(fds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if (fds[1].revents & POLLIN) != 0 {
+            wake_pipe.drain();
+            loop {
+                match subscription.try_recv() {
+                    Ok(PtyStreamEvent::Output(bytes)) => {
+                        if !write_pty_stream_frame(writer, &PtyStreamFrame::Output { bytes }) {
+                            return;
+                        }
+                    }
+                    Ok(PtyStreamEvent::Resize { cols, rows }) => {
+                        if !write_pty_stream_frame(writer, &PtyStreamFrame::Resize { cols, rows }) {
+                            return;
+                        }
+                    }
+                    Ok(PtyStreamEvent::Closed) => {
+                        let _ = write_pty_stream_frame(
+                            writer,
+                            &PtyStreamFrame::Error {
+                                code: "session_closed".into(),
+                                message: "target session closed".into(),
+                            },
+                        );
+                        return;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        if subscription.was_dropped_for_backpressure() {
+                            let _ = write_pty_stream_frame(
+                                writer,
+                                &PtyStreamFrame::Error {
+                                    code: "backpressure".into(),
+                                    message: "subscriber dropped due to slow consumption".into(),
+                                },
+                            );
+                        }
+                        return;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+
+        if (fds[0].revents & POLLIN) != 0 {
+            let mut peer_closed = false;
+            loop {
+                let n = unsafe {
+                    recv(
+                        sock_fd,
+                        read_chunk.as_mut_ptr().cast::<c_void>(),
+                        read_chunk.len(),
+                        MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    let count = n as usize;
+                    if incoming_buf.len().saturating_add(count) > MAX_CONTROL_MESSAGE_BYTES {
+                        let _ = write_pty_stream_frame(
+                            writer,
+                            &PtyStreamFrame::Error {
+                                code: "frame_too_large".into(),
+                                message: "incoming stream frame exceeded maximum size".into(),
+                            },
+                        );
+                        return;
+                    }
+                    incoming_buf.extend_from_slice(&read_chunk[..count]);
+                    if !process_complete_lines(&mut incoming_buf, &mut current_mode, writer) {
+                        return;
+                    }
+                } else if n == 0 {
+                    peer_closed = true;
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == ErrorKind::WouldBlock {
+                        break;
+                    }
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    peer_closed = true;
+                    break;
+                }
+            }
+            if peer_closed {
+                break;
+            }
+        }
+
+        if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
+            break;
+        }
+    }
+}
+
+/// Non-macOS fallback `ctl/pty_stream_attach` handler streaming host events until disconnect or shutdown.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn handle_pty_stream_attach(
+    writer: &mut UnixStream,
+    _buffered_peer_bytes: Vec<u8>,
+    response_id: JsonValue,
+    request: PtyStreamAttachRequest,
+    _policy: Arc<RwLock<McpPolicy>>,
+    _approvals: Arc<Mutex<McpApprovalQueue>>,
+    _consumed_approval_tokens: Arc<Mutex<HashSet<String>>>,
+    bridge: PtyStreamBridge,
+    shutdown: Arc<AtomicBool>,
+) {
+    let Some((subscription, initial_size)) = bridge.hub.subscribe(
+        request.session_id,
+        request.mode,
+        request.peer_label.clone(),
+        None,
+    ) else {
+        let err = ControlError::Core(CoreError::UnknownSession(request.session_id));
+        let line = jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+        let _ = writeln!(writer, "{line}");
+        let _ = writer.flush();
+        return;
+    };
+    if !write_pty_stream_frame(
+        writer,
+        &PtyStreamFrame::Resize {
+            cols: initial_size.cols(),
+            rows: initial_size.rows(),
+        },
+    ) {
+        return;
+    }
+    while !shutdown.load(Ordering::SeqCst) {
+        match subscription.recv() {
+            Some(PtyStreamEvent::Output(bytes)) => {
+                if !write_pty_stream_frame(writer, &PtyStreamFrame::Output { bytes }) {
+                    break;
+                }
+            }
+            Some(PtyStreamEvent::Resize { cols, rows }) => {
+                if !write_pty_stream_frame(writer, &PtyStreamFrame::Resize { cols, rows }) {
+                    break;
+                }
+            }
+            Some(PtyStreamEvent::Closed) | None => break,
+        }
+    }
+}
+
 /// Looks up the parent PID of `pid` for PTY ancestry authorization on macOS.
 #[cfg(target_os = "macos")]
 fn lookup_parent_pid(pid: u32) -> Option<u32> {
@@ -1456,7 +1937,9 @@ fn handle_client_stream(
     socket_path: Arc<PathBuf>,
     heartbeat: Arc<UiHeartbeat>,
     stage_hub: Option<Arc<StageRectHub>>,
+    pty_stream_bridge: Option<PtyStreamBridge>,
     approvals: Arc<Mutex<McpApprovalQueue>>,
+    consumed_approval_tokens: Arc<Mutex<HashSet<String>>>,
     on_card_staged: Option<ApprovalStagedCallback>,
     shutdown: Arc<AtomicBool>,
     dispatcher: DispatchFn,
@@ -1492,6 +1975,108 @@ fn handle_client_stream(
                                 response_id,
                                 session_id,
                                 stage_hub,
+                                shutdown,
+                            );
+                        }
+                        Err((error_id, err)) => {
+                            let err_line =
+                                jsonrpc_error_line(error_id, err.jsonrpc_code(), &err.to_string());
+                            let _ = writeln!(writer, "{err_line}");
+                            let _ = writer.flush();
+                        }
+                    }
+                    break;
+                }
+                if let Some(attach_result) = parse_control_pty_stream_attach_request(&line) {
+                    let current_policy = read_policy_or_fail_closed(&policy);
+                    if current_policy.verify_peer_token
+                        && !peer_token_verified
+                        && let Err(err) = verify_peer_for_policy(reader.get_ref(), true)
+                    {
+                        eprintln!(
+                            "owo-mux control socket rejected peer on pty_stream_attach: {err}"
+                        );
+                        break;
+                    }
+                    match attach_result {
+                        Ok((response_id, request)) => {
+                            if peer_origin != ControlPeerOrigin::External {
+                                let err = ControlError::CapabilityDenied {
+                                    tool: "pty_stream_attach".into(),
+                                    tier: CapabilityTier::Orchestrate,
+                                    reason: "ctl/pty_stream_attach requires ControlPeerOrigin::External"
+                                        .into(),
+                                };
+                                let err_line = jsonrpc_error_line(
+                                    response_id,
+                                    err.jsonrpc_code(),
+                                    &err.to_string(),
+                                );
+                                let _ = writeln!(writer, "{err_line}");
+                                let _ = writer.flush();
+                                break;
+                            }
+                            if !current_policy.allow_orchestrate {
+                                let err = ControlError::CapabilityDenied {
+                                    tool: "pty_stream_attach".into(),
+                                    tier: CapabilityTier::Orchestrate,
+                                    reason: "ctl/pty_stream_attach requires allow_orchestrate == true"
+                                        .into(),
+                                };
+                                let err_line = jsonrpc_error_line(
+                                    response_id,
+                                    err.jsonrpc_code(),
+                                    &err.to_string(),
+                                );
+                                let _ = writeln!(writer, "{err_line}");
+                                let _ = writer.flush();
+                                break;
+                            }
+                            let Some(bridge) = pty_stream_bridge else {
+                                let err = ControlError::ExecutionFailed(
+                                    "pty stream bridge is unavailable".into(),
+                                );
+                                let err_line = jsonrpc_error_line(
+                                    response_id,
+                                    err.jsonrpc_code(),
+                                    &err.to_string(),
+                                );
+                                let _ = writeln!(writer, "{err_line}");
+                                let _ = writer.flush();
+                                break;
+                            };
+                            if let Err(reason) = verify_and_consume_pty_stream_approval(
+                                &request.approval_id,
+                                request.session_id,
+                                request.mode,
+                                &approvals,
+                                bridge.approvals_dir.as_deref(),
+                                &consumed_approval_tokens,
+                            ) {
+                                let err = ControlError::CapabilityDenied {
+                                    tool: "pty_stream_attach".into(),
+                                    tier: CapabilityTier::Orchestrate,
+                                    reason,
+                                };
+                                let err_line = jsonrpc_error_line(
+                                    response_id,
+                                    err.jsonrpc_code(),
+                                    &err.to_string(),
+                                );
+                                let _ = writeln!(writer, "{err_line}");
+                                let _ = writer.flush();
+                                break;
+                            }
+                            let buffered_peer_bytes = reader.buffer().to_vec();
+                            handle_pty_stream_attach(
+                                &mut writer,
+                                buffered_peer_bytes,
+                                response_id,
+                                request,
+                                policy,
+                                approvals,
+                                consumed_approval_tokens,
+                                bridge,
                                 shutdown,
                             );
                         }

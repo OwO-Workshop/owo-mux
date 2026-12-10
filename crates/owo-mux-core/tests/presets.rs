@@ -57,6 +57,7 @@ fn make_session(
         working_directory: cwd.map(str::to_string),
         status: SessionStatus::Running,
         indicator: owo_mux_core::SessionIndicator::None,
+        share_mode: owo_mux_core::SessionShareMode::None,
         error_message: None,
         buddy_id: BuddyId::new(id),
         linked_ticket_id: None,
