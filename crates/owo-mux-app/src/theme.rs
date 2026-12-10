@@ -1,7 +1,7 @@
 use owo_mux_core::{RightDrawerTab, SessionStatus, SidebarMode, TerminalRgb, ThemeColors};
 
-/// Fixed Sidebar Panel width in logical pixels (264 px fits 34 px inline Buddy button, title, host badge, and close button without cramping).
-pub const SIDEBAR_WIDTH_PX: f32 = 264.0;
+/// Fixed Sidebar Panel width in logical pixels (Col 1 of the 3×3 Inset Canvas Grid: `268px`).
+pub const SIDEBAR_WIDTH_PX: f32 = 268.0;
 /// Fixed Condensed icon-only Sessions rail width in logical pixels (60 px centers 44 px Buddy tiles with 8 px horizontal breathing room).
 pub const SIDEBAR_CONDENSED_WIDTH_PX: f32 = 60.0;
 /// Fixed width/size in logical pixels of centered Session tiles and stacked footer controls inside the 60 px Condensed rail (44 px fits a 32×32 Retina sprite plus 2 px status border with 8 px side gutters).
@@ -20,12 +20,20 @@ pub const SIDEBAR_META_FONT_PX: f32 = 11.0;
 pub const SIDEBAR_META_LINE_HEIGHT_PX: f32 = 14.0;
 /// Border width in logical pixels reserved around each inline Sidebar Buddy button so hover accent borders never shift or shrink the 32×32 Retina sprite.
 pub const SIDEBAR_BUDDY_BORDER_PX: f32 = 1.0;
-/// Fixed Panel header height in logical pixels shared by Sidebar, Center Ambient bar, and Right Drawer headers (56 px matches macOS toolbar height).
+/// Fixed Panel header height in logical pixels shared by Row 1 Brand Card, Ambient Bar, and Right Drawer tiles (`56px`).
 pub const PANEL_HEADER_HEIGHT_PX: f32 = 56.0;
-/// Fixed height in logical pixels of the optional top-middle native ambient visualization bar (matches `PANEL_HEADER_HEIGHT_PX` so Left, Center, and Right headers share one aligned 56 px bottom hairline).
+/// Fixed height in logical pixels of the optional top-middle native ambient visualization bar (matches `PANEL_HEADER_HEIGHT_PX` so Row 1 cards share one 56 px band).
 pub const AMBIENT_SLIVER_HEIGHT_PX: f32 = PANEL_HEADER_HEIGHT_PX;
-/// Default collapsible Right Drawer width in logical pixels when showing Tickets (fits issue titles without cramping center terminal).
-pub const TICKETS_PANEL_WIDTH_PX: f32 = 296.0;
+/// Fixed height in logical pixels of the mirrored Row 2 sub-bars across Col 1, Col 2, and Col 3 (`40px`).
+pub const ROW2_SUB_BAR_HEIGHT_PX: f32 = 40.0;
+/// Outer canvas padding in logical pixels around the 3×3 Inset Canvas Grid (`8px`).
+pub const INSET_CANVAS_PADDING_PX: f32 = 8.0;
+/// Uniform gutter gap in logical pixels separating all 3×3 Inset Canvas Grid cards (`8px`).
+pub const INSET_CANVAS_GAP_PX: f32 = 8.0;
+/// Corner radius in logical pixels applied consistently to all Row 1 and Row 2 inset cards (`10px`).
+pub const INSET_CARD_RADIUS_PX: f32 = 10.0;
+/// Default collapsible Right Drawer width in logical pixels (Col 3 of the 3×3 Inset Canvas Grid: `304px`).
+pub const TICKETS_PANEL_WIDTH_PX: f32 = 304.0;
 /// Default collapsible Right Drawer width in logical pixels when showing Artifacts (matches `TICKETS_PANEL_WIDTH_PX` so switching tabs never jumps drawer width).
 pub const ARTIFACT_PANEL_WIDTH_PX: f32 = TICKETS_PANEL_WIDTH_PX;
 /// Minimum logical width in pixels for the resizable Right Drawer (240 px keeps tab switcher pills, ticket titles, and URL input legible).
@@ -34,7 +42,7 @@ pub const MIN_RIGHT_DRAWER_WIDTH_PX: f32 = 240.0;
 pub const RIGHT_DRAWER_DIVIDER_WIDTH_PX: f32 = 6.0;
 /// Minimum logical width reserved for the center Terminal Panel when clamping the Right Drawer on narrow windows (320 px preserves ~37 monospace columns at 8 px/cell plus padding).
 pub const MIN_TERMINAL_WIDTH_PX: f32 = 320.0;
-/// Viewport width threshold in logical pixels below which an Expanded Sidebar auto-condenses when the Right Drawer is open (`264 + 320 + 240 = 824 px`).
+/// Viewport width threshold in logical pixels below which an Expanded Sidebar auto-condenses when the Right Drawer is open (`268 + 320 + 240 = 828 px`).
 pub const NARROW_VIEWPORT_AUTO_CONDENSE_PX: f32 =
     SIDEBAR_WIDTH_PX + MIN_TERMINAL_WIDTH_PX + MIN_RIGHT_DRAWER_WIDTH_PX;
 /// Mouse click count threshold on the Right Drawer resize divider that resets the right drawer back to its default width (2 matches macOS standard double-click).
@@ -472,6 +480,47 @@ pub fn contrasting_accent_ui(colors: ThemeColors, bg_rgb: u32) -> u32 {
     contrasting_foreground_for_bg(bg_rgb)
 }
 
+/// Alpha byte (`0.36 * 255`) for Row 2 Col 1 `--sidebar-border` derived from `border_accent`.
+const SIDEBAR_BORDER_ALPHA: u8 = 0x5C;
+/// Alpha byte (`0.42 * 255`) for Row 2 Col 2 `--accent-border` derived from `accent_primary`.
+const ACCENT_BORDER_ALPHA: u8 = 0x6B;
+/// Alpha byte (`0.44 * 255`) for Row 2 Col 3 `--purple-border` derived from `helper_accent`.
+const PURPLE_BORDER_ALPHA: u8 = 0x70;
+/// Alpha byte (`0.13 * 255`) for `--accent-soft` derived from `accent_primary`.
+const ACCENT_SOFT_ALPHA: u8 = 0x21;
+/// Alpha byte (`0.14 * 255`) for `--purple-soft` derived from `helper_accent`.
+const PURPLE_SOFT_ALPHA: u8 = 0x24;
+
+/// Packs a 24-bit `0xRRGGBB` color with an 8-bit alpha byte into GPUI's `0xRRGGBBAA` format.
+pub const fn rgba_with_alpha(rgb: u32, alpha: u8) -> u32 {
+    ((rgb & 0x00FF_FFFF) << 8) | (alpha as u32)
+}
+
+/// Computes Row 2 Col 1 Sessions card `--sidebar-border` (`rgba(border_accent, 0.36)`).
+pub const fn sidebar_card_border_rgba(colors: ThemeColors) -> u32 {
+    rgba_with_alpha(colors.border_accent, SIDEBAR_BORDER_ALPHA)
+}
+
+/// Computes Row 2 Col 2 Active Session card `--accent-border` (`rgba(accent_primary, 0.42)`).
+pub const fn accent_card_border_rgba(colors: ThemeColors) -> u32 {
+    rgba_with_alpha(colors.accent_primary, ACCENT_BORDER_ALPHA)
+}
+
+/// Computes Row 2 Col 3 OwO Helper card `--purple-border` (`rgba(helper_accent, 0.44)`).
+pub const fn helper_card_border_rgba(colors: ThemeColors) -> u32 {
+    rgba_with_alpha(colors.helper_accent, PURPLE_BORDER_ALPHA)
+}
+
+/// Computes `--accent-soft` (`rgba(accent_primary, 0.13)`) for active rows and highlighted command buttons.
+pub const fn accent_soft_rgba(colors: ThemeColors) -> u32 {
+    rgba_with_alpha(colors.accent_primary, ACCENT_SOFT_ALPHA)
+}
+
+/// Computes `--purple-soft` (`rgba(helper_accent, 0.14)`) for active OwO Helper tile and primary helper controls.
+pub const fn helper_soft_rgba(colors: ThemeColors) -> u32 {
+    rgba_with_alpha(colors.helper_accent, PURPLE_SOFT_ALPHA)
+}
+
 /// Computes the `BRAND-KIT.md` Satin Brass `1 px` top-bar hairline color for `colors`.
 pub fn top_bar_hairline_color(colors: ThemeColors) -> u32 {
     if is_light_rgb(rgb_from_u32(colors.bg_panel)) {
@@ -669,13 +718,13 @@ mod tests {
 
     #[test]
     fn sidebar_width_px_maps_expanded_and_condensed_sidebar_modes() {
-        assert_eq!(SIDEBAR_WIDTH_PX, 264.0);
+        assert_eq!(SIDEBAR_WIDTH_PX, 268.0);
         assert_eq!(SIDEBAR_CONDENSED_WIDTH_PX, 60.0);
         assert_eq!(SIDEBAR_CONDENSED_TILE_SIZE_PX, 44.0);
         assert_eq!(SIDEBAR_EDGE_RAIL_WIDTH_PX, 5.0);
-        assert_eq!(sidebar_width_px(SidebarMode::Expanded), 264.0);
+        assert_eq!(sidebar_width_px(SidebarMode::Expanded), 268.0);
         assert_eq!(sidebar_width_px(SidebarMode::Condensed), 60.0);
-        assert_eq!(sanitize_sidebar_width_px(SIDEBAR_WIDTH_PX), 264.0);
+        assert_eq!(sanitize_sidebar_width_px(SIDEBAR_WIDTH_PX), 268.0);
         assert_eq!(sanitize_sidebar_width_px(SIDEBAR_CONDENSED_WIDTH_PX), 60.0);
         for invalid in [0.0, -0.0, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(sanitize_sidebar_width_px(invalid), 0.0);
@@ -685,7 +734,7 @@ mod tests {
     #[test]
     fn right_drawer_width_matches_across_tabs_and_clamps_on_narrow_windows() {
         let default_resize = RightPanelResizeState::new();
-        assert_eq!(TICKETS_PANEL_WIDTH_PX, 296.0);
+        assert_eq!(TICKETS_PANEL_WIDTH_PX, 304.0);
         assert_eq!(ARTIFACT_PANEL_WIDTH_PX, TICKETS_PANEL_WIDTH_PX);
         assert_eq!(
             default_right_drawer_width_px(RightDrawerTab::Artifact),
@@ -1301,14 +1350,14 @@ mod tests {
     }
 
     #[test]
-    fn effective_sidebar_mode_auto_condenses_below_824px_when_right_drawer_open() {
-        assert_eq!(NARROW_VIEWPORT_AUTO_CONDENSE_PX, 824.0);
+    fn effective_sidebar_mode_auto_condenses_below_828px_when_right_drawer_open() {
+        assert_eq!(NARROW_VIEWPORT_AUTO_CONDENSE_PX, 828.0);
         assert_eq!(
-            effective_sidebar_mode(SidebarMode::Expanded, 824.0, true),
+            effective_sidebar_mode(SidebarMode::Expanded, 828.0, true),
             SidebarMode::Expanded
         );
         assert_eq!(
-            effective_sidebar_mode(SidebarMode::Expanded, 823.0, true),
+            effective_sidebar_mode(SidebarMode::Expanded, 827.0, true),
             SidebarMode::Condensed
         );
         assert_eq!(
@@ -1387,5 +1436,38 @@ mod tests {
                 rgb_from_u32(bad_custom.bg_surface)
             ) >= 4.5
         );
+    }
+
+    #[test]
+    fn inset_canvas_grid_invariants_and_role_tinted_borders_match_all_nine_themes() {
+        assert_eq!(SIDEBAR_WIDTH_PX, 268.0);
+        assert_eq!(TICKETS_PANEL_WIDTH_PX, 304.0);
+        assert_eq!(ARTIFACT_PANEL_WIDTH_PX, 304.0);
+        assert_eq!(PANEL_HEADER_HEIGHT_PX, 56.0);
+        assert_eq!(ROW2_SUB_BAR_HEIGHT_PX, 40.0);
+        assert_eq!(INSET_CANVAS_PADDING_PX, 8.0);
+        assert_eq!(INSET_CANVAS_GAP_PX, 8.0);
+        assert_eq!(INSET_CARD_RADIUS_PX, 10.0);
+
+        let brass = ThemeColors::from_preset(ThemePreset::OwoBrass);
+        assert_eq!(brass.canvas_bg, 0x090A0D);
+        assert_eq!(brass.helper_accent, 0x9B6BFF);
+        assert_eq!(brass.helper_text, 0xC9B2FF);
+        assert_eq!(sidebar_card_border_rgba(brass), 0x8DB4FF5C);
+        assert_eq!(accent_card_border_rgba(brass), 0xC8A86B6B);
+        assert_eq!(helper_card_border_rgba(brass), 0x9B6BFF70);
+
+        let light = ThemeColors::from_preset(ThemePreset::SlateLight);
+        assert_eq!(light.canvas_bg, 0xE2E8F0);
+        assert_ne!(sidebar_card_border_rgba(light), sidebar_card_border_rgba(brass));
+        assert_ne!(accent_card_border_rgba(light), accent_card_border_rgba(brass));
+        assert_ne!(helper_card_border_rgba(light), helper_card_border_rgba(brass));
+
+        for preset in ThemePreset::ALL {
+            let colors = ThemeColors::from_preset(preset);
+            assert_eq!(sidebar_card_border_rgba(colors) & 0xFF, 0x5C);
+            assert_eq!(accent_card_border_rgba(colors) & 0xFF, 0x6B);
+            assert_eq!(helper_card_border_rgba(colors) & 0xFF, 0x70);
+        }
     }
 }

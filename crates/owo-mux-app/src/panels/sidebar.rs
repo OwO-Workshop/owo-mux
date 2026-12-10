@@ -75,7 +75,7 @@ const FOLDER_STATUS_DOT_PX: f32 = 7.0;
 /// Logical height in pixels of a compact clickable folder tile in the Condensed icon rail.
 const CONDENSED_FOLDER_TILE_HEIGHT_PX: f32 = 30.0;
 /// Shared logical height in pixels for the `SESSIONS` header action buttons (`Manage` and `+`).
-const SESSIONS_HEADER_BUTTON_HEIGHT_PX: f32 = 22.0;
+const SESSIONS_HEADER_BUTTON_HEIGHT_PX: f32 = 24.0;
 /// Logical width and height in pixels of the framed icon badge inside an Expanded Sidebar menu/app card.
 const SIDEBAR_MENU_ICON_BADGE_PX: f32 = 26.0;
 /// Logical width and height in pixels of the crisp geometric icon centered inside Sidebar menu/app badges.
@@ -104,15 +104,13 @@ const MICRO_BADGE_EXTERNAL_APP_HEX: u32 = 0x00E0_8B55;
 const GROUP_INTO_FOLDER_BADGE_LABEL: &str = "Group into folder";
 /// Compact overlay badge copy shown on an Expanded Folder header while hovering it as an `IntoFolder` drop target.
 const MOVE_INTO_FOLDER_BADGE_LABEL: &str = "Move into folder";
-/// Distinct purple accent color identifying active OwO Helper chrome.
-pub(crate) const HELPER_ACCENT_PURPLE: u32 = 0x009B_6BFF;
 /// Soft purple glow alpha byte (~40%) applied around OwO Helper session rows and condensed tiles.
 const HELPER_GLOW_ALPHA: u8 = 0x66;
 /// Blur radius in logical pixels of the purple halo glow on OwO Helper session chrome.
 const HELPER_GLOW_BLUR_PX: f32 = 8.0;
-/// Subtle background tint factor blended with `HELPER_ACCENT_PURPLE` for idle OwO Helper rows.
+/// Subtle background tint factor blended with `colors.helper_accent` for idle OwO Helper rows.
 const HELPER_BG_TINT_ALPHA: f32 = 0.14;
-/// Stronger background tint factor blended with `HELPER_ACCENT_PURPLE` for the active OwO Helper row.
+/// Stronger background tint factor blended with `colors.helper_accent` for the active OwO Helper row.
 const HELPER_ACTIVE_BG_TINT_ALPHA: f32 = 0.24;
 /// Compact pill label shown on the OwO Helper session row in the Expanded Sidebar.
 const HELPER_BADGE_LABEL: &str = "HELPER";
@@ -1002,22 +1000,18 @@ fn format_condensed_folder_tooltip(name: &str, child_count: usize, collapsed: bo
 const SHORTCUT_STRIP_FONT_PX: f32 = 10.5;
 /// Line height in logical pixels for the single-line Expanded Sidebar shortcut chips (14 px gives crisp vertical centering).
 const SHORTCUT_STRIP_LINE_HEIGHT_PX: f32 = 14.0;
-/// Fixed logical height in pixels of each keycap chip centered inside the `24 px` Left Sidebar shortcut footer.
-const SHORTCUT_STRIP_CHIP_HEIGHT_PX: f32 = 18.0;
+/// Fixed logical height in pixels of each button inside the `26 px` Row 3 Col 1 5-column command bar.
+const SHORTCUT_STRIP_CHIP_HEIGHT_PX: f32 = 24.0;
 
-/// Action triggered when clicking a single-action button in the bottom-left Sidebar shortcut strip.
+/// Action triggered when clicking a single-action button in the Row 3 Col 1 5-column command bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShortcutStripAction {
     /// Spawns a new local Session (`Cmd+N`).
     NewSession,
     /// Toggles the Cmd+K fuzzy search & command palette (`Cmd+K`).
     ToggleCommandPalette,
-    /// Toggles the built-in multi-Host System Monitor WebView Session (`Cmd+S`).
-    ToggleSystemMonitor,
     /// Cycles Left Sidebar and Right Drawer across all 4 panel layout states (`Cmd+B`).
     CyclePanelLayout,
-    /// Toggles the 4-column Tickets Kanban Board modal (`Cmd+M`).
-    ToggleTicketsKanban,
     /// Refreshes all Sessions, Tickets, and forces a terminal redraw (`Cmd+R`).
     ReloadAll,
 }
@@ -1037,8 +1031,8 @@ struct ShortcutStripItem {
     action: Option<ShortcutStripAction>,
 }
 
-/// Single source of truth for the single-line Expanded Sidebar shortcut footer chips and hover tooltips.
-const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 7] = [
+/// Single source of truth for the Row 3 Col 1 5-column command bar (`[⌘↑↓][⌘N][⌘K][⌘B][⌘R]`).
+const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 5] = [
     ShortcutStripItem {
         id: "sidebar-shortcut-switch-sessions",
         key_label: "⌘↑↓",
@@ -1061,25 +1055,11 @@ const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 7] = [
         action: Some(ShortcutStripAction::ToggleCommandPalette),
     },
     ShortcutStripItem {
-        id: "sidebar-shortcut-system-monitor",
-        key_label: "⌘S",
-        tooltip: "System Monitor (⌘S)",
-        highlighted: false,
-        action: Some(ShortcutStripAction::ToggleSystemMonitor),
-    },
-    ShortcutStripItem {
         id: "sidebar-shortcut-cycle-panels",
         key_label: "⌘B",
         tooltip: "Cycle Panels (⌘B)",
         highlighted: false,
         action: Some(ShortcutStripAction::CyclePanelLayout),
-    },
-    ShortcutStripItem {
-        id: "sidebar-shortcut-kanban-board",
-        key_label: "⌘M",
-        tooltip: "Kanban Board (⌘M)",
-        highlighted: false,
-        action: Some(ShortcutStripAction::ToggleTicketsKanban),
     },
     ShortcutStripItem {
         id: "sidebar-shortcut-reload-all",
@@ -1365,6 +1345,7 @@ fn apply_helper_session_palette(
     is_active: bool,
     unread_attention: bool,
     status: SessionStatus,
+    colors: ThemeColors,
 ) -> SessionItemPalette {
     if !is_helper {
         return palette;
@@ -1375,14 +1356,14 @@ fn apply_helper_session_palette(
     let border_color = if has_urgent_border {
         palette.border_color
     } else {
-        Some(HELPER_ACCENT_PURPLE)
+        Some(colors.helper_accent)
     };
     let tint_alpha = if is_active {
         HELPER_ACTIVE_BG_TINT_ALPHA
     } else {
         HELPER_BG_TINT_ALPHA
     };
-    let bg_color = theme::blend_rgb(palette.bg_color, HELPER_ACCENT_PURPLE, tint_alpha);
+    let bg_color = theme::blend_rgb(palette.bg_color, colors.helper_accent, tint_alpha);
     SessionItemPalette {
         border_color,
         bg_color,
@@ -1390,8 +1371,8 @@ fn apply_helper_session_palette(
 }
 
 /// Builds the soft purple glow shadow around an OwO Helper session row or Condensed tile.
-fn helper_session_glow_shadow() -> Vec<BoxShadow> {
-    let glow_rgba = (HELPER_ACCENT_PURPLE << 8) | u32::from(HELPER_GLOW_ALPHA);
+fn helper_session_glow_shadow(colors: ThemeColors) -> Vec<BoxShadow> {
+    let glow_rgba = theme::rgba_with_alpha(colors.helper_accent, HELPER_GLOW_ALPHA);
     vec![BoxShadow {
         color: rgba(glow_rgba).into(),
         offset: point(px(0.0), px(0.0)),
@@ -2021,7 +2002,7 @@ fn render_sidebar_row_subtitle(subtitle: SidebarRowSubtitle, colors: ThemeColors
     container.into_any_element()
 }
 
-/// Renders the single-line Expanded Sidebar shortcut footer from `SHORTCUT_STRIP_ITEMS` with compact rounded-rectangle chips and themed hover tooltips (`RULE-027`).
+/// Renders the Row 3 Col 1 flush 5-column command bar (`[⌘↑↓][⌘N][⌘K][⌘B][⌘R]`) beneath the Sessions card (`RULE-027`).
 fn render_shortcut_strip(
     right_drawer_hidden: bool,
     now_ms: u64,
@@ -2029,18 +2010,15 @@ fn render_shortcut_strip(
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
     let mut strip = div()
+        .id("sidebar-command-bar")
         .flex_shrink_0()
         .w_full()
         .h(px(STATUS_BAR_HEIGHT_PX))
-        .px_2()
-        .border_t_1()
-        .border_color(rgb(colors.border_subtle))
         .flex()
         .flex_row()
         .flex_nowrap()
         .items_center()
-        .justify_between()
-        .gap_0p5();
+        .gap(px(5.0));
 
     for item in SHORTCUT_STRIP_ITEMS {
         let is_breathing_cmd_b =
@@ -2052,11 +2030,11 @@ fn render_shortcut_strip(
         };
         let mut chip = div()
             .id(item.id)
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
             .whitespace_nowrap()
             .h(px(SHORTCUT_STRIP_CHIP_HEIGHT_PX))
-            .px_1()
-            .rounded_sm()
+            .rounded(px(6.0))
             .border_1()
             .flex()
             .items_center()
@@ -2078,15 +2056,15 @@ fn render_shortcut_strip(
                         .text_color(rgb(colors.text_primary))
                 })
         } else if item.highlighted {
-            chip.bg(rgb(colors.bg_surface_active))
-                .border_color(rgb(colors.border_accent))
+            chip.bg(rgba(theme::accent_soft_rgba(colors)))
+                .border_color(rgba(theme::accent_card_border_rgba(colors)))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.text_primary))
+                .text_color(rgb(colors.accent_primary))
                 .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
         } else {
-            chip.bg(rgb(colors.bg_surface))
+            chip.bg(rgb(colors.bg_panel))
                 .border_color(rgb(colors.border_subtle))
-                .text_color(rgb(colors.text_secondary))
+                .text_color(rgb(colors.text_muted))
                 .hover(|style| {
                     style
                         .bg(rgb(colors.bg_surface_hover))
@@ -2105,14 +2083,8 @@ fn render_shortcut_strip(
                         ShortcutStripAction::ToggleCommandPalette => {
                             shell.toggle_command_palette(window, cx);
                         }
-                        ShortcutStripAction::ToggleSystemMonitor => {
-                            shell.toggle_system_monitor(window, cx);
-                        }
                         ShortcutStripAction::CyclePanelLayout => {
                             shell.cycle_panel_layout_panels(window, cx);
-                        }
-                        ShortcutStripAction::ToggleTicketsKanban => {
-                            shell.toggle_tickets_kanban(window, cx);
                         }
                         ShortcutStripAction::ReloadAll => {
                             shell.refresh_all_and_redraw_terminal(cx);
@@ -2533,6 +2505,7 @@ fn render_condensed_sidebar_panel(
             is_active,
             session.unread_attention,
             session.status,
+            colors,
         );
         let effective_border = if is_group_target {
             Some(colors.accent_primary)
@@ -2604,7 +2577,7 @@ fn render_condensed_sidebar_panel(
             .when(!is_group_target, |el| el.border_2())
             .bg(rgb(effective_bg))
             .when(session.is_helper && !is_group_target, |el| {
-                el.shadow(helper_session_glow_shadow())
+                el.shadow(helper_session_glow_shadow(colors))
             })
             .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
             .when(!is_group_target, |el| {
@@ -3269,6 +3242,7 @@ pub(crate) fn render_sidebar_panel(
             is_active,
             session.unread_attention,
             session.status,
+            colors,
         );
         let close_hold_progress = active_close_hold.as_ref().and_then(|(target, progress)| {
             (*target == CloseHoldTarget::Session(session_id)).then_some(*progress)
@@ -3426,7 +3400,7 @@ pub(crate) fn render_sidebar_panel(
             .border_color(rgb(row_border_color))
             .bg(rgb(row_bg_hex))
             .when(session.is_helper && !is_group_target, |el| {
-                el.shadow(helper_session_glow_shadow())
+                el.shadow(helper_session_glow_shadow(colors))
             })
             .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
             .when(!is_group_target, |el| {
@@ -3519,11 +3493,11 @@ pub(crate) fn render_sidebar_panel(
                                 .px_1()
                                 .py_0p5()
                                 .rounded_sm()
-                                .bg(rgb(HELPER_ACCENT_PURPLE))
+                                .bg(rgb(colors.helper_accent))
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme::contrasting_foreground_for_bg(
-                                    HELPER_ACCENT_PURPLE,
+                                    colors.helper_accent,
                                 )))
                                 .child(HELPER_BADGE_LABEL),
                         )
@@ -4017,34 +3991,77 @@ pub(crate) fn render_sidebar_panel(
         session_list = session_list.child(menu_stack);
     }
 
-    let expanded_body = div()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .min_h_0()
+    let brand_card = div()
+        .id("sidebar-brand-card")
+        .flex_shrink_0()
+        .w_full()
+        .h(px(theme::PANEL_HEADER_HEIGHT_PX))
+        .px_3()
+        .rounded(px(theme::INSET_CARD_RADIUS_PX))
+        .border_1()
+        .border_color(rgb(colors.border_subtle))
+        .bg(rgb(colors.bg_panel))
+        .overflow_hidden()
         .flex()
-        .flex_col()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(super::render_product_logo_badge(colors))
         .child(
             div()
-                .flex_shrink_0()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(13.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(colors.text_primary))
+                .child(crate::APP_DISPLAY_NAME),
+        );
+
+    let sessions_sub_bar = div()
+        .id("sidebar-sessions-sub-bar")
+        .flex_shrink_0()
+        .w_full()
+        .h(px(theme::ROW2_SUB_BAR_HEIGHT_PX))
+        .px_3()
+        .border_b_1()
+        .border_color(rgb(colors.border_subtle))
+        .bg(rgb(colors.bg_panel))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .px_3()
-                .h(px(theme::PANEL_HEADER_HEIGHT_PX))
-                .border_b_1()
-                .border_color(rgb(theme::top_bar_hairline_color(colors)))
-                .child(super::render_product_logo_badge())
+                .gap_1p5()
+                .min_w_0()
+                .overflow_hidden()
                 .child(
                     div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_sm()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(colors.accent_primary))
+                        .child("\u{25C8}"),
+                )
+                .child(
+                    div()
+                        .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
-                        .child(crate::APP_DISPLAY_NAME),
+                        .whitespace_nowrap()
+                        .child("Sessions"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(colors.text_muted))
+                        .whitespace_nowrap()
+                        .child(format!("({visible_session_count})")),
                 ),
         )
         .child(
@@ -4052,103 +4069,108 @@ pub(crate) fn render_sidebar_panel(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .justify_between()
-                .px_2()
-                .pt_2()
-                .pb_1()
+                .gap_1p5()
                 .child(
                     div()
+                        .id("new-session-button")
+                        .flex_shrink_0()
+                        .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .bg(rgb(colors.accent_primary))
+                        .border_1()
+                        .border_color(rgb(colors.accent_primary))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.accent_primary_hover))
+                                .border_color(rgb(colors.accent_primary_hover))
+                        })
+                        .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
+                        .cursor_pointer()
                         .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_secondary))
-                        .child(format!("SESSIONS ({visible_session_count})")),
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(accent_foreground))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.spawn_new_session_on_active_or_default_host(window, cx);
+                            }),
+                        )
+                        .child("+"),
                 )
                 .child(
                     div()
+                        .id("sidebar-session-tracker-button")
+                        .flex_shrink_0()
+                        .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
+                        .px_2()
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .id("sidebar-session-tracker-button")
-                                .flex_shrink_0()
-                                .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
-                                .px_1p5()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgb(colors.bg_surface_hover))
-                                        .border_color(rgb(colors.border_accent))
-                                        .text_color(rgb(colors.text_primary))
-                                })
-                                .tooltip(simple_tooltip_builder(
-                                    "Manage Workspaces & History (⌘⇧S)",
-                                    colors,
-                                ))
-                                .text_xs()
-                                .text_color(rgb(colors.text_secondary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, window, cx| {
-                                        cx.stop_propagation();
-                                        shell.toggle_session_tracker(window, cx);
-                                    }),
-                                )
-                                .child("Manage"),
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.border_accent))
+                                .text_color(rgb(colors.text_primary))
+                        })
+                        .tooltip(simple_tooltip_builder(
+                            "Manage Workspaces & History (⌘⇧S)",
+                            colors,
+                        ))
+                        .text_xs()
+                        .text_color(rgb(colors.text_secondary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.toggle_session_tracker(window, cx);
+                            }),
                         )
-                        .child(
-                            div()
-                                .id("new-session-button")
-                                .flex_shrink_0()
-                                .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
-                                .px_1p5()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_sm()
-                                .bg(rgb(colors.accent_primary))
-                                .border_1()
-                                .border_color(rgb(colors.accent_primary))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgb(colors.accent_primary_hover))
-                                        .border_color(rgb(colors.accent_primary_hover))
-                                })
-                                .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(accent_foreground))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, window, cx| {
-                                        cx.stop_propagation();
-                                        shell.spawn_new_session_on_active_or_default_host(
-                                            window, cx,
-                                        );
-                                    }),
-                                )
-                                .child("+"),
-                        ),
+                        .child("Manage"),
                 ),
+        );
+
+    let sessions_card = div()
+        .id("sidebar-sessions-card")
+        .flex_1()
+        .w_full()
+        .min_w_0()
+        .min_h_0()
+        .rounded(px(theme::INSET_CARD_RADIUS_PX))
+        .border_1()
+        .border_color(rgba(theme::sidebar_card_border_rgba(colors)))
+        .bg(rgb(colors.bg_panel))
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(sessions_sub_bar)
+                .child(session_list)
+                .when(!ecosystem_badges.is_empty(), |el| {
+                    el.child(render_expanded_ecosystem_status_strip(
+                        ecosystem_badges,
+                        colors,
+                    ))
+                }),
         )
-        .child(session_list)
-        .when(!ecosystem_badges.is_empty(), |el| {
-            el.child(render_expanded_ecosystem_status_strip(
-                ecosystem_badges,
-                colors,
-            ))
-        })
-        .child(render_shortcut_strip(
-            right_drawer_hidden,
-            now_ms,
+        .child(render_sidebar_edge_toggle_rail(
+            SidebarMode::Expanded,
             colors,
             cx,
         ));
@@ -4157,9 +4179,11 @@ pub(crate) fn render_sidebar_panel(
         .flex_shrink_0()
         .w(px(theme::SIDEBAR_WIDTH_PX))
         .h_full()
+        .min_h_0()
+        .gap(px(theme::INSET_CANVAS_GAP_PX))
         .flex()
-        .flex_row()
-        .bg(rgb(colors.bg_panel))
+        .flex_col()
+        .bg(rgb(colors.canvas_bg))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
@@ -4172,9 +4196,11 @@ pub(crate) fn render_sidebar_panel(
                 );
             }),
         )
-        .child(expanded_body)
-        .child(render_sidebar_edge_toggle_rail(
-            SidebarMode::Expanded,
+        .child(brand_card)
+        .child(sessions_card)
+        .child(render_shortcut_strip(
+            right_drawer_hidden,
+            now_ms,
             colors,
             cx,
         ))
@@ -4383,13 +4409,13 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_strip_items_consolidate_all_seven_shortcuts_onto_one_single_line()
+    fn shortcut_strip_items_consolidate_all_five_shortcuts_onto_one_single_line()
     -> Result<(), owo_mux_core::CoreError> {
         let keys: Vec<&str> = SHORTCUT_STRIP_ITEMS
             .iter()
             .map(|item| item.key_label)
             .collect();
-        assert_eq!(keys, vec!["⌘↑↓", "⌘N", "⌘K", "⌘S", "⌘B", "⌘M", "⌘R"]);
+        assert_eq!(keys, vec!["⌘↑↓", "⌘N", "⌘K", "⌘B", "⌘R"]);
         for key in &keys {
             assert!(!key.contains("1..9"));
             assert!(!key.contains("⇧U"));
@@ -4405,9 +4431,7 @@ mod tests {
                 None,
                 Some(ShortcutStripAction::NewSession),
                 Some(ShortcutStripAction::ToggleCommandPalette),
-                Some(ShortcutStripAction::ToggleSystemMonitor),
                 Some(ShortcutStripAction::CyclePanelLayout),
-                Some(ShortcutStripAction::ToggleTicketsKanban),
                 Some(ShortcutStripAction::ReloadAll),
             ]
         );
@@ -4422,9 +4446,7 @@ mod tests {
                 "Switch Sessions (⌘↑↓)",
                 "New Session (⌘N)",
                 "Search & Commands (⌘K)",
-                "System Monitor (⌘S)",
                 "Cycle Panels (⌘B)",
-                "Kanban Board (⌘M)",
                 "Reload All (⌘R)",
             ]
         );
@@ -5948,8 +5970,9 @@ mod tests {
             false,
             false,
             SessionStatus::Running,
+            colors,
         );
-        assert_eq!(helper_idle.border_color, Some(super::HELPER_ACCENT_PURPLE));
+        assert_eq!(helper_idle.border_color, Some(colors.helper_accent));
         assert_ne!(helper_idle.bg_color, base_idle.bg_color);
 
         let non_helper = super::apply_helper_session_palette(
@@ -5958,6 +5981,7 @@ mod tests {
             false,
             false,
             SessionStatus::Running,
+            colors,
         );
         assert_eq!(non_helper, base_idle);
 
@@ -5969,6 +5993,7 @@ mod tests {
             true,
             false,
             SessionStatus::Error,
+            colors,
         );
         assert_eq!(
             helper_error.border_color,
@@ -5977,7 +6002,7 @@ mod tests {
         );
 
         assert_eq!(super::HELPER_BADGE_LABEL, "HELPER");
-        assert_eq!(super::helper_session_glow_shadow().len(), 1);
+        assert_eq!(super::helper_session_glow_shadow(colors).len(), 1);
     }
 
     #[test]
@@ -6021,9 +6046,9 @@ mod tests {
         assert!(!sidebar_prod.contains("host_launch_bar"));
         assert!(!sidebar_prod.contains("sidebar-host-carousel"));
         let sessions_header_idx = sidebar_prod
-            .find("SESSIONS ({visible_session_count})")
+            .find("\"sidebar-sessions-sub-bar\"")
             .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing SESSIONS header count")
+                owo_mux_core::CoreError::backend("test", "missing sidebar-sessions-sub-bar")
             })?;
         let plus_idx = sidebar_prod[sessions_header_idx..]
             .find("\"new-session-button\"")
@@ -6038,11 +6063,11 @@ mod tests {
                 owo_mux_core::CoreError::backend("test", "missing sidebar-session-tracker-button")
             })?;
         assert!(
-            history_idx < plus_idx,
-            "sidebar-session-tracker-button must sit to the left of new-session-button"
+            plus_idx < history_idx,
+            "new-session-button (+) must sit to the left of Manage in the 40px sub-bar"
         );
-        let manage_block = &sidebar_prod[history_idx..plus_idx];
-        let plus_block = &sidebar_prod[plus_idx..(plus_idx + 900).min(sidebar_prod.len())];
+        let plus_block = &sidebar_prod[plus_idx..history_idx];
+        let manage_block = &sidebar_prod[history_idx..(history_idx + 900).min(sidebar_prod.len())];
         assert!(
             manage_block.contains(".h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))")
                 && plus_block.contains(".h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))"),
@@ -6050,6 +6075,14 @@ mod tests {
         );
         assert!(sidebar_prod[history_idx..].contains("\"Manage\""));
         assert!(sidebar_prod[history_idx..].contains("\"Manage Workspaces & History (⌘⇧S)\""));
+        let brand_card_idx = sidebar_prod
+            .find("\"sidebar-brand-card\"")
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar-brand-card"))?;
+        let brand_card_block = &sidebar_prod[brand_card_idx..sessions_header_idx];
+        assert!(
+            !brand_card_block.contains("stoplight") && !brand_card_block.contains("traffic"),
+            "Row 1 Col 1 Brand Card must never render duplicate macOS stoplights"
+        );
         Ok(())
     }
 

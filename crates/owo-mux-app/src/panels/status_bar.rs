@@ -8,8 +8,8 @@ use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
 use crate::theme;
 
-/// Fixed height in logical pixels of the condensed Bottom Status Bar (24 px aligns flush with the Left Sidebar shortcut strip and Right Tickets footer).
-pub const STATUS_BAR_HEIGHT_PX: f32 = 24.0;
+/// Fixed height in logical pixels of the Row 3 quiet monospace footer (`26px`, aligned with Row 3 Col 1 command bar and Col 3 helper footer).
+pub const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
 /// Font size in logical pixels for condensed Bottom Status Bar segment labels and values.
 const STATUS_BAR_FONT_SIZE_PX: f32 = 10.5;
 /// Line height in logical pixels paired with `STATUS_BAR_FONT_SIZE_PX` inside the 24 px bar.
@@ -246,7 +246,7 @@ pub(crate) fn render_status_bar(
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
                     cx.stop_propagation();
-                    shell.toggle_system_monitor(window, cx);
+                    shell.open_or_focus_owo_monitor_pty_session(window, cx);
                 }),
             );
 
@@ -501,6 +501,36 @@ pub(crate) fn render_status_bar(
             )
     });
 
+    let owo_monitor_trigger = div()
+        .id("status-bar-owo-monitor-trigger")
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .h(px(STATUS_BAR_PILL_HEIGHT_PX))
+        .px_1p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .text_color(rgb(colors.text_muted))
+        .hover(|style| {
+            style
+                .bg(rgb(colors.bg_surface_hover))
+                .text_color(rgb(colors.accent_primary))
+        })
+        .tooltip(simple_tooltip_builder(
+            "Open or focus native OwO Monitor PTY session",
+            colors,
+        ))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.open_or_focus_owo_monitor_pty_session(window, cx);
+            }),
+        )
+        .child("OwO Monitor \u{2197}");
+
     let right_group = div()
         .id("status-bar-right-group")
         .flex_shrink_0()
@@ -510,19 +540,18 @@ pub(crate) fn render_status_bar(
         .gap_1p5()
         .when_some(ecosystem_pill, |el, pill| el.child(pill))
         .when_some(debug_badge, |el, badge| el.child(badge))
-        .when_some(system_pill, |el, pill| el.child(pill));
+        .when_some(system_pill, |el, pill| el.child(pill))
+        .child(owo_monitor_trigger);
 
     div()
         .id("bottom-status-bar")
         .flex_shrink_0()
         .w_full()
         .h(px(STATUS_BAR_HEIGHT_PX))
-        .px_2()
-        .border_t_1()
-        .border_color(rgb(colors.border_subtle))
-        .bg(rgb(colors.bg_panel))
+        .px_1()
         .text_size(px(STATUS_BAR_FONT_SIZE_PX))
         .line_height(px(STATUS_BAR_LINE_HEIGHT_PX))
+        .text_color(rgb(colors.text_muted))
         .flex()
         .flex_row()
         .items_center()
@@ -632,8 +661,7 @@ mod tests {
 
     #[test]
     fn status_bar_height_and_tone_colors_match_contract() {
-        assert_eq!(STATUS_BAR_HEIGHT_PX, 24.0);
-        assert!((22.0..=24.0).contains(&STATUS_BAR_HEIGHT_PX));
+        assert_eq!(STATUS_BAR_HEIGHT_PX, 26.0);
         assert_eq!(status_bar_debug_badge_label(false), None);
         assert_eq!(status_bar_debug_badge_label(true), Some("DEBUG"));
         let colors = ThemeColors::from_preset(ThemePreset::Midnight);

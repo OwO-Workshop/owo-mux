@@ -672,15 +672,6 @@ impl CockpitShell {
         self.sync_modal_webview_occlusion();
     }
 
-    /// Switches Center Stage back to the active Terminal session while keeping open sidebar artifact tabs.
-    pub(crate) fn show_terminal_keep_center_tabs(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_terminal_keep_center_tabs_inner(Some(window), cx);
-    }
-
     /// Shared center-stage terminal switch usable with or without a live GPUI `Window`.
     pub(super) fn show_terminal_keep_center_tabs_inner(
         &mut self,

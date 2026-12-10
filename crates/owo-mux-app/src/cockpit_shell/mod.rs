@@ -2103,8 +2103,7 @@ impl Render for CockpitShell {
         }
         self.prune_stale_target_overlays();
         self.sync_modal_webview_occlusion();
-        let ambient_visible =
-            self.ambient_sliver.is_visible() && self.center_webview.is_terminal();
+        let ambient_visible = self.ambient_sliver.is_visible();
         if !ambient_visible {
             for retired in self.ambient_sliver.drain_droppable_frames() {
                 cx.drop_image(retired, Some(window));
@@ -2235,10 +2234,8 @@ impl Render for CockpitShell {
         };
         let ambient_panel = ambient_visible.then(|| {
             let ambient_cached_style = StyleRefinement::default()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
+                .flex_shrink_0()
+                .w_full()
                 .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX));
             AnyView::from(self.ambient_view.clone()).cached(ambient_cached_style)
         });
@@ -2402,7 +2399,7 @@ impl Render for CockpitShell {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(colors.bg_window))
+            .bg(rgb(colors.canvas_bg))
             .text_color(rgb(colors.text_primary))
             .child(
                 div()
@@ -2411,6 +2408,9 @@ impl Render for CockpitShell {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .p(px(crate::theme::INSET_CANVAS_PADDING_PX))
+                    .gap(px(crate::theme::INSET_CANVAS_GAP_PX))
+                    .bg(rgb(colors.canvas_bg))
                     .flex()
                     .flex_row()
                     .child(sidebar_panel)
@@ -2423,20 +2423,42 @@ impl Render for CockpitShell {
                             .min_w_0()
                             .h_full()
                             .min_h_0()
+                            .gap(px(crate::theme::INSET_CANVAS_GAP_PX))
                             .flex()
                             .flex_col()
-                            .when(ambient_visible, |el| {
-                                el.child(
-                                    div()
-                                        .id("ambient-sliver-spacer")
-                                        .flex_shrink_0()
-                                        .w_full()
-                                        .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX)),
-                                )
+                            .child(match ambient_panel {
+                                Some(sliver) => sliver.into_any_element(),
+                                None => div()
+                                    .id("ambient-sliver-placeholder")
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX))
+                                    .rounded(px(crate::theme::INSET_CARD_RADIUS_PX))
+                                    .border_1()
+                                    .border_color(rgb(colors.border_subtle))
+                                    .bg(rgb(colors.bg_window))
+                                    .overflow_hidden()
+                                    .into_any_element(),
                             })
-                            .child(center_stage_panel)
+                            .child(
+                                div()
+                                    .id("center-stage-card")
+                                    .flex_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .rounded(px(crate::theme::INSET_CARD_RADIUS_PX))
+                                    .border_1()
+                                    .border_color(gpui::rgba(
+                                        crate::theme::accent_card_border_rgba(colors),
+                                    ))
+                                    .bg(rgb(colors.bg_panel))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(center_stage_panel),
+                            )
                             .when_some(status_bar_element, |el, bar| el.child(bar))
-                            .when_some(ambient_panel, |el, sliver| el.child(sliver))
                             .when_some(debug_hud_overlays, |el, (left_hud, right_hud)| {
                                 el.child(left_hud).child(right_hud)
                             }),

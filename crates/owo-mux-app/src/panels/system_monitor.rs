@@ -1,6 +1,45 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
-use owo_mux_core::{CpuTicksSample, HostId, SystemMetricsSnapshot};
+use owo_mux_core::{CockpitController, CpuTicksSample, HostId, SessionId, SystemMetricsSnapshot};
+
+/// Canonical session title for the native PTY `owo-monitor` TUI launched from the Row 3 footer trigger.
+pub(crate) const OWO_MONITOR_SESSION_TITLE: &str = "OwO Monitor";
+/// Canonical executable name for the native Rust TUI system monitor.
+pub(crate) const OWO_MONITOR_BINARY_NAME: &str = "owo-monitor";
+
+/// Returns the `SessionId` of an existing live native PTY `OwO Monitor` session, if any.
+pub(crate) fn find_live_owo_monitor_session(controller: &CockpitController) -> Option<SessionId> {
+    controller
+        .sessions()
+        .iter()
+        .find(|session| {
+            !session.is_helper
+                && !session.is_webview()
+                && !session.is_external_app()
+                && !session.pty_exited
+                && session.title.eq_ignore_ascii_case(OWO_MONITOR_SESSION_TITLE)
+        })
+        .map(|session| session.id)
+}
+
+/// Resolves the `owo-monitor` binary path across standard macOS/Cargo install locations, falling back to `PATH`.
+pub(crate) fn resolve_owo_monitor_binary() -> String {
+    let mut candidates = Vec::with_capacity(4);
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(home).join(".cargo/bin").join(OWO_MONITOR_BINARY_NAME));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin").join(OWO_MONITOR_BINARY_NAME));
+    candidates.push(PathBuf::from("/usr/local/bin").join(OWO_MONITOR_BINARY_NAME));
+    for candidate in candidates {
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    OWO_MONITOR_BINARY_NAME.to_string()
+}
 
 /// Live per-Host metrics state backing the built-in `owo-mux://system-monitor` WebView Session.
 pub(crate) struct SystemMonitorState {
@@ -149,5 +188,44 @@ mod tests {
         assert_eq!(state.selected_error(), None);
         state.clear_loading();
         assert!(!state.is_loading());
+    }
+
+    #[test]
+    fn find_live_owo_monitor_session_matches_only_live_native_pty_sessions()
+    -> Result<(), owo_mux_core::CoreError> {
+        let mut controller =
+            owo_mux_core::CockpitController::new(owo_mux_core::Host::local(
+                HostId::new("local"),
+                "Local",
+            ));
+        assert_eq!(super::find_live_owo_monitor_session(&controller), None);
+
+        let helper_id = controller.create_session(
+            &HostId::new("local"),
+            super::OWO_MONITOR_SESSION_TITLE.into(),
+            None,
+        )?;
+        controller.set_session_helper(helper_id, true)?;
+        assert_eq!(super::find_live_owo_monitor_session(&controller), None);
+
+        let exited_id = controller.create_session(
+            &HostId::new("local"),
+            super::OWO_MONITOR_SESSION_TITLE.into(),
+            None,
+        )?;
+        controller.mark_session_pty_exited(exited_id)?;
+        assert_eq!(super::find_live_owo_monitor_session(&controller), None);
+
+        let live_id = controller.create_session(
+            &HostId::new("local"),
+            super::OWO_MONITOR_SESSION_TITLE.into(),
+            None,
+        )?;
+        assert_eq!(
+            super::find_live_owo_monitor_session(&controller),
+            Some(live_id)
+        );
+        assert!(!super::resolve_owo_monitor_binary().is_empty());
+        Ok(())
     }
 }
