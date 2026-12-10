@@ -1,9 +1,7 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ghostty_vt::error::Error as GhosttyError;
-use ghostty_vt::ffi::{
-    self, CellsView, RenderStateRowData, RenderStateRowIterator, Result as GhosttyFfiResult,
-};
 use ghostty_vt::fmt::Format;
 use ghostty_vt::key::Mods as GhosttyMods;
 use ghostty_vt::mouse::{
@@ -12,12 +10,12 @@ use ghostty_vt::mouse::{
     Position as GhosttyMousePosition,
 };
 use ghostty_vt::render::{
-    CellIteration, CellIterator, CursorVisualStyle, Dirty, RenderState, RowIteration, RowIterator,
+    CellIterator, CursorVisualStyle, Dirty, Overscan, RenderState, RowIteration, RowIterator,
     Snapshot,
 };
 use ghostty_vt::screen::{
-    CellContentTag, CellSemanticContent as GhosttyCellSemanticContent, CellWide, GridRef,
-    Screen as GhosttyScreen, TrackedGridRef,
+    Cell as GhosttyCell, CellContentTag, CellSemanticContent as GhosttyCellSemanticContent,
+    CellWide, GridRef, Screen as GhosttyScreen, TrackedGridRef,
 };
 use ghostty_vt::selection::{FormatOptions, Selection};
 use ghostty_vt::style::{
@@ -31,13 +29,13 @@ use ghostty_vt::terminal::{
 };
 use owo_mux_core::{
     ABSENT_ROW_ID, CellGlyph, CellSemanticContent, CoreError, DEFAULT_TERMINAL_BG,
-    DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, DebugBenchmarkSuiteReport, JsonValue,
-    KeyModifiers, MAX_OSC52_CLIPBOARD_BYTES, OscSignalScanner, TerminalBackend, TerminalCell,
-    TerminalCellPoint, TerminalCellStyle, TerminalClipboardWritePolicy, TerminalCursor,
-    TerminalCursorStyle, TerminalEvent, TerminalMouseAction, TerminalMouseButton,
-    TerminalMouseEvent, TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta,
-    TerminalScroll, TerminalScrollback, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot,
-    TerminalVtConfig, parse_json, run_debug_benchmark_suite,
+    DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, DebugBenchmarkSuiteReport, KeyModifiers,
+    MAX_OSC52_CLIPBOARD_BYTES, OscSignalScanner, TerminalBackend, TerminalCell, TerminalCellPoint,
+    TerminalCellStyle, TerminalClipboardWritePolicy, TerminalCursor, TerminalCursorStyle,
+    TerminalEvent, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
+    TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta, TerminalScroll,
+    TerminalScrollback, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot, TerminalVtConfig,
+    run_debug_benchmark_suite,
 };
 
 /// Default scrollback memory cap per Session terminal (~10 MB, matching Ghostty defaults).
@@ -50,454 +48,40 @@ const ROW_HASH_ROTATE_BITS: u32 = 5;
 const HYPERLINK_STACK_BUF_BYTES: usize = 512;
 /// Maximum OSC 8 hyperlink URI byte length accepted from untrusted VT streams (8 KiB matches browser URL caps).
 const MAX_HYPERLINK_URI_BYTES: usize = 8 * 1024;
-/// Codepoint buffer for one edge-row grapheme cluster; a longer cluster errors and the caller skips the edge row.
-const EDGE_ROW_GRAPHEME_CHARS: usize = 32;
-/// Expected schema version in the `libghostty-vt 1.0` `ghostty_type_json()` ABI manifest (schema v1).
-const EXPECTED_TYPE_JSON_SCHEMA: u64 = 1;
-/// Packed bit width of one `GhosttyCell` raw word (`u64`).
-const RAW_CELL_BITS: u64 = 64;
-/// Byte size of one `GhosttyCell` raw word (`u64`).
-const RAW_CELL_BYTES: u64 = 8;
-/// Maximum bit width of a Unicode scalar codepoint field (`u21`).
-const MAX_CODEPOINT_BITS: u64 = 21;
-/// Maximum bit width of a page style identifier (`u16`).
-const MAX_STYLE_ID_BITS: u64 = 16;
-/// Maximum bit width of a single RGB byte or palette index (`u8`).
-const MAX_BYTE_FIELD_BITS: u64 = 8;
 /// Precomputed `fold_cell_hash` flag word for `TerminalCell::blank()` (`display_width == 1`, all style bits clear).
 const BLANK_CELL_HASH_FLAGS: u64 = 1;
-/// Column count of the one-time startup `CELLS_RAW` self-check probe (`1` styled cell + `1` blank cell).
-const PROBE_COLS: u16 = 2;
-/// Row count of the one-time startup `CELLS_RAW` self-check probe.
-const PROBE_ROWS: u16 = 1;
-/// ASCII glyph written into column `0` of the startup `CELLS_RAW` self-check probe.
-const PROBE_GLYPH: u8 = b'A';
-/// SGR-styled VT payload writing `PROBE_GLYPH` into column `0` while leaving column `1` blank and unstyled.
-const PROBE_VT_SEQ: &[u8] = b"\x1b[1;31mA";
+/// Safety timeout for DEC Mode 2026 synchronized output (`RenderHold`) so a stuck app cannot freeze rendering forever.
+const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
 
-const _: () = {
-    assert!(std::mem::size_of::<ffi::Cell>() == std::mem::size_of::<u64>());
-    assert!(std::mem::align_of::<ffi::Cell>() == std::mem::align_of::<u64>());
-    assert!(std::mem::size_of::<RowIterator>() == std::mem::size_of::<RenderStateRowIterator>());
-    assert!(std::mem::align_of::<RowIterator>() == std::mem::align_of::<RenderStateRowIterator>());
-    assert!(std::mem::size_of::<RowIteration<'_>>() == std::mem::size_of::<*const RowIterator>());
-    assert!(std::mem::align_of::<RowIteration<'_>>() == std::mem::align_of::<*const RowIterator>());
-};
-
-/// Process-wide validated `GhosttyCell` packed bit layout; `None` cleanly falls back to `ghostty_cell_get`.
-static CELL_BIT_LAYOUT: OnceLock<Option<CellBitLayout>> = OnceLock::new();
-
-/// Validated bitfield offset and right-aligned mask extracted from `ghostty_type_json()`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BitField {
-    /// Least-significant bit position within the 64-bit `GhosttyCell` word.
-    lsb: u32,
-    /// Bit mask of `width` ones applied after shifting right by `lsb`.
-    mask: u64,
+/// Boundary state for scanning PTY byte streams for DEC private mode (`ESC [ ?` / `0x9b ?`) or reset sequences across chunk splits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum VtModePrefix {
+    #[default]
+    Idle,
+    Esc,
+    Csi,
 }
 
-impl BitField {
-    /// Constructs a validated bitfield ensuring `1 <= width <= max_width` and `lsb + width <= 64`.
-    fn new(lsb: u64, width: u64, max_width: u64) -> Option<Self> {
-        if width == 0 || width > max_width || lsb.checked_add(width)? > RAW_CELL_BITS {
-            return None;
-        }
-        let lsb_u32 = u32::try_from(lsb).ok()?;
-        let mask = u64::MAX >> (RAW_CELL_BITS - width);
-        Some(Self { lsb: lsb_u32, mask })
-    }
-
-    /// Extracts this bitfield's unsigned value from a raw 64-bit `GhosttyCell` word.
-    #[inline]
-    const fn extract(self, raw: u64) -> u64 {
-        (raw >> self.lsb) & self.mask
-    }
-}
-
-/// Validated packed `GhosttyCell` bit layout parsed once from `ghostty_type_json()`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CellBitLayout {
-    /// Discriminant selecting the active arm of the `content` union.
-    content_tag: BitField,
-    /// Absolute bitfield for the Unicode scalar in `CODEPOINT` cells.
-    codepoint: BitField,
-    /// Absolute bitfield for the 256-color index in `BG_COLOR_PALETTE` cells.
-    bg_palette_index: BitField,
-    /// Absolute bitfield for the red byte in `BG_COLOR_RGB` cells.
-    bg_rgb_r: BitField,
-    /// Absolute bitfield for the green byte in `BG_COLOR_RGB` cells.
-    bg_rgb_g: BitField,
-    /// Absolute bitfield for the blue byte in `BG_COLOR_RGB` cells.
-    bg_rgb_b: BitField,
-    /// Bitfield for the 16-bit style table identifier (`0` denotes default unstyled cells).
-    style_id: BitField,
-    /// Bitfield for cell display width classification.
-    wide: BitField,
-    /// Bitfield for OSC 133 semantic content classification.
-    semantic_content: BitField,
-    /// Enum value for `GhosttyCellContentTag::CODEPOINT`.
-    tag_codepoint: u64,
-    /// Enum value for `GhosttyCellContentTag::CODEPOINT_GRAPHEME`.
-    tag_codepoint_grapheme: u64,
-    /// Enum value for `GhosttyCellContentTag::BG_COLOR_PALETTE`.
-    tag_bg_palette: u64,
-    /// Enum value for `GhosttyCellContentTag::BG_COLOR_RGB`.
-    tag_bg_rgb: u64,
-    /// Enum value for `GhosttyCellWide::NARROW`.
-    wide_narrow: u64,
-    /// Enum value for `GhosttyCellWide::WIDE`.
-    wide_wide: u64,
-    /// Enum value for `GhosttyCellWide::SPACER_TAIL`.
-    wide_spacer_tail: u64,
-    /// Enum value for `GhosttyCellWide::SPACER_HEAD`.
-    wide_spacer_head: u64,
-    /// Enum value for `GhosttyCellSemanticContent::OUTPUT`.
-    semantic_output: u64,
-    /// Enum value for `GhosttyCellSemanticContent::INPUT`.
-    semantic_input: u64,
-    /// Enum value for `GhosttyCellSemanticContent::PROMPT`.
-    semantic_prompt: u64,
-    /// True when raw word `0` decodes directly to `TerminalCell::blank()`.
-    zero_is_blank: bool,
-}
-
-/// Borrowed result returned by `query_ghostty_raw` for the two FFI calls not wrapped by `ghostty-vt 0.9.0`.
-enum GhosttyRawReply<'a> {
-    /// Static UTF-8 ABI manifest string from `ghostty_type_json()`.
-    TypeJson(Option<&'static str>),
-    /// Borrowed contiguous raw cell words for a single render-state row from `RenderStateRowData::CELLS_RAW`.
-    Cells(Option<&'a [u64]>),
-}
-
-/// Executes the localized `ghostty_vt::ffi` query for either `ghostty_type_json()` (`None`) or a row's `CELLS_RAW` slice (`Some(row)`).
-#[inline]
-fn query_ghostty_raw<'a>(row: Option<&'a RowIteration<'_>>) -> GhosttyRawReply<'a> {
-    // SAFETY: `ghostty_type_json` returns a process-lifetime NUL-terminated C string. For `Some(row_ref)`,
-    // soundness relies on the audited private single-field layouts of exact-pinned `ghostty-vt = "=0.9.0"`
-    // (`RowIteration<'s> { iter: &'s mut RowIterator, _phan }` -> `RowIterator(Object<RenderStateRowIteratorImpl>)`
-    // -> `NonNull`), guarded by the compile-time size/align assertions above (any `ghostty-vt` upgrade must
-    // re-audit or replace with an upstream `RowIteration::cells_raw()` wrapper); `CellsView` is converted to a
-    // slice tied to `row_ref`'s borrow only after checking non-null, alignment, `len > 0`, and `isize::MAX` bounds.
-    unsafe {
-        match row {
-            None => {
-                let ptr = ffi::ghostty_type_json();
-                if ptr.is_null() {
-                    GhosttyRawReply::TypeJson(None)
-                } else {
-                    GhosttyRawReply::TypeJson(std::ffi::CStr::from_ptr(ptr).to_str().ok())
-                }
+/// Returns `true` if `bytes` (continuing from `prefix`) contains a DEC private mode introducer or terminal reset that may alter mouse/alt-screen modes.
+fn scan_may_change_mouse_modes(prefix: &mut VtModePrefix, bytes: &[u8]) -> bool {
+    let mut hit = false;
+    for &b in bytes {
+        match (*prefix, b) {
+            (_, 0x1b) => *prefix = VtModePrefix::Esc,
+            (_, 0x9b) => *prefix = VtModePrefix::Csi,
+            (VtModePrefix::Esc, b'[') => *prefix = VtModePrefix::Csi,
+            (VtModePrefix::Esc, b'c') => {
+                hit = true;
+                *prefix = VtModePrefix::Idle;
             }
-            Some(row_ref) => {
-                let iter_ref: *const RowIterator =
-                    *std::ptr::from_ref(row_ref).cast::<*const RowIterator>();
-                if iter_ref.is_null() {
-                    return GhosttyRawReply::Cells(None);
-                }
-                let raw_iter: RenderStateRowIterator = *iter_ref.cast::<RenderStateRowIterator>();
-                if raw_iter.is_null() {
-                    return GhosttyRawReply::Cells(None);
-                }
-                let mut view = CellsView::default();
-                let status = ffi::ghostty_render_state_row_get(
-                    raw_iter,
-                    RenderStateRowData::CELLS_RAW,
-                    std::ptr::from_mut(&mut view).cast(),
-                );
-                let byte_len_ok = view
-                    .len
-                    .checked_mul(std::mem::size_of::<u64>())
-                    .is_some_and(|bytes| bytes <= isize::MAX as usize);
-                if status != GhosttyFfiResult::SUCCESS
-                    || view.ptr.is_null()
-                    || !view.ptr.is_aligned()
-                    || view.len == 0
-                    || !byte_len_ok
-                {
-                    GhosttyRawReply::Cells(None)
-                } else {
-                    GhosttyRawReply::Cells(Some(std::slice::from_raw_parts(view.ptr, view.len)))
-                }
+            (VtModePrefix::Csi, b'?' | b'!') => {
+                hit = true;
+                *prefix = VtModePrefix::Idle;
             }
+            _ => *prefix = VtModePrefix::Idle,
         }
     }
-}
-
-/// Returns the static UTF-8 `libghostty-vt` ABI manifest from `ghostty_type_json()`, or `None` if unavailable.
-fn ghostty_type_json_str() -> Option<&'static str> {
-    match query_ghostty_raw(None) {
-        GhosttyRawReply::TypeJson(text) => text,
-        GhosttyRawReply::Cells(_) => None,
-    }
-}
-
-/// Borrows the contiguous packed `&[u64]` cell words for `row` via `RenderStateRowData::CELLS_RAW`.
-#[inline]
-fn row_cells_raw<'a>(row: &'a RowIteration<'_>) -> Option<&'a [u64]> {
-    match query_ghostty_raw(Some(row)) {
-        GhosttyRawReply::Cells(cells) => cells,
-        GhosttyRawReply::TypeJson(_) => None,
-    }
-}
-
-/// Returns the process-wide validated `CellBitLayout`, or `None` to fall back to `ghostty_cell_get`.
-#[inline]
-fn cell_bit_layout() -> Option<&'static CellBitLayout> {
-    CELL_BIT_LAYOUT.get_or_init(init_cell_bit_layout).as_ref()
-}
-
-/// Parses `ghostty_type_json()` and runs a one-time 2x1 live probe, logging once on degraded fallback (`RULE-025`).
-fn init_cell_bit_layout() -> Option<CellBitLayout> {
-    let Some(manifest) = ghostty_type_json_str() else {
-        eprintln!(
-            "owo-mux ghostty CELLS_RAW disabled (ghostty_type_json unavailable); falling back to ghostty_cell_get"
-        );
-        return None;
-    };
-    let Some(layout) = parse_cell_bit_layout(manifest) else {
-        eprintln!(
-            "owo-mux ghostty CELLS_RAW disabled (unrecognized ABI type manifest); falling back to ghostty_cell_get"
-        );
-        return None;
-    };
-    if verify_raw_layout_probe(&layout).is_none() {
-        eprintln!(
-            "owo-mux ghostty CELLS_RAW disabled (startup live layout probe failed); falling back to ghostty_cell_get"
-        );
-        return None;
-    }
-    Some(layout)
-}
-
-/// Parses a top-level bitfield object `{ "lsb": u64, "width": u64 }` from the type manifest.
-fn parse_manifest_bitfield(node: &JsonValue, max_width: u64) -> Option<BitField> {
-    let lsb = node.get("lsb")?.as_u64()?;
-    let width = node.get("width")?.as_u64()?;
-    BitField::new(lsb, width, max_width)
-}
-
-/// Reads `N` validated, pairwise-distinct enum discriminants from `types.<enum_name>.values` fitting within `mask`.
-fn parse_enum_values<const N: usize>(
-    types: &JsonValue,
-    enum_name: &str,
-    variants: [&str; N],
-    mask: u64,
-) -> Option<[u64; N]> {
-    let enum_def = types.get(enum_name)?;
-    if enum_def.get("kind")?.as_str()? != "enum" {
-        return None;
-    }
-    let values = enum_def.get("values")?;
-    let mut out = [0u64; N];
-    for (idx, variant) in variants.iter().enumerate() {
-        let val = values.get(variant)?.as_u64()?;
-        if val > mask || out[..idx].contains(&val) {
-            return None;
-        }
-        out[idx] = val;
-    }
-    Some(out)
-}
-
-/// Parses and validates `GhosttyCell`'s packed bit layout from `ghostty_type_json()` with zero hardcoded offsets (`RULE-025`).
-fn parse_cell_bit_layout(json_str: &str) -> Option<CellBitLayout> {
-    if !cfg!(target_endian = "little") {
-        return None;
-    }
-    let root = parse_json(json_str).ok()?;
-    if root.get("schema")?.as_u64()? != EXPECTED_TYPE_JSON_SCHEMA {
-        return None;
-    }
-    if root.get("abi")?.get("endian")?.as_str()? != "little" {
-        return None;
-    }
-
-    let types = root.get("types")?;
-    let cell = types.get("GhosttyCell")?;
-    if cell.get("kind")?.as_str()? != "packed"
-        || cell.get("size")?.as_u64()? != RAW_CELL_BYTES
-        || cell.get("underlying")?.as_str()? != "u64"
-    {
-        return None;
-    }
-
-    let bits = cell.get("bits")?;
-    let content_tag = parse_manifest_bitfield(bits.get("content_tag")?, RAW_CELL_BITS)?;
-    let style_id = parse_manifest_bitfield(bits.get("style_id")?, MAX_STYLE_ID_BITS)?;
-    let wide = parse_manifest_bitfield(bits.get("wide")?, RAW_CELL_BITS)?;
-    let semantic_content = parse_manifest_bitfield(bits.get("semantic_content")?, RAW_CELL_BITS)?;
-
-    let content = bits.get("content")?;
-    if content.get("kind")?.as_str()? != "union" || content.get("tag")?.as_str()? != "content_tag" {
-        return None;
-    }
-    let content_lsb = content.get("lsb")?.as_u64()?;
-    let content_width = content.get("width")?.as_u64()?;
-    if content_width == 0 || content_lsb.checked_add(content_width)? > RAW_CELL_BITS {
-        return None;
-    }
-
-    let arms = content.get("arms")?;
-    if arms.get("CODEPOINT_GRAPHEME")?.get("kind")?.as_str()? != "packed" {
-        return None;
-    }
-    let arm_field = |arm_name: &str, field_name: &str, max_width: u64| -> Option<BitField> {
-        let arm = arms.get(arm_name)?;
-        if arm.get("kind")?.as_str()? != "packed" {
-            return None;
-        }
-        let field = arm.get("bits")?.get(field_name)?;
-        let relative_lsb = field.get("lsb")?.as_u64()?;
-        let width = field.get("width")?.as_u64()?;
-        if relative_lsb.checked_add(width)? > content_width {
-            return None;
-        }
-        BitField::new(content_lsb.checked_add(relative_lsb)?, width, max_width)
-    };
-
-    let codepoint = arm_field("CODEPOINT", "codepoint", MAX_CODEPOINT_BITS)?;
-    let bg_palette_index = arm_field("BG_COLOR_PALETTE", "index", MAX_BYTE_FIELD_BITS)?;
-    let bg_rgb_r = arm_field("BG_COLOR_RGB", "r", MAX_BYTE_FIELD_BITS)?;
-    let bg_rgb_g = arm_field("BG_COLOR_RGB", "g", MAX_BYTE_FIELD_BITS)?;
-    let bg_rgb_b = arm_field("BG_COLOR_RGB", "b", MAX_BYTE_FIELD_BITS)?;
-
-    let [
-        tag_codepoint,
-        tag_codepoint_grapheme,
-        tag_bg_palette,
-        tag_bg_rgb,
-    ] = parse_enum_values(
-        types,
-        "GhosttyCellContentTag",
-        [
-            "CODEPOINT",
-            "CODEPOINT_GRAPHEME",
-            "BG_COLOR_PALETTE",
-            "BG_COLOR_RGB",
-        ],
-        content_tag.mask,
-    )?;
-    let [wide_narrow, wide_wide, wide_spacer_tail, wide_spacer_head] = parse_enum_values(
-        types,
-        "GhosttyCellWide",
-        ["NARROW", "WIDE", "SPACER_TAIL", "SPACER_HEAD"],
-        wide.mask,
-    )?;
-    let [semantic_output, semantic_input, semantic_prompt] = parse_enum_values(
-        types,
-        "GhosttyCellSemanticContent",
-        ["OUTPUT", "INPUT", "PROMPT"],
-        semantic_content.mask,
-    )?;
-
-    let zero_is_blank = tag_codepoint == 0 && wide_narrow == 0 && semantic_output == 0;
-    Some(CellBitLayout {
-        content_tag,
-        codepoint,
-        bg_palette_index,
-        bg_rgb_r,
-        bg_rgb_g,
-        bg_rgb_b,
-        style_id,
-        wide,
-        semantic_content,
-        tag_codepoint,
-        tag_codepoint_grapheme,
-        tag_bg_palette,
-        tag_bg_rgb,
-        wide_narrow,
-        wide_wide,
-        wide_spacer_tail,
-        wide_spacer_head,
-        semantic_output,
-        semantic_input,
-        semantic_prompt,
-        zero_is_blank,
-    })
-}
-
-/// Runs a one-time 2x1 live probe confirming `layout` decodes a styled glyph and blank cell from `CELLS_RAW`.
-fn verify_raw_layout_probe(layout: &CellBitLayout) -> Option<()> {
-    let mut terminal = Terminal::new(Options {
-        cols: PROBE_COLS,
-        rows: PROBE_ROWS,
-        max_scrollback: 0,
-    })
-    .ok()?;
-    terminal.vt_write(PROBE_VT_SEQ);
-    let mut render_state = RenderState::new().ok()?;
-    let mut row_iter = RowIterator::new().ok()?;
-    let snapshot = render_state.update(&terminal).ok()?;
-    let mut row_iteration = row_iter.update(&snapshot).ok()?;
-    let row = row_iteration.next()?;
-    let &[styled_word, blank_word] = row_cells_raw(row)? else {
-        return None;
-    };
-    let styled_matches = layout.content_tag.extract(styled_word) == layout.tag_codepoint
-        && layout.codepoint.extract(styled_word) == u64::from(PROBE_GLYPH)
-        && layout.wide.extract(styled_word) == layout.wide_narrow
-        && layout.semantic_content.extract(styled_word) == layout.semantic_output
-        && layout.style_id.extract(styled_word) != 0;
-    let blank_matches = !layout.zero_is_blank || blank_word == 0;
-    (styled_matches && blank_matches).then_some(())
-}
-
-/// Lazily initialized cell iterator cursor for a single row so plain ASCII cells skip `cell_iter.update(row)`.
-enum LazyRowCells<'a> {
-    /// `cell_iter.update(row)` has not been called yet for this row.
-    Pending(Option<&'a mut CellIterator>),
-    /// Active cell iterator positioned at `selected_col` (if any).
-    Active {
-        /// Active `libghostty-vt` cell iteration for the current row.
-        iter: CellIteration<'a>,
-        /// Most recently selected column index to suppress redundant `select` FFI calls on the same cell.
-        selected_col: Option<usize>,
-    },
-}
-
-impl<'a> LazyRowCells<'a> {
-    /// Creates an uninitialized lazy cursor borrowing `cell_iter`.
-    fn new(cell_iter: &'a mut CellIterator) -> Self {
-        Self::Pending(Some(cell_iter))
-    }
-
-    /// Initializes `CellIteration` on first use and seeks to `col_idx` if not already positioned there.
-    fn select(
-        &mut self,
-        row: &'a RowIteration<'a>,
-        col_idx: usize,
-    ) -> Result<&mut CellIteration<'a>, CoreError> {
-        if let Self::Pending(slot) = self {
-            let Some(cell_iter) = slot.take() else {
-                return Err(CoreError::backend(
-                    "ghostty cell iter",
-                    "cell iterator already consumed",
-                ));
-            };
-            let iter = cell_iter
-                .update(row)
-                .map_err(|err| CoreError::backend("ghostty cell iter", err.to_string()))?;
-            *self = Self::Active {
-                iter,
-                selected_col: None,
-            };
-        }
-        let Self::Active { iter, selected_col } = self else {
-            return Err(CoreError::backend(
-                "ghostty cell iter",
-                "inactive cell cursor",
-            ));
-        };
-        if *selected_col != Some(col_idx) {
-            let col_u16 = u16::try_from(col_idx).map_err(|_| {
-                CoreError::backend("ghostty cell select", "column index exceeds u16")
-            })?;
-            iter.select(col_u16)
-                .map_err(|err| CoreError::backend("ghostty cell select", err.to_string()))?;
-            *selected_col = Some(col_idx);
-        }
-        Ok(iter)
-    }
+    hit
 }
 
 /// Compact per-row identity, content hash, and generation retained across updates so scrolled rows keep their `ShapedLine` cache entries.
@@ -535,6 +119,10 @@ pub struct GhosttyTerminalBackend {
     queued_events: Vec<TerminalEvent>,
     signal_scanner: OscSignalScanner,
     backing_snapshot: Option<Arc<TerminalSnapshot>>,
+    overscan_above: Option<Box<TerminalSnapshot>>,
+    overscan_below: Option<Box<TerminalSnapshot>>,
+    overscan_above_fp: RowFingerprint,
+    overscan_below_fp: RowFingerprint,
     row_fingerprints: Vec<RowFingerprint>,
     next_fingerprints_scratch: Vec<RowFingerprint>,
     updated_rows_scratch: Vec<(usize, RowFingerprint)>,
@@ -543,6 +131,15 @@ pub struct GhosttyTerminalBackend {
     graphemes_need_compaction: bool,
     has_semantic_prompts: bool,
     bold_is_bright: bool,
+    /// Timestamp when DEC Mode 2026 (`RenderHold(true)`) began; `None` when not held.
+    render_hold_since: Option<Instant>,
+    /// Cached bitmask of active mouse tracking/encoding modes + alternate screen; invalidated on DEC private mode / reset bytes.
+    cached_mouse_mode_bits: Option<u16>,
+    /// Boundary parser state for detecting DEC private mode / reset introducers across `feed_bytes` chunks.
+    vt_mode_prefix: VtModePrefix,
+    /// Counts live FFI refreshes of `mouse_motion_mode_bits` so tests can verify 0-FFI gating on normal PTY output.
+    #[cfg(test)]
+    mouse_mode_ffi_queries: u64,
     /// Absolute scrollback row of screen row 0: every row pruned (or invalidated) so far.
     scrollback_origin: u64,
     row_sentinel: Option<RowSentinel>,
@@ -578,8 +175,11 @@ impl GhosttyTerminalBackend {
             )
             .map_err(|err| CoreError::backend("ghostty initial resize", err.to_string()))?;
 
-        let render_state = RenderState::new()
+        let mut render_state = RenderState::new()
             .map_err(|err| CoreError::backend("ghostty render state init", err.to_string()))?;
+        render_state
+            .set_overscan(Overscan { above: 1, below: 1 })
+            .map_err(|err| CoreError::backend("ghostty render state overscan", err.to_string()))?;
         let row_iter = RowIterator::new()
             .map_err(|err| CoreError::backend("ghostty row iterator init", err.to_string()))?;
         let cell_iter = CellIterator::new()
@@ -588,7 +188,6 @@ impl GhosttyTerminalBackend {
             .map_err(|err| CoreError::backend("ghostty mouse encoder init", err.to_string()))?;
         let mouse_event = GhosttyMouseEvent::new()
             .map_err(|err| CoreError::backend("ghostty mouse event init", err.to_string()))?;
-        let _ = cell_bit_layout();
 
         Ok(Self {
             terminal,
@@ -602,6 +201,10 @@ impl GhosttyTerminalBackend {
             queued_events: Vec::new(),
             signal_scanner: OscSignalScanner::new(),
             backing_snapshot: None,
+            overscan_above: None,
+            overscan_below: None,
+            overscan_above_fp: RowFingerprint::default(),
+            overscan_below_fp: RowFingerprint::default(),
             row_fingerprints: Vec::new(),
             next_fingerprints_scratch: Vec::new(),
             updated_rows_scratch: Vec::new(),
@@ -610,6 +213,11 @@ impl GhosttyTerminalBackend {
             graphemes_need_compaction: false,
             has_semantic_prompts: false,
             bold_is_bright: false,
+            render_hold_since: None,
+            cached_mouse_mode_bits: None,
+            vt_mode_prefix: VtModePrefix::Idle,
+            #[cfg(test)]
+            mouse_mode_ffi_queries: 0,
             scrollback_origin: 0,
             row_sentinel: None,
             numbered_rows: 0,
@@ -696,148 +304,18 @@ impl GhosttyTerminalBackend {
         })
     }
 
-    /// Builds a one-row snapshot of the row just above (`above`) or below the viewport for pixel-smooth scrolling,
-    /// or `None` past the scrollback top, below the live bottom, or on the alternate screen (no scrollback).
-    ///
-    /// Reads cells through `GridRef`, which is too slow for a whole grid, so callers fetch it once per scroll step.
+    /// Returns the cached one-row snapshot just above (`above`) or below the viewport captured by
+    /// native `RenderState::set_overscan(Overscan { above: 1, below: 1 })` during the last `snapshot_shared()`,
+    /// with real `RowId`s, or `None` past the scrollback top, below the live bottom, or on the alternate screen.
     pub fn viewport_edge_row(&self, above: bool) -> Result<Option<TerminalSnapshot>, CoreError> {
-        let scrollbar = self
-            .terminal
-            .scrollbar()
-            .map_err(|err| CoreError::backend("ghostty scrollbar", err.to_string()))?;
-        let screen_y = if above {
-            scrollbar.offset.checked_sub(1)
+        Ok(if above {
+            self.overscan_above.as_deref().cloned()
         } else {
-            scrollbar
-                .offset
-                .checked_add(scrollbar.len)
-                .filter(|&y| y < scrollbar.total)
-        };
-        let Some(screen_y) = screen_y.and_then(|y| u32::try_from(y).ok()) else {
-            return Ok(None);
-        };
-        let palette = self
-            .terminal
-            .color_palette()
-            .map_err(|err| CoreError::backend("ghostty color palette", err.to_string()))?;
-        let cols = self.size.cols();
-        let mut row = TerminalSnapshot::blank(cols, 1);
-        let mut has_bg_or_inverse = false;
-        let mut has_graphemes = false;
-        for col in 0..cols {
-            let grid_ref = match self.terminal.grid_ref(Point::Screen(PointCoordinate {
-                x: col,
-                y: screen_y,
-            })) {
-                Ok(grid_ref) => grid_ref,
-                Err(GhosttyError::InvalidValue) => return Ok(None),
-                Err(err) => {
-                    return Err(CoreError::backend("ghostty edge grid ref", err.to_string()));
-                }
-            };
-            let cell = self.edge_row_cell(&grid_ref, &palette.0, &mut row)?;
-            has_bg_or_inverse |= cell.style.has_bg_or_inverse();
-            has_graphemes |= cell.glyph.is_grapheme_cluster();
-            if let Some(slot) = row.cells.get_mut(usize::from(col)) {
-                *slot = cell;
-            }
-        }
-        if let Some(meta) = row.row_meta.get_mut(0) {
-            meta.has_bg_or_inverse = has_bg_or_inverse;
-            meta.has_graphemes = has_graphemes;
-        }
-        row.scrollback = TerminalScrollback {
-            first_row: self.scrollback_origin,
-            viewport_top: self.scrollback_origin.saturating_add(u64::from(screen_y)),
-        };
-        Ok(Some(row))
-    }
-
-    /// Decodes the cell under `grid_ref` like the render-state extractors do, interning graphemes into `target`.
-    fn edge_row_cell(
-        &self,
-        grid_ref: &GridRef<'_>,
-        palette_256: &[RgbColor; 256],
-        target: &mut TerminalSnapshot,
-    ) -> Result<TerminalCell, CoreError> {
-        let backend_err = |context: &'static str| {
-            move |err: GhosttyError| CoreError::backend(context, err.to_string())
-        };
-        let raw_cell = grid_ref.cell().map_err(backend_err("ghostty edge cell"))?;
-        let display_width =
-            cell_display_width(raw_cell.wide().map_err(backend_err("ghostty edge wide"))?);
-        let semantic_content = if self.has_semantic_prompts {
-            semantic_content_from_ghostty(
-                raw_cell
-                    .semantic_content()
-                    .map_err(backend_err("ghostty edge semantic_content"))?,
-            )
-        } else {
-            CellSemanticContent::Output
-        };
-        let (glyph, bg_only_color) = match raw_cell
-            .content_tag()
-            .map_err(backend_err("ghostty edge content_tag"))?
-        {
-            CellContentTag::Codepoint => (
-                glyph_from_codepoint(
-                    raw_cell
-                        .codepoint()
-                        .map_err(backend_err("ghostty edge codepoint"))?,
-                    display_width,
-                ),
-                None,
-            ),
-            CellContentTag::CodepointGrapheme if display_width == 0 => (CellGlyph::EMPTY, None),
-            CellContentTag::CodepointGrapheme => {
-                let mut buf = ['\0'; EDGE_ROW_GRAPHEME_CHARS];
-                let len = grid_ref
-                    .graphemes(&mut buf)
-                    .map_err(backend_err("ghostty edge graphemes"))?;
-                let text: String = buf.iter().take(len).collect();
-                (target.intern_grapheme(&text), None)
-            }
-            CellContentTag::BgColorRgb => (
-                CellGlyph::EMPTY,
-                Some(from_ghostty_rgb(
-                    raw_cell
-                        .bg_color_rgb()
-                        .map_err(backend_err("ghostty edge bg_rgb"))?,
-                )),
-            ),
-            CellContentTag::BgColorPalette => {
-                let idx = raw_cell
-                    .bg_color_palette()
-                    .map_err(backend_err("ghostty edge bg_palette"))?;
-                (
-                    CellGlyph::EMPTY,
-                    Some(from_ghostty_rgb(palette_256[usize::from(idx.0)])),
-                )
-            }
-        };
-        let mut style = if raw_cell
-            .has_styling()
-            .map_err(backend_err("ghostty edge has_styling"))?
-        {
-            let raw_style = grid_ref
-                .style()
-                .map_err(backend_err("ghostty edge style"))?;
-            resolve_ghostty_style(&raw_style, palette_256, self.bold_is_bright)
-        } else {
-            TerminalCellStyle::default()
-        };
-        if let Some(bg) = bg_only_color {
-            style.bg = Some(bg);
-        }
-        Ok(TerminalCell {
-            glyph,
-            style,
-            display_width,
-            semantic_content,
+            self.overscan_below.as_deref().cloned()
         })
     }
 
-    /// Drains queued `libghostty-vt` events and translates non-signal events (title, PTY write, pwd, OSC 52) into `TerminalEvent`s.
+    /// Drains queued `libghostty-vt` events and translates non-signal events (title, PTY write, pwd, OSC 52, Mode 2026 RenderHold).
     fn collect_terminal_events(&mut self) {
         for event in self.terminal.events() {
             match event {
@@ -856,12 +334,18 @@ impl GhosttyTerminalBackend {
                         self.queued_events.push(TerminalEvent::ClipboardWrite(text));
                     }
                 }
+                GhosttyEvent::RenderHold(held) => {
+                    if held {
+                        self.render_hold_since.get_or_insert_with(Instant::now);
+                    } else {
+                        self.render_hold_since = None;
+                    }
+                }
                 // State signals (BEL, OSC 9 / 9;4 / 777 / 133 / 7501) are emitted in exact
                 // byte-stream order by `self.signal_scanner` so they never invert against OSC 7501/133.
                 GhosttyEvent::Bell
                 | GhosttyEvent::DesktopNotification { .. }
-                | GhosttyEvent::ProgressReport { .. }
-                | GhosttyEvent::RenderHold(_) => {}
+                | GhosttyEvent::ProgressReport { .. } => {}
             }
         }
     }
@@ -901,136 +385,50 @@ fn glyph_from_codepoint(codepoint: u32, display_width: u8) -> CellGlyph {
     }
 }
 
-/// Reads trimmed UTF-8 text lines for viewport rows `[start_row, end_row)` using bulk `CELLS_RAW` decoding when available, falling back to `cell_iter` otherwise.
+/// Reads trimmed UTF-8 text lines for viewport rows `[start_row, end_row)` using safe `CellIterator`, skipping overscan rows via `viewport_y()`.
 fn extract_row_range_text<'a>(
     row_iter: &mut RowIterator,
     cell_iter: &mut CellIterator,
     snapshot: &'a Snapshot<'a>,
-    cols_usize: usize,
     start_row: usize,
     end_row: usize,
-    layout: Option<&CellBitLayout>,
 ) -> Result<Vec<String>, CoreError> {
     let mut lines = Vec::with_capacity(end_row.saturating_sub(start_row));
     let mut row_iteration = row_iter
         .update(snapshot)
         .map_err(|err| CoreError::backend("ghostty tail row iter", err.to_string()))?;
     let mut grapheme_buf = String::new();
-    let mut row_index = 0usize;
 
     while let Some(row) = row_iteration.next() {
+        let viewport_y = row
+            .viewport_y()
+            .map_err(|err| CoreError::backend("ghostty tail viewport_y", err.to_string()))?;
+        let Ok(row_index) = usize::try_from(viewport_y) else {
+            continue;
+        };
         if row_index >= end_row {
             break;
         }
         if row_index < start_row {
-            row_index += 1;
             continue;
         }
 
-        let trimmed = if let Some(bit_layout) = layout
-            && let Some(raw_cells) = row_cells_raw(row)
-        {
-            extract_row_text_raw(
-                cell_iter,
-                row,
-                raw_cells,
-                cols_usize,
-                bit_layout,
-                &mut grapheme_buf,
-            )?
-        } else {
-            extract_row_text_fallback(cell_iter, row, &mut grapheme_buf)?
-        };
+        let trimmed = extract_row_text(cell_iter, row, &mut grapheme_buf)?;
         lines.push(trimmed);
-        row_index += 1;
     }
 
     Ok(lines)
 }
 
-/// Decodes the cell display column width (`1`, `2`, or `0` for spacers) from a packed raw cell word (`RULE-027`).
-#[inline]
-fn decode_raw_display_width(layout: &CellBitLayout, raw: u64) -> Result<u8, CoreError> {
-    let wide_val = layout.wide.extract(raw);
-    if wide_val == layout.wide_narrow {
-        Ok(1)
-    } else if wide_val == layout.wide_wide {
-        Ok(2)
-    } else if wide_val == layout.wide_spacer_tail || wide_val == layout.wide_spacer_head {
-        Ok(0)
-    } else {
-        Err(CoreError::backend(
-            "ghostty cell wide",
-            "unrecognized raw cell wide tag",
-        ))
-    }
-}
-
-/// Decodes one row's trimmed UTF-8 text from its bulk `&[u64]` `CELLS_RAW` slice with zero allocations on blank rows.
-fn extract_row_text_raw<'r>(
-    cell_iter: &'r mut CellIterator,
-    row: &'r RowIteration<'r>,
-    raw_cells: &[u64],
-    cols_usize: usize,
-    layout: &CellBitLayout,
-    grapheme_buf: &mut String,
-) -> Result<String, CoreError> {
-    let mut line = String::new();
-    let mut pending_spaces = 0usize;
-    let mut cursor = LazyRowCells::new(cell_iter);
-
-    for (col_idx, &raw) in raw_cells.iter().take(cols_usize).enumerate() {
-        if layout.zero_is_blank && raw == 0 {
-            pending_spaces += 1;
-            continue;
-        }
-        if decode_raw_display_width(layout, raw)? == 0 {
-            continue;
-        }
-        let tag = layout.content_tag.extract(raw);
-        if tag == layout.tag_codepoint {
-            let codepoint = layout.codepoint.extract(raw) as u32;
-            match char::from_u32(codepoint) {
-                Some(' ' | '\0') | None => pending_spaces += 1,
-                Some(ch) => {
-                    flush_pending_spaces(&mut line, &mut pending_spaces);
-                    line.push(ch);
-                }
-            }
-        } else if tag == layout.tag_codepoint_grapheme {
-            let iter = cursor.select(row, col_idx)?;
-            grapheme_buf.clear();
-            iter.graphemes_utf8(grapheme_buf).map_err(|err| {
-                CoreError::backend("ghostty tail cell graphemes", err.to_string())
-            })?;
-            if grapheme_buf.is_empty() {
-                pending_spaces += 1;
-            } else {
-                flush_pending_spaces(&mut line, &mut pending_spaces);
-                line.push_str(grapheme_buf);
-            }
-        } else if tag == layout.tag_bg_palette || tag == layout.tag_bg_rgb {
-            pending_spaces += 1;
-        } else {
-            return Err(CoreError::backend(
-                "ghostty tail content_tag",
-                "unrecognized raw cell content tag",
-            ));
-        }
-    }
-
-    let trimmed_len = line.trim_end_matches(' ').len();
-    line.truncate(trimmed_len);
-    Ok(line)
-}
-
-/// Fallback per-cell `CellIterator` text extractor used when `CELLS_RAW` or `CellBitLayout` is unavailable.
-fn extract_row_text_fallback(
+/// Safe `CellIterator` row text extractor with repeated-cell fast-path and deferred space flushing.
+fn extract_row_text(
     cell_iter: &mut CellIterator,
     row: &RowIteration<'_>,
     grapheme_buf: &mut String,
 ) -> Result<String, CoreError> {
     let mut line = String::new();
+    let mut pending_spaces = 0usize;
+    let mut prev_blank: Option<GhosttyCell> = None;
     let mut cell_iteration = cell_iter
         .update(row)
         .map_err(|err| CoreError::backend("ghostty tail cell iter", err.to_string()))?;
@@ -1039,23 +437,57 @@ fn extract_row_text_fallback(
         let raw_cell = cell
             .raw_cell()
             .map_err(|err| CoreError::backend("ghostty tail raw cell", err.to_string()))?;
+        if prev_blank == Some(raw_cell) {
+            pending_spaces += 1;
+            continue;
+        }
         let wide = raw_cell
             .wide()
             .map_err(|err| CoreError::backend("ghostty tail cell wide", err.to_string()))?;
         if matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead) {
             continue;
         }
-        grapheme_buf.clear();
-        cell.graphemes_utf8(grapheme_buf)
-            .map_err(|err| CoreError::backend("ghostty tail cell graphemes", err.to_string()))?;
-        if grapheme_buf.is_empty() {
-            line.push(' ');
-        } else {
-            line.push_str(grapheme_buf);
+        match raw_cell
+            .content_tag()
+            .map_err(|err| CoreError::backend("ghostty tail content_tag", err.to_string()))?
+        {
+            CellContentTag::Codepoint => {
+                let codepoint = raw_cell
+                    .codepoint()
+                    .map_err(|err| CoreError::backend("ghostty tail codepoint", err.to_string()))?;
+                match char::from_u32(codepoint) {
+                    Some(' ' | '\0') | None => {
+                        prev_blank = Some(raw_cell);
+                        pending_spaces += 1;
+                    }
+                    Some(ch) => {
+                        flush_pending_spaces(&mut line, &mut pending_spaces);
+                        line.push(ch);
+                    }
+                }
+            }
+            CellContentTag::CodepointGrapheme => {
+                grapheme_buf.clear();
+                cell.graphemes_utf8(grapheme_buf).map_err(|err| {
+                    CoreError::backend("ghostty tail cell graphemes", err.to_string())
+                })?;
+                if grapheme_buf.is_empty() {
+                    pending_spaces += 1;
+                } else {
+                    flush_pending_spaces(&mut line, &mut pending_spaces);
+                    line.push_str(grapheme_buf);
+                }
+            }
+            CellContentTag::BgColorPalette | CellContentTag::BgColorRgb => {
+                prev_blank = Some(raw_cell);
+                pending_spaces += 1;
+            }
         }
     }
 
-    Ok(line.trim_end_matches(' ').to_string())
+    let trimmed_len = line.trim_end_matches(' ').len();
+    line.truncate(trimmed_len);
+    Ok(line)
 }
 
 /// Formats one row of `snapshot` into a right-trimmed UTF-8 string with zero allocation on blank rows.
@@ -1107,14 +539,11 @@ fn extract_tail_visible_lines_from_render_state<'a>(
     row_iter: &mut RowIterator,
     cell_iter: &mut CellIterator,
     snapshot: &'a Snapshot<'a>,
-    cols: usize,
     rows: usize,
     max_rows: usize,
-    layout: Option<&CellBitLayout>,
 ) -> Result<Vec<String>, CoreError> {
     let start_row = rows.saturating_sub(max_rows);
-    let tail_lines =
-        extract_row_range_text(row_iter, cell_iter, snapshot, cols, start_row, rows, layout)?;
+    let tail_lines = extract_row_range_text(row_iter, cell_iter, snapshot, start_row, rows)?;
     let trailing_empty = tail_lines
         .iter()
         .rev()
@@ -1130,21 +559,13 @@ fn extract_tail_visible_lines_from_render_state<'a>(
         let populated_tail = &tail_lines[..tail_lines.len() - trailing_empty];
         let needed_upper = max_rows.saturating_sub(populated_tail.len());
         let upper_start = start_row.saturating_sub(needed_upper);
-        let mut combined = extract_row_range_text(
-            row_iter,
-            cell_iter,
-            snapshot,
-            cols,
-            upper_start,
-            start_row,
-            layout,
-        )?;
+        let mut combined =
+            extract_row_range_text(row_iter, cell_iter, snapshot, upper_start, start_row)?;
         combined.extend_from_slice(populated_tail);
         return Ok(combined);
     }
 
-    let upper_lines =
-        extract_row_range_text(row_iter, cell_iter, snapshot, cols, 0, start_row, layout)?;
+    let upper_lines = extract_row_range_text(row_iter, cell_iter, snapshot, 0, start_row)?;
     let Some(last_non_empty) = upper_lines.iter().rposition(|line| !line.is_empty()) else {
         return Ok(Vec::new());
     };
@@ -1160,8 +581,14 @@ pub fn run_ghostty_debug_benchmark_suite() -> Result<DebugBenchmarkSuiteReport, 
 }
 
 impl GhosttyTerminalBackend {
-    /// Bitmask of mouse tracking/encoding modes plus alternate-screen state for motion-dedup invalidation.
-    fn mouse_motion_mode_bits(&self) -> Result<u16, CoreError> {
+    /// Cached bitmask of mouse tracking/encoding modes plus alternate-screen state for motion-dedup invalidation.
+    ///
+    /// Invalidated only when `feed_bytes` sees a DEC private mode (`ESC [ ?` / `0x9b ?`) or reset sequence,
+    /// cutting normal PTY chunks from 9 FFI calls to 0.
+    fn mouse_motion_mode_bits(&mut self) -> Result<u16, CoreError> {
+        if let Some(bits) = self.cached_mouse_mode_bits {
+            return Ok(bits);
+        }
         const MOUSE_MODES: [Mode; 8] = [
             Mode::X10_MOUSE,
             Mode::NORMAL_MOUSE,
@@ -1172,6 +599,10 @@ impl GhosttyTerminalBackend {
             Mode::URXVT_MOUSE,
             Mode::SGR_PIXELS_MOUSE,
         ];
+        #[cfg(test)]
+        {
+            self.mouse_mode_ffi_queries += 1;
+        }
         let mut bits = 0_u16;
         for (idx, mode) in MOUSE_MODES.into_iter().enumerate() {
             if self
@@ -1185,6 +616,7 @@ impl GhosttyTerminalBackend {
         if self.active_screen_is_alternate()? {
             bits |= 1 << 8;
         }
+        self.cached_mouse_mode_bits = Some(bits);
         Ok(bits)
     }
 
@@ -1200,7 +632,10 @@ impl GhosttyTerminalBackend {
 impl TerminalBackend for GhosttyTerminalBackend {
     fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         self.terminal.vt_write(bytes);
-        self.feed_bytes_preserve_or_clear_motion_dedup();
+        if scan_may_change_mouse_modes(&mut self.vt_mode_prefix, bytes) {
+            self.cached_mouse_mode_bits = None;
+            self.feed_bytes_preserve_or_clear_motion_dedup();
+        }
         self.collect_terminal_events();
         let prev_len = self.queued_events.len();
         self.signal_scanner.feed(bytes, &mut self.queued_events);
@@ -1226,6 +661,11 @@ impl TerminalBackend for GhosttyTerminalBackend {
             .map_err(|err| CoreError::backend("ghostty resize", err.to_string()))?;
         self.size = size;
         self.last_motion_report = None;
+        self.render_hold_since = None;
+        self.overscan_above = None;
+        self.overscan_below = None;
+        self.overscan_above_fp = RowFingerprint::default();
+        self.overscan_below_fp = RowFingerprint::default();
         self.mouse_encoder.reset();
         self.refresh_scrollback_origin(true);
         Ok(())
@@ -1240,6 +680,17 @@ impl TerminalBackend for GhosttyTerminalBackend {
     }
 
     fn snapshot_shared(&mut self) -> Result<Arc<TerminalSnapshot>, CoreError> {
+        if let Some(held_since) = self.render_hold_since {
+            if held_since.elapsed() >= RENDER_HOLD_TIMEOUT {
+                self.render_hold_since = None;
+                if let Err(err) = self.terminal.set_mode(Mode::SYNC_OUTPUT, false) {
+                    eprintln!("owo-mux failed to clear expired mode 2026 render hold: {err}");
+                }
+            } else if let Some(backing) = self.backing_snapshot.as_ref() {
+                return Ok(Arc::clone(backing));
+            }
+        }
+
         let scrollback = self.current_scrollback()?;
         let snapshot = self
             .render_state
@@ -1255,6 +706,9 @@ impl TerminalBackend for GhosttyTerminalBackend {
         let rows = snapshot
             .rows()
             .map_err(|err| CoreError::backend("ghostty snapshot rows", err.to_string()))?;
+        let overscan = snapshot
+            .overscan()
+            .map_err(|err| CoreError::backend("ghostty snapshot overscan", err.to_string()))?;
         let colors = snapshot
             .colors()
             .map_err(|err| CoreError::backend("ghostty snapshot colors", err.to_string()))?;
@@ -1269,12 +723,34 @@ impl TerminalBackend for GhosttyTerminalBackend {
         let expected_cells = cols_usize.checked_mul(rows_usize).ok_or_else(|| {
             CoreError::backend("ghostty snapshot size", "grid cell count overflow")
         })?;
+        let above_scrollback = TerminalScrollback {
+            first_row: scrollback.first_row,
+            viewport_top: scrollback.viewport_top.saturating_sub(1),
+        };
+        let below_scrollback = TerminalScrollback {
+            first_row: scrollback.first_row,
+            viewport_top: scrollback.viewport_top.saturating_add(u64::from(rows)),
+        };
+
+        if overscan.above == 0 {
+            self.overscan_above = None;
+            self.overscan_above_fp = RowFingerprint::default();
+        }
+        if overscan.below == 0 {
+            self.overscan_below = None;
+            self.overscan_below_fp = RowFingerprint::default();
+        }
 
         let has_matching_backing =
             backing_matches_grid(self.backing_snapshot.as_ref(), cols, rows, expected_cells);
+        let has_matching_overscan = (overscan.above == 0
+            || self.overscan_above.as_ref().is_some_and(|s| s.cols == cols))
+            && (overscan.below == 0
+                || self.overscan_below.as_ref().is_some_and(|s| s.cols == cols));
 
         if dirty == Dirty::Clean
             && has_matching_backing
+            && has_matching_overscan
             && !self.graphemes_need_compaction
             && let Some(backing) = self.backing_snapshot.as_mut()
         {
@@ -1287,10 +763,18 @@ impl TerminalBackend for GhosttyTerminalBackend {
                 mutable.palette = palette;
                 mutable.scrollback = scrollback;
             }
+            if let Some(above) = self.overscan_above.as_mut() {
+                above.palette = palette;
+                above.scrollback = above_scrollback;
+            }
+            if let Some(below) = self.overscan_below.as_mut() {
+                below.palette = palette;
+                below.scrollback = below_scrollback;
+            }
             return Ok(Arc::clone(backing));
         }
 
-        let is_partial = dirty == Dirty::Partial && has_matching_backing;
+        let is_partial = dirty == Dirty::Partial && has_matching_backing && has_matching_overscan;
         if !has_matching_backing {
             self.backing_snapshot = Some(Arc::new(TerminalSnapshot::blank(cols, rows)));
             self.row_fingerprints.clear();
@@ -1313,7 +797,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
         target.palette = palette;
         target.scrollback = scrollback;
 
-        let bit_layout = cell_bit_layout();
+        let rows_i32 = i32::from(rows);
         let extraction_result: Result<(), CoreError> = (|| {
             let mut row_iteration = self
                 .row_iter
@@ -1322,8 +806,49 @@ impl TerminalBackend for GhosttyTerminalBackend {
 
             if is_partial {
                 self.updated_rows_scratch.clear();
-                while let Some((viewport_y, row)) = row_iteration.next_dirty() {
-                    let row_idx = usize::from(viewport_y);
+                while let Some((_raw_y, row)) = row_iteration.next_dirty() {
+                    let viewport_y = row.viewport_y().map_err(|err| {
+                        CoreError::backend("ghostty row viewport_y", err.to_string())
+                    })?;
+                    if viewport_y == -1 && overscan.above > 0 {
+                        extract_overscan_row(
+                            &mut self.cell_iter,
+                            row,
+                            cols,
+                            palette,
+                            above_scrollback,
+                            &colors.palette,
+                            self.bold_is_bright,
+                            self.has_semantic_prompts,
+                            &mut self.grapheme_scratch,
+                            &self.row_fingerprints,
+                            &mut self.next_row_generation,
+                            &mut self.overscan_above,
+                            &mut self.overscan_above_fp,
+                        )?;
+                        continue;
+                    }
+                    if viewport_y == rows_i32 && overscan.below > 0 {
+                        extract_overscan_row(
+                            &mut self.cell_iter,
+                            row,
+                            cols,
+                            palette,
+                            below_scrollback,
+                            &colors.palette,
+                            self.bold_is_bright,
+                            self.has_semantic_prompts,
+                            &mut self.grapheme_scratch,
+                            &self.row_fingerprints,
+                            &mut self.next_row_generation,
+                            &mut self.overscan_below,
+                            &mut self.overscan_below_fp,
+                        )?;
+                        continue;
+                    }
+                    let Ok(row_idx) = usize::try_from(viewport_y) else {
+                        continue;
+                    };
                     if row_idx >= rows_usize {
                         continue;
                     }
@@ -1342,7 +867,6 @@ impl TerminalBackend for GhosttyTerminalBackend {
                         &colors.palette,
                         self.bold_is_bright,
                         self.has_semantic_prompts,
-                        bit_layout,
                         &mut self.grapheme_scratch,
                         &self.row_fingerprints,
                         &mut self.next_row_generation,
@@ -1355,6 +879,14 @@ impl TerminalBackend for GhosttyTerminalBackend {
                         *slot = fingerprint;
                     }
                 }
+                if let Some(above) = self.overscan_above.as_mut() {
+                    above.palette = palette;
+                    above.scrollback = above_scrollback;
+                }
+                if let Some(below) = self.overscan_below.as_mut() {
+                    below.palette = palette;
+                    below.scrollback = below_scrollback;
+                }
                 if self.graphemes_need_compaction {
                     target.compact_graphemes();
                     self.graphemes_need_compaction = false;
@@ -1365,10 +897,52 @@ impl TerminalBackend for GhosttyTerminalBackend {
                 self.next_fingerprints_scratch.clear();
                 self.next_fingerprints_scratch
                     .resize(rows_usize, RowFingerprint::default());
-                let mut row_idx = 0usize;
+                let mut extracted_viewport_rows = 0usize;
                 while let Some(row) = row_iteration.next() {
+                    let viewport_y = row.viewport_y().map_err(|err| {
+                        CoreError::backend("ghostty row viewport_y", err.to_string())
+                    })?;
+                    if viewport_y == -1 && overscan.above > 0 {
+                        extract_overscan_row(
+                            &mut self.cell_iter,
+                            row,
+                            cols,
+                            palette,
+                            above_scrollback,
+                            &colors.palette,
+                            self.bold_is_bright,
+                            self.has_semantic_prompts,
+                            &mut self.grapheme_scratch,
+                            &self.row_fingerprints,
+                            &mut self.next_row_generation,
+                            &mut self.overscan_above,
+                            &mut self.overscan_above_fp,
+                        )?;
+                        continue;
+                    }
+                    if viewport_y == rows_i32 && overscan.below > 0 {
+                        extract_overscan_row(
+                            &mut self.cell_iter,
+                            row,
+                            cols,
+                            palette,
+                            below_scrollback,
+                            &colors.palette,
+                            self.bold_is_bright,
+                            self.has_semantic_prompts,
+                            &mut self.grapheme_scratch,
+                            &self.row_fingerprints,
+                            &mut self.next_row_generation,
+                            &mut self.overscan_below,
+                            &mut self.overscan_below_fp,
+                        )?;
+                        continue;
+                    }
+                    let Ok(row_idx) = usize::try_from(viewport_y) else {
+                        continue;
+                    };
                     if row_idx >= rows_usize {
-                        break;
+                        continue;
                     }
                     let fingerprint = extract_row_into_snapshot(
                         &mut self.cell_iter,
@@ -1378,7 +952,6 @@ impl TerminalBackend for GhosttyTerminalBackend {
                         &colors.palette,
                         self.bold_is_bright,
                         self.has_semantic_prompts,
-                        bit_layout,
                         &mut self.grapheme_scratch,
                         &self.row_fingerprints,
                         &mut self.next_row_generation,
@@ -1387,8 +960,9 @@ impl TerminalBackend for GhosttyTerminalBackend {
                     if let Some(slot) = self.next_fingerprints_scratch.get_mut(row_idx) {
                         *slot = fingerprint;
                     }
-                    row_idx += 1;
+                    extracted_viewport_rows = extracted_viewport_rows.max(row_idx + 1);
                 }
+                let mut row_idx = extracted_viewport_rows;
                 while row_idx < rows_usize {
                     if let Some(row_cells) = target.row_cells_mut(row_idx) {
                         row_cells.fill(TerminalCell::blank());
@@ -1411,6 +985,10 @@ impl TerminalBackend for GhosttyTerminalBackend {
 
         if let Err(err) = extraction_result {
             self.backing_snapshot = None;
+            self.overscan_above = None;
+            self.overscan_below = None;
+            self.overscan_above_fp = RowFingerprint::default();
+            self.overscan_below_fp = RowFingerprint::default();
             self.row_fingerprints.clear();
             self.graphemes_need_compaction = false;
             return Err(err);
@@ -1434,7 +1012,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
     /// Returns up to `max_rows` bottom-most populated visible lines without clearing `render_state` dirty flags.
     ///
     /// Reuses `backing_snapshot` directly when `dirty == Dirty::Clean` and grid dimensions match, and decodes
-    /// dirty rows via bulk `CELLS_RAW` (falling back to `CellIterator` if layout validation failed) otherwise.
+    /// viewport rows via safe `CellIterator` (skipping overscan rows via `viewport_y()`) otherwise.
     fn tail_visible_lines(&mut self, max_rows: usize) -> Result<Vec<String>, CoreError> {
         if max_rows == 0 {
             return Ok(Vec::new());
@@ -1474,10 +1052,8 @@ impl TerminalBackend for GhosttyTerminalBackend {
             &mut self.row_iter,
             &mut self.cell_iter,
             &snapshot,
-            cols_usize,
             rows_usize,
             max_rows,
-            cell_bit_layout(),
         )
     }
 
@@ -1869,7 +1445,12 @@ impl TerminalBackend for GhosttyTerminalBackend {
         }));
 
         self.bold_is_bright = config.bold_is_bright;
+        self.render_hold_since = None;
         self.backing_snapshot = None;
+        self.overscan_above = None;
+        self.overscan_below = None;
+        self.overscan_above_fp = RowFingerprint::default();
+        self.overscan_below_fp = RowFingerprint::default();
         self.row_fingerprints.clear();
         self.graphemes_need_compaction = false;
         self.refresh_scrollback_origin(false);
@@ -1966,7 +1547,45 @@ struct DecodedRowSummary {
     content_hash: u64,
 }
 
-/// Extracts one dirty `libghostty-vt` row into `target`, using bulk `CELLS_RAW` `&[u64]` decoding when validated and falling back to per-cell `ghostty_cell_get` otherwise.
+/// Extracts one overscan row (`viewport_y == -1` or `rows`) into a cached 1-row `TerminalSnapshot` with its real `RowId`.
+#[allow(clippy::too_many_arguments)]
+fn extract_overscan_row<'r>(
+    cell_iter: &'r mut CellIterator,
+    row: &'r RowIteration<'r>,
+    cols: u16,
+    palette: TerminalPalette,
+    scrollback: TerminalScrollback,
+    palette_256: &[RgbColor; 256],
+    bold_is_bright: bool,
+    has_semantic_prompts: bool,
+    grapheme_scratch: &mut String,
+    prev_fingerprints: &[RowFingerprint],
+    next_row_generation: &mut u64,
+    slot: &mut Option<Box<TerminalSnapshot>>,
+    fp_slot: &mut RowFingerprint,
+) -> Result<(), CoreError> {
+    let mut edge = TerminalSnapshot::blank(cols, 1);
+    edge.palette = palette;
+    edge.scrollback = scrollback;
+    let fp = extract_row_into_snapshot(
+        cell_iter,
+        row,
+        0,
+        usize::from(cols),
+        palette_256,
+        bold_is_bright,
+        has_semantic_prompts,
+        grapheme_scratch,
+        prev_fingerprints,
+        next_row_generation,
+        &mut edge,
+    )?;
+    *slot = Some(Box::new(edge));
+    *fp_slot = fp;
+    Ok(())
+}
+
+/// Extracts one dirty `libghostty-vt` row into `target` via safe `CellIterator` decoding.
 #[allow(clippy::too_many_arguments)]
 fn extract_row_into_snapshot<'r>(
     cell_iter: &'r mut CellIterator,
@@ -1976,7 +1595,6 @@ fn extract_row_into_snapshot<'r>(
     palette_256: &[RgbColor; 256],
     bold_is_bright: bool,
     has_semantic_prompts: bool,
-    bit_layout: Option<&CellBitLayout>,
     grapheme_scratch: &mut String,
     prev_fingerprints: &[RowFingerprint],
     next_row_generation: &mut u64,
@@ -1992,42 +1610,28 @@ fn extract_row_into_snapshot<'r>(
     let wrapped = raw_row
         .is_wrapped()
         .map_err(|err| CoreError::backend("ghostty row wrapped", err.to_string()))?;
+    let row_is_styled = raw_row
+        .is_styled()
+        .map_err(|err| CoreError::backend("ghostty row styled", err.to_string()))?;
 
     let row_start = row_idx
         .checked_mul(cols_usize)
         .ok_or_else(|| CoreError::backend("ghostty row offset", "row cell offset overflow"))?;
     let initial_hash = fold_u64(ROW_HASH_MULTIPLIER, u64::from(wrapped));
 
-    let summary = if let Some(layout) = bit_layout
-        && let Some(raw_cells) = row_cells_raw(row)
-    {
-        extract_row_cells_raw(
-            cell_iter,
-            row,
-            raw_cells,
-            layout,
-            row_start,
-            cols_usize,
-            palette_256,
-            bold_is_bright,
-            grapheme_scratch,
-            initial_hash,
-            target,
-        )?
-    } else {
-        extract_row_cells_fallback(
-            cell_iter,
-            row,
-            row_start,
-            cols_usize,
-            palette_256,
-            bold_is_bright,
-            has_semantic_prompts,
-            grapheme_scratch,
-            initial_hash,
-            target,
-        )?
-    };
+    let summary = extract_row_cells(
+        cell_iter,
+        row,
+        row_start,
+        cols_usize,
+        palette_256,
+        bold_is_bright,
+        row_is_styled,
+        has_semantic_prompts,
+        grapheme_scratch,
+        initial_hash,
+        target,
+    )?;
 
     let mut content_hash = summary.content_hash;
     let mut col_idx = summary.cols_written;
@@ -2082,139 +1686,16 @@ fn extract_row_into_snapshot<'r>(
     })
 }
 
-/// Bulk-decodes one row's `&[u64]` `CELLS_RAW` slice in L1 cache, calling `cell_iter.select(col)` only on style transitions or grapheme clusters.
+/// Safe `CellIterator` row cell decoder with row-level style gating and repeated-cell fast-path.
 #[allow(clippy::too_many_arguments)]
-fn extract_row_cells_raw<'r>(
-    cell_iter: &'r mut CellIterator,
-    row: &'r RowIteration<'r>,
-    raw_cells: &[u64],
-    layout: &CellBitLayout,
-    row_start: usize,
-    cols_usize: usize,
-    palette_256: &[RgbColor; 256],
-    bold_is_bright: bool,
-    grapheme_scratch: &mut String,
-    mut content_hash: u64,
-    target: &mut TerminalSnapshot,
-) -> Result<DecodedRowSummary, CoreError> {
-    let mut cursor = LazyRowCells::new(cell_iter);
-    let mut cached_style: Option<(u16, TerminalCellStyle)> = None;
-    let mut has_bg_or_inverse = false;
-    let mut has_graphemes = false;
-    let cell_count = raw_cells.len().min(cols_usize);
-
-    for (col_idx, &raw) in raw_cells.iter().take(cell_count).enumerate() {
-        if layout.zero_is_blank && raw == 0 {
-            content_hash = fold_blank_cell_hash(content_hash);
-            if let Some(slot) = row_start
-                .checked_add(col_idx)
-                .and_then(|idx| target.cells.get_mut(idx))
-            {
-                *slot = TerminalCell::blank();
-            }
-            continue;
-        }
-
-        let display_width = decode_raw_display_width(layout, raw)?;
-
-        let semantic_val = layout.semantic_content.extract(raw);
-        let semantic_content = if semantic_val == layout.semantic_output {
-            CellSemanticContent::Output
-        } else if semantic_val == layout.semantic_input {
-            CellSemanticContent::Input
-        } else if semantic_val == layout.semantic_prompt {
-            CellSemanticContent::Prompt
-        } else {
-            return Err(CoreError::backend(
-                "ghostty cell semantic_content",
-                "unrecognized raw semantic content tag",
-            ));
-        };
-
-        let tag = layout.content_tag.extract(raw);
-        let (glyph, bg_only_color) = if tag == layout.tag_codepoint {
-            let codepoint = layout.codepoint.extract(raw) as u32;
-            (glyph_from_codepoint(codepoint, display_width), None)
-        } else if tag == layout.tag_codepoint_grapheme {
-            let glyph_val = if display_width == 0 {
-                CellGlyph::EMPTY
-            } else {
-                let iter = cursor.select(row, col_idx)?;
-                grapheme_scratch.clear();
-                iter.graphemes_utf8(grapheme_scratch)
-                    .map_err(|err| CoreError::backend("ghostty cell graphemes", err.to_string()))?;
-                target.intern_grapheme(grapheme_scratch)
-            };
-            (glyph_val, None)
-        } else if tag == layout.tag_bg_palette {
-            let idx = usize::from(layout.bg_palette_index.extract(raw) as u8);
-            (CellGlyph::EMPTY, Some(from_ghostty_rgb(palette_256[idx])))
-        } else if tag == layout.tag_bg_rgb {
-            let r = layout.bg_rgb_r.extract(raw) as u8;
-            let g = layout.bg_rgb_g.extract(raw) as u8;
-            let b = layout.bg_rgb_b.extract(raw) as u8;
-            (CellGlyph::EMPTY, Some(TerminalRgb { r, g, b }))
-        } else {
-            return Err(CoreError::backend(
-                "ghostty cell content_tag",
-                "unrecognized raw content tag",
-            ));
-        };
-
-        let style_id = layout.style_id.extract(raw) as u16;
-        let mut style = if style_id == 0 {
-            TerminalCellStyle::default()
-        } else if let Some((prev_id, prev_style)) = cached_style
-            && prev_id == style_id
-        {
-            prev_style
-        } else {
-            let iter = cursor.select(row, col_idx)?;
-            let raw_style = iter
-                .style()
-                .map_err(|err| CoreError::backend("ghostty cell style", err.to_string()))?;
-            let resolved_style = resolve_ghostty_style(&raw_style, palette_256, bold_is_bright);
-            cached_style = Some((style_id, resolved_style));
-            resolved_style
-        };
-        if let Some(bg) = bg_only_color {
-            style.bg = Some(bg);
-        }
-
-        has_bg_or_inverse |= style.has_bg_or_inverse();
-        has_graphemes |= glyph.is_grapheme_cluster();
-        let term_cell = TerminalCell {
-            glyph,
-            style,
-            display_width,
-            semantic_content,
-        };
-        content_hash = fold_cell_hash(content_hash, &term_cell, target);
-        if let Some(slot) = row_start
-            .checked_add(col_idx)
-            .and_then(|idx| target.cells.get_mut(idx))
-        {
-            *slot = term_cell;
-        }
-    }
-
-    Ok(DecodedRowSummary {
-        cols_written: cell_count,
-        has_bg_or_inverse,
-        has_graphemes,
-        content_hash,
-    })
-}
-
-/// Fallback per-cell `CellIterator` / `ghostty_cell_get` decoder used whenever `CellBitLayout` or `CELLS_RAW` is unavailable.
-#[allow(clippy::too_many_arguments)]
-fn extract_row_cells_fallback(
+fn extract_row_cells(
     cell_iter: &mut CellIterator,
     row: &RowIteration<'_>,
     row_start: usize,
     cols_usize: usize,
     palette_256: &[RgbColor; 256],
     bold_is_bright: bool,
+    row_is_styled: bool,
     has_semantic_prompts: bool,
     grapheme_scratch: &mut String,
     mut content_hash: u64,
@@ -2225,6 +1706,7 @@ fn extract_row_cells_fallback(
         .map_err(|err| CoreError::backend("ghostty cell iter", err.to_string()))?;
 
     let mut cached_style: Option<(GhosttyStyleId, TerminalCellStyle)> = None;
+    let mut prev_blank: Option<GhosttyCell> = None;
     let mut has_bg_or_inverse = false;
     let mut has_graphemes = false;
     let mut col_idx = 0usize;
@@ -2236,6 +1718,18 @@ fn extract_row_cells_fallback(
         let raw_cell = cell
             .raw_cell()
             .map_err(|err| CoreError::backend("ghostty raw cell", err.to_string()))?;
+        if prev_blank == Some(raw_cell) {
+            content_hash = fold_blank_cell_hash(content_hash);
+            if let Some(slot) = row_start
+                .checked_add(col_idx)
+                .and_then(|idx| target.cells.get_mut(idx))
+            {
+                *slot = TerminalCell::blank();
+            }
+            col_idx += 1;
+            continue;
+        }
+
         let wide = raw_cell
             .wide()
             .map_err(|err| CoreError::backend("ghostty cell wide", err.to_string()))?;
@@ -2248,10 +1742,10 @@ fn extract_row_cells_fallback(
             CellSemanticContent::Output
         };
 
-        let (glyph, bg_only_color) = match raw_cell
+        let content_tag = raw_cell
             .content_tag()
-            .map_err(|err| CoreError::backend("ghostty cell content_tag", err.to_string()))?
-        {
+            .map_err(|err| CoreError::backend("ghostty cell content_tag", err.to_string()))?;
+        let (glyph, bg_only_color) = match content_tag {
             CellContentTag::Codepoint => {
                 let codepoint = raw_cell
                     .codepoint()
@@ -2287,25 +1781,29 @@ fn extract_row_cells_fallback(
             }
         };
 
-        let style_id = raw_cell
-            .style_id()
-            .map_err(|err| CoreError::backend("ghostty cell style_id", err.to_string()))?;
-        let mut style = match cached_style {
-            Some((prev_id, prev_style)) if prev_id == style_id => prev_style,
-            _ => {
-                let has_styling = raw_cell.has_styling().map_err(|err| {
-                    CoreError::backend("ghostty cell has_styling", err.to_string())
-                })?;
-                let resolved_style = if has_styling {
-                    let raw_style = cell
-                        .style()
-                        .map_err(|err| CoreError::backend("ghostty cell style", err.to_string()))?;
-                    resolve_ghostty_style(&raw_style, palette_256, bold_is_bright)
-                } else {
-                    TerminalCellStyle::default()
-                };
-                cached_style = Some((style_id, resolved_style));
-                resolved_style
+        let mut style = if !row_is_styled {
+            TerminalCellStyle::default()
+        } else {
+            let style_id = raw_cell
+                .style_id()
+                .map_err(|err| CoreError::backend("ghostty cell style_id", err.to_string()))?;
+            match cached_style {
+                Some((prev_id, prev_style)) if prev_id == style_id => prev_style,
+                _ => {
+                    let has_styling = raw_cell.has_styling().map_err(|err| {
+                        CoreError::backend("ghostty cell has_styling", err.to_string())
+                    })?;
+                    let resolved_style = if has_styling {
+                        let raw_style = cell.style().map_err(|err| {
+                            CoreError::backend("ghostty cell style", err.to_string())
+                        })?;
+                        resolve_ghostty_style(&raw_style, palette_256, bold_is_bright)
+                    } else {
+                        TerminalCellStyle::default()
+                    };
+                    cached_style = Some((style_id, resolved_style));
+                    resolved_style
+                }
             }
         };
         if let Some(bg) = bg_only_color {
@@ -2320,7 +1818,12 @@ fn extract_row_cells_fallback(
             display_width,
             semantic_content,
         };
-        content_hash = fold_cell_hash(content_hash, &term_cell, target);
+        if content_tag == CellContentTag::Codepoint && term_cell == TerminalCell::blank() {
+            prev_blank = Some(raw_cell);
+            content_hash = fold_blank_cell_hash(content_hash);
+        } else {
+            content_hash = fold_cell_hash(content_hash, &term_cell, target);
+        }
         if let Some(slot) = row_start
             .checked_add(col_idx)
             .and_then(|idx| target.cells.get_mut(idx))
@@ -2739,100 +2242,6 @@ fn extract_osc52_clipboard_text(write: &ClipboardWrite) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// Extracts a fresh full snapshot from `backend.terminal` forcing the `ghostty_cell_get` fallback path (`bit_layout = None`).
-    fn extract_full_snapshot_fallback(
-        backend: &GhosttyTerminalBackend,
-    ) -> Result<TerminalSnapshot, CoreError> {
-        let mut state = RenderState::new()
-            .map_err(|err| CoreError::backend("ghostty test render state", err.to_string()))?;
-        let mut row_iter = RowIterator::new()
-            .map_err(|err| CoreError::backend("ghostty test row iter", err.to_string()))?;
-        let mut cell_iter = CellIterator::new()
-            .map_err(|err| CoreError::backend("ghostty test cell iter", err.to_string()))?;
-        let snapshot = state
-            .update(&backend.terminal)
-            .map_err(|err| CoreError::backend("ghostty test update", err.to_string()))?;
-        let cols = snapshot
-            .cols()
-            .map_err(|err| CoreError::backend("ghostty test cols", err.to_string()))?;
-        let rows = snapshot
-            .rows()
-            .map_err(|err| CoreError::backend("ghostty test rows", err.to_string()))?;
-        let colors = snapshot
-            .colors()
-            .map_err(|err| CoreError::backend("ghostty test colors", err.to_string()))?;
-        let ghostty_cursor = snapshot
-            .cursor()
-            .map_err(|err| CoreError::backend("ghostty test cursor", err.to_string()))?;
-
-        let mut out = TerminalSnapshot::blank(cols, rows);
-        out.cursor = cursor_from_ghostty(ghostty_cursor);
-        out.palette = palette_from_ghostty(&colors);
-
-        let mut row_iteration = row_iter
-            .update(&snapshot)
-            .map_err(|err| CoreError::backend("ghostty test row iter update", err.to_string()))?;
-        let mut grapheme_scratch = String::new();
-        let mut next_gen = 1u64;
-        let mut row_idx = 0usize;
-        while let Some(row) = row_iteration.next() {
-            if row_idx >= usize::from(rows) {
-                break;
-            }
-            let _ = extract_row_into_snapshot(
-                &mut cell_iter,
-                row,
-                row_idx,
-                usize::from(cols),
-                &colors.palette,
-                backend.bold_is_bright,
-                backend.has_semantic_prompts,
-                None,
-                &mut grapheme_scratch,
-                &[],
-                &mut next_gen,
-                &mut out,
-            )?;
-            row_idx += 1;
-        }
-        Ok(out)
-    }
-
-    /// Extracts bottom-tail visible lines from `backend.terminal` forcing the `CellIterator` fallback path (`bit_layout = None`).
-    fn extract_tail_lines_fallback(
-        backend: &GhosttyTerminalBackend,
-        max_rows: usize,
-    ) -> Result<Vec<String>, CoreError> {
-        let mut state = RenderState::new()
-            .map_err(|err| CoreError::backend("ghostty test tail state", err.to_string()))?;
-        let mut row_iter = RowIterator::new()
-            .map_err(|err| CoreError::backend("ghostty test tail row iter", err.to_string()))?;
-        let mut cell_iter = CellIterator::new()
-            .map_err(|err| CoreError::backend("ghostty test tail cell iter", err.to_string()))?;
-        let snapshot = state
-            .update(&backend.terminal)
-            .map_err(|err| CoreError::backend("ghostty test tail update", err.to_string()))?;
-        let cols = usize::from(
-            snapshot
-                .cols()
-                .map_err(|err| CoreError::backend("ghostty test tail cols", err.to_string()))?,
-        );
-        let rows = usize::from(
-            snapshot
-                .rows()
-                .map_err(|err| CoreError::backend("ghostty test tail rows", err.to_string()))?,
-        );
-        extract_tail_visible_lines_from_render_state(
-            &mut row_iter,
-            &mut cell_iter,
-            &snapshot,
-            cols,
-            rows,
-            max_rows,
-            None,
-        )
-    }
-
     /// Captures a fresh full-screen reference snapshot from `terminal` without relying on incremental caches.
     fn full_reference_snapshot(terminal: &Terminal) -> Result<TerminalSnapshot, CoreError> {
         let mut ref_state = RenderState::new()
@@ -3142,54 +2551,7 @@ mod tests {
     }
 
     #[test]
-    fn cell_bit_layout_validates_manifest_and_rejects_malformed_or_unsupported_layouts() {
-        let live_json = ghostty_type_json_str();
-        assert!(
-            live_json.is_some(),
-            "ghostty_type_json() must return valid UTF-8"
-        );
-        let parsed = live_json.and_then(parse_cell_bit_layout);
-        assert!(
-            parsed.is_some(),
-            "live ghostty_type_json() must parse into CellBitLayout"
-        );
-        assert!(
-            cell_bit_layout().is_some(),
-            "OnceLock live probe must validate CellBitLayout"
-        );
-
-        assert!(parse_cell_bit_layout("not json").is_none());
-        assert!(
-            parse_cell_bit_layout(r#"{"schema":2,"abi":{"endian":"little"},"types":{}}"#).is_none()
-        );
-        assert!(
-            parse_cell_bit_layout(r#"{"schema":1,"abi":{"endian":"big"},"types":{}}"#).is_none()
-        );
-        assert!(
-            parse_cell_bit_layout(r#"{"schema":1,"abi":{"endian":"little"},"types":{}}"#).is_none()
-        );
-
-        let oob_bitfield = r#"{
-            "schema": 1,
-            "abi": { "endian": "little" },
-            "types": {
-                "GhosttyCell": {
-                    "kind": "packed", "size": 8, "underlying": "u64",
-                    "bits": {
-                        "content_tag": { "lsb": 63, "width": 2 },
-                        "content": { "lsb": 2, "width": 24, "kind": "union", "tag": "content_tag", "arms": {} },
-                        "style_id": { "lsb": 26, "width": 16 },
-                        "wide": { "lsb": 42, "width": 2 },
-                        "semantic_content": { "lsb": 46, "width": 2 }
-                    }
-                }
-            }
-        }"#;
-        assert!(parse_cell_bit_layout(oob_bitfield).is_none());
-    }
-
-    #[test]
-    fn ghostty_cells_raw_matches_reference_across_styles_palettes_rgb_wide_graphemes_and_osc133()
+    fn ghostty_safe_cell_iter_matches_reference_across_styles_palettes_rgb_wide_graphemes_and_osc133()
     -> Result<(), CoreError> {
         let size = TerminalSize::new(40, 10, 8, 16)?;
         let mut backend = GhosttyTerminalBackend::new(size)?;
@@ -3208,7 +2570,7 @@ mod tests {
             .as_bytes(),
         )?;
 
-        let snap = snapshot_and_assert_parity(&mut backend, "cells-raw-comprehensive")?;
+        let snap = snapshot_and_assert_parity(&mut backend, "safe-cell-iter-comprehensive")?;
         assert_eq!(
             snap.cell(0, 0).map(|cell| cell.semantic_content),
             Some(CellSemanticContent::Prompt)
@@ -3217,17 +2579,6 @@ mod tests {
             snap.cell(0, 13).map(|cell| cell.semantic_content),
             Some(CellSemanticContent::Input)
         );
-
-        let fallback_snap = extract_full_snapshot_fallback(&backend)?;
-        assert_eq!(snap.cells, fallback_snap.cells);
-        assert_eq!(snap.row_meta.len(), fallback_snap.row_meta.len());
-        for (a, b) in snap.row_meta.iter().zip(fallback_snap.row_meta.iter()) {
-            assert_eq!(
-                (a.row_id, a.wrapped, a.has_bg_or_inverse, a.has_graphemes),
-                (b.row_id, b.wrapped, b.has_bg_or_inverse, b.has_graphemes)
-            );
-        }
-        assert_eq!(snap.graphemes, fallback_snap.graphemes);
 
         let blank_snap = TerminalSnapshot::blank(1, 1);
         assert_eq!(
@@ -3259,8 +2610,6 @@ mod tests {
         )?;
 
         let dirty_tail = backend.tail_visible_lines(8)?;
-        let fallback_tail = extract_tail_lines_fallback(&backend, 8)?;
-        assert_eq!(dirty_tail, fallback_tail);
         assert_eq!(
             dirty_tail,
             vec![
@@ -3316,7 +2665,6 @@ mod tests {
         );
         backend.scroll_viewport(TerminalScroll::Top)?;
         let scrolled_top_tail = backend.tail_visible_lines(2)?;
-        assert_eq!(scrolled_top_tail, extract_tail_lines_fallback(&backend, 2)?);
         assert_ne!(
             scrolled_top_tail,
             vec!["scroll-line-18".to_string(), "scroll-line-19".to_string()]
@@ -3391,6 +2739,19 @@ mod tests {
             rendered(&scrolled),
             "text, styles and widths match the real row"
         );
+        let above_row_id = above
+            .row_meta(0)
+            .map(|meta| meta.row_id)
+            .unwrap_or(ABSENT_ROW_ID);
+        assert_ne!(
+            above_row_id, ABSENT_ROW_ID,
+            "native overscan row must carry a real RowId"
+        );
+        assert_eq!(
+            Some(above_row_id),
+            scrolled.row_meta(0).map(|meta| meta.row_id),
+            "overscan RowId must match the row once scrolled into the viewport"
+        );
         assert!(
             above
                 .row_meta(0)
@@ -3398,6 +2759,7 @@ mod tests {
         );
 
         backend.scroll_viewport(TerminalScroll::Top)?;
+        let _ = backend.snapshot_shared()?;
         assert_eq!(
             backend.viewport_edge_row(true)?,
             None,
@@ -3406,6 +2768,7 @@ mod tests {
         assert!(backend.viewport_edge_row(false)?.is_some());
 
         backend.feed_bytes(b"\x1b[?1049h")?;
+        let _ = backend.snapshot_shared()?;
         assert_eq!(
             backend.viewport_edge_row(true)?,
             None,
@@ -3694,8 +3057,6 @@ mod tests {
             }),
             "bold_is_bright must never corrupt truecolor RGB"
         );
-        let fallback_after = extract_full_snapshot_fallback(&backend)?;
-        assert_eq!(after.cells, fallback_after.cells);
         assert_eq!(
             after.cursor.style,
             TerminalCursorStyle::Bar,
@@ -3867,6 +3228,128 @@ mod tests {
             backend.encode_mouse_event(&motion_at(6, 3), surface)?,
             b"\x1b[<35;7;4M"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn ghostty_mouse_mode_gate_skips_ffi_on_normal_pty_and_invalidates_on_split_dec_private_mode()
+    -> Result<(), CoreError> {
+        let mut backend = GhosttyTerminalBackend::new(TerminalSize::new(80, 24, 8, 16)?)?;
+        backend.feed_bytes(b"\x1b[?1003h\x1b[?1006h")?;
+        let surface = TerminalMouseSurface {
+            width_px: 640,
+            height_px: 384,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            padding_x_px: 0,
+            padding_y_px: 0,
+        };
+        let motion = TerminalMouseEvent {
+            action: TerminalMouseAction::Motion,
+            button: None,
+            modifiers: KeyModifiers::default(),
+            surface_x_px: 44.0,
+            surface_y_px: 56.0,
+            cell: TerminalCellPoint { col: 5, row: 3 },
+            any_button_pressed: false,
+        };
+
+        assert_eq!(backend.encode_mouse_event(&motion, surface)?, b"\x1b[<35;6;4M");
+        let queries_after_first = backend.mouse_mode_ffi_queries;
+        assert_eq!(queries_after_first, 1, "first motion populates cache once");
+
+        // Normal PTY chunks (plain text, SGR colors, question marks not preceded by CSI) must trigger 0 FFI queries.
+        backend.feed_bytes(b"hello world?\r\n")?;
+        backend.feed_bytes(b"\x1b[1;32mcolored? output\x1b[0m\r\n")?;
+        backend.feed_bytes(b"\x1b[2;1Hcursor move")?;
+        assert_eq!(
+            backend.mouse_mode_ffi_queries, queries_after_first,
+            "normal PTY chunks must perform 0 mouse-mode FFI queries"
+        );
+        assert!(
+            backend.encode_mouse_event(&motion, surface)?.is_empty(),
+            "cached mode bits keep same-cell motion deduplicated with 0 FFI queries"
+        );
+        assert_eq!(backend.mouse_mode_ffi_queries, queries_after_first);
+
+        // DEC private mode split across two feed_bytes chunks (`\x1b[` then `?1003l`) must invalidate cache and reset dedup.
+        backend.feed_bytes(b"\x1b[")?;
+        assert_eq!(backend.mouse_mode_ffi_queries, queries_after_first);
+        backend.feed_bytes(b"?1003l")?;
+        assert_eq!(backend.mouse_mode_ffi_queries, queries_after_first + 1);
+        backend.feed_bytes(b"\x1b[?1003h")?;
+        assert_eq!(
+            backend.encode_mouse_event(&motion, surface)?,
+            b"\x1b[<35;6;4M",
+            "re-enabling mouse tracking after split DEC private mode must emit again"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn ghostty_mode_2026_render_hold_freezes_snapshot_until_release_timeout_resize_or_config()
+    -> Result<(), CoreError> {
+        use owo_mux_core::{TerminalSettings, ThemeColors};
+
+        let mut backend = GhosttyTerminalBackend::new(TerminalSize::new(32, 4, 8, 16)?)?;
+        backend.feed_bytes(b"stable-frame")?;
+        let stable = backend.snapshot_shared()?;
+        assert_eq!(stable.row_text_trimmed(0), "stable-frame");
+
+        // Begin Mode 2026 synchronized update: partial frame must stay hidden behind `stable`.
+        backend.feed_bytes(b"\x1b[?2026h\x1b[1;1H\x1b[2Kpartial-frame")?;
+        let held = backend.snapshot_shared()?;
+        assert!(
+            Arc::ptr_eq(&stable, &held),
+            "snapshot_shared must return the last stable backing_snapshot while Mode 2026 is held"
+        );
+        assert_eq!(held.row_text_trimmed(0), "stable-frame");
+        drop(held);
+        drop(stable);
+
+        // End Mode 2026: complete frame renders immediately.
+        backend.feed_bytes(b"-complete\x1b[?2026l")?;
+        let released = backend.snapshot_shared()?;
+        assert_eq!(released.row_text_trimmed(0), "partial-frame-complete");
+        drop(released);
+
+        // Safety timeout (>1s): clears Mode::SYNC_OUTPUT and renders live screen.
+        backend.feed_bytes(b"\x1b[?2026h\x1b[1;1H\x1b[2Kstuck-app-frame")?;
+        assert!(
+            backend
+                .terminal
+                .mode(Mode::SYNC_OUTPUT)
+                .map_err(|err| CoreError::backend("test sync_output", err.to_string()))?
+        );
+        backend.render_hold_since = Instant::now().checked_sub(Duration::from_secs(2));
+        let timed_out = backend.snapshot_shared()?;
+        assert_eq!(timed_out.row_text_trimmed(0), "stuck-app-frame");
+        assert!(
+            !backend
+                .terminal
+                .mode(Mode::SYNC_OUTPUT)
+                .map_err(|err| CoreError::backend("test sync_output", err.to_string()))?,
+            "1s safety timeout must clear Mode::SYNC_OUTPUT in libghostty-vt"
+        );
+        drop(timed_out);
+
+        // Resize clears active RenderHold so the new dimensions render immediately.
+        backend.feed_bytes(b"\x1b[?2026h\x1b[1;1H\x1b[2Kbefore-resize")?;
+        backend.resize(TerminalSize::new(40, 6, 8, 16)?)?;
+        let after_resize = backend.snapshot_shared()?;
+        assert_eq!(after_resize.cols, 40);
+        assert_eq!(after_resize.rows, 6);
+        assert_eq!(after_resize.row_text_trimmed(0), "before-resize");
+        drop(after_resize);
+
+        // apply_terminal_config clears active RenderHold so new config renders immediately.
+        backend.feed_bytes(b"\x1b[?2026h\x1b[1;1H\x1b[2Kafter-config")?;
+        let vt_cfg = TerminalSettings::default().to_vt_config(&ThemeColors::default());
+        backend.apply_terminal_config(&vt_cfg);
+        let after_config = backend.snapshot_shared()?;
+        assert_eq!(after_config.row_text_trimmed(0), "after-config");
 
         Ok(())
     }
