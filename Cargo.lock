@@ -3660,7 +3660,7 @@ dependencies = [
 
 [[package]]
 name = "owo-mux-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2",
  "core-video",
@@ -3683,7 +3683,7 @@ dependencies = [
 
 [[package]]
 name = "owo-mux-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "owo-mux-core",
 ]
