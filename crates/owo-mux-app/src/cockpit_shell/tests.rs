@@ -1748,7 +1748,15 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
         Some(PlainCommandShortcut::SelectAll)
     );
     assert_eq!(
+        resolve_plain_command_shortcut("A", cmd_only),
+        Some(PlainCommandShortcut::SelectAll)
+    );
+    assert_eq!(
         resolve_plain_command_shortcut("c", cmd_only),
+        Some(PlainCommandShortcut::Copy)
+    );
+    assert_eq!(
+        resolve_plain_command_shortcut("C", cmd_only),
         Some(PlainCommandShortcut::Copy)
     );
     assert_eq!(
@@ -1756,8 +1764,27 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
         Some(PlainCommandShortcut::Cut)
     );
     assert_eq!(
+        resolve_plain_command_shortcut("X", cmd_only),
+        Some(PlainCommandShortcut::Cut)
+    );
+    assert_eq!(
         resolve_plain_command_shortcut("v", cmd_only),
         Some(PlainCommandShortcut::Paste)
+    );
+    assert_eq!(
+        resolve_plain_command_shortcut("V", cmd_only),
+        Some(PlainCommandShortcut::Paste)
+    );
+    assert_eq!(
+        resolve_plain_command_shortcut(
+            "V",
+            KeyModifiers {
+                platform: true,
+                shift: true,
+                ..KeyModifiers::default()
+            },
+        ),
+        None
     );
 
     for edit_shortcut in [
