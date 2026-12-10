@@ -1,6 +1,7 @@
 use crate::agent_detect::DetectedAgentKind;
 use crate::buddies::BuddyError;
 use crate::domain::Session;
+use crate::theme::{ThemeColors, ThemePreset};
 
 /// Number of animation frames per pose for every built-in `OwOStandard` companion.
 pub const STANDARD_BUDDY_FRAME_COUNT: usize = 8;
@@ -269,7 +270,7 @@ impl StandardBuddy {
         }
     }
 
-    /// Canonical flat signature RGB color from `owo-spec/tokens/tokens.json` paired with `#FFFFFF`.
+    /// Canonical flat signature RGB color from `owo-spec/tokens/tokens.json` used to decode the source silhouette mask.
     pub const fn signature_rgb(self) -> [u8; 3] {
         match self {
             Self::Pincer => [0xFF, 0x6A, 0x5C],
@@ -289,6 +290,37 @@ impl StandardBuddy {
             Self::Shell => [0x8D, 0xB4, 0xFF],
             Self::Cloud => [0x94, 0x94, 0x94],
         }
+    }
+
+    /// Canonical semantic theme color-slot key from `themes/themes.json` (`buddySlotMap`).
+    pub const fn semantic_slot_name(self) -> &'static str {
+        match self {
+            Self::OwoBot | Self::Neko => "accent_primary",
+            Self::Hoot | Self::Byte | Self::Cloud => "border_accent",
+            Self::Hex | Self::Moth | Self::Squid => "helper_accent",
+            Self::Pip | Self::Sprout | Self::Wisp => "status_running",
+            Self::Bolt | Self::Spark => "status_attention",
+            Self::Pincer => "status_error",
+            Self::Clack | Self::Shell => "text_muted",
+        }
+    }
+
+    /// Resolves this Buddy's matte primary body RGB from the active `ThemeColors` semantic slot (zero hardcoded body hexes).
+    pub fn theme_body_rgb(self, colors: &ThemeColors) -> [u8; 3] {
+        match self.semantic_slot_name() {
+            "accent_primary" => rgb_u32_to_bytes(colors.accent_primary),
+            "border_accent" => rgb_u32_to_bytes(colors.border_accent),
+            "helper_accent" => resolve_helper_accent_rgb(colors),
+            "status_running" => rgb_u32_to_bytes(colors.status_running),
+            "status_attention" => rgb_u32_to_bytes(colors.status_attention),
+            "status_error" => rgb_u32_to_bytes(colors.status_error),
+            _ => rgb_u32_to_bytes(colors.text_muted),
+        }
+    }
+
+    /// Canonical warm-white eye RGB (`#FFFFFF`, never black) invariant across all 9 dark and light themes.
+    pub const fn warm_white_eye_rgb() -> [u8; 3] {
+        [0xFF, 0xFF, 0xFF]
     }
 
     /// Parses a case-insensitive companion slug or friendly label.
@@ -404,6 +436,41 @@ impl BuddyIconId {
             Self::Agent(_) => None,
         }
     }
+}
+
+/// Unpacks a `0xRRGGBB` theme token integer into `[r, g, b]` bytes.
+#[inline]
+const fn rgb_u32_to_bytes(color: u32) -> [u8; 3] {
+    [
+        ((color >> 16) & 0xFF) as u8,
+        ((color >> 8) & 0xFF) as u8,
+        (color & 0xFF) as u8,
+    ]
+}
+
+/// Resolves the canonical `--owo-helper-accent` (`--purple`) RGB token for `colors`, falling back to `status_stopped` for custom palettes.
+fn resolve_helper_accent_rgb(colors: &ThemeColors) -> [u8; 3] {
+    for preset in ThemePreset::ALL {
+        let base = ThemeColors::from_preset(preset);
+        if base.bg_window == colors.bg_window
+            && base.bg_panel == colors.bg_panel
+            && base.accent_primary == colors.accent_primary
+            && base.border_accent == colors.border_accent
+        {
+            return match preset {
+                ThemePreset::OwoBrass => [0x9B, 0x6B, 0xFF],
+                ThemePreset::Midnight => [0xA7, 0x8B, 0xFA],
+                ThemePreset::Nord => [0xB4, 0x8E, 0xAD],
+                ThemePreset::Gruvbox => [0xD3, 0x86, 0x9B],
+                ThemePreset::Catppuccin => [0xCB, 0xA6, 0xF7],
+                ThemePreset::TokyoNight => [0xBB, 0x9A, 0xF7],
+                ThemePreset::MonochromeDark => [0xB3, 0xB3, 0xB3],
+                ThemePreset::SlateLight => [0x7C, 0x3A, 0xED],
+                ThemePreset::MonochromeLight => [0x40, 0x40, 0x40],
+            };
+        }
+    }
+    rgb_u32_to_bytes(colors.status_stopped)
 }
 
 /// Strips common identifier punctuation and lowercases ASCII for forgiving name parsing (`RULE-027`).

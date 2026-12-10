@@ -8,11 +8,12 @@ use image::{Frame, RgbaImage};
 use owo_mux_core::{
     AGENT_BUDDY_FRAME_COUNT, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyIconId,
     BuddyPose, BuddySpecies, CustomSpriteGrid, MAX_PACK_STRIP_DIM, STANDARD_BUDDY_FRAME_COUNT,
+    ThemeColors,
 };
 
 use crate::agent_sprites::{AGENT_SPRITE_PIXEL_DIM, render_agent_buddy_bgra};
 use crate::standard_pack::{
-    STANDARD_SPRITE_PIXEL_DIM, render_standard_buddy_bgra, render_standard_buddy_rgba,
+    STANDARD_SPRITE_PIXEL_DIM, render_standard_buddy_rgba, render_standard_buddy_themed_bgra,
 };
 
 const _: () = assert!(
@@ -22,8 +23,8 @@ const _: () = assert!(
         && AGENT_BUDDY_FRAME_COUNT <= BUDDY_ANIMATION_FRAME_COUNT
 );
 
-/// Logical display width and height of a Buddy pixel-art sprite in GPUI logical pixels.
-pub const BUDDY_SPRITE_LOGICAL_PX: f32 = 32.0;
+/// Logical display width and height of a Vector Buddy sprite in GPUI logical pixels (`24x24px` crisp HiDPI).
+pub const BUDDY_SPRITE_LOGICAL_PX: f32 = 24.0;
 /// Integer nearest-neighbor upscale factor turning 16x16 logical pixel art into 64x64 Retina device pixels (1:1 at 2x scale).
 pub const BUDDY_SPRITE_UPSCALE_FACTOR: u32 = 4;
 /// Target Retina physical pixel dimension (`16 * 4 = 64` px) for nearest-neighbor sprite buffers.
@@ -153,6 +154,8 @@ pub(crate) fn decode_rgba_png_with_limits(
 
 /// Lazy, pre-upscaled GPUI `RenderImage` cache for all registered Buddy Icon Packs plus custom sprites.
 pub struct BuddySpriteAtlas {
+    /// Active theme palette driving `#4 Anodized Duo-Tone` semantic color slots for built-in Vector Buddies.
+    active_theme: ThemeColors,
     /// Flat O(1) cache indexed by `(icon.dense_index() * pose_count + pose.index()) * frame_stride + frame`.
     builtin_frames: Vec<Option<Arc<RenderImage>>>,
     /// Per-`(icon, pose)` flags tracking whether all animation frames have already been warmed.
@@ -161,7 +164,7 @@ pub struct BuddySpriteAtlas {
     custom_cache: HashMap<u64, Arc<RenderImage>>,
     /// Recency queue ordering keys in `custom_cache` from least- to most-recently used.
     custom_order: VecDeque<u64>,
-    /// Evicted custom sprite textures held until no active GPUI render tree still retains a clone.
+    /// Evicted sprite textures held until no active GPUI render tree still retains a clone.
     evicted_custom_images: Vec<Arc<RenderImage>>,
 }
 
@@ -175,12 +178,33 @@ impl BuddySpriteAtlas {
     /// Creates an empty sprite atlas that builds and caches built-in BGRA8 `RenderImage` frames lazily on demand.
     pub fn new() -> Self {
         Self {
+            active_theme: ThemeColors::default(),
             builtin_frames: vec![None; BUILTIN_SLOT_COUNT],
             warmed_poses: [[false; BuddyPose::ALL.len()]; BuddyIconId::TOTAL_COUNT],
             custom_cache: HashMap::new(),
             custom_order: VecDeque::new(),
             evicted_custom_images: Vec::new(),
         }
+    }
+
+    /// Returns the active `ThemeColors` currently harmonizing built-in Vector Buddy sprites.
+    pub const fn active_theme(&self) -> ThemeColors {
+        self.active_theme
+    }
+
+    /// Updates the active theme palette and retires cached built-in Vector Buddy frames so all 16 Buddies re-harmonize live.
+    pub fn set_theme(&mut self, colors: ThemeColors) -> bool {
+        if self.active_theme == colors {
+            return false;
+        }
+        self.active_theme = colors;
+        for slot in &mut self.builtin_frames {
+            if let Some(previous) = slot.take() {
+                self.evicted_custom_images.push(previous);
+            }
+        }
+        self.warmed_poses = [[false; BuddyPose::ALL.len()]; BuddyIconId::TOTAL_COUNT];
+        true
     }
 
     /// Returns the cached 64x64 Retina BGRA8 GPUI `RenderImage` for any registered `BuddyIconId`, pose, and frame.
@@ -199,7 +223,7 @@ impl BuddySpriteAtlas {
             return Ok(Arc::clone(cached));
         }
 
-        let built = build_icon_render_image(icon, pose, wrapped_frame)?;
+        let built = build_icon_render_image(icon, pose, wrapped_frame, &self.active_theme)?;
         if let Some(entry) = self.builtin_frames.get_mut(slot) {
             *entry = Some(Arc::clone(&built));
         }
@@ -307,15 +331,16 @@ impl BuddySpriteAtlas {
     }
 }
 
-/// Renders a 64x64 Retina BGRA8 `RenderImage` for any registered `BuddyIconId` pack variant.
+/// Renders a 64x64 Retina BGRA8 `RenderImage` for any registered `BuddyIconId` pack variant harmonized to `colors`.
 fn build_icon_render_image(
     icon: BuddyIconId,
     pose: BuddyPose,
     frame_index: usize,
+    colors: &ThemeColors,
 ) -> Result<Arc<RenderImage>, SpriteError> {
     match icon {
         BuddyIconId::OwOStandard(buddy) => {
-            let bgra = render_standard_buddy_bgra(buddy, pose, frame_index)?;
+            let bgra = render_standard_buddy_themed_bgra(buddy, pose, frame_index, colors)?;
             wrap_bgra_render_image(STANDARD_SPRITE_PIXEL_DIM, STANDARD_SPRITE_PIXEL_DIM, bgra)
         }
         BuddyIconId::Agent(kind) => {

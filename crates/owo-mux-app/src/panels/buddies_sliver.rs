@@ -567,6 +567,7 @@ pub(crate) fn render_buddy_character_picker(
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
+    buddies_state.sprites.set_theme(colors);
     let anchor = buddy_character_picker_anchor(picker.anchor_y_px, viewport);
     let session_id = picker.session_id;
     let selected_pack = picker.selected_pack;
