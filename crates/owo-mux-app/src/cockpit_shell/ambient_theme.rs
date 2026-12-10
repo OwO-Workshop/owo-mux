@@ -623,12 +623,24 @@ impl CockpitShell {
 
     /// Cycles forward through the built-in ambient visualization presets and persists the selection.
     pub(crate) fn next_ambient_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.next_ambient_preset_inner(Some(window), cx);
+    }
+
+    /// Shared ambient preset cycler usable with or without a live GPUI `Window`.
+    pub(super) fn next_ambient_preset_inner(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> AmbientPreset {
         let next = self.ambient_sliver.preset().next();
         self.set_ambient_preset(next, cx);
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
-        self.focus_center_terminal(window, cx);
+        if let Some(window) = window {
+            self.focus_center_terminal(window, cx);
+        }
+        next
     }
 
     /// Serializes and enqueues the ambient sliver's visibility and chosen preset to `ambient.json` on the coalescing E-core writer.

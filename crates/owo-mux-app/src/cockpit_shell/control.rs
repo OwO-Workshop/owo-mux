@@ -1,4 +1,8 @@
 use super::*;
+use owo_mux_core::{
+    DrawerSectionTarget, SampleArtifactKind, SpeakTabTarget, TerminalRoleTarget,
+    execute_reorder_sidebar_items, serialize_agent_profiles_payload, serialize_folder_payload,
+};
 
 /// Queued work item forwarded from `control.sock` or `PtyStreamHub` onto the GPUI thread.
 pub(super) enum PendingControlAction {
@@ -1204,19 +1208,15 @@ impl CockpitShell {
                 )
             }
             ControlCommand::ToggleKeepAlive => (self.apply_keep_alive_toggle(cx), true),
-            ControlCommand::SetKeepAlivePopover { action } => {
-                let controller = self.runtime.controller();
-                let summary = self
-                    .keep_alive
-                    .summary(controller.hosts(), controller.sessions());
-                (
-                    handle_removed_keep_alive_popover(
-                        action,
-                        &summary,
-                        self.keep_alive_error.as_deref(),
-                    ),
-                    false,
-                )
+            ControlCommand::RequestLidSleepApproval => {
+                self.request_lid_sleep_approval(cx);
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert(
+                    "state".into(),
+                    JsonValue::String(format!("{:?}", self.lid_sleep.state)),
+                );
+                (Ok(JsonValue::Object(out)), true)
             }
             ControlCommand::SetBuddySprite { session_id, sprite } => match sprite {
                 BuddySpriteCommand::CustomBuddy { id } => {
@@ -1956,46 +1956,103 @@ impl CockpitShell {
                 working_directory,
                 program,
                 args,
+                agent_profile,
+                folder_id,
                 activate,
             } => {
                 if activate && let Err(err) = self.ensure_window_activatable(cx) {
                     return (Err(err), false);
                 }
-                let target_host = host_id.unwrap_or_else(|| self.runtime.local_host_id().clone());
+                if let Some(ref fid) = folder_id
+                    && self.runtime.controller().folder(fid).is_none()
+                {
+                    return (Err(ControlError::Core(CoreError::UnknownFolder(fid.clone()))), false);
+                }
+                let target_host_id =
+                    host_id.unwrap_or_else(|| self.runtime.local_host_id().clone());
                 let label_number = self.next_session_label_number;
+                let (resolved_program, resolved_args, resolved_cwd, canonical_profile) =
+                    if let Some(ref profile_id) = agent_profile {
+                        let Some(target_host) = self
+                            .runtime
+                            .controller()
+                            .hosts()
+                            .iter()
+                            .find(|host| host.id == target_host_id)
+                            .cloned()
+                        else {
+                            return (
+                                Err(ControlError::Core(CoreError::UnknownHost(target_host_id))),
+                                false,
+                            );
+                        };
+                        let login_shell = LocalPtySessionBackend::default_login_shell();
+                        let Some((canonical_id, spawn_cmd)) = resolve_agent_profile_spawn_command(
+                            &self.tickets.config.agents,
+                            profile_id,
+                            self.app_settings.dangerously_skip_permissions,
+                            working_directory.clone(),
+                            &target_host,
+                            &login_shell,
+                        ) else {
+                            return (
+                                Err(ControlError::InvalidParams {
+                                    tool: "create_session".into(),
+                                    message: format!("unknown agent_profile `{profile_id}`"),
+                                }),
+                                false,
+                            );
+                        };
+                        let mut final_args = spawn_cmd.args;
+                        if !args.is_empty() {
+                            final_args.extend(args);
+                        }
+                        (
+                            spawn_cmd.program,
+                            final_args,
+                            spawn_cmd.working_directory.or(working_directory),
+                            Some(canonical_id),
+                        )
+                    } else {
+                        let effective_args = match program.as_deref() {
+                            Some(cmd) => {
+                                let agents = &self.tickets.config.agents;
+                                let args = agents.apply_skip_permissions_flag(
+                                    cmd,
+                                    args,
+                                    self.app_settings.dangerously_skip_permissions,
+                                );
+                                if &target_host_id == self.runtime.local_host_id() {
+                                    let args = apply_local_harness_status_line(
+                                        agents,
+                                        cmd,
+                                        args,
+                                        working_directory.as_deref(),
+                                    );
+                                    apply_local_session_id(agents, cmd, args)
+                                } else {
+                                    args
+                                }
+                            }
+                            None => args,
+                        };
+                        (program, effective_args, working_directory, None)
+                    };
+                let default_label = match canonical_profile.as_deref() {
+                    Some(id) => format!("{id} #{label_number}"),
+                    None => format!("{target_host_id} #{label_number}"),
+                };
                 let (session_title, has_explicit_title) = resolve_created_session_title(
                     title.as_deref(),
-                    working_directory.as_deref(),
-                    format!("{target_host} #{label_number}"),
+                    resolved_cwd.as_deref(),
+                    default_label,
                 );
-                let effective_args = match program.as_deref() {
-                    Some(cmd) => {
-                        let agents = &self.tickets.config.agents;
-                        let args = agents.apply_skip_permissions_flag(
-                            cmd,
-                            args,
-                            self.app_settings.dangerously_skip_permissions,
-                        );
-                        if &target_host == self.runtime.local_host_id() {
-                            let args = apply_local_harness_status_line(
-                                agents,
-                                cmd,
-                                args,
-                                working_directory.as_deref(),
-                            );
-                            apply_local_session_id(agents, cmd, args)
-                        } else {
-                            args
-                        }
-                    }
-                    None => args,
-                };
                 match self.runtime.spawn_session(
-                    &target_host,
+                    &target_host_id,
                     session_title.clone(),
-                    program,
-                    effective_args,
-                    working_directory.clone(),
+                    resolved_program,
+                    resolved_args,
+                    resolved_cwd.clone(),
                 ) {
                     Ok(session_id) => {
                         if has_explicit_title
@@ -2003,8 +2060,18 @@ impl CockpitShell {
                         {
                             return (Err(ControlError::Core(err)), true);
                         }
-                        if &target_host != self.runtime.local_host_id() {
-                            self.saved_remote_roster_hosts.insert(target_host.clone());
+                        if let Some(ref profile_id) = canonical_profile
+                            && let Err(err) = self
+                                .runtime
+                                .set_session_agent_profile(session_id, Some(profile_id.clone()))
+                        {
+                            return (Err(ControlError::Core(err)), true);
+                        }
+                        if let Some(ref fid) = folder_id {
+                            self.attach_spawned_session_to_folder(session_id, fid);
+                        }
+                        if &target_host_id != self.runtime.local_host_id() {
+                            self.saved_remote_roster_hosts.insert(target_host_id.clone());
                         }
                         if let Some(next_number) = self.next_session_label_number.checked_add(1) {
                             self.next_session_label_number = next_number;
@@ -2014,12 +2081,29 @@ impl CockpitShell {
                         }
                         let mut out = BTreeMap::new();
                         out.insert("session_id".into(), session_id_to_json(session_id));
-                        out.insert("host_id".into(), JsonValue::String(target_host.to_string()));
+                        out.insert(
+                            "host_id".into(),
+                            JsonValue::String(target_host_id.to_string()),
+                        );
                         out.insert("title".into(), JsonValue::String(session_title));
                         out.insert(
                             "working_directory".into(),
-                            match working_directory {
+                            match resolved_cwd {
                                 Some(dir) => JsonValue::String(dir),
+                                None => JsonValue::Null,
+                            },
+                        );
+                        out.insert(
+                            "agent_profile".into(),
+                            match canonical_profile {
+                                Some(id) => JsonValue::String(id),
+                                None => JsonValue::Null,
+                            },
+                        );
+                        out.insert(
+                            "folder_id".into(),
+                            match folder_id {
+                                Some(fid) => JsonValue::String(fid),
                                 None => JsonValue::Null,
                             },
                         );
@@ -2095,8 +2179,812 @@ impl CockpitShell {
                     Err(err) => (Err(err), false),
                 }
             }
-            ControlCommand::ReadTerminal { session_id } => {
-                (execute_read_terminal(&mut self.runtime, session_id), false)
+            ControlCommand::ReadTerminal {
+                session_id,
+                scrollback_lines,
+                offset,
+                format,
+                copy_to_clipboard,
+            } => {
+                match execute_read_terminal(
+                    &mut self.runtime,
+                    session_id,
+                    scrollback_lines,
+                    offset,
+                    format,
+                ) {
+                    Ok(mut payload) => {
+                        if copy_to_clipboard {
+                            if let Some(text) = payload
+                                .get("text")
+                                .and_then(JsonValue::as_str)
+                                .map(str::to_string)
+                            {
+                                self.copy_text_to_clipboard(text, cx);
+                            }
+                            if let JsonValue::Object(ref mut map) = payload {
+                                map.insert("copied".into(), JsonValue::Bool(true));
+                            }
+                        }
+                        (Ok(payload), false)
+                    }
+                    Err(err) => (Err(err), false),
+                }
+            }
+            ControlCommand::CreateFolder { name, session_id } => {
+                if let Some(sid) = session_id
+                    && self.runtime.controller().session(sid).is_none()
+                {
+                    return (Err(ControlError::Core(CoreError::UnknownSession(sid))), false);
+                }
+                let folder_name = name.as_deref().unwrap_or(DEFAULT_NEW_FOLDER_NAME);
+                match self.runtime.create_folder(folder_name) {
+                    Ok(folder) => {
+                        if let Some(sid) = session_id
+                            && let Err(err) = self.runtime.set_session_folder(sid, Some(&folder.id))
+                        {
+                            return (Err(ControlError::Core(err)), true);
+                        }
+                        self.last_error = None;
+                        self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
+                        let order = self
+                            .runtime
+                            .controller()
+                            .folders()
+                            .iter()
+                            .position(|f| f.id == folder.id)
+                            .unwrap_or(0);
+                        let mut out = BTreeMap::new();
+                        out.insert("folder".into(), serialize_folder_payload(&folder, order));
+                        out.insert(
+                            "session_id".into(),
+                            session_id.map_or(JsonValue::Null, session_id_to_json),
+                        );
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
+            ControlCommand::RenameFolder { folder_id, name } => {
+                match self.runtime.rename_folder(&folder_id, name) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
+                        let order = self
+                            .runtime
+                            .controller()
+                            .folders()
+                            .iter()
+                            .position(|f| f.id == folder_id)
+                            .unwrap_or(0);
+                        let Some(folder) = self.runtime.controller().folder(&folder_id) else {
+                            return (
+                                Err(ControlError::Core(CoreError::UnknownFolder(folder_id))),
+                                true,
+                            );
+                        };
+                        let mut out = BTreeMap::new();
+                        out.insert("folder".into(), serialize_folder_payload(folder, order));
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
+            ControlCommand::SetFolderCollapsed {
+                folder_id,
+                collapsed,
+            } => match self.runtime.set_folder_collapsed(&folder_id, collapsed) {
+                Ok(changed) => {
+                    self.last_error = None;
+                    if changed {
+                        self.persist_sessions_now();
+                    }
+                    let order = self
+                        .runtime
+                        .controller()
+                        .folders()
+                        .iter()
+                        .position(|f| f.id == folder_id)
+                        .unwrap_or(0);
+                    let Some(folder) = self.runtime.controller().folder(&folder_id) else {
+                        return (
+                            Err(ControlError::Core(CoreError::UnknownFolder(folder_id))),
+                            changed,
+                        );
+                    };
+                    let mut out = BTreeMap::new();
+                    out.insert("folder".into(), serialize_folder_payload(folder, order));
+                    out.insert("changed".into(), JsonValue::Bool(changed));
+                    (Ok(JsonValue::Object(out)), changed)
+                }
+                Err(err) => (Err(ControlError::Core(err)), false),
+            },
+            ControlCommand::MoveSessionToFolder {
+                session_id,
+                folder_id,
+            } => match self
+                .runtime
+                .set_session_folder(session_id, folder_id.as_deref())
+            {
+                Ok(changed) => {
+                    let expanded = if let Some(ref fid) = folder_id {
+                        self.runtime.set_folder_collapsed(fid, false).unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    self.last_error = None;
+                    if changed || expanded {
+                        self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
+                    }
+                    let mut out = BTreeMap::new();
+                    out.insert("session_id".into(), session_id_to_json(session_id));
+                    out.insert(
+                        "folder_id".into(),
+                        match folder_id {
+                            Some(fid) => JsonValue::String(fid),
+                            None => JsonValue::Null,
+                        },
+                    );
+                    out.insert("changed".into(), JsonValue::Bool(changed));
+                    (Ok(JsonValue::Object(out)), changed || expanded)
+                }
+                Err(err) => (Err(ControlError::Core(err)), false),
+            },
+            ControlCommand::UngroupFolder { folder_id } => {
+                match self.runtime.delete_folder(&folder_id) {
+                    Ok(_) => {
+                        self.last_error = None;
+                        self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
+                        let mut out = BTreeMap::new();
+                        out.insert("folder_id".into(), JsonValue::String(folder_id));
+                        out.insert("ungrouped".into(), JsonValue::Bool(true));
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
+            ControlCommand::CloseFolder { folder_id } => {
+                if self.runtime.controller().folder(&folder_id).is_none() {
+                    return (
+                        Err(ControlError::Core(CoreError::UnknownFolder(folder_id))),
+                        false,
+                    );
+                }
+                let member_ids: Vec<SessionId> = self
+                    .runtime
+                    .controller()
+                    .sessions()
+                    .iter()
+                    .filter(|session| session.folder_id.as_deref() == Some(folder_id.as_str()))
+                    .map(|session| session.id)
+                    .collect();
+                for sid in &member_ids {
+                    if let Err(err) = self.close_session_inner(*sid, None, false, cx) {
+                        return (Err(ControlError::Core(err)), true);
+                    }
+                }
+                if self.runtime.controller().folder(&folder_id).is_some()
+                    && let Err(err) = self.runtime.delete_folder(&folder_id)
+                {
+                    return (Err(ControlError::Core(err)), true);
+                }
+                self.persist_sessions_now();
+                self.sync_owod_live_state(self.elapsed_ms());
+                let mut out = BTreeMap::new();
+                out.insert("folder_id".into(), JsonValue::String(folder_id));
+                out.insert(
+                    "closed_session_ids".into(),
+                    JsonValue::Array(member_ids.into_iter().map(session_id_to_json).collect()),
+                );
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::ReorderSidebarItems {
+                session_ids,
+                folder_ids,
+            } => match execute_reorder_sidebar_items(
+                &mut self.runtime,
+                session_ids.as_deref(),
+                folder_ids.as_deref(),
+            ) {
+                Ok(payload) => {
+                    self.last_error = None;
+                    self.persist_sessions_now();
+                    self.sync_owod_live_state(self.elapsed_ms());
+                    (Ok(payload), true)
+                }
+                Err(err) => (Err(err), false),
+            },
+            ControlCommand::ListAgentProfiles => (
+                Ok(serialize_agent_profiles_payload(
+                    &self.tickets.config.agents,
+                    self.tickets.config.default_agent.as_str(),
+                )),
+                false,
+            ),
+            ControlCommand::ListUnattachedTmuxPanes => {
+                let live_sessions = self.live_sessions_by_tmux_pane();
+                let panes = self.unattached_live_panes_excluding(&live_sessions);
+                let items: Vec<JsonValue> = panes
+                    .into_iter()
+                    .map(|pane| {
+                        let mut obj = BTreeMap::new();
+                        obj.insert("host_id".into(), JsonValue::String(pane.host_id.to_string()));
+                        obj.insert("tmux_pane_id".into(), JsonValue::String(pane.tmux_pane_id));
+                        obj.insert(
+                            "tmux_window_id".into(),
+                            JsonValue::String(pane.tmux_window_id),
+                        );
+                        obj.insert("title".into(), JsonValue::String(pane.title));
+                        obj.insert(
+                            "working_directory".into(),
+                            pane.working_directory
+                                .map_or(JsonValue::Null, JsonValue::String),
+                        );
+                        obj.insert(
+                            "current_command".into(),
+                            pane.current_command
+                                .map_or(JsonValue::Null, JsonValue::String),
+                        );
+                        JsonValue::Object(obj)
+                    })
+                    .collect();
+                let mut out = BTreeMap::new();
+                out.insert("panes".into(), JsonValue::Array(items));
+                (Ok(JsonValue::Object(out)), false)
+            }
+            ControlCommand::AttachTmuxPane {
+                host_id,
+                tmux_pane_id,
+            } => {
+                let live_sessions = self.live_sessions_by_tmux_pane();
+                let unattached = self.unattached_live_panes_excluding(&live_sessions);
+                let Some(pane) = unattached
+                    .into_iter()
+                    .find(|p| p.host_id == host_id && p.tmux_pane_id == tmux_pane_id)
+                else {
+                    return (
+                        Err(ControlError::ExecutionFailed(format!(
+                            "no unattached tmux pane `{tmux_pane_id}` on host `{host_id}`"
+                        ))),
+                        false,
+                    );
+                };
+                self.last_error = None;
+                self.attach_unattached_pane(pane, None, None, cx);
+                if let Some(err) = self.last_error.clone() {
+                    return (Err(ControlError::ExecutionFailed(err)), true);
+                }
+                let Some(attached_id) =
+                    self.find_live_session_for_tmux_pane(&host_id, &tmux_pane_id)
+                else {
+                    return (
+                        Err(ControlError::ExecutionFailed(format!(
+                            "failed to attach tmux pane `{tmux_pane_id}` on host `{host_id}`"
+                        ))),
+                        true,
+                    );
+                };
+                let mut out = BTreeMap::new();
+                out.insert("host_id".into(), JsonValue::String(host_id.to_string()));
+                out.insert("tmux_pane_id".into(), JsonValue::String(tmux_pane_id));
+                out.insert("session_id".into(), session_id_to_json(attached_id));
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::ListSessionHistory => {
+                let items: Vec<JsonValue> = self
+                    .session_history
+                    .entries()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        let mut obj = BTreeMap::new();
+                        obj.insert(
+                            "index".into(),
+                            JsonValue::Integer(i64::try_from(index).unwrap_or(i64::MAX)),
+                        );
+                        obj.insert("title".into(), JsonValue::String(entry.title.clone()));
+                        obj.insert(
+                            "host_id".into(),
+                            JsonValue::String(entry.host_id.to_string()),
+                        );
+                        obj.insert(
+                            "working_directory".into(),
+                            entry
+                                .working_directory
+                                .clone()
+                                .map_or(JsonValue::Null, JsonValue::String),
+                        );
+                        obj.insert(
+                            "closed_at_ms".into(),
+                            JsonValue::Integer(
+                                i64::try_from(entry.closed_at_ms).unwrap_or(i64::MAX),
+                            ),
+                        );
+                        obj.insert(
+                            "tmux_pane_id".into(),
+                            entry
+                                .tmux_pane_id
+                                .clone()
+                                .map_or(JsonValue::Null, JsonValue::String),
+                        );
+                        obj.insert(
+                            "linked_ticket_id".into(),
+                            entry
+                                .linked_ticket_id
+                                .as_ref()
+                                .map_or(JsonValue::Null, |t| {
+                                    JsonValue::String(t.as_str().to_string())
+                                }),
+                        );
+                        JsonValue::Object(obj)
+                    })
+                    .collect();
+                let mut out = BTreeMap::new();
+                out.insert("entries".into(), JsonValue::Array(items));
+                (Ok(JsonValue::Object(out)), false)
+            }
+            ControlCommand::ReopenClosedSession {
+                index,
+                tmux_pane_id,
+                title,
+            } => {
+                let matched = self.find_session_history_entry(
+                    index,
+                    tmux_pane_id.as_deref(),
+                    title.as_deref(),
+                );
+                let Some(entry) = matched else {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "no matching closed session history entry found".into(),
+                        )),
+                        false,
+                    );
+                };
+                let entry_title = entry.title.clone();
+                self.last_error = None;
+                self.reopen_session_from_history(entry, None, cx);
+                if let Some(err) = self.last_error.clone() {
+                    return (Err(ControlError::ExecutionFailed(err)), true);
+                }
+                let mut out = BTreeMap::new();
+                out.insert("reopened".into(), JsonValue::Bool(true));
+                out.insert("title".into(), JsonValue::String(entry_title));
+                out.insert(
+                    "session_id".into(),
+                    self.runtime
+                        .controller()
+                        .active_session_id()
+                        .map_or(JsonValue::Null, session_id_to_json),
+                );
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::DeleteSessionHistoryEntry {
+                index,
+                tmux_pane_id,
+                title,
+            } => {
+                let matched = self.find_session_history_entry(
+                    index,
+                    tmux_pane_id.as_deref(),
+                    title.as_deref(),
+                );
+                let Some(entry) = matched else {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "no matching closed session history entry found".into(),
+                        )),
+                        false,
+                    );
+                };
+                let entry_title = entry.title.clone();
+                self.delete_session_history_entry(entry, cx);
+                let mut out = BTreeMap::new();
+                out.insert("removed".into(), JsonValue::Bool(true));
+                out.insert("title".into(), JsonValue::String(entry_title));
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::ClearSessionHistory => {
+                self.clear_session_history(cx);
+                let mut out = BTreeMap::new();
+                out.insert("cleared".into(), JsonValue::Bool(true));
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::ClearAllSessions => {
+                let before = clearable_user_session_ids(self.runtime.controller()).len();
+                self.clear_all_sessions(cx);
+                let mut out = BTreeMap::new();
+                out.insert(
+                    "closed_count".into(),
+                    JsonValue::Integer(i64::try_from(before).unwrap_or(i64::MAX)),
+                );
+                out.insert(
+                    "remaining_sessions".into(),
+                    JsonValue::Integer(
+                        i64::try_from(self.runtime.controller().sessions().len())
+                            .unwrap_or(i64::MAX),
+                    ),
+                );
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::DeletePreset { slug } => {
+                let Some(dir) = default_workspace_presets_dir() else {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "workspace presets directory is unavailable".into(),
+                        )),
+                        false,
+                    );
+                };
+                match delete_workspace_preset(&dir, &slug) {
+                    Ok(removed) => {
+                        self.refresh_open_session_tracker();
+                        let mut out = BTreeMap::new();
+                        out.insert("deleted".into(), JsonValue::Bool(true));
+                        out.insert("slug".into(), JsonValue::String(slug));
+                        out.insert(
+                            "path".into(),
+                            JsonValue::String(removed.display().to_string()),
+                        );
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::ExecutionFailed(err.to_string())), false),
+                }
+            }
+            ControlCommand::RefreshAll => {
+                self.refresh_all_and_redraw_terminal(cx);
+                (Ok(control_ok_payload("refreshed", "all")), true)
+            }
+            ControlCommand::RefreshTickets => {
+                self.refresh_tickets(cx);
+                (Ok(control_ok_payload("refreshed", "tickets")), true)
+            }
+            ControlCommand::RefreshArtifacts => {
+                self.refresh_discovered_artifacts(cx);
+                (Ok(control_ok_payload("refreshed", "artifacts")), true)
+            }
+            ControlCommand::RefreshSystemMonitor => {
+                self.handle_system_monitor_webview_action(SystemMonitorWebViewAction::Refresh, cx);
+                (Ok(control_ok_payload("refreshed", "system_monitor")), true)
+            }
+            ControlCommand::ClearScrollback { role } => {
+                let pane_role = match role {
+                    TerminalRoleTarget::Center => TerminalPaneRole::Center,
+                    TerminalRoleTarget::Helper => TerminalPaneRole::Helper,
+                };
+                self.clear_pane_scrollback(pane_role, cx);
+                (Ok(control_ok_payload("role", role.as_str())), true)
+            }
+            ControlCommand::CopyTerminalScreen {
+                session_id,
+                role,
+                format,
+            } => {
+                let target_id = if let Some(sid) = session_id {
+                    Some(sid)
+                } else if role == TerminalRoleTarget::Helper {
+                    let Some(helper_id) = self.runtime.controller().helper_session_id() else {
+                        return (
+                            Err(ControlError::ExecutionFailed(
+                                "no active helper session to copy".into(),
+                            )),
+                            false,
+                        );
+                    };
+                    Some(helper_id)
+                } else {
+                    self.runtime.controller().active_session_id()
+                };
+                match execute_read_terminal(&mut self.runtime, target_id, None, None, format) {
+                    Ok(mut payload) => {
+                        if let Some(text) = payload
+                            .get("text")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_string)
+                        {
+                            self.copy_text_to_clipboard(text, cx);
+                        }
+                        if let JsonValue::Object(ref mut map) = payload {
+                            map.insert("role".into(), JsonValue::String(role.as_str().into()));
+                            map.insert("copied".into(), JsonValue::Bool(true));
+                        }
+                        (Ok(payload), false)
+                    }
+                    Err(err) => (Err(err), false),
+                }
+            }
+            ControlCommand::ShareArtifactGist { path, title } => {
+                let resolved_path = path
+                    .map(PathBuf::from)
+                    .or_else(|| self.center_webview.active_view().artifact_path().map(Path::to_path_buf));
+                let Some(target_path) = resolved_path else {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "no active artifact to share; pass `path` explicitly".into(),
+                        )),
+                        false,
+                    );
+                };
+                let share_title = title.unwrap_or_else(|| {
+                    target_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Artifact")
+                        .to_string()
+                });
+                self.share_center_stage_artifact(target_path.clone(), share_title.clone(), cx);
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert(
+                    "path".into(),
+                    JsonValue::String(target_path.display().to_string()),
+                );
+                out.insert("title".into(), JsonValue::String(share_title));
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::OpenArtifactInBrowser { path } => {
+                let resolved_path = path
+                    .map(PathBuf::from)
+                    .or_else(|| self.center_webview.active_view().artifact_path().map(Path::to_path_buf));
+                let Some(target_path) = resolved_path else {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "no active artifact to open in browser; pass `path` explicitly".into(),
+                        )),
+                        false,
+                    );
+                };
+                self.open_center_artifact_in_external_browser(&target_path, cx);
+                (
+                    Ok(control_ok_payload(
+                        "path",
+                        &target_path.display().to_string(),
+                    )),
+                    true,
+                )
+            }
+            ControlCommand::ShowTerminalKeepTabs => {
+                self.show_terminal_keep_center_tabs_inner(None, cx);
+                (Ok(control_ok_payload("center_view", "terminal")), true)
+            }
+            ControlCommand::OpenSampleArtifact { kind } => {
+                let sample_dir = std::env::temp_dir().join("owo-mux-sample-artifacts");
+                let resolved = match kind {
+                    SampleArtifactKind::Wasm => {
+                        crate::artifact_server::materialize_sample_wasm_artifact(&sample_dir)
+                    }
+                    SampleArtifactKind::Html => {
+                        crate::artifact_server::materialize_sample_html_artifact(&sample_dir)
+                    }
+                };
+                match resolved {
+                    Ok(artifact) => {
+                        let path_str = match (artifact.root_dir(), artifact.entry_relative_path()) {
+                            (Some(root), Some(entry)) => root.join(entry).display().to_string(),
+                            (Some(root), None) => root.display().to_string(),
+                            (None, Some(entry)) => entry.to_string(),
+                            (None, None) => artifact.display_label(),
+                        };
+                        if let Err(err) = self.artifact_panel.open_artifact(artifact) {
+                            return (Err(ControlError::Core(err)), false);
+                        }
+                        self.notify_panels(
+                            PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SHELL_CHROME),
+                            cx,
+                        );
+                        let mut out = BTreeMap::new();
+                        out.insert("ok".into(), JsonValue::Bool(true));
+                        out.insert("kind".into(), JsonValue::String(kind.as_str().into()));
+                        out.insert("path".into(), JsonValue::String(path_str));
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
+            ControlCommand::EnsureHelperSession => {
+                let helper_id = self.ensure_docked_helper_session_inner(None, cx);
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(helper_id.is_some()));
+                out.insert(
+                    "session_id".into(),
+                    helper_id.map_or(JsonValue::Null, session_id_to_json),
+                );
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::RestartHelperSession => {
+                let helper_id = self.restart_helper_session_inner(None, cx);
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(helper_id.is_some()));
+                out.insert(
+                    "session_id".into(),
+                    helper_id.map_or(JsonValue::Null, session_id_to_json),
+                );
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::LaunchSpeak => {
+                let launched = self.launch_owo_speak_and_repoll(cx);
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("launched".into(), JsonValue::Bool(launched));
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::RefreshSpeakTranscripts => {
+                self.refresh_speak_transcripts(cx);
+                (Ok(control_ok_payload("refreshed", "speak")), true)
+            }
+            ControlCommand::SelectSpeakTab { tab } => {
+                let panel_tab = match tab {
+                    SpeakTabTarget::All => crate::panels::SpeakFilterTab::All,
+                    SpeakTabTarget::Dictations => crate::panels::SpeakFilterTab::Dictations,
+                    SpeakTabTarget::Meetings => crate::panels::SpeakFilterTab::Meetings,
+                    SpeakTabTarget::Snippets => crate::panels::SpeakFilterTab::Snippets,
+                };
+                self.select_speak_filter_tab(panel_tab, cx);
+                (Ok(control_ok_payload("tab", tab.as_str())), true)
+            }
+            ControlCommand::OpenSpeakTranscript { id } => {
+                self.open_speak_transcript(id.clone(), cx);
+                (Ok(control_ok_payload("id", &id)), true)
+            }
+            ControlCommand::CloseSpeakTranscript => {
+                self.close_speak_transcript_detail(cx);
+                (Ok(control_ok_payload("closed", "transcript")), true)
+            }
+            ControlCommand::InsertSpeakTranscript { text, id } => {
+                let resolved_text = text.or_else(|| {
+                    let detail = self.transcripts_panel.selected_detail.as_ref()?;
+                    if id.as_deref().is_some_and(|want| detail.id != want) {
+                        return None;
+                    }
+                    Some(detail.clean_text.clone())
+                });
+                let Some(content) = resolved_text else {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "no transcript text available to insert; pass `text` or open a transcript first".into(),
+                        )),
+                        false,
+                    );
+                };
+                let byte_len = content.len();
+                self.insert_speak_text_into_active_terminal(
+                    content,
+                    "Inserted transcript into terminal",
+                    cx,
+                );
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert(
+                    "bytes".into(),
+                    JsonValue::Integer(i64::try_from(byte_len).unwrap_or(i64::MAX)),
+                );
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::SelectSystemMonitorHost { host_id } => {
+                if !self
+                    .runtime
+                    .controller()
+                    .hosts()
+                    .iter()
+                    .any(|host| host.id == host_id)
+                {
+                    return (Err(ControlError::Core(CoreError::UnknownHost(host_id))), false);
+                }
+                self.select_system_monitor_host(host_id.clone(), cx);
+                (Ok(control_ok_payload("host_id", host_id.as_str())), true)
+            }
+            ControlCommand::NudgeDailyAudit => {
+                let nudged = self.nudge_active_session_daily_audit_inner(None, cx);
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("nudged".into(), JsonValue::Bool(nudged));
+                (Ok(JsonValue::Object(out)), nudged)
+            }
+            ControlCommand::ListLocalBuddyPacks => {
+                let active_id = self.buddies.controller.active_local_pack_id();
+                let packs: Vec<JsonValue> = self
+                    .local_buddy_packs
+                    .iter()
+                    .map(|pack| {
+                        let mut obj = BTreeMap::new();
+                        obj.insert("id".into(), JsonValue::String(pack.id().to_string()));
+                        obj.insert("label".into(), JsonValue::String(pack.label().to_string()));
+                        obj.insert(
+                            "active".into(),
+                            JsonValue::Bool(active_id == Some(pack.id())),
+                        );
+                        JsonValue::Object(obj)
+                    })
+                    .collect();
+                let mut out = BTreeMap::new();
+                out.insert("packs".into(), JsonValue::Array(packs));
+                out.insert(
+                    "active_pack_id".into(),
+                    active_id.map_or(JsonValue::Null, |id| JsonValue::String(id.to_string())),
+                );
+                (Ok(JsonValue::Object(out)), false)
+            }
+            ControlCommand::PreviewAmbient {
+                preset,
+                custom_ambient_id,
+            } => {
+                if let Some(ref id) = custom_ambient_id
+                    && self.assets.ambient(id).is_none()
+                {
+                    return (
+                        Err(ControlError::ExecutionFailed(format!(
+                            "unknown custom ambient `{id}`"
+                        ))),
+                        false,
+                    );
+                }
+                if let Some(p) = preset {
+                    self.preview_ambient_preset(p, cx);
+                } else if let Some(ref id) = custom_ambient_id {
+                    self.preview_custom_ambient(id, cx);
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert(
+                    "preset".into(),
+                    preset.map_or(JsonValue::Null, |p| JsonValue::String(p.slug().into())),
+                );
+                out.insert(
+                    "custom_ambient_id".into(),
+                    custom_ambient_id.map_or(JsonValue::Null, JsonValue::String),
+                );
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::ClearAmbientPreview => {
+                let cleared = self
+                    .handle_ambient_webview_action(AmbientWebViewAction::ClearPreview, cx);
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("cleared".into(), JsonValue::Bool(cleared));
+                (Ok(JsonValue::Object(out)), cleared)
+            }
+            ControlCommand::NextAmbientPreset => {
+                let next = self.next_ambient_preset_inner(None, cx);
+                (Ok(control_ok_payload("preset", next.slug())), true)
+            }
+            ControlCommand::CyclePanelLayout => {
+                self.cycle_panel_layout_panels_inner(None, cx);
+                (
+                    Ok(serialize_layout_payload(self.runtime.controller())),
+                    true,
+                )
+            }
+            ControlCommand::ToggleDrawerSection { drawer, session_id } => {
+                if self.runtime.controller().session(session_id).is_none() {
+                    return (
+                        Err(ControlError::Core(CoreError::UnknownSession(session_id))),
+                        false,
+                    );
+                }
+                match drawer {
+                    DrawerSectionTarget::Tickets => {
+                        self.toggle_ticket_session_section(session_id, cx);
+                    }
+                    DrawerSectionTarget::Artifacts => {
+                        self.toggle_artifact_session_section(session_id, cx);
+                    }
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("drawer".into(), JsonValue::String(drawer.as_str().into()));
+                out.insert("session_id".into(), session_id_to_json(session_id));
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::DismissTicketDispatchNotice => {
+                self.dismiss_ticket_dispatch_notice(cx);
+                (
+                    Ok(control_ok_payload("dismissed", "ticket_dispatch_notice")),
+                    true,
+                )
             }
             ControlCommand::RequestOrchestrate { .. } => (
                 Err(ControlError::CapabilityDenied {
@@ -2121,6 +3009,32 @@ impl CockpitShell {
                 false,
             ),
         }
+    }
+
+    /// Resolves a closed Session history entry by 0-based index, `tmux_pane_id`, or `title`.
+    fn find_session_history_entry(
+        &self,
+        index: Option<usize>,
+        tmux_pane_id: Option<&str>,
+        title: Option<&str>,
+    ) -> Option<SessionHistoryEntry> {
+        let entries = self.session_history.entries();
+        if let Some(idx) = index {
+            return entries.get(idx).cloned();
+        }
+        if let Some(pane_id) = tmux_pane_id {
+            return entries
+                .iter()
+                .find(|entry| entry.tmux_pane_id.as_deref() == Some(pane_id))
+                .cloned();
+        }
+        if let Some(want_title) = title {
+            return entries
+                .iter()
+                .find(|entry| entry.title == want_title)
+                .cloned();
+        }
+        None
     }
 
     /// Collects per-Host live connection statuses from `MultiHostSessionBackend` for `get_state`.

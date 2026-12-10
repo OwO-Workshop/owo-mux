@@ -2530,8 +2530,17 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _ = self.nudge_active_session_daily_audit_inner(Some(window), cx);
+    }
+
+    /// Shared daily-audit nudge helper usable with or without a live GPUI `Window`; returns `true` when pasted.
+    pub(super) fn nudge_active_session_daily_audit_inner(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(pill) = self.active_status_bar_audit_pill() else {
-            return;
+            return false;
         };
         let controller = self.runtime.controller();
         let Some(active_session_id) = controller.active_session_id() else {
@@ -2542,10 +2551,10 @@ impl CockpitShell {
                 ),
                 cx,
             );
-            return;
+            return false;
         };
         let Some(active_session) = controller.session(active_session_id) else {
-            return;
+            return false;
         };
         let action = plan_daily_audit_nudge_action(
             active_session.is_external_app(),
@@ -2561,7 +2570,7 @@ impl CockpitShell {
                     ),
                     cx,
                 );
-                return;
+                return false;
             }
             DailyAuditNudgePlan::RejectStopped => {
                 let _ = self.push_toast(
@@ -2571,7 +2580,7 @@ impl CockpitShell {
                     ),
                     cx,
                 );
-                return;
+                return false;
             }
             DailyAuditNudgePlan::RejectPlainShell => {
                 let _ = self.push_toast(
@@ -2581,7 +2590,7 @@ impl CockpitShell {
                     ),
                     cx,
                 );
-                return;
+                return false;
             }
             DailyAuditNudgePlan::PasteOnlyBusy | DailyAuditNudgePlan::PasteAndSubmit => {}
         }
@@ -2594,7 +2603,7 @@ impl CockpitShell {
                 ),
                 cx,
             );
-            return;
+            return false;
         }
 
         let prompt = build_daily_audit_nudge_prompt(
@@ -2614,14 +2623,16 @@ impl CockpitShell {
                 ),
                 cx,
             );
-            return;
+            return false;
         }
 
         self.center_terminal_pane.update(cx, |pane, _| {
             pane.snapshot_dirty = true;
             pane.selection.clear();
         });
-        self.focus_center_terminal(window, cx);
+        if let Some(window) = window {
+            self.focus_center_terminal(window, cx);
+        }
         self.reschedule_deadline_timer_if_sooner(cx);
 
         if action == DailyAuditNudgePlan::PasteOnlyBusy {
@@ -2634,7 +2645,7 @@ impl CockpitShell {
             );
             self.schedule_post_nudge_daily_audit_reprobe(cx);
             cx.notify();
-            return;
+            return true;
         }
 
         self.in_flight_audit_nudges.insert(active_session_id);
@@ -2683,5 +2694,6 @@ impl CockpitShell {
         })
         .detach();
         cx.notify();
+        true
     }
 }

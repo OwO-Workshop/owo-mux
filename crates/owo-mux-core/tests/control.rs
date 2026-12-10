@@ -12,7 +12,7 @@ use owo_mux_core::{
     JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue, MAX_GHOSTTY_CONFIG_BYTES,
     MAX_PROCESS_ANCESTRY_DEPTH, MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
     MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer,
-    NotificationSettingsUpdate, PanelSlot, PopoverAction, PowerEnvironment, PowerSource, RepoSlug,
+    NotificationSettingsUpdate, PanelSlot, PowerEnvironment, PowerSource, RepoSlug,
     SessionId, SessionStatus, SettingsTab, SimControlServer, StatusBarSettingsUpdate,
     TerminalPalettePreset, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
     TicketRecord, TicketState, TicketSyncPhase, UiHeartbeat, UiNavigationTarget,
@@ -306,7 +306,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 53);
+    assert_eq!(tool_names.len(), 85);
     for expected in [
         "owo_mux_get_state",
         "owo_mux_get_settings",
@@ -340,7 +340,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "owo_mux_delete_buddy_sprite",
         "owo_mux_get_keep_alive_status",
         "owo_mux_toggle_keep_alive",
-        "owo_mux_set_keep_alive_popover",
+        "owo_mux_request_lid_sleep_approval",
         "owo_mux_set_buddy_species",
         "owo_mux_set_buddy_sprite",
         "owo_mux_set_buddy_note",
@@ -406,7 +406,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 70);
+    assert_eq!(opt_in_names.len(), 113);
     for orchestrate_tool in [
         "owo_mux_create_session",
         "owo_mux_dispatch_ticket",
@@ -2331,6 +2331,10 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
     );
     let read_cmd = ControlCommand::ReadTerminal {
         session_id: Some(SessionId::new(2)),
+        scrollback_lines: None,
+        offset: None,
+        format: owo_mux_core::TerminalOutputFormat::Plain,
+        copy_to_clipboard: false,
     };
     assert_eq!(
         ControlCommand::from_tool_call(read_cmd.tool_name(), &read_cmd.to_wire_params())?,
@@ -2440,6 +2444,10 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
     assert_eq!(
         sim_bounds.execute(ControlCommand::ReadTerminal {
             session_id: Some(SessionId::new(999)),
+            scrollback_lines: None,
+            offset: None,
+            format: owo_mux_core::TerminalOutputFormat::Plain,
+            copy_to_clipboard: false,
         }),
         Err(ControlError::Core(CoreError::UnknownSession(
             SessionId::new(999)
@@ -2470,7 +2478,13 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
         Err(ControlError::ExecutionFailed(_))
     ));
     assert!(matches!(
-        sim_bounds.execute(ControlCommand::ReadTerminal { session_id: None }),
+        sim_bounds.execute(ControlCommand::ReadTerminal {
+            session_id: None,
+            scrollback_lines: None,
+            offset: None,
+            format: owo_mux_core::TerminalOutputFormat::Plain,
+            copy_to_clipboard: false,
+        }),
         Err(ControlError::ExecutionFailed(_))
     ));
 
@@ -2525,8 +2539,9 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
         tool_tier_by_name("toggle_keep_alive"),
         Some(CapabilityTier::Customize)
     );
+    assert_eq!(tool_tier_by_name("set_keep_alive_popover"), None);
     assert_eq!(
-        tool_tier_by_name("set_keep_alive_popover"),
+        tool_tier_by_name("request_lid_sleep_approval"),
         Some(CapabilityTier::Customize)
     );
     assert_eq!(
@@ -2566,15 +2581,7 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
         ControlCommand::ResetLayout,
         ControlCommand::GetKeepAliveStatus,
         ControlCommand::ToggleKeepAlive,
-        ControlCommand::SetKeepAlivePopover {
-            action: PopoverAction::Open,
-        },
-        ControlCommand::SetKeepAlivePopover {
-            action: PopoverAction::Close,
-        },
-        ControlCommand::SetKeepAlivePopover {
-            action: PopoverAction::Toggle,
-        },
+        ControlCommand::RequestLidSleepApproval,
         ControlCommand::CloseArtifact,
         ControlCommand::SetTicketFilter {
             filter: TicketFilter::Frontier,
@@ -2608,10 +2615,10 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
     ));
 
     let mut bad_popover = BTreeMap::new();
-    bad_popover.insert("action".into(), JsonValue::String("shake".into()));
+    bad_popover.insert("action".into(), JsonValue::String("close".into()));
     assert!(matches!(
         ControlCommand::from_tool_call("set_keep_alive_popover", &JsonValue::Object(bad_popover)),
-        Err(ControlError::InvalidParams { .. })
+        Err(ControlError::UnknownTool(_))
     ));
 
     let mut bad_filter = BTreeMap::new();
@@ -2790,13 +2797,7 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
         "set_keep_alive_popover",
         JsonValue::Object(pop_open),
     )?;
-    assert_eq!(
-        pop_res
-            .get("result")
-            .and_then(|r| r.get("isError"))
-            .and_then(JsonValue::as_bool),
-        Some(true)
-    );
+    assert!(pop_res.get("error").is_some());
 
     let ka_status = extract_tool_payload(&call_tool(
         &mut default_mcp,
@@ -3172,27 +3173,6 @@ fn tier4_edge_cases_enforce_sidebar_popover_terminal_toggle_wasm_reload_closed_t
             "set panel visibility",
             "Left Sessions Sidebar cannot be hidden",
         )))
-    );
-    assert!(matches!(
-        sim.execute(ControlCommand::SetKeepAlivePopover {
-            action: owo_mux_core::PopoverAction::Open,
-        }),
-        Err(ControlError::ExecutionFailed(_))
-    ));
-    assert!(matches!(
-        sim.execute(ControlCommand::SetKeepAlivePopover {
-            action: owo_mux_core::PopoverAction::Toggle,
-        }),
-        Err(ControlError::ExecutionFailed(_))
-    ));
-    let close_popover = sim.execute(ControlCommand::SetKeepAlivePopover {
-        action: owo_mux_core::PopoverAction::Close,
-    })?;
-    assert_eq!(
-        close_popover
-            .get("popover_open")
-            .and_then(JsonValue::as_bool),
-        Some(false)
     );
     let _ = sim.execute(ControlCommand::ResetLayout)?;
 
@@ -5415,13 +5395,21 @@ fn ctl_call_blocks_orchestrate_mutations_from_inside_pty_and_unverified_peers_fa
             enter: true,
             bracketed_paste: false,
         },
-        ControlCommand::ReadTerminal { session_id: None },
+        ControlCommand::ReadTerminal {
+            session_id: None,
+            scrollback_lines: None,
+            offset: None,
+            format: owo_mux_core::TerminalOutputFormat::Plain,
+            copy_to_clipboard: false,
+        },
         ControlCommand::CreateSession {
             host_id: None,
             title: Some("sneaky".into()),
             working_directory: None,
             program: None,
             args: Vec::new(),
+            agent_profile: None,
+            folder_id: None,
             activate: false,
         },
         ControlCommand::CloseSession { session_id: None },
@@ -5557,6 +5545,8 @@ fn ctl_call_blocks_orchestrate_mutations_from_inside_pty_and_unverified_peers_fa
         working_directory: None,
         program: None,
         args: Vec::new(),
+        agent_profile: None,
+        folder_id: None,
         activate: false,
     };
     let allow_line = encode_control_ctl_request(200, &create_cmd);
@@ -7206,6 +7196,8 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
         working_directory: None,
         program: None,
         args: Vec::new(),
+        agent_profile: None,
+        folder_id: None,
         activate: false,
     })?;
     let s1 = SessionId::new(1);
@@ -9280,6 +9272,8 @@ fn create_session_launch_preset_and_dispatch_ticket_pin_explicit_titles_against_
         working_directory: None,
         program: None,
         args: Vec::new(),
+        agent_profile: None,
+        folder_id: None,
         activate: false,
     })?;
     let explicit_id = SessionId::new(
@@ -9303,6 +9297,8 @@ fn create_session_launch_preset_and_dispatch_ticket_pin_explicit_titles_against_
         working_directory: None,
         program: None,
         args: Vec::new(),
+        agent_profile: None,
+        folder_id: None,
         activate: false,
     })?;
     let default_id = SessionId::new(
@@ -9907,6 +9903,561 @@ fn owo_ctl_semver_2_0_0_advertised_in_health_manifest_and_service_describe() -> 
             "non-string ctl_protocol_version must fail cleanly: {bad_payload}"
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn mcp_action_parity_tool_catalog_and_ability_manifest_match_exact_counts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_mux_core::{
+        AmbientPreset, DrawerSectionTarget, SampleArtifactKind, SpeakTabTarget,
+        TerminalOutputFormat, TerminalRoleTarget, build_ability_manifest_json,
+    };
+
+    let mut default_mcp = McpServer::new(
+        McpPolicy::with_orchestrate(false),
+        SimControlServer::new_with_local_session()?,
+    );
+    let default_tools_resp = parse_json(
+        &default_mcp
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+            .ok_or("missing default tools/list response")?,
+    )?;
+    let default_tools = default_tools_resp
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing default tools array")?;
+
+    let mut full_mcp = McpServer::new(
+        McpPolicy::with_orchestrate(true),
+        SimControlServer::new_with_local_session()?,
+    );
+    let full_tools_resp = parse_json(
+        &full_mcp
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+            .ok_or("missing full tools/list response")?,
+    )?;
+    let full_tools = full_tools_resp
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing full tools array")?;
+
+    let manifest = build_ability_manifest_json();
+    let manifest_cmds = manifest
+        .get("commands")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing manifest commands")?;
+
+    assert_eq!(default_tools.len(), 85);
+    assert_eq!(full_tools.len(), 113);
+    assert_eq!(manifest_cmds.len(), 117);
+
+    assert_eq!(tool_tier_by_name("set_keep_alive_popover"), None);
+    assert!(!full_tools.iter().any(|t| {
+        t.get("name").and_then(JsonValue::as_str) == Some("owo_mux_set_keep_alive_popover")
+    }));
+    assert!(!manifest_cmds.iter().any(|c| {
+        c.get("name").and_then(JsonValue::as_str) == Some("mux.set_keep_alive_popover")
+    }));
+
+    let parity_commands = vec![
+        ControlCommand::CreateFolder {
+            name: Some("Sprint".into()),
+            session_id: Some(SessionId::new(1)),
+        },
+        ControlCommand::RenameFolder {
+            folder_id: "folder-1".into(),
+            name: "Renamed".into(),
+        },
+        ControlCommand::SetFolderCollapsed {
+            folder_id: "folder-1".into(),
+            collapsed: true,
+        },
+        ControlCommand::MoveSessionToFolder {
+            session_id: SessionId::new(1),
+            folder_id: Some("folder-1".into()),
+        },
+        ControlCommand::MoveSessionToFolder {
+            session_id: SessionId::new(1),
+            folder_id: None,
+        },
+        ControlCommand::UngroupFolder {
+            folder_id: "folder-1".into(),
+        },
+        ControlCommand::CloseFolder {
+            folder_id: "folder-1".into(),
+        },
+        ControlCommand::ReorderSidebarItems {
+            session_ids: Some(vec![SessionId::new(2), SessionId::new(1)]),
+            folder_ids: Some(vec!["folder-2".into(), "folder-1".into()]),
+        },
+        ControlCommand::ListAgentProfiles,
+        ControlCommand::CreateSession {
+            host_id: Some(HostId::new("local")),
+            title: Some("Agent Run".into()),
+            working_directory: Some("/tmp".into()),
+            program: None,
+            args: Vec::new(),
+            agent_profile: Some("claude".into()),
+            folder_id: Some("folder-1".into()),
+            activate: false,
+        },
+        ControlCommand::ListUnattachedTmuxPanes,
+        ControlCommand::AttachTmuxPane {
+            host_id: HostId::new("devbox"),
+            tmux_pane_id: "%3".into(),
+        },
+        ControlCommand::ListSessionHistory,
+        ControlCommand::ReopenClosedSession {
+            index: Some(0),
+            tmux_pane_id: None,
+            title: None,
+        },
+        ControlCommand::DeleteSessionHistoryEntry {
+            index: None,
+            tmux_pane_id: Some("%5".into()),
+            title: None,
+        },
+        ControlCommand::ClearSessionHistory,
+        ControlCommand::ClearAllSessions,
+        ControlCommand::DeletePreset {
+            slug: "dev-layout".into(),
+        },
+        ControlCommand::ReadTerminal {
+            session_id: Some(SessionId::new(1)),
+            scrollback_lines: Some(120),
+            offset: Some(10),
+            format: TerminalOutputFormat::Markdown,
+            copy_to_clipboard: true,
+        },
+        ControlCommand::RefreshAll,
+        ControlCommand::RefreshTickets,
+        ControlCommand::RefreshArtifacts,
+        ControlCommand::RefreshSystemMonitor,
+        ControlCommand::ClearScrollback {
+            role: TerminalRoleTarget::Helper,
+        },
+        ControlCommand::CopyTerminalScreen {
+            session_id: Some(SessionId::new(1)),
+            role: TerminalRoleTarget::Center,
+            format: TerminalOutputFormat::Markdown,
+        },
+        ControlCommand::ShareArtifactGist {
+            path: Some("/tmp/demo.html".into()),
+            title: Some("Demo".into()),
+        },
+        ControlCommand::OpenArtifactInBrowser {
+            path: Some("/tmp/demo.html".into()),
+        },
+        ControlCommand::ShowTerminalKeepTabs,
+        ControlCommand::OpenSampleArtifact {
+            kind: SampleArtifactKind::Html,
+        },
+        ControlCommand::EnsureHelperSession,
+        ControlCommand::RestartHelperSession,
+        ControlCommand::LaunchSpeak,
+        ControlCommand::RefreshSpeakTranscripts,
+        ControlCommand::SelectSpeakTab {
+            tab: SpeakTabTarget::Meetings,
+        },
+        ControlCommand::OpenSpeakTranscript {
+            id: "tr-123".into(),
+        },
+        ControlCommand::CloseSpeakTranscript,
+        ControlCommand::InsertSpeakTranscript {
+            text: Some("hello world".into()),
+            id: None,
+        },
+        ControlCommand::SelectSystemMonitorHost {
+            host_id: HostId::new("local"),
+        },
+        ControlCommand::NudgeDailyAudit,
+        ControlCommand::RequestLidSleepApproval,
+        ControlCommand::ListLocalBuddyPacks,
+        ControlCommand::PreviewAmbient {
+            preset: Some(AmbientPreset::AuroraDrift),
+            custom_ambient_id: None,
+        },
+        ControlCommand::ClearAmbientPreview,
+        ControlCommand::NextAmbientPreset,
+        ControlCommand::CyclePanelLayout,
+        ControlCommand::ToggleDrawerSection {
+            drawer: DrawerSectionTarget::Artifacts,
+            session_id: SessionId::new(1),
+        },
+        ControlCommand::DismissTicketDispatchNotice,
+    ];
+
+    for cmd in parity_commands {
+        let name = cmd.tool_name();
+        assert_eq!(tool_tier_by_name(name), Some(cmd.tier()));
+        let expected_mcp = format!("owo_mux_{name}");
+        assert!(
+            full_tools
+                .iter()
+                .any(|t| t.get("name").and_then(JsonValue::as_str) == Some(expected_mcp.as_str())),
+            "missing {expected_mcp} from tools/list"
+        );
+        let expected_manifest = format!("mux.{name}");
+        assert!(
+            manifest_cmds.iter().any(|c| {
+                c.get("name").and_then(JsonValue::as_str) == Some(expected_manifest.as_str())
+            }),
+            "missing {expected_manifest} from AbilityManifest"
+        );
+        let roundtripped = ControlCommand::from_tool_call(name, &cmd.to_wire_params())?;
+        assert_eq!(roundtripped, cmd);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn folder_lifecycle_and_state_serialization_parity() -> Result<(), Box<dyn std::error::Error>> {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let s1 = SessionId::new(1);
+    let s2_res = sim.execute(ControlCommand::CreateSession {
+        host_id: None,
+        title: Some("Worker".into()),
+        working_directory: None,
+        program: None,
+        args: Vec::new(),
+        agent_profile: None,
+        folder_id: None,
+        activate: false,
+    })?;
+    let s2 = SessionId::new(
+        s2_res
+            .get("session_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing s2 session_id")?,
+    );
+
+    let created_f1 = sim.execute(ControlCommand::CreateFolder {
+        name: Some("Alpha".into()),
+        session_id: Some(s1),
+    })?;
+    let f1_id = created_f1
+        .get("folder")
+        .and_then(|f| f.get("id"))
+        .and_then(JsonValue::as_str)
+        .ok_or("missing f1 id")?
+        .to_string();
+
+    let created_f2 = sim.execute(ControlCommand::CreateFolder {
+        name: Some("Beta".into()),
+        session_id: None,
+    })?;
+    let f2_id = created_f2
+        .get("folder")
+        .and_then(|f| f.get("id"))
+        .and_then(JsonValue::as_str)
+        .ok_or("missing f2 id")?
+        .to_string();
+
+    let state = sim.execute(ControlCommand::GetState)?;
+    let folders = state
+        .get("folders")
+        .and_then(JsonValue::as_array)
+        .ok_or("get_state missing folders")?;
+    assert_eq!(folders.len(), 2);
+    assert_eq!(folders[0].get("name").and_then(JsonValue::as_str), Some("Alpha"));
+    assert_eq!(folders[0].get("order").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(folders[1].get("order").and_then(JsonValue::as_u64), Some(1));
+
+    let list_res = sim.execute(ControlCommand::ListSessions {
+        host_id: None,
+        status: None,
+    })?;
+    let sessions = list_res
+        .get("sessions")
+        .and_then(JsonValue::as_array)
+        .ok_or("list_sessions missing sessions")?;
+    let s1_json = sessions
+        .iter()
+        .find(|s| s.get("session_id").and_then(JsonValue::as_u64) == Some(s1.raw()))
+        .ok_or("missing s1")?;
+    assert_eq!(
+        s1_json.get("folder_id").and_then(JsonValue::as_str),
+        Some(f1_id.as_str())
+    );
+
+    let renamed = sim.execute(ControlCommand::RenameFolder {
+        folder_id: f1_id.clone(),
+        name: "Alpha Prime".into(),
+    })?;
+    assert_eq!(
+        renamed
+            .get("folder")
+            .and_then(|f| f.get("name"))
+            .and_then(JsonValue::as_str),
+        Some("Alpha Prime")
+    );
+
+    let collapsed = sim.execute(ControlCommand::SetFolderCollapsed {
+        folder_id: f1_id.clone(),
+        collapsed: true,
+    })?;
+    assert_eq!(
+        collapsed
+            .get("folder")
+            .and_then(|f| f.get("collapsed"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let moved = sim.execute(ControlCommand::MoveSessionToFolder {
+        session_id: s2,
+        folder_id: Some(f2_id.clone()),
+    })?;
+    assert_eq!(
+        moved.get("folder_id").and_then(JsonValue::as_str),
+        Some(f2_id.as_str())
+    );
+
+    let reordered = sim.execute(ControlCommand::ReorderSidebarItems {
+        session_ids: Some(vec![s2, s1]),
+        folder_ids: Some(vec![f2_id.clone(), f1_id.clone()]),
+    })?;
+    let ordered_folders = reordered
+        .get("folder_ids")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing folder_ids")?;
+    assert_eq!(ordered_folders[0].as_str(), Some(f2_id.as_str()));
+
+    let ungrouped = sim.execute(ControlCommand::UngroupFolder {
+        folder_id: f2_id.clone(),
+    })?;
+    assert_eq!(
+        ungrouped.get("ungrouped").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(sim.runtime().controller().session(s2).is_some());
+
+    let closed = sim.execute(ControlCommand::CloseFolder {
+        folder_id: f1_id.clone(),
+    })?;
+    let closed_ids = closed
+        .get("closed_session_ids")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing closed_session_ids")?;
+    assert_eq!(closed_ids.len(), 1);
+    assert!(sim.runtime().controller().session(s1).is_none());
+    assert!(sim.runtime().controller().folder(&f1_id).is_none());
+
+    Ok(())
+}
+
+#[test]
+fn create_session_agent_profile_folder_presets_and_scrollback_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_mux_core::TerminalOutputFormat;
+
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let profiles_res = sim.execute(ControlCommand::ListAgentProfiles)?;
+    let profiles = profiles_res
+        .get("profiles")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing profiles array")?;
+    assert!(profiles.iter().any(|p| p.get("id").and_then(JsonValue::as_str) == Some("claude")));
+
+    let folder_res = sim.execute(ControlCommand::CreateFolder {
+        name: Some("Agents".into()),
+        session_id: None,
+    })?;
+    let folder_id = folder_res
+        .get("folder")
+        .and_then(|f| f.get("id"))
+        .and_then(JsonValue::as_str)
+        .ok_or("missing folder id")?
+        .to_string();
+
+    let created = sim.execute(ControlCommand::CreateSession {
+        host_id: None,
+        title: Some("Claude Agent".into()),
+        working_directory: None,
+        program: None,
+        args: Vec::new(),
+        agent_profile: Some("claude".into()),
+        folder_id: Some(folder_id.clone()),
+        activate: false,
+    })?;
+    assert_eq!(
+        created.get("agent_profile").and_then(JsonValue::as_str),
+        Some("claude")
+    );
+    assert_eq!(
+        created.get("folder_id").and_then(JsonValue::as_str),
+        Some(folder_id.as_str())
+    );
+    let sid = SessionId::new(
+        created
+            .get("session_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing session_id")?,
+    );
+
+    sim.execute(ControlCommand::SavePreset {
+        slug: "test-preset".into(),
+        label: Some("Test Preset".into()),
+    })?;
+    let deleted = sim.execute(ControlCommand::DeletePreset {
+        slug: "test-preset".into(),
+    })?;
+    assert_eq!(deleted.get("deleted").and_then(JsonValue::as_bool), Some(true));
+
+    sim.runtime_mut()
+        .session_backend_mut()
+        .push_output(sid, b"line-1\r\nline-2\r\nline-3\r\nline-4\r\n".to_vec())?;
+    sim.runtime_mut().pump_events_at(500)?;
+    let scrollback_read = sim.execute(ControlCommand::ReadTerminal {
+        session_id: Some(sid),
+        scrollback_lines: Some(2),
+        offset: Some(1),
+        format: TerminalOutputFormat::Markdown,
+        copy_to_clipboard: true,
+    })?;
+    assert_eq!(
+        scrollback_read.get("format").and_then(JsonValue::as_str),
+        Some("markdown")
+    );
+    assert_eq!(
+        scrollback_read.get("copied").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        scrollback_read
+            .get("returned_lines")
+            .and_then(JsonValue::as_u64),
+        Some(2)
+    );
+
+    let cleared = sim.execute(ControlCommand::ClearAllSessions)?;
+    assert_eq!(
+        cleared
+            .get("remaining_sessions")
+            .and_then(JsonValue::as_u64),
+        Some(0)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn fuzz_new_parity_tools_invalid_inputs_return_structured_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut sim = SimControlServer::new_with_local_session()?;
+
+    let invalid_parse_cases: &[(&str, &str)] = &[
+        ("read_terminal", r#"{"scrollback_lines": 0}"#),
+        ("read_terminal", r#"{"scrollback_lines": -5}"#),
+        ("read_terminal", r#"{"scrollback_lines": 99999}"#),
+        ("read_terminal", r#"{"offset": -1}"#),
+        ("read_terminal", r#"{"offset": 999999}"#),
+        ("read_terminal", r#"{"format": "html"}"#),
+        ("reorder_sidebar_items", r#"{}"#),
+        ("reorder_sidebar_items", r#"{"session_ids": []}"#),
+        ("reorder_sidebar_items", r#"{"session_ids": [1, 1]}"#),
+        ("reorder_sidebar_items", r#"{"folder_ids": ["f1", "f1"]}"#),
+        ("reopen_closed_session", r#"{}"#),
+        ("delete_session_history_entry", r#"{}"#),
+        ("delete_preset", r#"{"slug": "../escape"}"#),
+        ("clear_scrollback", r#"{"role": "unknown"}"#),
+        ("open_sample_artifact", r#"{"kind": "pdf"}"#),
+        ("select_speak_tab", r#"{"tab": "bogus"}"#),
+        ("preview_ambient", r#"{}"#),
+        (
+            "preview_ambient",
+            r#"{"preset": "aurora_drift", "custom_ambient_id": "my-ambient"}"#,
+        ),
+        (
+            "create_session",
+            r#"{"agent_profile": "claude", "program": "/bin/zsh"}"#,
+        ),
+        (
+            "create_session",
+            r#"{"agent_profile": "claude", "args": ["--help"]}"#,
+        ),
+        (
+            "toggle_drawer_section",
+            r#"{"drawer": "unknown", "session_id": 1}"#,
+        ),
+        ("set_keep_alive_popover", r#"{"action": "close"}"#),
+    ];
+
+    for (tool, raw_args) in invalid_parse_cases {
+        let parsed_args = parse_json(raw_args)?;
+        assert!(
+            ControlCommand::from_tool_call(tool, &parsed_args).is_err(),
+            "expected parse error for {tool} with {raw_args}"
+        );
+    }
+
+    assert!(sim
+        .execute(ControlCommand::PreviewAmbient {
+            preset: None,
+            custom_ambient_id: Some("missing-ambient".into()),
+        })
+        .is_err());
+    assert!(sim
+        .execute(ControlCommand::CopyTerminalScreen {
+            session_id: None,
+            role: owo_mux_core::TerminalRoleTarget::Helper,
+            format: owo_mux_core::TerminalOutputFormat::Plain,
+        })
+        .is_err());
+
+    assert!(sim
+        .execute(ControlCommand::CreateSession {
+            host_id: None,
+            title: None,
+            working_directory: None,
+            program: None,
+            args: Vec::new(),
+            agent_profile: Some("nonexistent_agent_xyz".into()),
+            folder_id: None,
+            activate: false,
+        })
+        .is_err());
+    assert!(sim
+        .execute(ControlCommand::CreateSession {
+            host_id: None,
+            title: None,
+            working_directory: None,
+            program: None,
+            args: Vec::new(),
+            agent_profile: None,
+            folder_id: Some("folder-missing".into()),
+            activate: false,
+        })
+        .is_err());
+    assert!(sim
+        .execute(ControlCommand::RenameFolder {
+            folder_id: "folder-missing".into(),
+            name: "Nope".into(),
+        })
+        .is_err());
+    assert!(sim
+        .execute(ControlCommand::CloseFolder {
+            folder_id: "folder-missing".into(),
+        })
+        .is_err());
+    assert!(sim
+        .execute(ControlCommand::AttachTmuxPane {
+            host_id: HostId::new("local"),
+            tmux_pane_id: "%9999".into(),
+        })
+        .is_err());
+    assert!(sim
+        .execute(ControlCommand::ReopenClosedSession {
+            index: Some(99),
+            tmux_pane_id: None,
+            title: None,
+        })
+        .is_err());
 
     Ok(())
 }

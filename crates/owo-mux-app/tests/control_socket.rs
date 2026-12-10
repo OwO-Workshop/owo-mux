@@ -609,7 +609,13 @@ fn ctl_call_pty_ancestry_guard_blocks_orchestrate_from_pty_and_allows_external_a
         Err(ControlError::CapabilityDenied { .. })
     ));
     assert!(matches!(
-        pty_client.execute_ctl(ControlCommand::ReadTerminal { session_id: None }),
+        pty_client.execute_ctl(ControlCommand::ReadTerminal {
+            session_id: None,
+            scrollback_lines: None,
+            offset: None,
+            format: owo_mux_core::TerminalOutputFormat::Plain,
+            copy_to_clipboard: false,
+        }),
         Err(ControlError::CapabilityDenied { .. })
     ));
     assert!(matches!(
@@ -619,6 +625,8 @@ fn ctl_call_pty_ancestry_guard_blocks_orchestrate_from_pty_and_allows_external_a
             working_directory: None,
             program: None,
             args: Vec::new(),
+            agent_profile: None,
+            folder_id: None,
             activate: false,
         }),
         Err(ControlError::CapabilityDenied { .. })
@@ -704,6 +712,8 @@ fn ctl_call_pty_ancestry_guard_blocks_orchestrate_from_pty_and_allows_external_a
             working_directory: None,
             program: None,
             args: Vec::new(),
+            agent_profile: None,
+            folder_id: None,
             activate: false,
         }),
         Err(ControlError::CapabilityDenied { .. })
@@ -731,6 +741,8 @@ fn ctl_call_pty_ancestry_guard_blocks_orchestrate_from_pty_and_allows_external_a
                 working_directory: None,
                 program: None,
                 args: Vec::new(),
+                agent_profile: None,
+                folder_id: None,
                 activate: false,
             })
             .is_ok()
@@ -760,6 +772,8 @@ fn ctl_call_pty_ancestry_guard_blocks_orchestrate_from_pty_and_allows_external_a
                 working_directory: None,
                 program: None,
                 args: Vec::new(),
+                agent_profile: None,
+                folder_id: None,
                 activate: false,
             })
             .is_ok()
@@ -912,6 +926,8 @@ sys.exit(1 if "error" in data else 0)
                 working_directory: None,
                 program: None,
                 args: Vec::new(),
+                agent_profile: None,
+                folder_id: None,
                 activate: false,
             })
             .is_ok()
@@ -1313,6 +1329,8 @@ fn adopt_and_release_app_live_socket_peer_ownership() -> TestResult {
             working_directory: None,
             program: None,
             args: Vec::new(),
+            agent_profile: None,
+            folder_id: None,
             activate: false,
         })?;
         created
@@ -1851,6 +1869,8 @@ fn inside_pty_peer_can_register_update_and_release_secondary_window_key_session(
             working_directory: None,
             program: None,
             args: Vec::new(),
+            agent_profile: None,
+            folder_id: None,
             activate: false,
         })?;
         SessionId::new(
