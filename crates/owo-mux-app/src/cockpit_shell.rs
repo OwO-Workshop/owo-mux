@@ -3321,12 +3321,24 @@ impl CockpitShell {
         self.reset_pane_cursor_blink_solid(role, now_ms, cx)
     }
 
-    /// Returns the earliest cursor-blink deadline across Center and Helper panes, or `None` when strictly 0 Hz idle.
+    /// Returns `true` when `role`'s `TerminalPane` is currently mounted and visible on screen.
+    fn is_pane_mounted(&self, role: TerminalPaneRole) -> bool {
+        match role {
+            TerminalPaneRole::Center => self.has_active_center_terminal_surface(),
+            TerminalPaneRole::Helper => {
+                self.is_docked_helper_visible()
+                    && self.runtime.controller().helper_session_id().is_some()
+            }
+        }
+    }
+
+    /// Returns the earliest cursor-blink deadline across mounted Center and Helper panes, or `None` when strictly 0 Hz idle.
     fn next_cursor_blink_deadline_ms(&self, now_ms: u64, cx: &App) -> Option<u64> {
         let window_is_active = self.window_is_active;
         let cursor_blink = self.app_settings.terminal.cursor_blink;
         [TerminalPaneRole::Center, TerminalPaneRole::Helper]
             .into_iter()
+            .filter(|&role| self.is_pane_mounted(role))
             .filter_map(|role| {
                 let pane = self.pane_entity(role).read(cx);
                 pane.should_blink_cursor(window_is_active, cursor_blink)
@@ -3339,16 +3351,18 @@ impl CockpitShell {
     }
 
     /// Advances cursor blink phase for `role` during a deadline tick, returning the dirty mask to repaint if toggled.
+    /// Clears blink state immediately when `role` is unmounted or hidden so 0 Hz idle holds strictly.
     fn tick_pane_cursor_blink(
         &self,
         role: TerminalPaneRole,
         now_ms: u64,
         cx: &mut Context<Self>,
     ) -> PanelDirtyMask {
+        let mounted = self.is_pane_mounted(role);
         let window_is_active = self.window_is_active;
         let cursor_blink = self.app_settings.terminal.cursor_blink;
         let dirty = self.pane_entity(role).update(cx, |pane, _| {
-            if pane.should_blink_cursor(window_is_active, cursor_blink) {
+            if mounted && pane.should_blink_cursor(window_is_active, cursor_blink) {
                 match pane.cursor_blink_next_toggle_ms {
                     Some(deadline) if now_ms >= deadline => {
                         pane.cursor_blink_visible = !pane.cursor_blink_visible;
@@ -3367,7 +3381,7 @@ impl CockpitShell {
                 pane.cursor_blink_next_toggle_ms = None;
                 if !pane.cursor_blink_visible {
                     pane.cursor_blink_visible = true;
-                    true
+                    mounted
                 } else {
                     false
                 }
@@ -4536,7 +4550,11 @@ impl CockpitShell {
     /// never re-enter GPUI while `AppCell` is mutably borrowed by the event loop.
     fn activate_foreground_window(&mut self, cx: &mut Context<Self>) -> Result<(), ControlError> {
         self.ensure_window_activatable(cx)?;
-        let focus_handle = self.focus_handle.clone();
+        let focus_handle = if self.has_active_center_terminal_surface() {
+            self.center_terminal_pane.read(cx).focus_handle()
+        } else {
+            self.focus_handle.clone()
+        };
         self.window_handle
             .update(cx, |_root, window, _cx| {
                 focus_handle.focus(window);
@@ -4572,7 +4590,7 @@ impl CockpitShell {
         if let Err(err) = self.apply_reset_layout(cx) {
             self.last_error = Some(err.to_string());
         } else {
-            self.focus_handle.focus(window);
+            self.focus_center_terminal(window, cx);
         }
         cx.notify();
     }
@@ -7831,7 +7849,7 @@ impl CockpitShell {
             self.reschedule_deadline_timer_if_sooner(cx);
         }
         if let Some(window) = window {
-            self.focus_handle.focus(window);
+            self.focus_center_terminal(window, cx);
             self.sync_stage_rect_from_window(window);
         }
         if let FocusActivationAction::ActivateExternalApp(active_id) =
@@ -8221,7 +8239,7 @@ impl CockpitShell {
         }
         self.dismiss_transient_overlays(cx);
         self.sidebar_rename = Some(InlineSidebarRename::for_session(session_id, &current_title));
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -8249,7 +8267,7 @@ impl CockpitShell {
         }
         self.dismiss_transient_overlays(cx);
         self.sidebar_rename = Some(InlineSidebarRename::for_folder(folder_id, &current_name));
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -8378,7 +8396,7 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         if let Some(rename) = self.sidebar_rename.as_mut()
             && rename.is_all_selected()
         {
@@ -8409,7 +8427,7 @@ impl CockpitShell {
         }
         self.dismiss_transient_overlays(cx);
         self.sidebar_context_menu = Some((target, position));
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -8464,7 +8482,7 @@ impl CockpitShell {
             initial_local_pack_id,
         );
         self.reschedule_deadline_timer_if_sooner(cx);
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -8664,7 +8682,7 @@ impl CockpitShell {
         } else {
             self.last_error = Some(format!("custom buddy `{buddy_id}` not found"));
         }
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -11414,7 +11432,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.buddy_picker = None;
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -11462,7 +11480,7 @@ impl CockpitShell {
                 self.last_error = Some(err.to_string());
             }
         }
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -11477,7 +11495,7 @@ impl CockpitShell {
             InlineSidebarRenameOutcome::Continue => {}
             InlineSidebarRenameOutcome::Cancel => {
                 self.sidebar_rename = None;
-                self.focus_handle.focus(window);
+                self.focus_center_terminal(window, cx);
             }
             InlineSidebarRenameOutcome::Commit(SidebarRenameTarget::Session(session_id), title) => {
                 self.sidebar_rename = None;
@@ -11493,7 +11511,7 @@ impl CockpitShell {
                         self.last_error = Some(err.to_string());
                     }
                 }
-                self.focus_handle.focus(window);
+                self.focus_center_terminal(window, cx);
             }
             InlineSidebarRenameOutcome::Commit(SidebarRenameTarget::Folder(folder_id), name) => {
                 self.sidebar_rename = None;
@@ -11508,7 +11526,7 @@ impl CockpitShell {
                         self.last_error = Some(err.to_string());
                     }
                 }
-                self.focus_handle.focus(window);
+                self.focus_center_terminal(window, cx);
             }
         }
         cx.notify();
@@ -11673,7 +11691,7 @@ impl CockpitShell {
     pub(crate) fn toggle_sidebar_condensed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_mode = self.sidebar_mode.toggle_condensed();
         if self.set_sidebar_mode(next_mode, cx) {
-            self.focus_handle.focus(window);
+            self.focus_center_terminal(window, cx);
         }
         cx.notify();
     }
@@ -11704,7 +11722,7 @@ impl CockpitShell {
         if currently_open != next_right_open {
             self.toggle_right_drawer(window, cx);
         } else {
-            self.focus_handle.focus(window);
+            self.focus_center_terminal(window, cx);
             cx.notify();
         }
     }
@@ -11743,7 +11761,7 @@ impl CockpitShell {
             ResizeDividerMouseDownOutcome::StartedDrag => {}
             ResizeDividerMouseDownOutcome::ResetToDefault => {
                 self.artifact_panel.invalidate_bounds();
-                self.focus_handle.focus(window);
+                self.focus_center_terminal(window, cx);
             }
             ResizeDividerMouseDownOutcome::Ignored => {
                 self.artifact_panel.invalidate_bounds();
@@ -11771,7 +11789,7 @@ impl CockpitShell {
                     self.reschedule_deadline_timer_if_sooner(cx);
                 }
                 if active_tab != Some(RightDrawerTab::Artifact) {
-                    self.focus_handle.focus(window);
+                    self.focus_center_terminal(window, cx);
                 }
             }
             Err(err) => {
@@ -11976,7 +11994,7 @@ impl CockpitShell {
         if !now_visible {
             self.clear_disabled_speak_tab_state(cx);
             if let Some(main_window) = window {
-                self.focus_handle.focus(main_window);
+                self.focus_center_terminal(main_window, cx);
             }
         } else if mode == SpeakTabMode::Always {
             self.active_context_override = None;
@@ -11992,7 +12010,7 @@ impl CockpitShell {
                         self.refresh_speak_transcripts_inner(true, true, cx);
                     }
                     if let Some(main_window) = window {
-                        self.focus_handle.focus(main_window);
+                        self.focus_center_terminal(main_window, cx);
                     }
                 }
                 Err(err) => {
@@ -12023,7 +12041,7 @@ impl CockpitShell {
             OwOAddonId::Control => {
                 self.app_settings.control_tile_hidden = true;
                 if let Some(main_window) = window {
-                    self.focus_handle.focus(main_window);
+                    self.focus_center_terminal(main_window, cx);
                 }
                 self.persist_settings_now();
                 self.sync_modal_webview_occlusion();
@@ -12598,7 +12616,9 @@ impl CockpitShell {
                     self.refresh_speak_transcripts_inner(false, false, cx);
                     self.reschedule_deadline_timer_if_sooner(cx);
                 }
-                if effective_tab != RightDrawerTab::Artifact {
+                if effective_tab != RightDrawerTab::Artifact
+                    || self.helper_terminal_pane.read(cx).is_focused()
+                {
                     self.focus_center_terminal(window, cx);
                 }
             }
@@ -12799,7 +12819,7 @@ impl CockpitShell {
         self.dismiss_transient_overlays(cx);
         self.tickets
             .open_dispatch_launcher(ticket, self.runtime.controller());
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -13175,7 +13195,7 @@ impl CockpitShell {
         let tracked_ticket_id = plan.ticket_id.clone();
         self.tickets.dispatch_generation = self.tickets.dispatch_generation.wrapping_add(1);
         let dispatch_generation = self.tickets.dispatch_generation;
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
@@ -13714,7 +13734,7 @@ impl CockpitShell {
             Ok(visible) => {
                 self.sync_right_drawer_side_effects(cx);
                 if !visible {
-                    self.focus_handle.focus(window);
+                    self.focus_center_terminal(window, cx);
                 }
                 self.last_error = None;
             }
@@ -13773,7 +13793,7 @@ impl CockpitShell {
         self.remote_artifact_fetch.invalidate();
         self.sync_artifact_hot_reload_task(cx);
         self.active_wasm_panel_id = None;
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -14549,7 +14569,7 @@ impl CockpitShell {
             self.last_error = Some(err.to_string());
         }
         if let Some(window) = window {
-            self.focus_handle.focus(window);
+            self.focus_center_terminal(window, cx);
         }
         cx.notify();
     }
@@ -15191,7 +15211,7 @@ impl CockpitShell {
                 return;
             }
         }
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -15782,7 +15802,7 @@ impl CockpitShell {
                 cx,
             );
         }
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -15803,7 +15823,7 @@ impl CockpitShell {
                 cx,
             );
         }
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -15823,7 +15843,7 @@ impl CockpitShell {
                 cx,
             );
         }
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -16145,7 +16165,7 @@ impl CockpitShell {
                 true,
                 cx,
             );
-            self.focus_handle.focus(window);
+            self.focus_center_terminal(window, cx);
             cx.notify();
             return;
         }
@@ -16210,7 +16230,7 @@ impl CockpitShell {
             }
             DiscoveredArtifactTarget::RemotePull { .. } => {}
         }
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -16233,7 +16253,7 @@ impl CockpitShell {
                 false,
                 cx,
             );
-            self.focus_handle.focus(window);
+            self.focus_center_terminal(window, cx);
             cx.notify();
             return;
         }
@@ -16285,7 +16305,7 @@ impl CockpitShell {
             }
             DiscoveredArtifactTarget::RemotePull { .. } => {}
         }
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -16657,7 +16677,7 @@ impl CockpitShell {
         match self.set_ambient_visible(next_visible, cx) {
             Ok(()) => {
                 self.dismiss_transient_overlays(cx);
-                self.focus_handle.focus(window);
+                self.focus_center_terminal(window, cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -16716,7 +16736,7 @@ impl CockpitShell {
             if let Err(err) = self.close_ambient_picker_inner(cx) {
                 self.last_error = Some(err.to_string());
             }
-            self.focus_handle.focus(window);
+            self.focus_center_terminal(window, cx);
             cx.notify();
         } else {
             self.open_ambient_picker(window, cx);
@@ -16730,7 +16750,7 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
     }
 
     /// Serializes and enqueues the ambient sliver's visibility and chosen preset to `ambient.json` on the coalescing E-core writer.
@@ -19944,7 +19964,7 @@ impl CockpitShell {
         if let Err(err) = self.close_system_monitor_inner(cx) {
             self.last_error = Some(err.to_string());
         }
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -20198,7 +20218,7 @@ impl CockpitShell {
         if let Err(err) = self.close_tickets_kanban_inner(cx) {
             self.last_error = Some(err.to_string());
         }
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -20233,7 +20253,7 @@ impl CockpitShell {
         }
         self.tickets.dismiss_runbook_popover();
         let _ = self.push_built_in_webview_snapshot_if_active(true);
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -20305,7 +20325,7 @@ impl CockpitShell {
     /// Opens the Cmd+K Command Palette and occludes native `WKWebView`s non-destructively.
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_command_palette_inner(None, cx);
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -20323,7 +20343,7 @@ impl CockpitShell {
     pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_command_palette_state() {
             self.reschedule_deadline_timer(cx);
-            self.focus_handle.focus(window);
+            self.focus_center_terminal(window, cx);
             cx.notify();
         }
     }
@@ -21212,7 +21232,7 @@ impl CockpitShell {
                     ) {
                         self.last_error = Some(err.to_string());
                     }
-                    self.focus_handle.focus(window);
+                    self.focus_center_terminal(window, cx);
                     cx.notify();
                 }
                 PaletteActionKind::OpenSessionTracker => self.open_session_tracker(window, cx),
@@ -21439,7 +21459,7 @@ impl CockpitShell {
             if let Err(err) = self.close_session_tracker_inner(cx) {
                 self.last_error = Some(err.to_string());
             }
-            self.focus_handle.focus(window);
+            self.focus_center_terminal(window, cx);
             cx.notify();
         } else {
             self.open_session_tracker(window, cx);
@@ -22461,7 +22481,7 @@ impl CockpitShell {
             Ok(_) => {
                 self.last_error = None;
                 self.buddy_picker = None;
-                self.focus_handle.focus(window);
+                self.focus_center_terminal(window, cx);
                 self.reschedule_deadline_timer(cx);
             }
             Err(err) => {
