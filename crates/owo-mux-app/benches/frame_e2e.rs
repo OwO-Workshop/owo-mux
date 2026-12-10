@@ -34,9 +34,10 @@ use owo_mux_core::{
     ThemeColors, ThemePreset,
 };
 use terminal_canvas::{
-    ShapedRowCache, TERMINAL_PADDING_PX, TerminalPaintSurface, TerminalRenderConfig,
-    TerminalSelectionState, accumulate_scroll_lines, measure_cell_width_with_config,
-    paint_terminal_snapshot_to_surface, smooth_scroll_layout,
+    ShapedRowCache, SmoothScrollFrame, TERMINAL_PADDING_PX, TerminalPaintSurface,
+    TerminalRenderConfig, TerminalSelectionState, accumulate_scroll_lines,
+    measure_cell_width_with_config, paint_terminal_snapshot_to_surface,
+    paint_terminal_snapshot_to_surface_with_overlays,
 };
 
 /// Grids measured: the default 120×40 pane and a 4K-wide 220×65 pane.
@@ -355,11 +356,6 @@ fn bench_wheel(
 /// the row it reveals, which is read from Ghostty once per whole-line step or direction change.
 fn bench_wheel_smooth(pane: &mut Pane, grid: &str) -> Result<(), Box<dyn Error>> {
     let line_height = pane.config.sanitized_line_height_px();
-    let padding_y = pane.config.sanitized_padding_y_px();
-    let edge_config = TerminalRenderConfig {
-        padding_y_px: 0.0,
-        ..pane.config.clone()
-    };
     let selection = TerminalSelectionState::new(f32::from(pane.cell_width));
     pane.terminal.scroll_viewport(TerminalScroll::Bottom)?;
     let mut remainder = 0.0f32;
@@ -386,16 +382,31 @@ fn bench_wheel_smooth(pane: &mut Pane, grid: &str) -> Result<(), Box<dyn Error>>
         }
         match edge.as_ref().and_then(|(_, row)| row.as_ref()) {
             Some(edge_row) if remainder != 0.0 => {
-                let layout = smooth_scroll_layout(
+                let colors = pane.config.resolved_selection_colors(pane.theme);
+                let smooth = SmoothScrollFrame {
+                    offset_px: remainder,
+                    edge_row,
+                    edge_selection: selection
+                        .selection_for(Some(SESSION), edge_row)
+                        .map(|sel| (sel, colors)),
+                };
+                paint_terminal_snapshot_to_surface_with_overlays(
                     pane.bounds,
-                    snapshot.rows,
-                    line_height,
-                    padding_y,
-                    remainder,
+                    Some(SESSION),
+                    &snapshot,
+                    pane.theme,
+                    &pane.config,
+                    pane.cell_width,
+                    true,
+                    selection
+                        .selection_for(Some(SESSION), &snapshot)
+                        .map(|sel| (sel, colors)),
+                    None,
+                    Some(smooth),
+                    None,
+                    &mut pane.cache,
+                    &mut pane.surface,
                 );
-                let config = pane.config.clone();
-                pane.paint_at(layout.grid, &config, &snapshot, &selection);
-                pane.paint_at(layout.edge_row, &edge_config, edge_row, &selection);
             }
             _ => pane.paint(&snapshot, &selection),
         }

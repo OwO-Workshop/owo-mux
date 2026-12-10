@@ -1052,14 +1052,12 @@ impl CockpitShell {
             shell.ambient_sliver.set_window_active(is_active);
             if !is_active {
                 shell.mouse_hidden_while_typing = false;
-                shell.center_terminal_pane.update(cx, |pane, _| {
-                    pane.clear_cursor_blink();
-                    pane.selection.end_interaction();
-                });
-                shell.helper_terminal_pane.update(cx, |pane, _| {
-                    pane.clear_cursor_blink();
-                    pane.selection.end_interaction();
-                });
+                for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+                    shell
+                        .pane_entity(role)
+                        .update(cx, |pane, _| pane.clear_cursor_blink());
+                    shell.release_reported_mouse_and_end_interaction(role, cx);
+                }
                 shell.status_bar_breathing_next_ms = None;
                 shell.close_command_palette_on_blur();
                 shell.sidebar_drag = None;

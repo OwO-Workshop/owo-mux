@@ -1,4 +1,8 @@
 use super::*;
+use gpui::{KeyUpEvent, Modifiers};
+use owo_mux_core::{
+    KITTY_FLAG_REPORT_ALL_KEYS, KITTY_FLAG_REPORT_EVENTS, TerminalKeyAction, TerminalKeyEvent,
+};
 
 /// Computes and pushes center-terminal and docked-helper drop acceptance flags into `bridge`.
 pub(super) fn sync_drop_bridge_acceptance(
@@ -65,41 +69,127 @@ pub(super) fn deliver_dropped_paste_in_runtime<
     }
 }
 
-/// Resolved clipboard paste priority: copied file URLs beat plain text (such as bare Finder/Photos
-/// filenames), and plain text beats raw clipboard image fallback.
+/// Resolved clipboard paste priority:
+/// - `Cmd+Shift+V` (`force_plain_text`): always plain text when available (never file URLs or images).
+/// - `Cmd+V`: copied file URLs beat image/text; copied browser images (where an image UTI precedes
+///   plain text, or `public.rtf` is absent alongside image + URL/HTML) beat plain text; otherwise
+///   plain text beats raw image fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClipboardPasteDecision {
     FileUrls(Vec<PathBuf>),
     PlainText(String),
-    ImageFallback,
+    ImageFallback { fallback_text: Option<String> },
+    Empty,
+}
+
+/// Returns `true` when the macOS pasteboard UTI list represents a copied image (e.g. browser "Copy Image")
+/// that should take priority over accompanying plain-text URL/filename metadata on `Cmd+V`.
+pub(super) fn should_prefer_pasteboard_image_over_text(types: &[String]) -> bool {
+    let is_image_uti = |uti: &str| {
+        matches!(
+            uti,
+            "public.png"
+                | "public.tiff"
+                | "public.jpeg"
+                | "public.heic"
+                | "com.compuserve.gif"
+                | "org.webmproject.webp"
+                | "com.adobe.pdf"
+                | "NeXT TIFF v4.0 pasteboard type"
+        ) || uti.starts_with("public.image")
+    };
+    let is_plain_text_uti = |uti: &str| {
+        matches!(
+            uti,
+            "public.utf8-plain-text" | "NSStringPboardType" | "public.plain-text"
+        )
+    };
+    let is_rtf_uti = |uti: &str| {
+        matches!(
+            uti,
+            "public.rtf" | "com.apple.flat-rtfd" | "NeXT Rich Text Format v1.0 pasteboard type"
+        )
+    };
+    let is_url_or_html_uti = |uti: &str| {
+        matches!(
+            uti,
+            "public.html"
+                | "Apple HTML pasteboard type"
+                | "public.url"
+                | "public.url-name"
+                | "WebURLsWithTitlesPboardType"
+        )
+    };
+
+    let first_image_idx = types.iter().position(|uti| is_image_uti(uti));
+    let Some(img_idx) = first_image_idx else {
+        return false;
+    };
+    let first_text_idx = types.iter().position(|uti| is_plain_text_uti(uti));
+    if first_text_idx.is_none_or(|text_idx| img_idx < text_idx) {
+        return true;
+    }
+    let has_rtf = types.iter().any(|uti| is_rtf_uti(uti));
+    let has_url_or_html = types.iter().any(|uti| is_url_or_html_uti(uti));
+    !has_rtf && has_url_or_html
+}
+
+/// Reads the ordered list of UTI type identifiers currently advertised on the macOS general pasteboard.
+#[cfg(target_os = "macos")]
+fn general_pasteboard_types() -> Vec<String> {
+    let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+    let Some(types) = pasteboard.types() else {
+        return Vec::new();
+    };
+    types.iter().map(|ty| ty.to_string()).collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn general_pasteboard_types() -> Vec<String> {
+    Vec::new()
 }
 
 pub(super) fn decide_clipboard_paste(
     file_url_paths: Vec<PathBuf>,
     plain_text: Option<String>,
+    prefer_image: bool,
+    force_plain_text: bool,
 ) -> ClipboardPasteDecision {
+    if force_plain_text {
+        return match plain_text {
+            Some(text) => ClipboardPasteDecision::PlainText(text),
+            None => ClipboardPasteDecision::Empty,
+        };
+    }
     if !file_url_paths.is_empty() {
         ClipboardPasteDecision::FileUrls(file_url_paths)
+    } else if prefer_image {
+        ClipboardPasteDecision::ImageFallback {
+            fallback_text: plain_text,
+        }
     } else if let Some(text) = plain_text {
         ClipboardPasteDecision::PlainText(text)
     } else {
-        ClipboardPasteDecision::ImageFallback
+        ClipboardPasteDecision::ImageFallback {
+            fallback_text: None,
+        }
     }
 }
 
 /// Active plain `Cmd+<key>` shortcuts (without Ctrl, Option, or Shift) handled by `CockpitShell`.
+///
+/// Leaves macOS standard `Cmd+M` (Minimize) and `Cmd+S` (Save) un-hijacked, and maps `Cmd+K` to
+/// terminal scrollback clear (Command Palette moved to `Cmd+Shift+P`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlainCommandShortcut {
     /// Spawns a new local Session (`Cmd+N`).
     NewSession,
-    /// Toggles the multi-Host System Monitor modal (`Cmd+S`).
-    ToggleSystemMonitor,
     /// Closes the currently focused Session (`Cmd+W`).
     CloseSession,
     /// Cycles Left Sidebar and Right Drawer across all 4 panel layout states (`Cmd+B`).
     CyclePanelLayout,
-    /// Toggles the 4-column Tickets Kanban Board modal (`Cmd+M`).
-    ToggleTicketsKanban,
+    /// Clears scrollback and redraws the active terminal prompt (`Cmd+K`).
+    ClearScrollback,
     /// Selects all visible terminal rows (`Cmd+A`).
     SelectAll,
     /// Copies the active terminal selection (`Cmd+C`).
@@ -146,14 +236,15 @@ pub(super) const fn should_defer_plain_command_shortcut_to_webview(
         && !docked_helper_focused
         && matches!(
             shortcut,
-            PlainCommandShortcut::SelectAll
+            PlainCommandShortcut::ClearScrollback
+                | PlainCommandShortcut::SelectAll
                 | PlainCommandShortcut::Copy
                 | PlainCommandShortcut::Cut
                 | PlainCommandShortcut::Paste
         )
 }
 
-/// Resolves plain `Cmd+<key>` cockpit shortcuts while leaving retired `Cmd+1..9` and unrelated chords unhandled.
+/// Resolves plain `Cmd+<key>` cockpit shortcuts while leaving macOS standard `Cmd+M` (Minimize), `Cmd+S` (Save), and retired `Cmd+1..9` unhandled.
 pub(super) fn resolve_plain_command_shortcut(
     key: &str,
     modifiers: KeyModifiers,
@@ -163,16 +254,33 @@ pub(super) fn resolve_plain_command_shortcut(
     }
     match key {
         "n" => Some(PlainCommandShortcut::NewSession),
-        "s" | "S" => Some(PlainCommandShortcut::ToggleSystemMonitor),
         "w" => Some(PlainCommandShortcut::CloseSession),
         "b" | "B" => Some(PlainCommandShortcut::CyclePanelLayout),
-        "m" | "M" => Some(PlainCommandShortcut::ToggleTicketsKanban),
+        "k" | "K" => Some(PlainCommandShortcut::ClearScrollback),
         "a" => Some(PlainCommandShortcut::SelectAll),
         "c" => Some(PlainCommandShortcut::Copy),
         "x" => Some(PlainCommandShortcut::Cut),
         "v" => Some(PlainCommandShortcut::Paste),
         _ => None,
     }
+}
+
+/// Returns `true` when `key` + `modifiers` matches `Cmd+Option+S` (without Ctrl or Shift) to toggle System Monitor (`ß` on US macOS Option+S).
+pub(super) fn is_toggle_system_monitor_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform
+        && modifiers.alt
+        && !modifiers.control
+        && !modifiers.shift
+        && (key.eq_ignore_ascii_case("s") || key == "ß")
+}
+
+/// Returns `true` when `key` + `modifiers` matches `Cmd+Shift+V` (without Ctrl or Option) to force plain-text clipboard paste.
+pub(super) fn is_paste_plain_text_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform
+        && modifiers.shift
+        && !modifiers.control
+        && !modifiers.alt
+        && key.eq_ignore_ascii_case("v")
 }
 
 /// Returns `true` when `key` + `modifiers` matches `Cmd+Shift+S` (without Ctrl or Option) to toggle the Session Tracker WebView Session.
@@ -184,13 +292,76 @@ pub(super) fn is_toggle_session_tracker_shortcut(key: &str, modifiers: KeyModifi
         && key.eq_ignore_ascii_case("s")
 }
 
-/// Returns `true` when `key` + `modifiers` matches `Cmd+Shift+F` (without Ctrl or Option) to toggle non-native borderless full screen.
+/// Returns `true` when `key` + `modifiers` matches `Cmd+Option+Enter` (without Ctrl or Shift) to toggle non-native borderless full screen.
 pub(super) fn is_toggle_borderless_fullscreen_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     modifiers.platform
-        && modifiers.shift
+        && modifiers.alt
         && !modifiers.control
-        && !modifiers.alt
-        && key.eq_ignore_ascii_case("f")
+        && !modifiers.shift
+        && matches!(key.to_ascii_lowercase().as_str(), "enter" | "return")
+}
+
+/// Returns `true` when a keydown should pass through un-stopped to AppKit `NSTextInputClient` / GPUI `EntityInputHandler`
+/// so native macOS CJK IME, dead keys, and press-and-hold accent pickers drive text insertion without double-sending.
+pub(super) fn is_ime_delegated_keystroke(
+    key: &str,
+    modifiers: KeyModifiers,
+    option_as_alt: bool,
+    kitty_flags: u8,
+) -> bool {
+    if (kitty_flags & KITTY_FLAG_REPORT_ALL_KEYS) != 0 {
+        return false;
+    }
+    if modifiers.platform || modifiers.control {
+        return false;
+    }
+    if modifiers.alt && option_as_alt {
+        return false;
+    }
+    !matches!(
+        key,
+        "enter"
+            | "return"
+            | "tab"
+            | "backspace"
+            | "delete"
+            | "escape"
+            | "esc"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "insert"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+            | "f13"
+            | "f14"
+            | "f15"
+            | "f16"
+            | "f17"
+            | "f18"
+            | "f19"
+            | "f20"
+            | "f21"
+            | "f22"
+            | "f23"
+            | "f24"
+            | "f25"
+    )
 }
 
 /// Returns `true` strictly for unmodified `Backspace` or unmodified `Delete` so normal typing after `Cmd+C` never deletes selections.
@@ -564,12 +735,22 @@ impl CockpitShell {
         }
     }
 
-    /// Dismisses any terminal context menu and pastes clipboard text (or clipboard files/images when
-    /// text is absent) into `role` (`Center` or `Helper`), asking first when multi-line text would run
-    /// line by line without bracketed paste and `clipboard_paste_protection` is on.
+    /// Dismisses any terminal context menu and pastes clipboard files, images, or text into `role` (`Center` or `Helper`).
     pub(crate) fn paste_clipboard_to_pane(
         &mut self,
         role: TerminalPaneRole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.paste_clipboard_to_pane_with_mode(role, false, window, cx);
+    }
+
+    /// Pastes clipboard into `role` (`Center` or `Helper`); when `force_plain_text` is `true` (`Cmd+Shift+V`),
+    /// always pastes plain text and skips file URL / image handling.
+    pub(super) fn paste_clipboard_to_pane_with_mode(
+        &mut self,
+        role: TerminalPaneRole,
+        force_plain_text: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -582,28 +763,48 @@ impl CockpitShell {
             return;
         };
         let drop_target = role.drop_target();
-        let file_url_paths = macos_window::extract_general_pasteboard_file_url_paths();
+        let file_url_paths = if force_plain_text {
+            Vec::new()
+        } else {
+            macos_window::extract_general_pasteboard_file_url_paths()
+        };
+        let prefer_image = if force_plain_text || !file_url_paths.is_empty() {
+            false
+        } else {
+            should_prefer_pasteboard_image_over_text(&general_pasteboard_types())
+        };
         let plain_text = if file_url_paths.is_empty() {
             cx.read_from_clipboard().and_then(|item| item.text())
         } else {
             None
         };
-        let text = match decide_clipboard_paste(file_url_paths, plain_text) {
+        let text = match decide_clipboard_paste(
+            file_url_paths,
+            plain_text,
+            prefer_image,
+            force_plain_text,
+        ) {
             ClipboardPasteDecision::FileUrls(paths) => {
                 self.handle_terminal_file_drop_paths(drop_target, paths, false, cx);
                 return;
             }
             ClipboardPasteDecision::PlainText(text) => text,
-            ClipboardPasteDecision::ImageFallback => {
+            ClipboardPasteDecision::ImageFallback { fallback_text } => {
                 match macos_window::extract_general_pasteboard_image_drop_paths(
                     &self.terminal_drop_bridge,
                 ) {
                     Ok(paths) if !paths.is_empty() => {
                         self.handle_terminal_file_drop_paths(drop_target, paths, false, cx);
+                        return;
                     }
                     Ok(_) => {
-                        if closed_menu {
-                            cx.notify();
+                        if let Some(text) = fallback_text {
+                            text
+                        } else {
+                            if closed_menu {
+                                cx.notify();
+                            }
+                            return;
                         }
                     }
                     Err(err) => {
@@ -615,7 +816,13 @@ impl CockpitShell {
                         );
                         self.last_error = Some(err);
                         cx.notify();
+                        return;
                     }
+                }
+            }
+            ClipboardPasteDecision::Empty => {
+                if closed_menu {
+                    cx.notify();
                 }
                 return;
             }
@@ -704,6 +911,36 @@ impl CockpitShell {
                 cx.notify();
             }
         }
+    }
+
+    /// Releases any currently reported TUI mouse button on `role` (emitting `TerminalMouseAction::Release`)
+    /// before clearing drag/context-menu interaction state, preventing stuck mouse buttons across window blur.
+    pub(super) fn release_reported_mouse_and_end_interaction(
+        &mut self,
+        role: TerminalPaneRole,
+        cx: &mut Context<Self>,
+    ) {
+        let session_id = self.pane_session_id(role);
+        let reported = self.pane_entity(role).update(cx, |pane, _| {
+            let button = pane.selection.reported_button_for(session_id)?;
+            pane.selection
+                .take_reported_button_if_matches(session_id, button)
+                .then_some((button, pane.last_pointer_position.unwrap_or_default()))
+        });
+        if let Some((button, position)) = reported {
+            self.dispatch_pane_mouse_event(
+                role,
+                TerminalMouseAction::Release,
+                Some(button),
+                Modifiers::default(),
+                position,
+                false,
+                true,
+                cx,
+            );
+        }
+        self.pane_entity(role)
+            .update(cx, |pane, _| pane.selection.end_interaction());
     }
 
     /// Refreshes `role`'s cached snapshot if stale and selects its entire visible viewport.
@@ -2062,6 +2299,26 @@ impl CockpitShell {
             return;
         }
 
+        let focused_role = self.focused_terminal_role(cx);
+        if self.pane_entity(focused_role).read(cx).has_ime_marked_text() {
+            // Active macOS IME / dead-key / press-and-hold composition owns this keystroke;
+            // leave propagation un-stopped so AppKit `inputContext` drives composition cleanly.
+            return;
+        }
+        let kitty_flags = self
+            .pane_session_id(focused_role)
+            .and_then(|sid| self.runtime.terminal(sid))
+            .and_then(|term| term.kitty_keyboard_flags().ok())
+            .unwrap_or(0);
+        if is_ime_delegated_keystroke(
+            keystroke.key.as_str(),
+            to_key_modifiers(modifiers),
+            self.app_settings.terminal.macos_option_as_alt,
+            kitty_flags,
+        ) {
+            return;
+        }
+
         let input = TerminalKeyInput {
             key: keystroke.key.clone(),
             key_char: keystroke.key_char.clone(),
@@ -2070,22 +2327,168 @@ impl CockpitShell {
         if is_selection_delete_key(&input) && self.try_delete_selected_terminal_text(cx) {
             return;
         }
-        self.send_terminal_key_input(&input, cx);
+        let action = if event.is_held {
+            TerminalKeyAction::Repeat
+        } else {
+            TerminalKeyAction::Press
+        };
+        self.send_terminal_key_event(
+            &TerminalKeyEvent::from_input(input).with_action(action),
+            cx,
+        );
     }
 
-    /// Writes a validated terminal keyboard input to the focused `TerminalPane` (`Helper` or `Center`), clearing selection and refreshing timers (`RULE-027`).
+    /// Forwards key-release events to the focused terminal PTY when Kitty Keyboard Protocol `REPORT_EVENTS` is active.
+    pub(super) fn handle_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.command_palette.is_some()
+            || self.sidebar_rename.is_some()
+            || self.buddy_picker.is_some()
+            || self.has_open_overlay(cx)
+            || event.keystroke.modifiers.platform
+        {
+            return;
+        }
+        let role = self.focused_terminal_role(cx);
+        if self.pane_entity(role).read(cx).has_ime_marked_text() {
+            return;
+        }
+        let Some(session_id) = self.pane_session_id(role) else {
+            return;
+        };
+        let report_events = self
+            .runtime
+            .terminal(session_id)
+            .and_then(|term| term.kitty_keyboard_flags().ok())
+            .is_some_and(|flags| (flags & KITTY_FLAG_REPORT_EVENTS) != 0);
+        if !report_events {
+            return;
+        }
+        let key_event = TerminalKeyEvent::from_input(TerminalKeyInput {
+            key: event.keystroke.key.clone(),
+            key_char: event.keystroke.key_char.clone(),
+            modifiers: to_key_modifiers(event.keystroke.modifiers),
+        })
+        .with_action(TerminalKeyAction::Release);
+        match self.runtime.send_key_event_to_session(session_id, &key_event) {
+            Ok(written) if written > 0 => {
+                cx.stop_propagation();
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Commits text delivered by GPUI `EntityInputHandler::replace_text_in_range` (normal typing, CJK IME, dead keys,
+    /// and macOS press-and-hold accents) directly to `role`'s bound terminal PTY.
+    pub(crate) fn commit_pane_ime_text(
+        &mut self,
+        role: TerminalPaneRole,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(session_id) = self.pane_session_id(role) else {
+            return;
+        };
+        let now_ms = self.elapsed_ms();
+        self.runtime.set_timestamp_ms(now_ms);
+        if role == TerminalPaneRole::Center {
+            self.predictive_echo.rollback();
+        }
+        match self.runtime.send_raw_input(session_id, text.as_bytes()) {
+            Ok(()) => {
+                let cleared_error = self.last_error.take().is_some();
+                let cleared_selection = self.pane_entity(role).update(cx, |pane, _| {
+                    pane.snapshot_dirty = true;
+                    pane.selection.clear()
+                });
+                let blink_changed = self.reset_pane_cursor_blink_solid(role, now_ms, cx);
+                let cursor_hidden_changed = if role == TerminalPaneRole::Center
+                    && self.app_settings.terminal.mouse_hide_while_typing
+                    && !self.mouse_hidden_while_typing
+                {
+                    self.mouse_hidden_while_typing = true;
+                    true
+                } else {
+                    false
+                };
+                if role == TerminalPaneRole::Center {
+                    self.sync_terminal_bridge(now_ms);
+                }
+                self.reschedule_deadline_timer_if_sooner(cx);
+                if cleared_error || cleared_selection {
+                    cx.notify();
+                } else if blink_changed || cursor_hidden_changed {
+                    self.notify_panels(role.dirty_mask(), cx);
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Clears scrollback / redraws the prompt on `role`'s bound terminal (`Cmd+K`).
+    pub(super) fn clear_pane_scrollback(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) {
+        let Some(session_id) = self.pane_session_id(role) else {
+            return;
+        };
+        let now_ms = self.elapsed_ms();
+        self.runtime.set_timestamp_ms(now_ms);
+        let _ = self
+            .runtime
+            .scroll_session_viewport(session_id, TerminalScroll::Bottom);
+        match self.runtime.send_raw_input(session_id, &[0x0c]) {
+            Ok(()) => {
+                self.last_error = None;
+                self.pane_entity(role).update(cx, |pane, _| {
+                    pane.snapshot_dirty = true;
+                    pane.selection.clear();
+                    pane.scroll.reset();
+                });
+                self.notify_panels(role.dirty_mask(), cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Writes a validated terminal keyboard input (`Press`) to the focused `TerminalPane`.
     pub(super) fn send_terminal_key_input(
         &mut self,
         input: &TerminalKeyInput,
         cx: &mut Context<Self>,
     ) {
+        self.send_terminal_key_event(&TerminalKeyEvent::from_input(input.clone()), cx);
+    }
+
+    /// Writes a validated terminal keyboard event (`Press`/`Repeat`/`Release`) to the focused `TerminalPane` (`Helper` or `Center`), clearing selection and refreshing timers (`RULE-027`).
+    pub(super) fn send_terminal_key_event(
+        &mut self,
+        event: &TerminalKeyEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let input = &event.input;
         let now_ms = self.elapsed_ms();
         self.runtime.set_timestamp_ms(now_ms);
         if self.focused_terminal_role(cx) == TerminalPaneRole::Helper {
             let Some(helper_id) = self.pane_session_id(TerminalPaneRole::Helper) else {
                 return;
             };
-            match self.runtime.send_key_to_session(helper_id, input) {
+            match self.runtime.send_key_event_to_session(helper_id, event) {
                 Ok(written) if written > 0 => {
                     let cleared_error = self.last_error.take().is_some();
                     let cleared_selection = self.helper_terminal_pane.update(cx, |pane, _| {
@@ -2126,7 +2529,14 @@ impl CockpitShell {
             .active_session_id()
             .and_then(|id| self.runtime.controller().session(id))
             .map(|session| session.title.clone());
-        match self.runtime.send_key_to_active(input) {
+        let send_result = match self.runtime.controller().active_session_id() {
+            Some(active_id) => self
+                .runtime
+                .send_key_event_to_session(active_id, event)
+                .map(|written| written > 0),
+            None => Ok(false),
+        };
+        match send_result {
             Ok(true) => {
                 let title_changed = self
                     .runtime
@@ -2355,6 +2765,36 @@ impl CockpitShell {
             return true;
         }
 
+        if is_toggle_system_monitor_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+        ) {
+            self.toggle_system_monitor(window, cx);
+            return true;
+        }
+
+        if is_paste_plain_text_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+        ) {
+            if !self.center_webview.is_terminal() && !self.is_docked_helper_focused(cx) {
+                return false;
+            }
+            let role = self.focused_terminal_role(cx);
+            self.paste_clipboard_to_pane_with_mode(role, true, window, cx);
+            return true;
+        }
+
         if is_toggle_session_tracker_shortcut(
             key,
             KeyModifiers {
@@ -2414,9 +2854,6 @@ impl CockpitShell {
             }
             match shortcut {
                 PlainCommandShortcut::NewSession => self.spawn_new_session(window, cx),
-                PlainCommandShortcut::ToggleSystemMonitor => {
-                    self.toggle_system_monitor(window, cx);
-                }
                 PlainCommandShortcut::CloseSession => match resolve_cmd_w_target(
                     self.center_webview.active_view(),
                     self.runtime.controller().active_session_id(),
@@ -2432,8 +2869,9 @@ impl CockpitShell {
                 PlainCommandShortcut::CyclePanelLayout => {
                     self.cycle_panel_layout_panels(window, cx);
                 }
-                PlainCommandShortcut::ToggleTicketsKanban => {
-                    self.toggle_tickets_kanban(window, cx);
+                PlainCommandShortcut::ClearScrollback => {
+                    let role = self.focused_terminal_role(cx);
+                    self.clear_pane_scrollback(role, cx);
                 }
                 PlainCommandShortcut::SelectAll => {
                     let role = self.focused_terminal_role(cx);

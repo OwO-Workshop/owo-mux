@@ -165,21 +165,23 @@ fn session_switch_shortcuts_wrap_and_plain_arrows_forward_to_active_pty() -> Res
     Ok(())
 }
 
-/// Verifies `Cmd+Shift+V` resolves as the ambient sliver toggle while `Cmd+V`, plain `v`, and other chords do not.
+/// Verifies `Cmd+Option+V` resolves as the ambient sliver toggle while `Cmd+Shift+V`, `Cmd+V`, plain `v`, and other chords do not.
 #[test]
-fn ambient_toggle_shortcut_matches_only_cmd_shift_v() {
-    let cmd_shift = key_modifiers(true, false, false, true);
-    assert!(resolve_ambient_toggle_shortcut("v", cmd_shift));
-    assert!(resolve_ambient_toggle_shortcut("V", cmd_shift));
+fn ambient_toggle_shortcut_matches_only_cmd_option_v() {
+    let cmd_opt = key_modifiers(true, false, true, false);
+    assert!(resolve_ambient_toggle_shortcut("v", cmd_opt));
+    assert!(resolve_ambient_toggle_shortcut("V", cmd_opt));
+    assert!(resolve_ambient_toggle_shortcut("√", cmd_opt));
 
     let rejected = [
         ("v", key_modifiers(false, false, false, false)),
         ("v", key_modifiers(true, false, false, false)),
-        ("v", key_modifiers(true, true, false, true)),
+        ("v", key_modifiers(true, false, false, true)),
+        ("v", key_modifiers(true, true, true, false)),
         ("v", key_modifiers(true, false, true, true)),
-        ("v", key_modifiers(false, false, false, true)),
-        ("a", cmd_shift),
-        ("t", cmd_shift),
+        ("v", key_modifiers(false, false, true, false)),
+        ("a", cmd_opt),
+        ("t", cmd_opt),
     ];
     for (key, modifiers) in rejected {
         assert!(
@@ -1531,19 +1533,22 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
         resolve_plain_command_shortcut("n", cmd_only),
         Some(PlainCommandShortcut::NewSession)
     );
-    assert_eq!(
-        resolve_plain_command_shortcut("s", cmd_only),
-        Some(PlainCommandShortcut::ToggleSystemMonitor)
-    );
-    assert_eq!(
-        resolve_plain_command_shortcut("S", cmd_only),
-        Some(PlainCommandShortcut::ToggleSystemMonitor)
-    );
+    // Plain Cmd+S (Save) and Cmd+M (Minimize) are un-hijacked for native macOS behavior.
+    assert_eq!(resolve_plain_command_shortcut("s", cmd_only), None);
+    assert_eq!(resolve_plain_command_shortcut("S", cmd_only), None);
     assert_eq!(resolve_plain_command_shortcut("s", cmd_shift), None);
     assert_eq!(
         resolve_plain_command_shortcut("s", key_modifiers(false, false, false, false)),
         None
     );
+    let cmd_opt = key_modifiers(true, false, true, false);
+    assert!(is_toggle_system_monitor_shortcut("s", cmd_opt));
+    assert!(is_toggle_system_monitor_shortcut("S", cmd_opt));
+    assert!(is_toggle_system_monitor_shortcut("ß", cmd_opt));
+    assert!(!is_toggle_system_monitor_shortcut("s", cmd_only));
+    assert!(is_paste_plain_text_shortcut("v", cmd_shift));
+    assert!(is_paste_plain_text_shortcut("V", cmd_shift));
+    assert!(!is_paste_plain_text_shortcut("v", cmd_only));
 
     assert!(is_toggle_session_tracker_shortcut("s", cmd_shift));
     assert!(is_toggle_session_tracker_shortcut("S", cmd_shift));
@@ -1562,19 +1567,16 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
     ));
     assert!(!is_toggle_session_tracker_shortcut("m", cmd_shift));
 
-    assert!(is_toggle_borderless_fullscreen_shortcut("f", cmd_shift));
-    assert!(is_toggle_borderless_fullscreen_shortcut("F", cmd_shift));
-    assert!(!is_toggle_borderless_fullscreen_shortcut("f", cmd_only));
+    assert!(is_toggle_borderless_fullscreen_shortcut("enter", cmd_opt));
+    assert!(is_toggle_borderless_fullscreen_shortcut("return", cmd_opt));
+    assert!(!is_toggle_borderless_fullscreen_shortcut("f", cmd_shift));
+    assert!(!is_toggle_borderless_fullscreen_shortcut("enter", cmd_only));
     assert!(!is_toggle_borderless_fullscreen_shortcut(
-        "f",
-        key_modifiers(true, true, false, false)
+        "enter",
+        key_modifiers(true, true, true, false)
     ));
     assert!(!is_toggle_borderless_fullscreen_shortcut(
-        "f",
-        key_modifiers(true, true, false, true)
-    ));
-    assert!(!is_toggle_borderless_fullscreen_shortcut(
-        "f",
+        "enter",
         key_modifiers(true, false, true, true)
     ));
 
@@ -1729,15 +1731,18 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
         Some(PlainCommandShortcut::CyclePanelLayout)
     );
     assert_eq!(resolve_plain_command_shortcut("b", cmd_shift), None);
-    assert_eq!(
-        resolve_plain_command_shortcut("m", cmd_only),
-        Some(PlainCommandShortcut::ToggleTicketsKanban)
-    );
-    assert_eq!(
-        resolve_plain_command_shortcut("M", cmd_only),
-        Some(PlainCommandShortcut::ToggleTicketsKanban)
-    );
+    // Plain Cmd+M is un-hijacked for macOS Minimize; Cmd+K clears terminal scrollback.
+    assert_eq!(resolve_plain_command_shortcut("m", cmd_only), None);
+    assert_eq!(resolve_plain_command_shortcut("M", cmd_only), None);
     assert_eq!(resolve_plain_command_shortcut("m", cmd_shift), None);
+    assert_eq!(
+        resolve_plain_command_shortcut("k", cmd_only),
+        Some(PlainCommandShortcut::ClearScrollback)
+    );
+    assert_eq!(
+        resolve_plain_command_shortcut("K", cmd_only),
+        Some(PlainCommandShortcut::ClearScrollback)
+    );
     assert_eq!(
         resolve_plain_command_shortcut("a", cmd_only),
         Some(PlainCommandShortcut::SelectAll)
@@ -1756,6 +1761,7 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
     );
 
     for edit_shortcut in [
+        PlainCommandShortcut::ClearScrollback,
         PlainCommandShortcut::SelectAll,
         PlainCommandShortcut::Copy,
         PlainCommandShortcut::Cut,
@@ -1784,10 +1790,8 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
     // Non-edit cockpit shortcuts remain active even while viewing a Center Stage WKWebView.
     for nav_shortcut in [
         PlainCommandShortcut::NewSession,
-        PlainCommandShortcut::ToggleSystemMonitor,
         PlainCommandShortcut::CloseSession,
         PlainCommandShortcut::CyclePanelLayout,
-        PlainCommandShortcut::ToggleTicketsKanban,
     ] {
         assert!(!should_defer_plain_command_shortcut_to_webview(
             nav_shortcut,
@@ -5987,20 +5991,93 @@ fn sync_drop_bridge_acceptance_updates_terminal_and_helper_flags_without_shell_c
 }
 
 #[test]
-fn decide_clipboard_paste_prioritizes_file_urls_over_plain_text_and_image_fallback() {
+fn decide_clipboard_paste_prioritizes_file_urls_browser_images_and_shift_plain_text() {
     let photo = PathBuf::from("/Users/tester/Pictures/screenshot.png");
     assert_eq!(
-        decide_clipboard_paste(vec![photo.clone()], Some("screenshot.png".to_string())),
-        ClipboardPasteDecision::FileUrls(vec![photo])
+        decide_clipboard_paste(
+            vec![photo.clone()],
+            Some("screenshot.png".to_string()),
+            false,
+            false,
+        ),
+        ClipboardPasteDecision::FileUrls(vec![photo.clone()])
+    );
+    // Browser "Copy Image": prefer image over accompanying URL/alt text on Cmd+V.
+    assert_eq!(
+        decide_clipboard_paste(
+            Vec::new(),
+            Some("https://example.com/pic.png".to_string()),
+            true,
+            false,
+        ),
+        ClipboardPasteDecision::ImageFallback {
+            fallback_text: Some("https://example.com/pic.png".to_string()),
+        }
+    );
+    // Cmd+Shift+V forces plain text even when file URLs or images are on the pasteboard.
+    assert_eq!(
+        decide_clipboard_paste(
+            vec![photo],
+            Some("https://example.com/pic.png".to_string()),
+            true,
+            true,
+        ),
+        ClipboardPasteDecision::PlainText("https://example.com/pic.png".to_string())
     );
     assert_eq!(
-        decide_clipboard_paste(Vec::new(), Some("echo hi".to_string())),
+        decide_clipboard_paste(Vec::new(), Some("echo hi".to_string()), false, false),
         ClipboardPasteDecision::PlainText("echo hi".to_string())
     );
     assert_eq!(
-        decide_clipboard_paste(Vec::new(), None),
-        ClipboardPasteDecision::ImageFallback
+        decide_clipboard_paste(Vec::new(), None, false, false),
+        ClipboardPasteDecision::ImageFallback {
+            fallback_text: None,
+        }
     );
+
+    // UTI priority checks for browser copied images vs rich text.
+    assert!(should_prefer_pasteboard_image_over_text(&[
+        "public.png".into(),
+        "public.utf8-plain-text".into(),
+    ]));
+    assert!(should_prefer_pasteboard_image_over_text(&[
+        "public.utf8-plain-text".into(),
+        "public.html".into(),
+        "public.tiff".into(),
+    ]));
+    assert!(!should_prefer_pasteboard_image_over_text(&[
+        "public.utf8-plain-text".into(),
+        "public.rtf".into(),
+        "public.tiff".into(),
+    ]));
+    assert!(!should_prefer_pasteboard_image_over_text(&[
+        "public.utf8-plain-text".into(),
+    ]));
+}
+
+#[test]
+fn ime_delegated_keystroke_gate_passes_printable_and_dead_keys_only() {
+    let plain = key_modifiers(false, false, false, false);
+    let shift = key_modifiers(false, false, false, true);
+    let ctrl = key_modifiers(false, true, false, false);
+    let opt = key_modifiers(false, false, true, false);
+    let cmd = key_modifiers(true, false, false, false);
+
+    assert!(is_ime_delegated_keystroke("a", plain, true, 0));
+    assert!(is_ime_delegated_keystroke("A", shift, true, 0));
+    assert!(is_ime_delegated_keystroke("e", opt, false, 0));
+    assert!(!is_ime_delegated_keystroke("e", opt, true, 0));
+    assert!(!is_ime_delegated_keystroke("c", ctrl, true, 0));
+    assert!(!is_ime_delegated_keystroke("v", cmd, true, 0));
+    assert!(!is_ime_delegated_keystroke("enter", plain, true, 0));
+    assert!(!is_ime_delegated_keystroke("backspace", plain, true, 0));
+    assert!(!is_ime_delegated_keystroke("up", plain, true, 0));
+    assert!(!is_ime_delegated_keystroke(
+        "a",
+        plain,
+        true,
+        owo_mux_core::KITTY_FLAG_REPORT_ALL_KEYS
+    ));
 }
 
 #[test]

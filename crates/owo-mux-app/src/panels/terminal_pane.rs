@@ -1,12 +1,14 @@
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, FocusHandle, Focusable, MouseButton, Pixels,
-    Point, Render, ScrollDelta, ScrollWheelEvent, Size, Subscription, Task, WeakEntity, Window,
-    canvas, div, prelude::*, px, rgb,
+    AnyElement, App, Bounds, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
+    FocusHandle, Focusable, MouseButton, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
+    Size, Subscription, Task, UTF16Selection, WeakEntity, Window, canvas, div, point, prelude::*,
+    px, rgb, size,
 };
 use owo_mux_core::{
     CockpitController, SessionId, SmartCopyTarget, TerminalBackend, TerminalLinkSpan,
@@ -86,8 +88,22 @@ impl TerminalPaneRole {
     }
 }
 
-/// Edge row read for `(above, viewport position)`; `None` inside when no row exists past that edge.
-pub(crate) type CachedEdgeRow = ((bool, TerminalScrollback), Option<Arc<TerminalSnapshot>>);
+/// Edge row read for `(session_id, above, viewport position)`; `None` inside when no row exists past that edge.
+pub(crate) type CachedEdgeRow = (
+    (SessionId, bool, TerminalScrollback),
+    Option<Arc<TerminalSnapshot>>,
+);
+
+/// Self-invalidating viewport anchor for `PaneScrollState`; any session, grid, font, or non-wheel viewport change clears sub-row offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScrollAnchor {
+    pub(crate) session_id: SessionId,
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+    pub(crate) line_height_bits: u32,
+    pub(crate) viewport_top: u64,
+    pub(crate) at_bottom: bool,
+}
 
 /// Prepaint's smooth-scroll result: the pixel offset, the edge row it reveals, and the selection projected onto it.
 pub(crate) struct PreparedSmoothScroll {
@@ -108,27 +124,37 @@ pub(crate) fn viewport_moved_without_wheel(
     previous.is_some_and(|(top, at_bottom)| top != current.0 && !(at_bottom && current.1))
 }
 
-/// Per-pane trackpad smooth-scroll remainder, precision flag, edge-row cache, and anchor tracker.
+/// Self-invalidating per-pane trackpad smooth-scroll remainder, precision flag, session-keyed edge-row cache, and anchor.
 #[derive(Debug, Default)]
-pub(crate) struct TerminalScrollController {
+pub(crate) struct PaneScrollState {
     /// Sub-line vertical scroll remainder carried across high-resolution macOS trackpad wheel events.
     pub(crate) pixel_remainder: f32,
     /// `true` while `pixel_remainder` may paint as a pixel offset: trackpad (pixel) deltas outside mouse reporting.
     pub(crate) remainder_is_precise: bool,
-    /// Row past the viewport edge revealed by the painted offset, keyed by edge (`true`: above) and viewport position.
+    /// Row past the viewport edge revealed by the painted offset, keyed by `(session_id, above, viewport_position)`.
     /// A row below can sit in the active area, so a snapshot refetch drops it; rows above are settled scrollback.
     pub(crate) smooth_scroll_edge: Option<CachedEdgeRow>,
-    /// Viewport top and live-bottom state the remainder was last painted against; `None` after a wheel event.
-    pub(crate) smooth_scroll_anchor: Option<(u64, bool)>,
+    /// Session, grid geometry, line height, and viewport position the remainder was last painted against.
+    pub(crate) anchor: Option<ScrollAnchor>,
+    /// `true` right after a wheel event so the next prepaint accepts the new `viewport_top` without invalidating.
+    wheel_updated_viewport: bool,
+    /// Session that received the most recent wheel event, guarding against session switches before prepaint.
+    wheel_session_id: Option<SessionId>,
 }
 
-impl TerminalScrollController {
+/// Compatibility alias for `PaneScrollState` used in unit tests.
+#[cfg(test)]
+pub(crate) type TerminalScrollController = PaneScrollState;
+
+impl PaneScrollState {
     /// Resets all smooth-scroll state to whole-row alignment (e.g. on session switch or respawn).
     pub(crate) fn reset(&mut self) {
         self.pixel_remainder = 0.0;
         self.remainder_is_precise = false;
         self.smooth_scroll_edge = None;
-        self.smooth_scroll_anchor = None;
+        self.anchor = None;
+        self.wheel_updated_viewport = false;
+        self.wheel_session_id = None;
     }
 
     /// Drops any cached below-viewport edge row on snapshot refresh while preserving settled scrollback rows above.
@@ -136,22 +162,38 @@ impl TerminalScrollController {
         self.smooth_scroll_edge = self
             .smooth_scroll_edge
             .take()
-            .filter(|((above, _), _)| *above);
+            .filter(|((_, above, _), _)| *above);
     }
 
-    /// Records the remainder and precision from a scroll-wheel event and clears the non-wheel movement anchor.
+    /// Records the remainder and precision from a scroll-wheel event and marks the next prepaint as wheel-driven.
     pub(crate) fn record_wheel(&mut self, remainder: f32, is_precise: bool) {
         self.pixel_remainder = remainder;
         self.remainder_is_precise = is_precise;
-        self.smooth_scroll_anchor = None;
+        self.wheel_updated_viewport = true;
+    }
+
+    /// Records a scroll-wheel event scoped to `session_id` so a session switch before prepaint self-invalidates.
+    pub(crate) fn record_wheel_for_session(
+        &mut self,
+        session_id: SessionId,
+        remainder: f32,
+        is_precise: bool,
+    ) {
+        if self.wheel_session_id.is_some_and(|prev| prev != session_id) {
+            self.smooth_scroll_edge = None;
+            self.anchor = None;
+        }
+        self.wheel_session_id = Some(session_id);
+        self.record_wheel(remainder, is_precise);
     }
 
     /// Resolves the trackpad scroll remainder into the pixel offset and revealed edge row to paint.
-    /// Pins to whole rows for wheel deltas, mouse reporting, non-wheel jumps, and edges with no row past them.
+    /// Self-invalidates on session, grid size, line height, or non-wheel viewport jumps.
     pub(crate) fn resolve_smooth_scroll_frame<FBottom, FEdge>(
         &mut self,
         session_id: Option<SessionId>,
         snapshot: Option<&TerminalSnapshot>,
+        line_height_px: f32,
         selection: &TerminalSelectionState,
         is_viewport_at_bottom: FBottom,
         read_edge_row: FEdge,
@@ -165,17 +207,47 @@ impl TerminalScrollController {
             return None;
         }
         let (session_id, snapshot) = (session_id?, snapshot?);
-        let at_bottom = is_viewport_at_bottom(session_id)?;
-        let anchor = (snapshot.scrollback.viewport_top, at_bottom);
-        if viewport_moved_without_wheel(self.smooth_scroll_anchor.replace(anchor), anchor) {
-            self.pixel_remainder = 0.0;
+        if self.wheel_session_id.is_some_and(|sid| sid != session_id) {
+            self.reset();
             return None;
         }
-        let key = (offset_px > 0.0, snapshot.scrollback);
+        let at_bottom = is_viewport_at_bottom(session_id)?;
+        let current = ScrollAnchor {
+            session_id,
+            cols: snapshot.cols,
+            rows: snapshot.rows,
+            line_height_bits: line_height_px.to_bits(),
+            viewport_top: snapshot.scrollback.viewport_top,
+            at_bottom,
+        };
+        let wheel_driven = std::mem::take(&mut self.wheel_updated_viewport);
+        if let Some(prev) = self.anchor {
+            let geometry_or_session_changed = prev.session_id != current.session_id
+                || prev.cols != current.cols
+                || prev.rows != current.rows
+                || prev.line_height_bits != current.line_height_bits;
+            if geometry_or_session_changed {
+                self.reset();
+                self.anchor = Some(current);
+                return None;
+            }
+            if !wheel_driven
+                && viewport_moved_without_wheel(
+                    Some((prev.viewport_top, prev.at_bottom)),
+                    (current.viewport_top, current.at_bottom),
+                )
+            {
+                self.pixel_remainder = 0.0;
+                self.anchor = Some(current);
+                return None;
+            }
+        }
+        self.anchor = Some(current);
+        let key = (session_id, offset_px > 0.0, snapshot.scrollback);
         let edge_row = match &self.smooth_scroll_edge {
             Some((cached_key, row)) if *cached_key == key => row.clone(),
             _ => {
-                let row = read_edge_row(session_id, key.0, snapshot);
+                let row = read_edge_row(session_id, key.1, snapshot);
                 self.smooth_scroll_edge = Some((key, row.clone()));
                 row
             }
@@ -257,7 +329,7 @@ pub(crate) struct TerminalPane {
     shell: WeakEntity<CockpitShell>,
     focus_handle: FocusHandle,
     is_focused: bool,
-    pub(crate) scroll: TerminalScrollController,
+    pub(crate) scroll: PaneScrollState,
     pub(crate) selection: TerminalSelectionState,
     pub(crate) shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
     pub(crate) cached_snapshot: Option<Arc<TerminalSnapshot>>,
@@ -270,6 +342,12 @@ pub(crate) struct TerminalPane {
     pub(crate) drag_autoscroll: Option<DragAutoscroll>,
     pub(crate) mouse_reports: MouseReportCoalescer,
     pub(crate) mouse_flush_task: Option<Task<()>>,
+    /// Active macOS IME composition text (`setMarkedText`), painted inline underlined at the cursor cell.
+    pub(crate) ime_marked_text: Option<String>,
+    /// Selected UTF-16 range inside `ime_marked_text` reported back to AppKit `NSTextInputClient`.
+    pub(crate) ime_selected_range_utf16: Option<Range<usize>>,
+    /// Window-coordinate bounds of the active cursor cell for anchoring IME candidate / press-and-hold popovers.
+    pub(crate) last_cursor_cell_bounds: Option<Bounds<Pixels>>,
     _focus_subscription: Subscription,
     _blur_subscription: Subscription,
 }
@@ -303,6 +381,8 @@ impl TerminalPane {
             pane.cursor_blink_next_toggle_ms = None;
             pane.cursor_blink_visible = true;
             pane.hovered_link = None;
+            pane.ime_marked_text = None;
+            pane.ime_selected_range_utf16 = None;
             cx.notify();
             let shell_weak = shell_for_blur.clone();
             cx.defer(move |cx| {
@@ -318,7 +398,7 @@ impl TerminalPane {
             shell,
             focus_handle,
             is_focused: false,
-            scroll: TerminalScrollController::default(),
+            scroll: PaneScrollState::default(),
             selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             cached_snapshot: None,
@@ -331,6 +411,9 @@ impl TerminalPane {
             drag_autoscroll: None,
             mouse_reports: MouseReportCoalescer::default(),
             mouse_flush_task: None,
+            ime_marked_text: None,
+            ime_selected_range_utf16: None,
+            last_cursor_cell_bounds: None,
             _focus_subscription: focus_subscription,
             _blur_subscription: blur_subscription,
         }
@@ -398,6 +481,165 @@ impl TerminalPane {
         self.scroll.reset();
         self.hovered_link = None;
         self.drag_autoscroll = None;
+        self.ime_marked_text = None;
+        self.ime_selected_range_utf16 = None;
+    }
+
+    /// Returns `true` while an active macOS IME / dead-key / press-and-hold composition owns keystrokes.
+    pub(crate) fn has_ime_marked_text(&self) -> bool {
+        self.ime_marked_text
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+    }
+}
+
+/// Converts a UTF-16 code-unit offset inside `text` to the nearest valid UTF-8 byte offset.
+fn utf16_offset_to_utf8(text: &str, offset_utf16: usize) -> usize {
+    let mut utf16_seen = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if utf16_seen >= offset_utf16 {
+            return byte_idx;
+        }
+        utf16_seen += ch.len_utf16();
+    }
+    text.len()
+}
+
+impl EntityInputHandler for TerminalPane {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let marked = self.ime_marked_text.as_deref()?;
+        let len_utf16 = marked.encode_utf16().count();
+        let clamped_start = range.start.min(len_utf16);
+        let clamped_end = range.end.min(len_utf16).max(clamped_start);
+        *adjusted_range = Some(clamped_start..clamped_end);
+        let start_byte = utf16_offset_to_utf8(marked, clamped_start);
+        let end_byte = utf16_offset_to_utf8(marked, clamped_end);
+        Some(marked[start_byte..end_byte].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        if let Some(marked) = self.ime_marked_text.as_deref() {
+            let len_utf16 = marked.encode_utf16().count();
+            let range = self
+                .ime_selected_range_utf16
+                .clone()
+                .map(|r| {
+                    let start = r.start.min(len_utf16);
+                    let end = r.end.min(len_utf16).max(start);
+                    start..end
+                })
+                .unwrap_or(len_utf16..len_utf16);
+            Some(UTF16Selection {
+                range,
+                reversed: false,
+            })
+        } else {
+            Some(UTF16Selection {
+                range: 0..0,
+                reversed: false,
+            })
+        }
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let marked = self.ime_marked_text.as_deref()?;
+        let len_utf16 = marked.encode_utf16().count();
+        (len_utf16 > 0).then_some(0..len_utf16)
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_text.take().is_some() || self.ime_selected_range_utf16.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_text = None;
+        self.ime_selected_range_utf16 = None;
+        if !text.is_empty() {
+            let role = self.role;
+            let committed = text.to_string();
+            let shell_weak = self.shell.clone();
+            cx.defer(move |cx| {
+                if let Some(shell_entity) = shell_weak.upgrade() {
+                    shell_entity.update(cx, |shell, shell_cx| {
+                        shell.commit_pane_ime_text(role, &committed, shell_cx);
+                    });
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if new_text.is_empty() {
+            self.ime_marked_text = None;
+            self.ime_selected_range_utf16 = None;
+        } else {
+            let len_utf16 = new_text.encode_utf16().count();
+            self.ime_marked_text = Some(new_text.to_string());
+            self.ime_selected_range_utf16 = Some(new_selected_range.unwrap_or(len_utf16..len_utf16));
+        }
+        cx.notify();
+        let role = self.role;
+        let shell_weak = self.shell.clone();
+        cx.defer(move |cx| {
+            if let Some(shell_entity) = shell_weak.upgrade() {
+                shell_entity.update(cx, |shell, shell_cx| {
+                    shell.notify_panels(role.dirty_mask(), shell_cx);
+                });
+            }
+        });
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        self.last_cursor_cell_bounds.or(Some(Bounds {
+            origin: element_bounds.origin,
+            size: size(px(INITIAL_CELL_WIDTH_PX as f32), px(19.0)),
+        }))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
@@ -425,7 +667,11 @@ impl Render for TerminalPane {
             .flatten();
         let hovered_link_for_paint = hovered_link.clone();
         let hovered_link_active = hovered_link.is_some();
+        let ime_marked_text_for_paint = self.ime_marked_text.clone();
         let shaped_row_cache = Rc::clone(&self.shaped_row_cache);
+        let focus_handle_for_input = self.focus_handle.clone();
+        let pane_entity_for_input = cx.entity();
+        let register_ime_handler = is_focused && !props.has_open_overlay;
 
         let shell_for_prepaint = self.shell.clone();
         let terminal_surface = canvas(
@@ -437,6 +683,13 @@ impl Render for TerminalPane {
                 })
             },
             move |bounds, prepaint, window, cx| {
+                if register_ime_handler {
+                    window.handle_input(
+                        &focus_handle_for_input,
+                        ElementInputHandler::new(bounds, pane_entity_for_input.clone()),
+                        cx,
+                    );
+                }
                 let Some(prepaint) = prepaint else {
                     return;
                 };
@@ -466,6 +719,7 @@ impl Render for TerminalPane {
                             .map(|active| (active, selection_colors)),
                         hovered_link_for_paint.as_ref(),
                         smooth_scroll,
+                        ime_marked_text_for_paint.as_deref(),
                         active_cache,
                         window,
                         cx,
@@ -781,6 +1035,7 @@ impl CockpitShell {
             let smooth_scroll = pane.scroll.resolve_smooth_scroll_frame(
                 Some(session_id),
                 snapshot.as_deref(),
+                line_height_px,
                 &pane.selection,
                 |sid| match self.runtime.terminal(sid)?.is_viewport_at_bottom() {
                     Ok(at_bottom) => Some(at_bottom),
@@ -793,8 +1048,21 @@ impl CockpitShell {
                 },
                 |sid, above, snap| self.read_viewport_edge_row(sid, above, snap),
             );
-            pane.selection
-                .set_scroll_offset_px(smooth_scroll.as_ref().map_or(0.0, |frame| frame.offset_px));
+            let scroll_offset_px = smooth_scroll.as_ref().map_or(0.0, |frame| frame.offset_px);
+            pane.selection.set_scroll_offset_px(scroll_offset_px);
+            pane.last_cursor_cell_bounds = snapshot.as_deref().map(|snap| {
+                let cursor_col = snap.cursor.col.min(snap.cols.saturating_sub(1));
+                let cursor_row = snap.cursor.row.min(snap.rows.saturating_sub(1));
+                Bounds {
+                    origin: point(
+                        bounds.origin.x + px(padding_x_px) + cell_width * f32::from(cursor_col),
+                        bounds.origin.y
+                            + px(padding_y_px + scroll_offset_px)
+                            + px(line_height_px * f32::from(cursor_row)),
+                    ),
+                    size: size(cell_width, px(line_height_px)),
+                }
+            });
             (snapshot, selection, smooth_scroll)
         });
         let snapshot = if role == TerminalPaneRole::Center {
@@ -849,7 +1117,8 @@ impl CockpitShell {
                 );
                 let is_precise =
                     matches!(event.delta, ScrollDelta::Pixels(_)) && !mouse_tracking_wheel;
-                pane.scroll.record_wheel(remainder, is_precise);
+                pane.scroll
+                    .record_wheel_for_session(session_id, remainder, is_precise);
                 (delta_lines, painted_offset_px, is_precise)
             });
 
@@ -898,7 +1167,7 @@ impl CockpitShell {
             return;
         }
 
-        if !mouse_tracking {
+        if !mouse_tracking && !event.modifiers.shift {
             match self.runtime.send_alt_scroll_to_session(session_id, delta_lines) {
                 Ok(true) => {
                     self.last_error = None;
@@ -1301,25 +1570,92 @@ mod tests {
 
     #[test]
     fn terminal_scroll_controller_resets_and_prunes_below_edge_cache() {
-        let mut scroll = TerminalScrollController::default();
-        scroll.record_wheel(6.5, true);
+        let sid_a = SessionId::new(1);
+        let sid_b = SessionId::new(2);
+        let mut scroll = PaneScrollState::default();
+        scroll.record_wheel_for_session(sid_a, 6.5, true);
         assert_eq!(scroll.pixel_remainder, 6.5);
         assert!(scroll.remainder_is_precise);
-        assert!(scroll.smooth_scroll_anchor.is_none());
+        assert!(scroll.anchor.is_none());
 
-        scroll.smooth_scroll_edge = Some(((false, TerminalScrollback::default()), None));
+        scroll.smooth_scroll_edge = Some(((sid_a, false, TerminalScrollback::default()), None));
         scroll.prune_below_edge_cache();
         assert!(scroll.smooth_scroll_edge.is_none());
 
-        scroll.smooth_scroll_edge = Some(((true, TerminalScrollback::default()), None));
+        scroll.smooth_scroll_edge = Some(((sid_a, true, TerminalScrollback::default()), None));
         scroll.prune_below_edge_cache();
         assert!(scroll.smooth_scroll_edge.is_some());
+
+        // Self-invalidation on session switch prevents cross-session edge bleed.
+        scroll.smooth_scroll_edge = None;
+        let snap_a = TerminalSnapshot::blank(80, 24);
+        let snap_b = TerminalSnapshot::blank(80, 24);
+        let selection = TerminalSelectionState::new(8.0);
+        let edge_a = Arc::new(TerminalSnapshot::blank(80, 1));
+        let first = scroll.resolve_smooth_scroll_frame(
+            Some(sid_a),
+            Some(&snap_a),
+            19.0,
+            &selection,
+            |_| Some(false),
+            |_, _, _| Some(Arc::clone(&edge_a)),
+        );
+        assert!(first.is_some());
+        let switched = scroll.resolve_smooth_scroll_frame(
+            Some(sid_b),
+            Some(&snap_b),
+            19.0,
+            &selection,
+            |_| Some(false),
+            |_, _, _| Some(Arc::clone(&edge_a)),
+        );
+        assert!(switched.is_none());
+        assert_eq!(scroll.pixel_remainder, 0.0);
+
+        // Self-invalidation on grid resize or line-height change.
+        scroll.record_wheel_for_session(sid_a, 4.0, true);
+        assert!(
+            scroll
+                .resolve_smooth_scroll_frame(
+                    Some(sid_a),
+                    Some(&snap_a),
+                    19.0,
+                    &selection,
+                    |_| Some(false),
+                    |_, _, _| Some(Arc::clone(&edge_a)),
+                )
+                .is_some()
+        );
+        let resized = TerminalSnapshot::blank(100, 30);
+        assert!(
+            scroll
+                .resolve_smooth_scroll_frame(
+                    Some(sid_a),
+                    Some(&resized),
+                    19.0,
+                    &selection,
+                    |_| Some(false),
+                    |_, _, _| Some(Arc::clone(&edge_a)),
+                )
+                .is_none()
+        );
 
         scroll.reset();
         assert_eq!(scroll.pixel_remainder, 0.0);
         assert!(!scroll.remainder_is_precise);
         assert!(scroll.smooth_scroll_edge.is_none());
-        assert!(scroll.smooth_scroll_anchor.is_none());
+        assert!(scroll.anchor.is_none());
+    }
+
+    #[test]
+    fn utf16_offset_conversion_handles_ascii_cjk_and_surrogate_pairs() {
+        let text = "a日😀z";
+        assert_eq!(utf16_offset_to_utf8(text, 0), 0);
+        assert_eq!(utf16_offset_to_utf8(text, 1), 1);
+        assert_eq!(utf16_offset_to_utf8(text, 2), 4);
+        assert_eq!(utf16_offset_to_utf8(text, 4), 8);
+        assert_eq!(utf16_offset_to_utf8(text, 5), 9);
+        assert_eq!(utf16_offset_to_utf8(text, 99), text.len());
     }
 
     #[test]

@@ -44,13 +44,14 @@ pub(super) fn resolve_next_theme_state(
     })
 }
 
-/// Returns `true` when `key` and `modifiers` match the `Cmd+Shift+V` ambient sliver toggle shortcut.
+/// Returns `true` when `key` and `modifiers` match the `Cmd+Option+V` ambient sliver toggle shortcut.
+/// Option+V produces `√` on macOS US layouts, so accept both `v` and `√`.
 pub(super) fn resolve_ambient_toggle_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     modifiers.platform
-        && modifiers.shift
+        && modifiers.alt
         && !modifiers.control
-        && !modifiers.alt
-        && key.eq_ignore_ascii_case("v")
+        && !modifiers.shift
+        && (key.eq_ignore_ascii_case("v") || key == "√")
 }
 
 impl CockpitShell {

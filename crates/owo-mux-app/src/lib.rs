@@ -253,7 +253,7 @@ pub fn launch_app() {
 
 /// Launches the native macOS GPUI OwO Mux desktop window with explicit `LaunchOptions`.
 ///
-/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+K`, `Cmd+M` / `Cmd+Shift+K`, `Cmd+S`, `Cmd+Shift+0`), opens a centered
+/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+Shift+P`, `Cmd+Shift+K`, `Cmd+Option+S`, `Cmd+Shift+0`), opens a centered
 /// `CockpitShell` window, hooks
 /// `sessions.json` persistence, `tmux -C` client detach, remote artifact cache cleanup, and
 /// `control.sock` cleanup on app quit, and exits if window creation fails.
@@ -274,10 +274,9 @@ pub fn launch_app_with_options(options: LaunchOptions) {
         cx.bind_keys([
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", QuitApp, None),
-            KeyBinding::new("cmd-k", ToggleCommandPalette, None),
-            KeyBinding::new("cmd-m", ToggleTicketsKanban, None),
+            KeyBinding::new("cmd-shift-p", ToggleCommandPalette, None),
             KeyBinding::new("cmd-shift-k", ToggleTicketsKanban, None),
-            KeyBinding::new("cmd-s", ToggleSystemMonitor, None),
+            KeyBinding::new("cmd-alt-s", ToggleSystemMonitor, None),
             KeyBinding::new("cmd-shift-0", ResetLayout, None),
             // Scoped to an inactive context so GPUI populates NSMenuItem key equivalents (`Cmd+X/C/V/A`)
             // without its own keymap swallowing chords before CockpitShell or AppKit's WKWebView responder chain.

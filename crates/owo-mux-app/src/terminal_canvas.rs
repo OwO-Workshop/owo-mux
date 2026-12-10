@@ -2110,8 +2110,9 @@ pub fn clamp_menu_origin(
 
 /// Paints a `TerminalSnapshot` directly onto the GPUI Metal scene graph inside a strict clip mask.
 ///
-/// With `smooth_scroll`, the grid paints `offset_px` off its whole-row spot inside the rows' text area, and the revealed
-/// edge row paints with zero vertical padding so its background fill covers only that row, never the grid.
+/// With `smooth_scroll`, renders the shifted viewport grid AND the overscan edge row in a single
+/// Pass 1 + Pass 2 (`shaped_cache.begin_frame()` is called once per frame), clipped to the rows'
+/// text area so partial rows never bleed into vertical padding.
 ///
 /// Uses an L1-resident `4 x 94` ASCII direct-glyph table for pure ASCII rows (zero CoreText shaping,
 /// zero space `paint_glyph` calls), trims blank spans with reusable scratch buffers for non-ASCII
@@ -2129,25 +2130,44 @@ pub fn paint_terminal_snapshot(
     selection: Option<(TerminalSelection, TerminalSelectionColors)>,
     hovered_link: Option<&TerminalLinkSpan>,
     smooth_scroll: Option<SmoothScrollFrame<'_>>,
+    ime_marked_text: Option<&str>,
     shaped_cache: &mut ShapedRowCache,
     window: &mut Window,
     _cx: &mut App,
 ) {
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         let Some(smooth) = smooth_scroll else {
-            paint_terminal_snapshot_to_surface(
-                bounds,
-                session_id,
-                snapshot,
-                theme_colors,
-                render_config,
-                cell_width,
-                is_focused,
-                selection,
-                hovered_link,
-                shaped_cache,
-                window,
-            );
+            if ime_marked_text.is_none_or(str::is_empty) {
+                paint_terminal_snapshot_to_surface(
+                    bounds,
+                    session_id,
+                    snapshot,
+                    theme_colors,
+                    render_config,
+                    cell_width,
+                    is_focused,
+                    selection,
+                    hovered_link,
+                    shaped_cache,
+                    window,
+                );
+            } else {
+                paint_terminal_snapshot_to_surface_with_overlays(
+                    bounds,
+                    session_id,
+                    snapshot,
+                    theme_colors,
+                    render_config,
+                    cell_width,
+                    is_focused,
+                    selection,
+                    hovered_link,
+                    None,
+                    ime_marked_text,
+                    shaped_cache,
+                    window,
+                );
+            }
             return;
         };
         let layout = smooth_scroll_layout(
@@ -2168,8 +2188,8 @@ pub fn paint_terminal_snapshot(
                 bounds: layout.grid_clip,
             }),
             |window| {
-                paint_terminal_snapshot_to_surface(
-                    layout.grid,
+                paint_terminal_snapshot_to_surface_with_overlays(
+                    bounds,
                     session_id,
                     snapshot,
                     theme_colors,
@@ -2178,23 +2198,8 @@ pub fn paint_terminal_snapshot(
                     is_focused,
                     selection,
                     hovered_link,
-                    shaped_cache,
-                    window,
-                );
-                let edge_config = TerminalRenderConfig {
-                    padding_y_px: 0.0,
-                    ..render_config.clone()
-                };
-                paint_terminal_snapshot_to_surface(
-                    layout.edge_row,
-                    session_id,
-                    smooth.edge_row,
-                    theme_colors,
-                    &edge_config,
-                    cell_width,
-                    is_focused,
-                    smooth.edge_selection,
-                    None,
+                    Some(smooth),
+                    ime_marked_text,
                     shaped_cache,
                     window,
                 );
@@ -2306,6 +2311,41 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
     shaped_cache: &mut ShapedRowCache<S::Line>,
     surface: &mut S,
 ) {
+    paint_terminal_snapshot_to_surface_with_overlays(
+        bounds,
+        session_id,
+        snapshot,
+        theme_colors,
+        render_config,
+        cell_width,
+        is_focused,
+        selection,
+        hovered_link,
+        None,
+        None,
+        shaped_cache,
+        surface,
+    );
+}
+
+/// Executes the single-pass two-layer terminal paint pipeline with optional 120Hz smooth-scroll overscan row
+/// and inline IME preedit overlay (`shaped_cache.begin_frame()` is called strictly once per frame).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_terminal_snapshot_to_surface_with_overlays<S: TerminalPaintSurface>(
+    bounds: Bounds<Pixels>,
+    session_id: Option<SessionId>,
+    snapshot: &TerminalSnapshot,
+    theme_colors: ThemeColors,
+    render_config: &TerminalRenderConfig,
+    cell_width: Pixels,
+    is_focused: bool,
+    selection: Option<(TerminalSelection, TerminalSelectionColors)>,
+    hovered_link: Option<&TerminalLinkSpan>,
+    smooth_scroll: Option<SmoothScrollFrame<'_>>,
+    ime_marked_text: Option<&str>,
+    shaped_cache: &mut ShapedRowCache<S::Line>,
+    surface: &mut S,
+) {
     shaped_cache.begin_frame();
     let effective_palette =
         resolve_terminal_surface_palette_with_config(snapshot.palette, theme_colors, render_config);
@@ -2327,7 +2367,8 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
         line_height: px(safe_line_height_px),
         font_size: px(safe_font_size_px),
     };
-    let origin_y = bounds.origin.y + px(padding_y_px);
+    let smooth_offset_px = smooth_scroll.map_or(0.0, |frame| frame.offset_px);
+    let origin_y = bounds.origin.y + px(padding_y_px) + px(smooth_offset_px);
     let bounds_bottom = bounds.origin.y + bounds.size.height;
     let font_family_hash = render_config.font_family_hash();
     let frame = FrameRenderContext {
@@ -2371,6 +2412,19 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
             .normalized_bounds(snapshot)
             .map(|bounds_pair| (bounds_pair, colors))
     });
+    let resolved_edge = smooth_scroll.map(|smooth| {
+        let edge_y = if smooth.offset_px > 0.0 {
+            origin_y - frame.metrics.line_height
+        } else {
+            origin_y + frame.metrics.line_height * f32::from(snapshot.rows)
+        };
+        let edge_row_selection = smooth.edge_selection.and_then(|(active, colors)| {
+            let (start, end) = active.normalized_bounds(smooth.edge_row)?;
+            TerminalSelection::row_col_range_for_bounds(smooth.edge_row, start, end, 0)
+                .map(|cols| (cols, colors))
+        });
+        (smooth.edge_row, edge_y, edge_row_selection)
+    });
 
     let visible_rows = count_visible_rows(
         snapshot.row_count(),
@@ -2399,9 +2453,18 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
                 });
             }
         }
+        if let Some((edge_snapshot, edge_y, edge_row_selection)) = resolved_edge
+            && let (Some(edge_cells), Some(edge_meta)) =
+                (edge_snapshot.row_cells(0), edge_snapshot.row_meta(0))
+            && (edge_meta.has_bg_or_inverse || edge_row_selection.is_some())
+        {
+            for_each_row_bg_span(edge_cells, frame.palette, edge_row_selection, |span| {
+                paint_bg_span(span, edge_y, frame.metrics, surface);
+            });
+        }
     });
 
-    if visible_rows > 0 {
+    if visible_rows > 0 || resolved_edge.is_some() {
         surface.paint_layer(bounds, |surface| {
             for row_index in 0..visible_rows {
                 let row_y = origin_y + frame.metrics.line_height * (row_index as f32);
@@ -2422,6 +2485,21 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
                     row_y,
                     snapshot,
                     row_selection,
+                    shaped_cache,
+                    surface,
+                );
+            }
+            if let Some((edge_snapshot, edge_y, edge_row_selection)) = resolved_edge
+                && let (Some(edge_cells), Some(edge_meta)) =
+                    (edge_snapshot.row_cells(0), edge_snapshot.row_meta(0))
+            {
+                paint_row(
+                    frame,
+                    edge_cells,
+                    *edge_meta,
+                    edge_y,
+                    edge_snapshot,
+                    edge_row_selection,
                     shaped_cache,
                     surface,
                 );
@@ -2450,6 +2528,91 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
         shaped_cache,
         surface,
     );
+
+    if let Some(marked_text) = ime_marked_text.filter(|text| !text.is_empty()) {
+        paint_ime_preedit(
+            frame,
+            snapshot,
+            origin_y,
+            default_bg,
+            marked_text,
+            shaped_cache,
+            surface,
+        );
+    }
+}
+
+/// Paints active IME composition (`ime_marked_text`) inline at the terminal cursor cell with an opaque backing quad and underline.
+fn paint_ime_preedit<S: TerminalPaintSurface>(
+    frame: FrameRenderContext<'_>,
+    snapshot: &TerminalSnapshot,
+    origin_y: Pixels,
+    default_bg: Hsla,
+    marked_text: &str,
+    shaped_cache: &ShapedRowCache<S::Line>,
+    surface: &mut S,
+) {
+    if snapshot.cursor.row >= snapshot.rows || snapshot.cursor.col >= snapshot.cols {
+        return;
+    }
+    let row_y = origin_y + frame.metrics.line_height * f32::from(snapshot.cursor.row);
+    let start_x = frame.metrics.origin_x + frame.metrics.cell_width * f32::from(snapshot.cursor.col);
+    let font_family = frame.config.effective_font_family();
+    let font_features = frame.config.gpui_font_features();
+    let font = terminal_font_with_family(&font_family, &font_features, false, false);
+    let run = TextRun {
+        len: marked_text.len(),
+        font,
+        color: frame.default_fg_hsla,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = surface.shape_line(
+        SharedString::from(marked_text.to_string()),
+        frame.metrics.font_size,
+        &[run],
+        None,
+    );
+    let mut rightmost_px = 0.0f32;
+    shaped.for_each_glyph(|_, _, pos, _, _| {
+        rightmost_px = rightmost_px.max(f32::from(pos.x) + f32::from(frame.metrics.cell_width));
+    });
+    let preedit_width = px(rightmost_px.max(f32::from(frame.metrics.cell_width)));
+    let bg_bounds = Bounds::new(
+        Point::new(start_x, row_y),
+        Size::new(preedit_width, frame.metrics.line_height),
+    );
+    surface.paint_quad(fill(bg_bounds, default_bg));
+
+    let baseline_y = row_y + (frame.metrics.line_height - shaped.ascent() - shaped.descent()) * 0.5
+        + shaped.ascent();
+    shaped.for_each_glyph(|font_id, glyph_id, pos, _, is_emoji| {
+        let glyph_origin = Point::new(start_x + pos.x, baseline_y + pos.y);
+        if is_emoji {
+            let _ = surface.paint_emoji(glyph_origin, font_id, glyph_id, shaped.font_size());
+        } else {
+            let _ = surface.paint_glyph(
+                glyph_origin,
+                font_id,
+                glyph_id,
+                shaped.font_size(),
+                frame.default_fg_hsla,
+            );
+        }
+    });
+
+    let (ascent, descent) = shaped_cache.regular_underline_metrics(frame).unwrap_or((
+        frame.metrics.font_size * FALLBACK_ASCENT_RATIO,
+        frame.metrics.font_size * FALLBACK_DESCENT_RATIO,
+    ));
+    let underline_y = underline_y_for_row(row_y, frame.metrics.line_height, ascent, descent);
+    let underline_style = UnderlineStyle {
+        color: Some(frame.default_fg_hsla),
+        thickness: px(UNDERLINE_THICKNESS_PX),
+        wavy: false,
+    };
+    surface.paint_underline(Point::new(start_x, underline_y), preedit_width, &underline_style);
 }
 
 /// Paints crisp accent underlines beneath every visible `TerminalLinkRowSpan` of a `Cmd`-hovered URL.
@@ -6635,5 +6798,61 @@ mod tests {
             MAX_SCROLL_LINES_PER_EVENT
         );
         assert_eq!(accumulate_scroll_lines(0.0, -48.0, 16.0).0, -3);
+    }
+
+    #[test]
+    fn single_pass_smooth_scroll_uses_one_begin_frame_two_layers_and_paints_ime_preedit() {
+        let mut snapshot = TerminalSnapshot::blank(10, 3);
+        snapshot.cells[0] = TerminalCell::from_char('A', TerminalCellStyle::default(), 1);
+        snapshot.row_meta[0].row_generation = 1;
+        snapshot.cursor = owo_mux_core::TerminalCursor::new(1, 0, true);
+
+        let mut edge = TerminalSnapshot::blank(10, 1);
+        edge.cells[0] = TerminalCell::from_char('E', TerminalCellStyle::default(), 1);
+        edge.row_meta[0].row_generation = 2;
+
+        let bounds = Bounds::new(
+            Point::new(px(0.0), px(0.0)),
+            Size::new(px(200.0), px(120.0)),
+        );
+        let theme = ThemeColors::from_preset(owo_mux_core::ThemePreset::MonochromeDark);
+        let config = TerminalRenderConfig::default();
+        let mut cache = ShapedRowCache::<MockShapedLine>::default();
+        let mut surface = TestPaintSurface::new();
+        let clock_before = cache.frame_counter;
+
+        paint_terminal_snapshot_to_surface_with_overlays(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            &config,
+            px(8.0),
+            true,
+            None,
+            None,
+            Some(SmoothScrollFrame {
+                offset_px: 5.5,
+                edge_row: &edge,
+                edge_selection: None,
+            }),
+            Some("nihon"),
+            &mut cache,
+            &mut surface,
+        );
+
+        assert_eq!(
+            cache.frame_counter,
+            clock_before + 1,
+            "single-pass smooth scroll must advance ShapedRowCache frame_counter exactly once"
+        );
+        assert_eq!(
+            surface.layer_count, 2,
+            "single-pass smooth scroll must keep Pass 1 + Pass 2 in 2 Metal layers"
+        );
+        assert!(
+            !surface.underline_layers.is_empty(),
+            "inline IME preedit must paint an underline at the cursor cell"
+        );
     }
 }
