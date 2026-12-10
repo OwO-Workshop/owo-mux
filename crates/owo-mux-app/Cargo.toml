@@ -17,6 +17,7 @@ required-features = ["sim-harness"]
 [[test]]
 name = "macos_capture_headless"
 harness = false
+required-features = ["test-capture"]
 
 [[test]]
 name = "artifact_snapshot_headless"
@@ -25,6 +26,7 @@ harness = false
 [[test]]
 name = "app_menu_dispatch_headless"
 harness = false
+required-features = ["test-capture"]
 
 [[test]]
 name = "macos_dnd_headless"
@@ -80,6 +82,8 @@ harness = false
 default = ["runtime-shaders"]
 # Fallback to runtime MSL shader compilation when Xcode's downloadable Metal Toolchain is absent.
 runtime-shaders = ["gpui/runtime_shaders"]
+# Quarantined in-process Metal CAMetalLayer capture swizzles for headless verification & tests only.
+test-capture = []
 # Compile-time simulation harness seam (PROG-045): opt-in only, never enabled by default or ship.sh.
 sim-harness = ["owo-mux-core/sim"]
 
@@ -99,7 +103,7 @@ wry = { version = "=0.58.2", default-features = false }
 block2 = { version = "=0.6.2", default-features = false, features = ["alloc"] }
 core-video = "=0.4.3"
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSApplication", "NSBitmapImageRep", "NSButton", "NSControl", "NSDragging", "NSFilePromiseReceiver", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "NSWorkspace", "block2", "libc"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSApplication", "NSBitmapImageRep", "NSButton", "NSControl", "NSCursor", "NSDragging", "NSFilePromiseReceiver", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "NSWorkspace", "block2", "libc"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["CFCGTypes", "objc2"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSArray", "NSData", "NSDate", "NSDictionary", "NSError", "NSGeometry", "NSNotification", "NSObjCRuntime", "NSObject", "NSOperation", "NSProcessInfo", "NSRunLoop", "NSString", "NSTimer", "NSURL", "NSURLRequest", "NSValue", "block2"] }
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKPreferences", "WKSnapshotConfiguration", "WKUIDelegate", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWindowFeatures", "block2", "objc2-app-kit", "objc2-core-foundation"] }

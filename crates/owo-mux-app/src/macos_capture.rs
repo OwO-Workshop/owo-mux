@@ -123,7 +123,7 @@ pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
 pub fn set_headless_activation_policy() -> Result<(), CoreError> {
     #[cfg(target_os = "macos")]
     {
-        macos_ffi::set_headless_activation_policy()
+        macos_activation::set_headless_activation_policy()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -173,9 +173,22 @@ pub fn capture_ns_view_png(ns_view: *mut c_void) -> Result<CapturedPng, CoreErro
             "ns_view pointer is null",
         ));
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(
+        target_os = "macos",
+        any(test, feature = "test-capture", feature = "sim-harness")
+    ))]
     {
         macos_ffi::capture_ns_view_png(ns_view)
+    }
+    #[cfg(all(
+        target_os = "macos",
+        not(any(test, feature = "test-capture", feature = "sim-harness"))
+    ))]
+    {
+        Err(CoreError::backend(
+            "macos_capture",
+            "in-process Metal screenshot capture requires building with `--features test-capture`",
+        ))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -187,6 +200,42 @@ pub fn capture_ns_view_png(ns_view: *mut c_void) -> Result<CapturedPng, CoreErro
 }
 
 #[cfg(target_os = "macos")]
+mod macos_activation {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_foundation::MainThreadMarker;
+    use owo_mux_core::CoreError;
+
+    /// Sets `[NSApplication sharedApplication]` to `NSApplicationActivationPolicy::Prohibited`.
+    pub(super) fn set_headless_activation_policy() -> Result<(), CoreError> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| {
+            CoreError::backend(
+                "macos_capture",
+                "set_headless_activation_policy must run on the macOS main thread",
+            )
+        })?;
+        let app = NSApplication::sharedApplication(mtm);
+        if app.activationPolicy() == NSApplicationActivationPolicy::Prohibited {
+            return Ok(());
+        }
+        let accepted = app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+        let final_policy = app.activationPolicy();
+        if !accepted && final_policy != NSApplicationActivationPolicy::Prohibited {
+            return Err(CoreError::backend(
+                "macos_capture",
+                format!(
+                    "NSApplication rejected NSApplicationActivationPolicyProhibited (policy remained {})",
+                    final_policy.0
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(
+    target_os = "macos",
+    any(test, feature = "test-capture", feature = "sim-harness")
+))]
 mod macos_ffi {
     use std::cell::Cell;
     use std::ffi::{CStr, c_char, c_void};
@@ -198,8 +247,6 @@ mod macos_ffi {
 
     use super::{BYTES_PER_PIXEL_RGBA, CapturedPng, bgra_rows_to_rgba, encode_rgba_png};
 
-    /// AppKit `NSApplicationActivationPolicyProhibited` constant suppressing Dock icon and focus stealing (`PROG-051`).
-    const NS_APPLICATION_ACTIVATION_POLICY_PROHIBITED: isize = 2;
     /// Metal `MTLStorageModeManaged` constant requiring explicit CPU blit synchronization (`PROG-051`).
     const MTL_STORAGE_MODE_MANAGED: usize = 1;
     /// Objective-C `BOOL` false (`NO`) representation across arm64 and x86_64 macOS (`PROG-051`).
@@ -234,9 +281,6 @@ mod macos_ffi {
         origin: MtlOrigin,
         size: MtlSize,
     }
-
-    #[link(name = "AppKit", kind = "framework")]
-    unsafe extern "C" {}
 
     #[link(name = "QuartzCore", kind = "framework")]
     unsafe extern "C" {}
@@ -482,16 +526,6 @@ mod macos_ffi {
         }
     }
 
-    /// Invokes a 1-`isize`-argument ObjC method returning `BOOL` (`i8`).
-    unsafe fn msg_send_bool_isize(target: *mut c_void, sel: *const c_void, arg: isize) -> i8 {
-        // SAFETY: Caller ensures `target` responds to `sel` with signature `(NSInteger) -> BOOL`.
-        unsafe {
-            let func: unsafe extern "C" fn(*mut c_void, *const c_void, isize) -> i8 =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            func(target, sel, arg)
-        }
-    }
-
     /// Invokes a 1-`BOOL`-argument ObjC method returning `void`.
     unsafe fn msg_send_void_bool(target: *mut c_void, sel: *const c_void, arg: i8) {
         // SAFETY: Caller ensures `target` responds to `sel` with signature `(BOOL) -> ()`.
@@ -499,16 +533,6 @@ mod macos_ffi {
             let func: unsafe extern "C" fn(*mut c_void, *const c_void, i8) =
                 std::mem::transmute(objc_msgSend as *const c_void);
             func(target, sel, arg);
-        }
-    }
-
-    /// Invokes a 0-argument ObjC method returning `NSInteger` (`isize`).
-    unsafe fn msg_send_isize(target: *mut c_void, sel: *const c_void) -> isize {
-        // SAFETY: Caller ensures `target` responds to `sel` with signature `() -> NSInteger`.
-        unsafe {
-            let func: unsafe extern "C" fn(*mut c_void, *const c_void) -> isize =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            func(target, sel)
         }
     }
 
@@ -752,47 +776,6 @@ mod macos_ffi {
     /// Returns `true` when both `CGSize` dimensions are finite and strictly positive.
     fn is_valid_drawable_size(size: CgSize) -> bool {
         size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0
-    }
-
-    /// Sets `[NSApplication sharedApplication]` to `NSApplicationActivationPolicyProhibited`.
-    pub(super) fn set_headless_activation_policy() -> Result<(), CoreError> {
-        let _pool = AutoreleasePoolGuard::push();
-        let app_cls = lookup_class(c"NSApplication")?;
-        let shared_sel = register_sel(c"sharedApplication")?;
-        let get_policy_sel = register_sel(c"activationPolicy")?;
-        let set_policy_sel = register_sel(c"setActivationPolicy:")?;
-        // SAFETY: `NSApplication` responds to `+sharedApplication`, `-activationPolicy`, and `-setActivationPolicy:` on the main thread.
-        let app = unsafe { msg_send_ptr(app_cls, shared_sel) };
-        if app.is_null() {
-            return Err(CoreError::backend(
-                "macos_capture",
-                "[NSApplication sharedApplication] returned null",
-            ));
-        }
-        // SAFETY: `app` is the singleton `NSApplication` instance.
-        let current_policy = unsafe { msg_send_isize(app, get_policy_sel) };
-        if current_policy == NS_APPLICATION_ACTIVATION_POLICY_PROHIBITED {
-            return Ok(());
-        }
-        // SAFETY: `app` is the singleton `NSApplication` instance.
-        let accepted = unsafe {
-            msg_send_bool_isize(
-                app,
-                set_policy_sel,
-                NS_APPLICATION_ACTIVATION_POLICY_PROHIBITED,
-            )
-        };
-        // SAFETY: `app` is the singleton `NSApplication` instance.
-        let final_policy = unsafe { msg_send_isize(app, get_policy_sel) };
-        if accepted == OBJC_NO && final_policy != NS_APPLICATION_ACTIVATION_POLICY_PROHIBITED {
-            return Err(CoreError::backend(
-                "macos_capture",
-                format!(
-                    "NSApplication rejected NSApplicationActivationPolicyProhibited (policy remained {final_policy})"
-                ),
-            ));
-        }
-        Ok(())
     }
 
     /// Performs the synchronous main-thread `CAMetalLayer` capture and PNG encoding sequence.
@@ -1041,5 +1024,14 @@ mod tests {
     #[test]
     fn capture_ns_view_png_rejects_null_pointer() -> TestResult {
         assert_err_contains(capture_ns_view_png(ptr::null_mut()), "null")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn set_headless_activation_policy_requires_main_thread() -> TestResult {
+        let result = std::thread::spawn(super::set_headless_activation_policy)
+            .join()
+            .map_err(|_| "worker thread panicked")?;
+        assert_err_contains(result, "main thread")
     }
 }

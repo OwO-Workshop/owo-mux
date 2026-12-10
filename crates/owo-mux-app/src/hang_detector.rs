@@ -134,8 +134,6 @@ mod imp {
     const MAX_STACK_FRAMES: usize = 64;
     /// Poll interval while waiting for a detected hang to end.
     const HANG_END_POLL: Duration = Duration::from_millis(5);
-    /// `OS_SIGNPOST_EVENT`.
-    const SIGNPOST_EVENT: u8 = 0;
 
     /// `CFRunLoopObserverContext`.
     #[repr(C)]
@@ -166,7 +164,7 @@ mod imp {
     }
 
     // SAFETY: Signatures match `<CoreFoundation/CFRunLoop.h>`, `<mach/*.h>`, `<pthread.h>`,
-    // `<dlfcn.h>`, and `<os/signpost.h>` in the macOS SDK.
+    // and `<dlfcn.h>` in the macOS SDK.
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFRunLoopCommonModes: *const c_void;
@@ -183,7 +181,6 @@ mod imp {
     }
 
     unsafe extern "C" {
-        static __dso_handle: u8;
         fn mach_thread_self() -> u32;
         fn thread_suspend(thread: u32) -> c_int;
         fn thread_resume(thread: u32) -> c_int;
@@ -193,27 +190,7 @@ mod imp {
         fn pthread_get_stackaddr_np(thread: *mut c_void) -> *mut c_void;
         fn pthread_get_stacksize_np(thread: *mut c_void) -> usize;
         fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
-        fn os_log_create(subsystem: *const c_char, category: *const c_char) -> *mut c_void;
-        fn os_signpost_enabled(log: *mut c_void) -> bool;
-        fn os_signpost_id_generate(log: *mut c_void) -> u64;
-        fn _os_signpost_emit_with_name_impl(
-            dso: *const c_void,
-            log: *mut c_void,
-            kind: u8,
-            id: u64,
-            name: *const c_char,
-            format: *const c_char,
-            buf: *mut u8,
-            size: u32,
-        );
     }
-
-    /// Signpost name, placed where the `os_signpost` C macros put their string literals.
-    #[unsafe(link_section = "__TEXT,__oslogstring,cstring_literals")]
-    static SIGNPOST_NAME: [u8; 8] = *b"ui-hang\0";
-    /// Empty signpost format string, in the same section.
-    #[unsafe(link_section = "__TEXT,__oslogstring,cstring_literals")]
-    static SIGNPOST_FORMAT: [u8; 1] = *b"\0";
 
     /// State shared by the run-loop observers and the watchdog thread.
     struct Shared {
@@ -332,7 +309,6 @@ mod imp {
     /// when it ends. Returns when the target thread is gone.
     fn watch(shared: &Shared, target: Target, threshold: Duration, on_hang: &dyn Fn(HangReport)) {
         let threshold_ns = u64::try_from(threshold.as_nanos()).unwrap_or(u64::MAX);
-        let signpost_log = SignpostLog::new();
         loop {
             let since = shared.busy_since_ns.load(Ordering::SeqCst);
             if since == 0 {
@@ -362,7 +338,6 @@ mod imp {
                 thread::sleep(HANG_END_POLL);
             }
             let ended_ns = shared.now_ns();
-            signpost_log.emit_event();
             let cpu = cpu_at_detect
                 .zip(thread_cpu(target.port))
                 .map(|(start, end)| end.saturating_sub(start));
@@ -485,44 +460,6 @@ mod imp {
             }
         };
         format!("{name}+0x{:x}", pc.saturating_sub(base))
-    }
-
-    /// `PointsOfInterest` log handle so hangs show up in Instruments.
-    struct SignpostLog(*mut c_void);
-
-    impl SignpostLog {
-        /// Opens the app's `PointsOfInterest` log.
-        fn new() -> Self {
-            // SAFETY: both arguments are NUL-terminated literals; `os_log_create` never fails.
-            Self(unsafe {
-                os_log_create(
-                    c"dev.constdecimalserrno.owo-mux".as_ptr(),
-                    c"PointsOfInterest".as_ptr(),
-                )
-            })
-        }
-
-        /// Emits one `ui-hang` event signpost; a no-op unless a tracing tool has the log enabled.
-        fn emit_event(&self) {
-            // SAFETY: `self.0` is a live `os_log_t`; name and format live in `__oslogstring` like
-            // the C macro's literals; the two-byte buffer is the empty-argument encoding.
-            unsafe {
-                if self.0.is_null() || !os_signpost_enabled(self.0) {
-                    return;
-                }
-                let mut buf = [0_u8; 2];
-                _os_signpost_emit_with_name_impl(
-                    (&raw const __dso_handle).cast(),
-                    self.0,
-                    SIGNPOST_EVENT,
-                    os_signpost_id_generate(self.0),
-                    SIGNPOST_NAME.as_ptr().cast(),
-                    SIGNPOST_FORMAT.as_ptr().cast(),
-                    buf.as_mut_ptr(),
-                    2,
-                );
-            }
-        }
     }
 
     #[cfg(test)]
