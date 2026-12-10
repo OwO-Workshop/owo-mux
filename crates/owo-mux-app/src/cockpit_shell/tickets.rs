@@ -196,7 +196,6 @@ impl CockpitShell {
         }
 
         let prompt = build_ticket_dispatch_prompt(&record);
-        self.predictive_echo.rollback();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Err(err) = self
             .runtime
@@ -1319,9 +1318,6 @@ impl CockpitShell {
                 Ok(true) => {
                     self.last_error = None;
                     self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
-                    if self.runtime.has_pending_cursor_move() {
-                        self.reschedule_deadline_timer_if_sooner(cx);
-                    }
                     cx.notify();
                 }
                 Ok(false) => {}
@@ -1358,7 +1354,6 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Result<(), CoreError> {
-        self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
         self.dismiss_transient_overlays(cx);
         self.end_all_pane_interactions(cx);

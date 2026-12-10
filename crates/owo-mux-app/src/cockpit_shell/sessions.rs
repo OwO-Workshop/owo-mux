@@ -2571,7 +2571,6 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Result<(), CoreError> {
-        self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
         self.command_palette = None;
         self.dismiss_transient_overlays(cx);

@@ -16,7 +16,6 @@ use ghostty_vt::mouse::{
 use ghostty_vt::paste as ghostty_paste;
 use ghostty_vt::render::{
     CellIterator, CursorVisualStyle, Dirty, Overscan, RenderState, RowIteration, RowIterator,
-    Snapshot,
 };
 use ghostty_vt::screen::{
     Cell as GhosttyCell, CellContentTag, CellSemanticContent as GhosttyCellSemanticContent,
@@ -379,15 +378,6 @@ fn backing_matches_grid(
     })
 }
 
-/// Flushes deferred ASCII spaces into `line` before appending a non-space glyph (`RULE-027`).
-#[inline]
-fn flush_pending_spaces(line: &mut String, pending_spaces: &mut usize) {
-    if *pending_spaces > 0 {
-        line.extend(std::iter::repeat_n(' ', *pending_spaces));
-        *pending_spaces = 0;
-    }
-}
-
 /// Converts a single cell's Unicode scalar and display width into a `CellGlyph`, returning `EMPTY` for zero-width spacers or NUL (`RULE-027`).
 #[inline]
 fn glyph_from_codepoint(codepoint: u32, display_width: u8) -> CellGlyph {
@@ -396,195 +386,6 @@ fn glyph_from_codepoint(codepoint: u32, display_width: u8) -> CellGlyph {
     } else {
         char::from_u32(codepoint).map_or(CellGlyph::EMPTY, CellGlyph::from_char)
     }
-}
-
-/// Reads trimmed UTF-8 text lines for viewport rows `[start_row, end_row)` using safe `CellIterator`, skipping overscan rows via `viewport_y()`.
-fn extract_row_range_text<'a>(
-    row_iter: &mut RowIterator,
-    cell_iter: &mut CellIterator,
-    snapshot: &'a Snapshot<'a>,
-    start_row: usize,
-    end_row: usize,
-) -> Result<Vec<String>, CoreError> {
-    let mut lines = Vec::with_capacity(end_row.saturating_sub(start_row));
-    let mut row_iteration = row_iter
-        .update(snapshot)
-        .map_err(|err| CoreError::backend("ghostty tail row iter", err.to_string()))?;
-    let mut grapheme_buf = String::new();
-
-    while let Some(row) = row_iteration.next() {
-        let viewport_y = row
-            .viewport_y()
-            .map_err(|err| CoreError::backend("ghostty tail viewport_y", err.to_string()))?;
-        let Ok(row_index) = usize::try_from(viewport_y) else {
-            continue;
-        };
-        if row_index >= end_row {
-            break;
-        }
-        if row_index < start_row {
-            continue;
-        }
-
-        let trimmed = extract_row_text(cell_iter, row, &mut grapheme_buf)?;
-        lines.push(trimmed);
-    }
-
-    Ok(lines)
-}
-
-/// Safe `CellIterator` row text extractor with repeated-cell fast-path and deferred space flushing.
-fn extract_row_text(
-    cell_iter: &mut CellIterator,
-    row: &RowIteration<'_>,
-    grapheme_buf: &mut String,
-) -> Result<String, CoreError> {
-    let mut line = String::new();
-    let mut pending_spaces = 0usize;
-    let mut prev_blank: Option<GhosttyCell> = None;
-    let mut cell_iteration = cell_iter
-        .update(row)
-        .map_err(|err| CoreError::backend("ghostty tail cell iter", err.to_string()))?;
-
-    while let Some(cell) = cell_iteration.next() {
-        let raw_cell = cell
-            .raw_cell()
-            .map_err(|err| CoreError::backend("ghostty tail raw cell", err.to_string()))?;
-        if prev_blank == Some(raw_cell) {
-            pending_spaces += 1;
-            continue;
-        }
-        let wide = raw_cell
-            .wide()
-            .map_err(|err| CoreError::backend("ghostty tail cell wide", err.to_string()))?;
-        if matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead) {
-            continue;
-        }
-        match raw_cell
-            .content_tag()
-            .map_err(|err| CoreError::backend("ghostty tail content_tag", err.to_string()))?
-        {
-            CellContentTag::Codepoint => {
-                let codepoint = raw_cell
-                    .codepoint()
-                    .map_err(|err| CoreError::backend("ghostty tail codepoint", err.to_string()))?;
-                match char::from_u32(codepoint) {
-                    Some(' ' | '\0') | None => {
-                        prev_blank = Some(raw_cell);
-                        pending_spaces += 1;
-                    }
-                    Some(ch) => {
-                        flush_pending_spaces(&mut line, &mut pending_spaces);
-                        line.push(ch);
-                    }
-                }
-            }
-            CellContentTag::CodepointGrapheme => {
-                grapheme_buf.clear();
-                cell.graphemes_utf8(grapheme_buf).map_err(|err| {
-                    CoreError::backend("ghostty tail cell graphemes", err.to_string())
-                })?;
-                if grapheme_buf.is_empty() {
-                    pending_spaces += 1;
-                } else {
-                    flush_pending_spaces(&mut line, &mut pending_spaces);
-                    line.push_str(grapheme_buf);
-                }
-            }
-            CellContentTag::BgColorPalette | CellContentTag::BgColorRgb => {
-                prev_blank = Some(raw_cell);
-                pending_spaces += 1;
-            }
-        }
-    }
-
-    let trimmed_len = line.trim_end_matches(' ').len();
-    line.truncate(trimmed_len);
-    Ok(line)
-}
-
-/// Formats one row of `snapshot` into a right-trimmed UTF-8 string with zero allocation on blank rows.
-fn format_snapshot_row_trimmed(snapshot: &TerminalSnapshot, row_idx: usize) -> String {
-    let Some(row_cells) = snapshot.row_cells(row_idx) else {
-        return String::new();
-    };
-    let mut line = String::new();
-    let mut pending_spaces = 0usize;
-    let mut inline_buf = [0u8; 4];
-    for cell in row_cells {
-        if cell.display_width == 0 {
-            continue;
-        }
-        let text = snapshot.cell_text(cell, &mut inline_buf);
-        if text.is_empty() || text == " " {
-            pending_spaces += 1;
-        } else {
-            flush_pending_spaces(&mut line, &mut pending_spaces);
-            line.push_str(text);
-        }
-    }
-    let trimmed_len = line.trim_end_matches(' ').len();
-    line.truncate(trimmed_len);
-    line
-}
-
-/// Extracts up to `max_rows` bottom-most populated visible lines directly from a clean `TerminalSnapshot`.
-fn tail_lines_from_snapshot(snapshot: &TerminalSnapshot, max_rows: usize) -> Vec<String> {
-    let total_rows = snapshot.row_count();
-    let Some((last_non_empty, last_line)) = (0..total_rows).rev().find_map(|row_idx| {
-        let line = format_snapshot_row_trimmed(snapshot, row_idx);
-        (!line.is_empty()).then_some((row_idx, line))
-    }) else {
-        return Vec::new();
-    };
-    let end = last_non_empty + 1;
-    let start = end.saturating_sub(max_rows);
-    let mut lines = Vec::with_capacity(end - start);
-    for row_idx in start..last_non_empty {
-        lines.push(format_snapshot_row_trimmed(snapshot, row_idx));
-    }
-    lines.push(last_line);
-    lines
-}
-
-/// Extracts up to `max_rows` bottom-most populated visible lines from a live `Snapshot` without clearing dirty flags.
-fn extract_tail_visible_lines_from_render_state<'a>(
-    row_iter: &mut RowIterator,
-    cell_iter: &mut CellIterator,
-    snapshot: &'a Snapshot<'a>,
-    rows: usize,
-    max_rows: usize,
-) -> Result<Vec<String>, CoreError> {
-    let start_row = rows.saturating_sub(max_rows);
-    let tail_lines = extract_row_range_text(row_iter, cell_iter, snapshot, start_row, rows)?;
-    let trailing_empty = tail_lines
-        .iter()
-        .rev()
-        .take_while(|line| line.is_empty())
-        .count();
-
-    if (trailing_empty == 0 && !tail_lines.is_empty()) || start_row == 0 {
-        let end = tail_lines.len() - trailing_empty;
-        return Ok(tail_lines[..end].to_vec());
-    }
-
-    if trailing_empty < tail_lines.len() {
-        let populated_tail = &tail_lines[..tail_lines.len() - trailing_empty];
-        let needed_upper = max_rows.saturating_sub(populated_tail.len());
-        let upper_start = start_row.saturating_sub(needed_upper);
-        let mut combined =
-            extract_row_range_text(row_iter, cell_iter, snapshot, upper_start, start_row)?;
-        combined.extend_from_slice(populated_tail);
-        return Ok(combined);
-    }
-
-    let upper_lines = extract_row_range_text(row_iter, cell_iter, snapshot, 0, start_row)?;
-    let Some(last_non_empty) = upper_lines.iter().rposition(|line| !line.is_empty()) else {
-        return Ok(Vec::new());
-    };
-    let end = last_non_empty + 1;
-    let start = end.saturating_sub(max_rows);
-    Ok(upper_lines[start..end].to_vec())
 }
 
 /// Runs the in-app Debug benchmark suite with a fresh ghostty-vt terminal as its `vt_parse_throughput` parser.
@@ -1022,57 +823,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
             .map_err(|err| CoreError::backend("ghostty viewport active", err.to_string()))
     }
 
-    /// Returns up to `max_rows` bottom-most populated visible lines without clearing `render_state` dirty flags.
-    ///
-    /// Reuses `backing_snapshot` directly when `dirty == Dirty::Clean` and grid dimensions match, and decodes
-    /// viewport rows via safe `CellIterator` (skipping overscan rows via `viewport_y()`) otherwise.
-    fn tail_visible_lines(&mut self, max_rows: usize) -> Result<Vec<String>, CoreError> {
-        if max_rows == 0 {
-            return Ok(Vec::new());
-        }
-
-        let snapshot = self
-            .render_state
-            .update(&self.terminal)
-            .map_err(|err| CoreError::backend("ghostty tail render update", err.to_string()))?;
-        let dirty = snapshot
-            .dirty()
-            .map_err(|err| CoreError::backend("ghostty tail snapshot dirty", err.to_string()))?;
-        let cols = snapshot
-            .cols()
-            .map_err(|err| CoreError::backend("ghostty tail snapshot cols", err.to_string()))?;
-        let rows = snapshot
-            .rows()
-            .map_err(|err| CoreError::backend("ghostty tail snapshot rows", err.to_string()))?;
-        let cols_usize = usize::from(cols);
-        let rows_usize = usize::from(rows);
-        if rows_usize == 0 {
-            return Ok(Vec::new());
-        }
-        let expected_cells = cols_usize.checked_mul(rows_usize).ok_or_else(|| {
-            CoreError::backend("ghostty tail snapshot size", "grid cell count overflow")
-        })?;
-
-        if dirty == Dirty::Clean
-            && !self.graphemes_need_compaction
-            && backing_matches_grid(self.backing_snapshot.as_ref(), cols, rows, expected_cells)
-            && let Some(backing) = self.backing_snapshot.as_ref()
-        {
-            return Ok(tail_lines_from_snapshot(backing, max_rows));
-        }
-
-        extract_tail_visible_lines_from_render_state(
-            &mut self.row_iter,
-            &mut self.cell_iter,
-            &snapshot,
-            rows_usize,
-            max_rows,
-        )
-    }
-
     /// Extracts up to `max_lines` recent unwrapped plain-text lines across scrollback and active screen.
-    ///
-    /// Falls back cleanly to `tail_visible_lines` on alternate screens, empty scrollback, or oversized output.
     fn recent_text_lines(&mut self, max_lines: usize) -> Result<Vec<String>, CoreError> {
         if max_lines == 0 {
             return Ok(Vec::new());
@@ -1087,17 +838,25 @@ impl TerminalBackend for GhosttyTerminalBackend {
             .total_rows()
             .map_err(|err| CoreError::backend("ghostty total rows", err.to_string()))?;
         if total_rows == 0 || self.active_screen_is_alternate()? {
-            return self.tail_visible_lines(max_lines);
+            let snapshot = self.snapshot_shared()?;
+            return Ok(owo_mux_core::ViewportObserver::tail_visible_lines(
+                &snapshot, max_lines,
+            ));
         }
 
         let Some(mut lines) =
             extract_recent_screen_lines(&self.terminal, total_rows, cols, max_lines)?
         else {
-            return self.tail_visible_lines(max_lines);
+            let snapshot = self.snapshot_shared()?;
+            return Ok(owo_mux_core::ViewportObserver::tail_visible_lines(
+                &snapshot, max_lines,
+            ));
         };
 
         if !self.viewport_is_active()? {
-            let visible = self.tail_visible_lines(rows_usize)?;
+            let snapshot = self.snapshot_shared()?;
+            let visible =
+                owo_mux_core::ViewportObserver::tail_visible_lines(&snapshot, rows_usize);
             if !visible.is_empty() {
                 let mut combined = visible;
                 combined.append(&mut lines);
@@ -2809,7 +2568,9 @@ mod tests {
 
         drop(snap2);
         backend.feed_bytes(b"\x1b[1;1Hupdated-before-tail")?;
-        let tail = backend.tail_visible_lines(6)?;
+        let snap_mid = backend.snapshot_shared()?;
+        let tail = owo_mux_core::ViewportObserver::tail_visible_lines(&snap_mid, 6);
+        drop(snap_mid);
         assert!(tail.iter().any(|line| line.contains("updated-before-tail")));
         backend.feed_bytes(b"\x1b[6;1H\x1b[2Kupdated-after-tail")?;
         let snap3 = snapshot_and_assert_parity(&mut backend, "after-interleaved-tail")?;
@@ -2907,92 +2668,6 @@ mod tests {
             fold_blank_cell_hash(ROW_HASH_MULTIPLIER),
             fold_cell_hash(ROW_HASH_MULTIPLIER, &TerminalCell::blank(), &blank_snap)
         );
-
-        Ok(())
-    }
-
-    #[test]
-    fn ghostty_tail_visible_lines_clean_and_dirty_paths_match_and_preserve_dirty_state()
-    -> Result<(), CoreError> {
-        let size = TerminalSize::new(40, 12, 8, 16)?;
-        let mut backend = GhosttyTerminalBackend::new(size)?;
-
-        assert_eq!(backend.tail_visible_lines(0)?, Vec::<String>::new());
-        assert_eq!(backend.tail_visible_lines(5)?, Vec::<String>::new());
-
-        backend.feed_bytes(
-            concat!(
-                "row-0 plain\r\n",
-                "row-1 wide 漢字 and e\u{0301}\r\n",
-                "\x1b[48;2;10;20;30m   \x1b[0m\r\n",
-                "row-3 \x1b[8mhidden\x1b[0m non-empty   \r\n",
-                "123456789012345678901234567890123456789漢\r\n"
-            )
-            .as_bytes(),
-        )?;
-
-        let dirty_tail = backend.tail_visible_lines(8)?;
-        assert_eq!(
-            dirty_tail,
-            vec![
-                "row-0 plain".to_string(),
-                "row-1 wide 漢字 and e\u{0301}".to_string(),
-                String::new(),
-                "row-3 hidden non-empty".to_string(),
-                "123456789012345678901234567890123456789".to_string(),
-                "漢".to_string(),
-            ]
-        );
-
-        let _snap = snapshot_and_assert_parity(&mut backend, "after-dirty-tail-preserves-dirty")?;
-
-        let clean_tail = backend.tail_visible_lines(8)?;
-        assert_eq!(clean_tail, dirty_tail);
-
-        let clean_tail_capped = backend.tail_visible_lines(2)?;
-        assert_eq!(
-            clean_tail_capped,
-            vec![
-                "123456789012345678901234567890123456789".to_string(),
-                "漢".to_string(),
-            ]
-        );
-
-        backend.feed_bytes(b"\x1b[11;1Hbottom-populated")?;
-        let dirty_bottom_first = backend.tail_visible_lines(4)?;
-        let dirty_bottom_second = backend.tail_visible_lines(4)?;
-        assert_eq!(dirty_bottom_first, dirty_bottom_second);
-        let _snap2 = snapshot_and_assert_parity(&mut backend, "after-bottom-dirty-tail")?;
-        let clean_bottom = backend.tail_visible_lines(4)?;
-        assert_eq!(clean_bottom, dirty_bottom_first);
-        assert_eq!(
-            clean_bottom,
-            vec![
-                String::new(),
-                String::new(),
-                String::new(),
-                "bottom-populated".to_string(),
-            ]
-        );
-
-        let mut scroll_payload = String::new();
-        for idx in 0..20 {
-            scroll_payload.push_str(&format!("\r\nscroll-line-{idx:02}"));
-        }
-        backend.feed_bytes(scroll_payload.as_bytes())?;
-        let _snap_bottom = snapshot_and_assert_parity(&mut backend, "tail-scroll-bottom")?;
-        assert_eq!(
-            backend.tail_visible_lines(2)?,
-            vec!["scroll-line-18".to_string(), "scroll-line-19".to_string()]
-        );
-        backend.scroll_viewport(TerminalScroll::Top)?;
-        let scrolled_top_tail = backend.tail_visible_lines(2)?;
-        assert_ne!(
-            scrolled_top_tail,
-            vec!["scroll-line-18".to_string(), "scroll-line-19".to_string()]
-        );
-        let _snap_top = snapshot_and_assert_parity(&mut backend, "tail-scroll-top")?;
-        assert_eq!(backend.tail_visible_lines(2)?, scrolled_top_tail);
 
         Ok(())
     }

@@ -649,14 +649,6 @@ impl TerminalBackend for AppTerminalBackend {
         }
     }
 
-    fn tail_visible_lines(&mut self, max_rows: usize) -> Result<Vec<String>, CoreError> {
-        match self {
-            Self::Live(backend) => backend.tail_visible_lines(max_rows),
-            #[cfg(any(test, feature = "sim-harness"))]
-            Self::Sim(backend) => backend.tail_visible_lines(max_rows),
-        }
-    }
-
     fn recent_text_lines(&mut self, max_lines: usize) -> Result<Vec<String>, CoreError> {
         match self {
             Self::Live(backend) => backend.recent_text_lines(max_lines),

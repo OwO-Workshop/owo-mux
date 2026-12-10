@@ -807,28 +807,10 @@ pub trait TerminalBackend {
         Ok(true)
     }
 
-    /// Extracts up to the bottom `max_rows` trimmed visible text lines ending at the last non-empty row, clamping the start row at 0 when fewer lines exist.
-    fn tail_visible_lines(&mut self, max_rows: usize) -> Result<Vec<String>, CoreError> {
-        if max_rows == 0 {
-            return Ok(Vec::new());
-        }
-        let snapshot = self.snapshot_shared()?;
-        let lines: Vec<String> = (0..snapshot.row_count())
-            .map(|row_idx| snapshot.row_text_trimmed(row_idx))
-            .collect();
-        let Some(last_non_empty) = lines.iter().rposition(|line| !line.is_empty()) else {
-            return Ok(Vec::new());
-        };
-        let end = last_non_empty + 1;
-        let start = end.saturating_sub(max_rows);
-        Ok(lines[start..end].to_vec())
-    }
-
     /// Extracts up to `max_lines` recent plain-text lines spanning scrollback and viewport, ordered oldest-to-newest.
-    ///
-    /// Backends without scrollback history fall back to `tail_visible_lines`.
     fn recent_text_lines(&mut self, max_lines: usize) -> Result<Vec<String>, CoreError> {
-        self.tail_visible_lines(max_lines)
+        let snapshot = self.snapshot_shared()?;
+        Ok(crate::viewport_observer::ViewportObserver::tail_visible_lines(&snapshot, max_lines))
     }
 
     /// Returns the native OSC 8 hyperlink URI attached to viewport cell `(col, row)`, or `Ok(None)` when absent.
@@ -1642,7 +1624,10 @@ impl TerminalBackend for SimTerminalBackend {
             return Ok(Vec::new());
         }
         if self.alternate_screen {
-            return self.tail_visible_lines(max_lines);
+            let snapshot = self.snapshot_shared()?;
+            return Ok(crate::viewport_observer::ViewportObserver::tail_visible_lines(
+                &snapshot, max_lines,
+            ));
         }
         let snapshot = self.snapshot_shared()?;
         let mut combined: Vec<String> = Vec::with_capacity(

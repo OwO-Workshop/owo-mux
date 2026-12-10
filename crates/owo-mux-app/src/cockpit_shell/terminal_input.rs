@@ -364,15 +364,6 @@ pub(super) fn is_ime_delegated_keystroke(
     )
 }
 
-/// Returns `true` strictly for unmodified `Backspace` or unmodified `Delete` so normal typing after `Cmd+C` never deletes selections.
-pub(super) fn is_selection_delete_key(input: &TerminalKeyInput) -> bool {
-    !input.modifiers.platform
-        && !input.modifiers.control
-        && !input.modifiers.alt
-        && !input.modifiers.shift
-        && matches!(input.key.as_str(), "backspace" | "delete")
-}
-
 /// Terminal font-size zoom actions matched from macOS `Cmd` keyboard shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TerminalZoomShortcut {
@@ -587,105 +578,11 @@ impl CockpitShell {
         .detach();
     }
 
-    /// Shared executor for editable terminal selection deletion (`Backspace`/`Delete`) and cut (`Cmd+X`) (`RULE-027`).
-    ///
-    /// Returns `true` when the keystroke was handled (either deleted/cut or surfaced an error) and `false` when
-    /// deletion was refused so `Backspace`/`Delete` can fall through to normal single-key PTY input.
-    /// Only a selection wholly on screen is cut; a clamped projection would cut part of it.
-    pub(super) fn execute_selected_pane_delete(
-        &mut self,
-        role: TerminalPaneRole,
-        copy_to_clipboard: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let closed_menu = self.dismiss_all_terminal_context_menus(cx);
-        if self.has_open_modal_overlay()
-            || self.sidebar_context_menu.is_some()
-            || self.buddy_picker.is_some()
-            || (self.is_tickets_visible() && self.tickets.has_open_dispatch_launcher())
-        {
-            if closed_menu {
-                cx.notify();
-            }
-            return false;
-        }
-        let session_id = self.pane_session_id(role);
-        let has_selection = self
-            .pane_entity(role)
-            .read(cx)
-            .selection
-            .has_selection_for(session_id);
-        if !has_selection || role != TerminalPaneRole::Center {
-            if closed_menu {
-                cx.notify();
-            }
-            return false;
-        }
-        if !self.ensure_fresh_pane_snapshot(role, cx) {
-            cx.stop_propagation();
-            cx.notify();
-            return true;
-        }
-        let Some((snapshot, selection)) = ({
-            let pane = self.pane_entity(role).read(cx);
-            pane.cached_snapshot.clone().and_then(|snapshot| {
-                let anchored = pane.selection.anchored_selection_for(session_id)?;
-                let selection = anchored
-                    .is_fully_visible(&snapshot)
-                    .then(|| anchored.to_viewport(&snapshot))??;
-                Some((snapshot, selection))
-            })
-        }) else {
-            if closed_menu {
-                cx.notify();
-            }
-            return false;
-        };
-        self.runtime.set_timestamp_ms(self.elapsed_ms());
-        match self.runtime.cut_active_selection(&selection, &snapshot) {
-            Ok(Some(cut_text)) => {
-                if copy_to_clipboard {
-                    self.copy_text_to_clipboard(cut_text, cx);
-                }
-                self.last_error = None;
-                self.pane_entity(role).update(cx, |pane, _| {
-                    pane.snapshot_dirty = true;
-                    pane.selection.clear();
-                });
-                if self.runtime.has_pending_selection_delete() {
-                    self.reschedule_deadline_timer_if_sooner(cx);
-                }
-                cx.stop_propagation();
-                cx.notify();
-                true
-            }
-            Ok(None) => {
-                if closed_menu {
-                    cx.notify();
-                }
-                false
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                cx.stop_propagation();
-                cx.notify();
-                true
-            }
-        }
-    }
-
-    /// Attempts to delete the focused pane's editable terminal selection (`Backspace` / `Delete`), returning `true` if handled
-    /// or `false` to fall through to normal single-key PTY input when refused (read-only output, collapsed chips, etc.).
-    pub(super) fn try_delete_selected_terminal_text(&mut self, cx: &mut Context<Self>) -> bool {
-        let role = self.focused_terminal_role(cx);
-        self.execute_selected_pane_delete(role, false, cx)
-    }
-
-    /// Cuts the focused pane's editable terminal selection (`Cmd+X`): copies the exact clamped editable text to the clipboard
-    /// and deletes the range, remaining a strict no-op on read-only output, collapsed chips, or refused modes.
+    /// No-op for `Cmd+X` on read-only terminal grids (dismisses any open terminal context menu without mutating the PTY).
     pub(super) fn cut_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
-        let role = self.focused_terminal_role(cx);
-        let _ = self.execute_selected_pane_delete(role, true, cx);
+        if self.dismiss_all_terminal_context_menus(cx) {
+            cx.notify();
+        }
     }
 
     /// Copies `role`'s active selection when non-empty, otherwise copies its trimmed visible terminal screen (`Cmd+Shift+C`).
@@ -976,7 +873,6 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
-        self.runtime.cancel_pending_prompt_edits();
         let session_id = self.pane_session_id(role);
         let had_open_overlay = self.has_open_overlay(cx);
         let had_dismissible_state = had_open_overlay
@@ -1080,7 +976,6 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
-        self.runtime.cancel_pending_prompt_edits();
         let session_id = self.pane_session_id(role);
         let had_open_overlay = self.has_open_overlay(cx);
         self.focus_pane_from_pointer(role, window, cx);
@@ -1106,7 +1001,6 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
-        self.runtime.cancel_pending_prompt_edits();
         let session_id = self.pane_session_id(role);
         let had_open_overlay = self.has_open_overlay(cx);
         self.focus_pane_from_pointer(role, window, cx);
@@ -2026,7 +1920,6 @@ impl CockpitShell {
         clear_error_on_success: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.predictive_echo.rollback();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         let ok = deliver_dropped_paste_in_runtime(
             &mut self.runtime,
@@ -2060,7 +1953,6 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.runtime.cancel_pending_prompt_edits();
         if self.command_palette.is_some() {
             self.handle_command_palette_key_down(event, window, cx);
             return;
@@ -2324,9 +2216,6 @@ impl CockpitShell {
             key_char: keystroke.key_char.clone(),
             modifiers: to_key_modifiers(modifiers),
         };
-        if is_selection_delete_key(&input) && self.try_delete_selected_terminal_text(cx) {
-            return;
-        }
         let action = if event.is_held {
             TerminalKeyAction::Repeat
         } else {
@@ -2402,9 +2291,6 @@ impl CockpitShell {
         };
         let now_ms = self.elapsed_ms();
         self.runtime.set_timestamp_ms(now_ms);
-        if role == TerminalPaneRole::Center {
-            self.predictive_echo.rollback();
-        }
         match self.runtime.send_raw_input(session_id, text.as_bytes()) {
             Ok(()) => {
                 let cleared_error = self.last_error.take().is_some();
@@ -2481,7 +2367,6 @@ impl CockpitShell {
         event: &TerminalKeyEvent,
         cx: &mut Context<Self>,
     ) {
-        let input = &event.input;
         let now_ms = self.elapsed_ms();
         self.runtime.set_timestamp_ms(now_ms);
         if self.focused_terminal_role(cx) == TerminalPaneRole::Helper {
@@ -2513,16 +2398,6 @@ impl CockpitShell {
             }
             return;
         }
-        let mut prediction = self.predictive_echo_gate();
-        // A failed pre-key snapshot skips the prediction; its error outlives the clear below.
-        let mut snapshot_error = None;
-        if prediction
-            .is_some_and(|(_, gate)| self.predictive_echo.needs_fresh_snapshot(input, gate))
-            && !self.ensure_fresh_pane_snapshot(TerminalPaneRole::Center, cx)
-        {
-            prediction = None;
-            snapshot_error = self.last_error.take();
-        }
         let title_before = self
             .runtime
             .controller()
@@ -2548,15 +2423,7 @@ impl CockpitShell {
                 if title_changed {
                     self.persist_sessions_now();
                 }
-                let cached_snapshot = self.center_terminal_pane.read(cx).cached_snapshot.clone();
-                let prediction_changed = match (prediction, cached_snapshot.as_deref()) {
-                    (Some((session_id, gate)), Some(snapshot)) => self
-                        .predictive_echo
-                        .on_key(session_id, input, gate, snapshot, now_ms),
-                    _ => self.predictive_echo.rollback(),
-                };
-                let cleared_error = self.last_error.take().is_some() || snapshot_error.is_some();
-                self.last_error = snapshot_error;
+                let cleared_error = self.last_error.take().is_some();
                 let cleared_selection = self.center_terminal_pane.update(cx, |pane, _| {
                     pane.snapshot_dirty = true;
                     pane.selection.clear()
@@ -2576,7 +2443,7 @@ impl CockpitShell {
                 cx.stop_propagation();
                 if cleared_error || cleared_selection || title_changed {
                     cx.notify();
-                } else if blink_changed || cursor_hidden_changed || prediction_changed {
+                } else if blink_changed || cursor_hidden_changed {
                     self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                 }
             }
@@ -2586,26 +2453,6 @@ impl CockpitShell {
                 cx.notify();
             }
         }
-    }
-
-    /// Samples the active pane for predictive echo, or `None` when the setting is off, no Session is active, or the pane has no echo reading (local panes).
-    pub(super) fn predictive_echo_gate(&self) -> Option<(SessionId, PredictionGate)> {
-        if !self.app_settings.terminal.predictive_echo {
-            return None;
-        }
-        let session_id = self.runtime.controller().active_session_id()?;
-        let echo_latency = self.runtime.session_backend().echo_latency(session_id)?;
-        // A failed mode query counts as unsafe to predict.
-        let gate = PredictionGate {
-            echo_latency: Some(echo_latency),
-            alternate_screen: !matches!(self.runtime.active_screen_is_alternate(), Ok(false)),
-            mouse_tracking: !matches!(self.runtime.active_mouse_tracking_enabled(), Ok(false)),
-            viewport_live: self
-                .runtime
-                .terminal(session_id)
-                .is_some_and(|terminal| matches!(terminal.viewport_is_active(), Ok(true))),
-        };
-        Some((session_id, gate))
     }
 
     /// Executes `Edit -> Select All` from the macOS menu bar when a terminal target is active.
@@ -2896,7 +2743,6 @@ impl CockpitShell {
 
     /// Pastes `text` into whichever terminal pane (`Center` or `Helper`) currently holds focus via bracketed paste.
     pub(super) fn paste_text_to_active(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.predictive_echo.rollback();
         let role = self.focused_terminal_role(cx);
         self.paste_text_to_pane(role, text, cx);
     }

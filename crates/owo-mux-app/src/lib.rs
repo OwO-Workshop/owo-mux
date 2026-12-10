@@ -26,7 +26,6 @@ mod mouse_coalesce;
 pub mod owod_client;
 mod panels;
 mod persistence_worker;
-mod predictive_echo;
 pub mod remote_artifact;
 mod remote_tmux;
 mod sidebar_rename;

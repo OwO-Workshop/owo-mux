@@ -1385,7 +1385,6 @@ impl CockpitShell {
             pending_scoped_shell_notify: false,
             _self_notify_subscription: self_notify_subscription,
             focus_handle,
-            predictive_echo: PredictiveEcho::default(),
             cached_cell_width: None,
             sidebar_breathing_next_ms: None,
             status_bar_breathing_next_ms: None,

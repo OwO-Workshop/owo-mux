@@ -42,6 +42,7 @@ mod session_persistence;
 mod settings;
 mod simd;
 mod state_detector;
+mod viewport_observer;
 mod system_metrics;
 mod telemetry;
 mod terminal;
@@ -377,15 +378,7 @@ pub use presets::{
     save_workspace_preset, serialize_workspace_preset_toml, snapshot_workspace_preset,
     validate_workspace_preset_slug,
 };
-pub use prompt_edit::{
-    ClickCursorPlan, CursorSource, EffectiveCursor, MAX_SELECTION_DELETE_STEPS, MultiRowDeleteJob,
-    PENDING_CURSOR_MOVE_TIMEOUT_MS, PendingCursorMove, PendingCursorResolution, PromptRegion,
-    PromptRegionLayer, PromptRowSpan, PromptShellState, SELECTION_DELETE_TIMEOUT_MS,
-    SelectionDeletePhase, SelectionDeletePlan, SelectionDeleteStep, advance_selection_delete,
-    detect_active_prompt_region, detect_osc133_prompt_region, detect_prompt_region,
-    detect_tui_prompt_box_at, evaluate_pending_cursor_move, locate_effective_cursor,
-    plan_click_cursor_move, plan_selection_delete, resolve_pending_cursor_move,
-};
+pub use prompt_edit::{PromptShellState, plan_shell_click_cursor_bytes};
 pub use runtime::{
     CockpitRuntime, MAX_SESSION_TITLE_CHARS, PumpOutcome, TerminalFactory,
     WORKING_DIRECTORY_POLL_INTERVAL_MS, auto_session_title_from_working_directory,
@@ -446,8 +439,9 @@ pub use state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, FOCUS_REDRAW_SUPPRESSION_MS, IDLE_PROMPT_ENTER_GRACE_MS,
     IDLE_PROMPT_SETTLE_MS, MAX_OSC8_HYPERLINK_BYTES, OSC_7501_CAPABILITY_RESPONSE,
     OUTPUT_ACTIVITY_WINDOW_MS, OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS,
-    SILENCE_DEBOUNCE_MS, SessionStateDetector, ViewportActivity,
+    SILENCE_DEBOUNCE_MS, SessionStateDetector,
 };
+pub use viewport_observer::{ViewportActivity, ViewportObservation, ViewportObserver};
 pub use system_metrics::{
     AGY_TRANSCRIPT_TAIL_BYTES, AGY_USAGE_POLL_COOLDOWN_SECS, AgentContextSnapshot,
     AgentUsageMetrics, AgyQuotaPool, AgyQuotaPoolKind, AgyQuotaSnapshot, AgySessionContext,

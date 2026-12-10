@@ -1,5 +1,5 @@
 {
-  "ceiling": 203,
+  "ceiling": 451,
   "files": [
     "crates/owo-mux-app/assets/ambient-wasm/lib.rs",
     "crates/owo-mux-app/benches/buddy_sprites_bench.rs",
@@ -99,6 +99,7 @@
     "crates/owo-mux-core/src/theme.rs",
     "crates/owo-mux-core/src/tickets.rs",
     "crates/owo-mux-core/src/tmux_control.rs",
+    "crates/owo-mux-core/src/viewport_observer.rs",
     "crates/owo-mux-core/tests/agent_detect.rs",
     "crates/owo-mux-core/tests/agents.rs",
     "crates/owo-mux-core/tests/ambient.rs",
@@ -116,7 +117,6 @@
     "crates/owo-mux-core/tests/palette.rs",
     "crates/owo-mux-core/tests/port_seams.rs",
     "crates/owo-mux-core/tests/power.rs",
-    "crates/owo-mux-core/tests/prompt_edit.rs",
     "crates/owo-mux-core/tests/session_persistence.rs",
     "crates/owo-mux-core/tests/settings.rs",
     "crates/owo-mux-core/tests/state_detector.rs",

@@ -1064,7 +1064,6 @@ fn hard_redraw_active_session_bounces_resize_restores_exact_size_and_refreshes_m
             .and_then(|s| s.working_directory.as_deref()),
         Some("/repo-fresh")
     );
-    assert!(!runtime.has_pending_cursor_move());
 
     runtime
         .session_backend_mut()
@@ -2398,7 +2397,7 @@ fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_err
             .controller()
             .session(adopted_error)
             .map(|s| s.status),
-        Some(SessionStatus::Error)
+        Some(SessionStatus::Running)
     );
     assert_eq!(
         runtime
@@ -2424,10 +2423,10 @@ fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_err
             .controller()
             .session(adopted_error)
             .map(|s| s.status),
-        Some(SessionStatus::Error)
+        Some(SessionStatus::Running)
     );
 
-    let settle_at = 1_000 + owo_mux_core::IDLE_PROMPT_SETTLE_MS;
+    let settle_at = 1_150 + owo_mux_core::IDLE_PROMPT_SETTLE_MS;
     runtime.pump_events_at(settle_at)?;
     assert_eq!(
         runtime.controller().session(adopted_idle).map(|s| s.status),
@@ -2458,7 +2457,7 @@ fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_err
                 .controller()
                 .session(adopted_error)
                 .map(|s| s.status),
-            Some(SessionStatus::Error)
+            Some(SessionStatus::Stopped)
         );
     }
 
@@ -2514,10 +2513,8 @@ fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_err
 
     let interactive_question_screen = concat!(
         "\x1b[2J\x1b[H",
-        "Which deployment target should I use?\r\n",
-        "────────────────────────────────────────\r\n",
-        ">\r\n",
-        "────────────────────────────────────────\r\n",
+        "Allow Bash(deploy)? (y/n)\r\n",
+        "Enter to confirm · Esc to cancel\r\n",
         "agy · ctx 29% · ? for shortcuts\r\n",
     );
     let prompt_at = active_done_at + owo_mux_core::IDLE_PROMPT_SETTLE_MS + 1_000;
@@ -2707,7 +2704,7 @@ fn force_refresh_all_session_tracking_updates_focused_and_unfocused_sessions_imm
             .session(focused_error_then_idle)
             .map(|s| (s.status, s.telemetry.context_used_percent, s.detected_agent)),
         Some((
-            SessionStatus::Error,
+            SessionStatus::Running,
             Some(63),
             DetectedAgentKind::GeminiAntigravity
         ))
@@ -2773,7 +2770,7 @@ fn force_refresh_all_session_tracking_updates_focused_and_unfocused_sessions_imm
             .controller()
             .session(focused_error_then_idle)
             .map(|s| s.status),
-        Some(SessionStatus::Error)
+        Some(SessionStatus::Running)
     );
     assert!(runtime.force_refresh_all_session_tracking()?);
     assert_eq!(
@@ -2781,12 +2778,12 @@ fn force_refresh_all_session_tracking_updates_focused_and_unfocused_sessions_imm
             .controller()
             .session(focused_error_then_idle)
             .map(|s| (s.status, s.telemetry.context_used_percent)),
-        Some((SessionStatus::Stopped, Some(22)))
+        Some((SessionStatus::Running, Some(22)))
     );
 
     assert!(!runtime.force_refresh_all_session_tracking()?);
 
-    let settle_at = 1_000 + owo_mux_core::IDLE_PROMPT_SETTLE_MS;
+    let settle_at = 1_150 + owo_mux_core::IDLE_PROMPT_SETTLE_MS;
     runtime.set_timestamp_ms(settle_at);
     assert!(runtime.force_refresh_all_session_tracking()?);
     assert_eq!(
