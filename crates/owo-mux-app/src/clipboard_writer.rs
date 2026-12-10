@@ -59,9 +59,7 @@ impl ClipboardWriter {
         {
             Ok(handle) => Some(handle),
             Err(err) => {
-                eprintln!(
-                    "owo-mux failed to spawn clipboard writer thread: {err}; falling back to synchronous writes"
-                );
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "clipboard_writer", None, None, &format!("owo-mux failed to spawn clipboard writer thread: {err}; falling back to synchronous writes"));
                 lock_state(&state.0).shutdown = true;
                 None
             }
@@ -94,9 +92,7 @@ impl ClipboardWriter {
             !state.shutdown && (state.pending.is_some() || state.writing)
         });
         if waited.is_ok_and(|(_, result)| result.timed_out()) {
-            eprintln!(
-                "owo-mux clipboard write still in flight after {FLUSH_TIMEOUT:?}; reading the pasteboard anyway"
-            );
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "clipboard_writer", None, None, &format!("owo-mux clipboard write still in flight after {FLUSH_TIMEOUT:?}; reading the pasteboard anyway"));
         }
     }
 }
@@ -111,7 +107,7 @@ impl Drop for ClipboardWriter {
         if let Some(handle) = self.thread.take()
             && handle.join().is_err()
         {
-            eprintln!("owo-mux clipboard writer thread panicked during shutdown");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "clipboard_writer", None, None, "owo-mux clipboard writer thread panicked during shutdown");
         }
     }
 }
@@ -144,7 +140,7 @@ fn run_writer_loop(state: &(Mutex<WriterState>, Condvar), writer: &ClipboardWrit
             text
         };
         if catch_unwind(AssertUnwindSafe(|| writer(&text))).is_err() {
-            eprintln!("owo-mux clipboard writer panicked; continuing");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "clipboard_writer", None, None, "owo-mux clipboard writer panicked; continuing");
         }
         lock_state(lock).writing = false;
         cvar.notify_all();
@@ -165,10 +161,8 @@ fn write_general_pasteboard(text: &str) {
         // SAFETY: `NSPasteboardTypeString` is an immutable AppKit constant valid for the process lifetime.
         let string_type = unsafe { NSPasteboardTypeString };
         if !pasteboard.setString_forType(&NSString::from_str(text), string_type) {
-            eprintln!(
-                "owo-mux failed to write {} bytes to the pasteboard",
-                text.len()
-            );
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "clipboard_writer", None, None, &format!("owo-mux failed to write {} bytes to the pasteboard",
+                text.len()));
         }
     });
 }
@@ -176,10 +170,8 @@ fn write_general_pasteboard(text: &str) {
 /// Non-macOS builds have no pasteboard; the write is logged and dropped.
 #[cfg(not(target_os = "macos"))]
 fn write_general_pasteboard(text: &str) {
-    eprintln!(
-        "owo-mux clipboard writes need macOS; dropped {} bytes",
-        text.len()
-    );
+    owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "clipboard_writer", None, None, &format!("owo-mux clipboard writes need macOS; dropped {} bytes",
+        text.len()));
 }
 
 #[cfg(test)]

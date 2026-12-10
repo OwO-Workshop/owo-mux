@@ -138,6 +138,21 @@ pub(crate) fn format_debug_hud_host_metrics_line(snapshot: &DebugHudSnapshot) ->
     }
 }
 
+/// Formats the optional 1-line runtime error summary when `error_count > 0`.
+pub(crate) fn format_debug_hud_error_line(snapshot: &DebugHudSnapshot) -> Option<String> {
+    if snapshot.error_count == 0 {
+        return None;
+    }
+    match snapshot.latest_error.as_deref() {
+        Some(latest) if !latest.trim().is_empty() => Some(format!(
+            "Errors: {} — {}",
+            snapshot.error_count,
+            compact_hud_label(latest.trim(), 72)
+        )),
+        _ => Some(format!("Errors: {}", snapshot.error_count)),
+    }
+}
+
 /// Renders one compact benchmark result row with a crisp `PASS` / `WARN` indicator.
 fn render_benchmark_metric_row(
     metric: &DebugBenchmarkMetric,
@@ -244,6 +259,7 @@ pub(crate) fn render_debug_hud_left_overlay(
         snapshot.center_stage_kind, ambient_desc, snapshot.right_drawer_plugin
     );
     let host_metrics_line = format_debug_hud_host_metrics_line(snapshot);
+    let error_line = format_debug_hud_error_line(snapshot);
 
     let (hud_bg_rgba, _hud_graph_bg_rgba, hud_border_rgba) = debug_hud_surface_rgba(colors);
 
@@ -355,6 +371,14 @@ pub(crate) fn render_debug_hud_left_overlay(
                 div()
                     .whitespace_nowrap()
                     .text_color(rgb(colors.text_muted))
+                    .child(line),
+            )
+        })
+        .when_some(error_line, |el, line| {
+            el.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(rgb(colors.status_error))
                     .child(line),
             )
         })
@@ -596,8 +620,8 @@ mod tests {
 
     use super::{
         DEBUG_HUD_EDGE_INSET_PX, debug_hud_guide_bottom_px, debug_hud_surface_rgba,
-        debug_hud_tier_color, debug_hud_top_offset_px, format_debug_hud_host_metrics_line,
-        format_debug_hud_session_line,
+        debug_hud_tier_color, debug_hud_top_offset_px, format_debug_hud_error_line,
+        format_debug_hud_host_metrics_line, format_debug_hud_session_line,
     };
     use crate::theme::AMBIENT_SLIVER_HEIGHT_PX;
 
@@ -650,7 +674,19 @@ mod tests {
             host_disk_total_bytes: None,
             benchmark_running: false,
             latest_benchmark: None,
+            error_count: 0,
+            latest_error: None,
         };
+        assert_eq!(format_debug_hud_error_line(&snapshot), None);
+        let with_errors = DebugHudSnapshot {
+            error_count: 3,
+            latest_error: Some("ssh connection refused".into()),
+            ..snapshot.clone()
+        };
+        assert_eq!(
+            format_debug_hud_error_line(&with_errors).as_deref(),
+            Some("Errors: 3 — ssh connection refused")
+        );
         let line = format_debug_hud_host_metrics_line(&snapshot);
         assert!(
             line.as_deref()

@@ -571,11 +571,11 @@ impl CockpitShell {
         match self.runtime.force_refresh_all_session_tracking() {
             Ok(changed) => tracking_changed = changed,
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_surface", err.to_string());
             }
         }
         if let Err(err) = self.runtime.hard_redraw_active_session() {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.terminal_surface", err.to_string());
         }
         self.pty_wakeup_signal.signal();
         if self.sim_mode {
@@ -659,7 +659,7 @@ impl CockpitShell {
                 true
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.terminal_surface", err.to_string());
                 false
             }
         }
@@ -1003,7 +1003,7 @@ impl CockpitShell {
                                                     cx,
                                                 )
                                             {
-                                                shell.last_error = Some(err.to_string());
+                                                shell.set_last_error("cockpit.terminal_surface", err.to_string());
                                             }
                                         } else {
                                             shell.activate_external_app_for_session(ext_session_id);

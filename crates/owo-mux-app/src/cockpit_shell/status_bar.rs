@@ -1272,6 +1272,23 @@ impl CockpitShell {
         self.debug_benchmark_task = Some(task);
     }
 
+    /// Records a user-visible error banner and writes a structured `ERROR` entry to `owo-mux.log`.
+    pub(crate) fn set_last_error(&mut self, source: &str, message: impl Into<String>) {
+        let message = message.into();
+        let active_session = self.runtime.controller().active_session_id();
+        let host_id = active_session
+            .and_then(|id| self.runtime.controller().session(id))
+            .map(|session| session.host_id.as_str());
+        owo_mux_core::log_event(
+            owo_mux_core::LogLevel::Error,
+            source,
+            active_session,
+            host_id,
+            &message,
+        );
+        self.last_error = Some(message);
+    }
+
     /// Projects live frame pacing, VT pipeline metrics, subsystems, and active-host stats into a pure `DebugHudSnapshot`.
     pub(super) fn build_debug_hud_snapshot(&self, now_ms: u64) -> DebugHudSnapshot {
         let controller = self.runtime.controller();
@@ -1381,6 +1398,16 @@ impl CockpitShell {
             host_disk_total_bytes: root_disk.map(|d| d.total_bytes),
             benchmark_running: self.debug_benchmark_running,
             latest_benchmark: self.debug_benchmark_report.clone(),
+            error_count: owo_mux_core::error_count(),
+            latest_error: owo_mux_core::recent_log_lines(1, Some(owo_mux_core::LogLevel::Error))
+                .into_iter()
+                .next()
+                .map(|line| {
+                    line.split_once(" msg=")
+                        .map(|(_, msg)| msg.to_string())
+                        .unwrap_or(line)
+                })
+                .or_else(|| self.last_error.clone()),
         }
     }
 
@@ -2158,7 +2185,7 @@ impl CockpitShell {
                         self.focus_session_by_id(session_id, window, cx);
                     }
                     Err(err) => {
-                        self.last_error = Some(err.to_string());
+                        self.set_last_error("cockpit.status_bar", err.to_string());
                     }
                 }
                 cx.notify();
@@ -2226,7 +2253,7 @@ impl CockpitShell {
                 self.refresh_open_session_tracker();
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.status_bar", err.to_string());
                 let request = ToastRequest::new(
                     ToastKind::Error,
                     format!("Workspace preset `{slug}` failed"),
@@ -2261,7 +2288,7 @@ impl CockpitShell {
                 let _ = self.push_toast(request, cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.status_bar", err.to_string());
                 let request = ToastRequest::new(ToastKind::Error, "Couldn't save workspace preset")
                     .with_body(err.to_string());
                 let _ = self.push_toast(request, cx);
@@ -2293,7 +2320,7 @@ impl CockpitShell {
                 let _ = self.push_toast(request, cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.status_bar", err.to_string());
                 let request = ToastRequest::new(
                     ToastKind::Error,
                     format!("Couldn't delete workspace preset `{slug}`"),

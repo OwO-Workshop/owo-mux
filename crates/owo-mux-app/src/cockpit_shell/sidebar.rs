@@ -1187,7 +1187,7 @@ impl CockpitShell {
                 self.start_folder_rename(&folder.id, window, cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sidebar", err.to_string());
                 cx.notify();
             }
         }
@@ -1210,7 +1210,7 @@ impl CockpitShell {
                     .runtime
                     .set_session_folder(session_id, Some(&folder.id))
                 {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.sidebar", err.to_string());
                     cx.notify();
                     return;
                 }
@@ -1220,7 +1220,7 @@ impl CockpitShell {
                 self.start_folder_rename(&folder.id, window, cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sidebar", err.to_string());
                 cx.notify();
             }
         }
@@ -1235,7 +1235,7 @@ impl CockpitShell {
                 self.persist_sessions_now();
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sidebar", err.to_string());
             }
         }
         cx.notify();
@@ -1269,7 +1269,7 @@ impl CockpitShell {
                 }
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sidebar", err.to_string());
             }
         }
         cx.notify();
@@ -1285,7 +1285,7 @@ impl CockpitShell {
                 self.sync_owod_live_state(self.elapsed_ms());
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sidebar", err.to_string());
             }
         }
         cx.notify();
@@ -1584,7 +1584,7 @@ impl CockpitShell {
             self.persist_sessions_now();
             self.reschedule_deadline_timer_if_sooner(cx);
         } else {
-            self.last_error = Some(format!("custom buddy `{buddy_id}` not found"));
+            self.set_last_error("cockpit.sidebar", format!("custom buddy `{buddy_id}` not found"));
         }
         self.focus_center_terminal(window, cx);
         cx.notify();
@@ -1691,7 +1691,7 @@ impl CockpitShell {
                 self.reschedule_deadline_timer_if_sooner(cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sidebar", err.to_string());
             }
         }
         self.focus_center_terminal(window, cx);
@@ -1722,7 +1722,7 @@ impl CockpitShell {
                     }
                     Err(CoreError::EmptySessionTitle) => {}
                     Err(err) => {
-                        self.last_error = Some(err.to_string());
+                        self.set_last_error("cockpit.sidebar", err.to_string());
                     }
                 }
                 self.focus_center_terminal(window, cx);
@@ -1737,7 +1737,7 @@ impl CockpitShell {
                     }
                     Err(CoreError::EmptyFolderName) => {}
                     Err(err) => {
-                        self.last_error = Some(err.to_string());
+                        self.set_last_error("cockpit.sidebar", err.to_string());
                     }
                 }
                 self.focus_center_terminal(window, cx);
@@ -1824,7 +1824,7 @@ impl CockpitShell {
                 true
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sidebar", err.to_string());
                 false
             }
         }
@@ -1960,7 +1960,7 @@ impl CockpitShell {
                 }
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sidebar", err.to_string());
             }
         }
         cx.notify();
@@ -2002,7 +2002,7 @@ impl CockpitShell {
                 }
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sidebar", err.to_string());
             }
         }
         cx.notify();
@@ -2019,7 +2019,7 @@ impl CockpitShell {
         match target {
             SidebarMenuTarget::ActiveArtifact { path, title } => {
                 if let Err(err) = self.center_webview.open_local_artifact(path, title) {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.sidebar", err.to_string());
                 }
                 self.sync_modal_webview_occlusion();
                 self.notify_panels(
@@ -2031,7 +2031,7 @@ impl CockpitShell {
             }
             SidebarMenuTarget::ConfiguredApp { app_id } => {
                 if let Err(err) = self.launch_or_focus_configured_app(&app_id, Some(window), cx) {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.sidebar", err.to_string());
                 }
                 cx.notify();
                 return;
@@ -2195,7 +2195,7 @@ impl CockpitShell {
                 }
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sidebar", err.to_string());
             }
         }
         self.notify_panels(

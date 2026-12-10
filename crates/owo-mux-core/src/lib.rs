@@ -175,7 +175,7 @@ pub use control::{
     ToastActionRequest, UiHeartbeat, UiNavigationTarget, UiStateSnapshot, WindowsStateSnapshot,
     apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
     artifact_kind_wire_name, authorize_command_for_peer, authorize_command_for_peer_with_target,
-    build_ability_manifest_json,
+    build_ability_manifest_json, build_recent_logs_payload,
     build_service_describe_result, built_in_surface_session_ids, canonical_mcp_tool_name,
     classify_peer_origin, classify_peer_origin_with_session, classify_peer_origin_with_tty,
     current_epoch_ms, decode_control_health_response, decode_control_socket_response,
@@ -256,8 +256,10 @@ pub use ecosystem_state::{
 };
 pub use error::CoreError;
 pub use file_logger::{
-    DEFAULT_LOG_MAX_BYTES, RollingFileLogger, default_log_path, format_log_line,
-    format_utc_timestamp, init_default_file_logger, init_file_logger, log_session_error,
+    DEFAULT_LOG_MAX_BYTES, LOG_PATH_ENV_VAR, LOG_STDERR_ENV_VAR, LogLevel, RECENT_LOG_CAPACITY,
+    REPEAT_SUPPRESS_WINDOW, RollingFileLogger, current_log_path, default_log_path, error_count,
+    format_log_line, format_log_line_with_level, format_utc_timestamp, init_default_file_logger,
+    init_file_logger, log_event, log_session_error, recent_log_lines, resolve_log_path_from,
 };
 pub use ghostty_config::{
     DEFAULT_GHOSTTY_MACOS_RELATIVE_PATH, DEFAULT_GHOSTTY_XDG_RELATIVE_PATH, GhosttyConfigError,

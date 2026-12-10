@@ -690,10 +690,10 @@ fn run_client_loop(
             Err(err) => {
                 if is_security_halt_error(&err) {
                     let msg = format!("owod.sock path rejected: {err}");
-                    eprintln!("owo-mux: owod client halted (fail-closed): {msg}");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod client halted (fail-closed): {msg}"));
                     set_state(&state, OwodClientState::SecurityHalted(msg));
                 } else {
-                    eprintln!("owo-mux: owod client disabled (cannot resolve socket path): {err}");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "owod_client", None, None, &format!("owo-mux: owod client disabled (cannot resolve socket path): {err}"));
                 }
                 return;
             }
@@ -738,7 +738,7 @@ fn run_client_loop(
                         return;
                     }
                     SessionExit::SecurityHalt(msg) => {
-                        eprintln!("owo-mux: owod client halted (fail-closed): {msg}");
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod client halted (fail-closed): {msg}"));
                         set_state(&state, OwodClientState::SecurityHalted(msg));
                         return;
                     }
@@ -763,7 +763,7 @@ fn run_client_loop(
             Err(err) => {
                 if is_security_halt_error(&err) {
                     let msg = format!("owod.sock security violation: {err}");
-                    eprintln!("owo-mux: owod client halted (fail-closed): {msg}");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod client halted (fail-closed): {msg}"));
                     set_state(&state, OwodClientState::SecurityHalted(msg));
                     return;
                 }
@@ -853,18 +853,14 @@ fn run_connected_session(
             if matches!(err, CtlError::UnsupportedVersion(_))
                 || matches!(err, CtlError::Remote(ref error) if error.code == ErrorCode::UnsupportedVersion)
             {
-                eprintln!(
-                    "owo-mux: owod protocol mismatch (client {PROTOCOL_VERSION_STR}, min {MIN_PROTOCOL_VERSION}): {err}; degrading to standalone"
-                );
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod protocol mismatch (client {PROTOCOL_VERSION_STR}, min {MIN_PROTOCOL_VERSION}): {err}; degrading to standalone"));
             }
             return SessionExit::Disconnected;
         }
     };
     let negotiated_semver = hello_res.negotiated_protocol_version.to_string();
     if !is_compatible_protocol_semver(&negotiated_semver) {
-        eprintln!(
-            "owo-mux: owod protocol mismatch (negotiated {negotiated_semver}, expected {PROTOCOL_VERSION_STR}); degrading to standalone"
-        );
+        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod protocol mismatch (negotiated {negotiated_semver}, expected {PROTOCOL_VERSION_STR}); degrading to standalone"));
         return SessionExit::Disconnected;
     }
 
@@ -911,14 +907,10 @@ fn run_connected_session(
                         speak_events_subscribed.store(true, Ordering::Release);
                     }
                     Ok(_) => {
-                        eprintln!(
-                            "owo-mux: owod event.subscribe response omitted {SPEAK_EVENT_SUBSCRIPTION_TOPIC}; keeping Pillar 1 fallback"
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod event.subscribe response omitted {SPEAK_EVENT_SUBSCRIPTION_TOPIC}; keeping Pillar 1 fallback"));
                     }
                     Err(err) => {
-                        eprintln!(
-                            "owo-mux: owod event.subscribe response malformed ({err}); keeping Pillar 1 fallback"
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod event.subscribe response malformed ({err}); keeping Pillar 1 fallback"));
                     }
                 }
             }
@@ -926,9 +918,7 @@ fn run_connected_session(
                 return SessionExit::Disconnected;
             }
             Err(err) => {
-                eprintln!(
-                    "owo-mux: owod event.subscribe failed ({err}); keeping Pillar 1 fallback"
-                );
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod event.subscribe failed ({err}); keeping Pillar 1 fallback"));
             }
         }
     }
@@ -953,12 +943,10 @@ fn run_connected_session(
                         }
                     }
                     Ok(_) => {
-                        eprintln!(
-                            "owo-mux: owod state.watch response unsubscribed or invalid; continuing standalone"
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, "owo-mux: owod state.watch response unsubscribed or invalid; continuing standalone");
                     }
                     Err(err) => {
-                        eprintln!("owo-mux: owod state.watch response malformed ({err})");
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod state.watch response malformed ({err})"));
                     }
                 }
             }
@@ -966,9 +954,7 @@ fn run_connected_session(
                 return SessionExit::Disconnected;
             }
             Err(err) => {
-                eprintln!(
-                    "owo-mux: owod state.watch failed ({err}); continuing without ecosystem state"
-                );
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod state.watch failed ({err}); continuing without ecosystem state"));
             }
         }
     }
@@ -1179,7 +1165,7 @@ fn handle_inbound_notify(
                 && parsed.validate().is_ok()
                 && let Err(err) = apply_theme_set(&parsed, config)
             {
-                eprintln!("owo-mux: owod theme.set notify dispatch failed: {err}");
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod theme.set notify dispatch failed: {err}"));
             }
             InboundAction::Continue
         }
@@ -1202,11 +1188,9 @@ fn handle_inbound_notify(
             match serde_json::from_value::<EventEmitParams>(Value::Object(params)) {
                 Ok(parsed) => {
                     if let Err(err) = parsed.validate() {
-                        eprintln!("owo-mux: dropped invalid owod event.emit ({err})");
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "owod_client", None, None, &format!("owo-mux: dropped invalid owod event.emit ({err})"));
                     } else if contains_secret_in_json(&Value::Object(parsed.payload.clone())) {
-                        eprintln!(
-                            "owo-mux: dropped owod event.emit rejected by RULE-036 secret scanner"
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "owod_client", None, None, "owo-mux: dropped owod event.emit rejected by RULE-036 secret scanner");
                     } else if let Some(update) = project_speak_event_update(&parsed)
                         && let Some(ref callback) = config.on_speak_event
                     {
@@ -1214,7 +1198,7 @@ fn handle_inbound_notify(
                     }
                 }
                 Err(err) => {
-                    eprintln!("owo-mux: dropped malformed owod event.emit ({err})");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "owod_client", None, None, &format!("owo-mux: dropped malformed owod event.emit ({err})"));
                 }
             }
             InboundAction::Continue
@@ -1233,7 +1217,7 @@ fn handle_inbound_notify(
                     }
                 }
                 Err(err) => {
-                    eprintln!("owo-mux: dropped malformed owod event.lagged ({err})");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "owod_client", None, None, &format!("owo-mux: dropped malformed owod event.lagged ({err})"));
                 }
             }
             InboundAction::Continue
@@ -1242,15 +1226,13 @@ fn handle_inbound_notify(
             match serde_json::from_value::<StateDeltaParams>(Value::Object(params)) {
                 Ok(parsed) => {
                     if let Err(err) = parsed.validate() {
-                        eprintln!("owo-mux: dropped invalid owod state.delta ({err})");
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "owod_client", None, None, &format!("owo-mux: dropped invalid owod state.delta ({err})"));
                     } else if parsed
                         .payload
                         .as_ref()
                         .is_some_and(|p| contains_secret_in_json(&Value::Object(p.clone())))
                     {
-                        eprintln!(
-                            "owo-mux: dropped owod state.delta rejected by RULE-036 secret scanner"
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "owod_client", None, None, "owo-mux: dropped owod state.delta rejected by RULE-036 secret scanner");
                     } else {
                         let delta = project_state_delta(&parsed);
                         let updated_snapshot = {
@@ -1265,7 +1247,7 @@ fn handle_inbound_notify(
                     }
                 }
                 Err(err) => {
-                    eprintln!("owo-mux: dropped malformed owod state.delta ({err})");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "owod_client", None, None, &format!("owo-mux: dropped malformed owod state.delta ({err})"));
                 }
             }
             InboundAction::Continue
@@ -1385,7 +1367,7 @@ fn handle_inbound_request(
                         if let Err(err) =
                             send_update_readiness(stream, max_frame_bytes, ReadinessState::Draining)
                         {
-                            eprintln!("owo-mux: owod update.readiness notify failed: {err}");
+                            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod update.readiness notify failed: {err}"));
                         }
                         let flushed = (config.on_drain)(deadline_ms);
                         let result = UpdateDrainResult {
@@ -1396,7 +1378,7 @@ fn handle_inbound_request(
                         };
                         let env = value_to_res_ok(id, serde_json::to_value(&result));
                         if let Err(err) = write_frame(stream, &env, max_frame_bytes) {
-                            eprintln!("owo-mux: owod update.drain reply failed: {err}");
+                            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "owod_client", None, None, &format!("owo-mux: owod update.drain reply failed: {err}"));
                         }
                         if flushed {
                             return InboundAction::Exit(SessionExit::DrainedForUpdate);

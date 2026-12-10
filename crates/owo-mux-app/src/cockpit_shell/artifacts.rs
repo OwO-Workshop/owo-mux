@@ -198,7 +198,7 @@ impl CockpitShell {
                 self.last_error = None;
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.artifacts", err.to_string());
             }
         }
         cx.notify();
@@ -1336,7 +1336,7 @@ impl CockpitShell {
                         {
                             let message = err.to_string();
                             self.artifact_panel.set_error(message.clone());
-                            self.last_error = Some(message);
+                            self.set_last_error("cockpit.artifacts", message);
                         } else {
                             self.sync_modal_webview_occlusion();
                             self.notify_panels(
@@ -1360,7 +1360,7 @@ impl CockpitShell {
                     Err(err) => {
                         let message = err.to_string();
                         self.artifact_panel.set_error(message.clone());
-                        self.last_error = Some(message);
+                        self.set_last_error("cockpit.artifacts", message);
                     }
                 }
             }
@@ -1435,7 +1435,7 @@ impl CockpitShell {
                     Err(err) => {
                         let message = err.to_string();
                         self.artifact_panel.set_error(message.clone());
-                        self.last_error = Some(message);
+                        self.set_last_error("cockpit.artifacts", message);
                     }
                 }
             }
@@ -1466,7 +1466,7 @@ impl CockpitShell {
             Err(err) => {
                 let message = err.to_string();
                 self.artifact_panel.set_error(message.clone());
-                self.last_error = Some(message);
+                self.set_last_error("cockpit.artifacts", message);
             }
         }
     }
@@ -1571,7 +1571,7 @@ impl CockpitShell {
                             {
                                 let message = err.to_string();
                                 shell.artifact_panel.set_error(message.clone());
-                                shell.last_error = Some(message);
+                                shell.set_last_error("cockpit.artifacts", message);
                             } else {
                                 shell.sync_modal_webview_occlusion();
                                 shell.notify_panels(
@@ -1685,7 +1685,7 @@ impl CockpitShell {
             return true;
         }
         if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.artifacts", err.to_string());
             return false;
         }
         self.sync_right_drawer_side_effects(cx);

@@ -605,7 +605,7 @@ impl UnixControlListener {
             match OwodClientHandle::spawn(owod_config) {
                 Ok(handle) => Some(handle),
                 Err(err) => {
-                    eprintln!("owo-mux: owod client disabled (standalone mode): {err}");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "control_socket", None, None, &format!("owo-mux: owod client disabled (standalone mode): {err}"));
                     None
                 }
             }
@@ -670,7 +670,7 @@ impl UnixControlListener {
         if let Some(ref client) = self.owod_client
             && let Err(err) = client.publish_state(snapshot)
         {
-            eprintln!("owo-mux: skipped owod state.publish ({err})");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "control_socket", None, None, &format!("owo-mux: skipped owod state.publish ({err})"));
         }
     }
 }
@@ -875,7 +875,7 @@ fn accept_loop(
                 let current_policy = read_policy_or_fail_closed(&policy);
                 if let Err(err) = verify_peer_for_policy(&stream, current_policy.verify_peer_token)
                 {
-                    eprintln!("owo-mux control socket rejected peer: {err}");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "control_socket", None, None, &format!("owo-mux control socket rejected peer: {err}"));
                     continue;
                 }
                 let (peer_origin, peer_session_id) =
@@ -917,7 +917,7 @@ fn accept_loop(
                             );
                         });
                     if let Err(err) = spawn_result {
-                        eprintln!("owo-mux failed to spawn control client thread: {err}");
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "control_socket", None, None, &format!("owo-mux failed to spawn control client thread: {err}"));
                     }
                     continue;
                 }
@@ -945,7 +945,7 @@ fn accept_loop(
                             );
                         });
                     if let Err(err) = spawn_result {
-                        eprintln!("owo-mux failed to spawn health overflow thread: {err}");
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "control_socket", None, None, &format!("owo-mux failed to spawn health overflow thread: {err}"));
                     }
                     continue;
                 }
@@ -962,7 +962,7 @@ fn accept_loop(
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                eprintln!("owo-mux control socket accept error: {err}");
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "control_socket", None, None, &format!("owo-mux control socket accept error: {err}"));
             }
         }
     }
@@ -1977,18 +1977,18 @@ fn handle_client_stream(
     dispatcher: DispatchFn,
 ) {
     if let Err(err) = stream.set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT)) {
-        eprintln!("owo-mux control client set_read_timeout failed: {err}");
+        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "control_socket", None, None, &format!("owo-mux control client set_read_timeout failed: {err}"));
         return;
     }
     if let Err(err) = stream.set_write_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT)) {
-        eprintln!("owo-mux control client set_write_timeout failed: {err}");
+        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "control_socket", None, None, &format!("owo-mux control client set_write_timeout failed: {err}"));
         return;
     }
 
     let mut writer = match stream.try_clone() {
         Ok(cloned) => cloned,
         Err(err) => {
-            eprintln!("owo-mux control client try_clone failed: {err}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "control_socket", None, None, &format!("owo-mux control client try_clone failed: {err}"));
             return;
         }
     };
@@ -2025,9 +2025,7 @@ fn handle_client_stream(
                         && !peer_token_verified
                         && let Err(err) = verify_peer_for_policy(reader.get_ref(), true)
                     {
-                        eprintln!(
-                            "owo-mux control socket rejected peer on pty_stream_attach: {err}"
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "control_socket", None, None, &format!("owo-mux control socket rejected peer on pty_stream_attach: {err}"));
                         break;
                     }
                     match attach_result {
@@ -2124,7 +2122,7 @@ fn handle_client_stream(
                 let current_policy = read_policy_or_fail_closed(&policy);
                 if current_policy.verify_peer_token && !peer_token_verified {
                     if let Err(err) = verify_peer_for_policy(reader.get_ref(), true) {
-                        eprintln!("owo-mux control socket rejected peer on policy reload: {err}");
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "control_socket", None, None, &format!("owo-mux control socket rejected peer on policy reload: {err}"));
                         break;
                     }
                     peer_token_verified = true;

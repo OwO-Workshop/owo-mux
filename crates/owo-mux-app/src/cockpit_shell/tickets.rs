@@ -132,7 +132,7 @@ impl CockpitShell {
                 self.focus_center_terminal(window, cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.tickets", err.to_string());
             }
         }
         cx.notify();
@@ -858,7 +858,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if let Err(err) = self.runtime.refresh_active_session_working_directory() {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.tickets", err.to_string());
         }
         self.check_sessions_cwd_dirty(self.elapsed_ms());
         self.sync_active_session_repo_inner(true, check_stale_current_repo, cx);
@@ -1290,7 +1290,7 @@ impl CockpitShell {
             }
             Ok(false) => false,
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.tickets", err.to_string());
                 cx.notify();
                 false
             }
@@ -1322,7 +1322,7 @@ impl CockpitShell {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.tickets", err.to_string());
                     cx.notify();
                 }
             }
@@ -1371,7 +1371,7 @@ impl CockpitShell {
     /// Opens or focuses the built-in `owo-mux://kanban` WebView Session.
     pub(crate) fn open_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self.open_tickets_kanban_inner(Some(window), cx) {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.tickets", err.to_string());
         }
         cx.notify();
     }
@@ -1396,7 +1396,7 @@ impl CockpitShell {
     /// Closes any open `owo-mux://kanban` built-in WebView Session and restores terminal focus.
     pub(crate) fn close_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self.close_tickets_kanban_inner(cx) {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.tickets", err.to_string());
         }
         self.focus_center_terminal(window, cx);
         cx.notify();
@@ -1421,7 +1421,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if let Err(err) = self.open_ticket_detail_inner(record, Some(window), cx) {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.tickets", err.to_string());
         }
         cx.notify();
     }

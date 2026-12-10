@@ -17,7 +17,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if let Err(err) = self.open_mux_settings_session(None, window.as_deref_mut(), cx) {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.webviews", err.to_string());
         }
         if let Some(window) = window {
             self.focus_center_terminal(window, cx);
@@ -55,7 +55,7 @@ impl CockpitShell {
         let active_changed = created || previous_active != Some(session_id);
         self.finish_session_focus_change(active_changed, window, false, cx);
         if !active_changed && let Err(err) = self.center_webview.reload_if_owo_ui_offline() {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.webviews", err.to_string());
         }
         self.notify_panels(
             PanelDirtyMask::SIDEBAR
@@ -266,7 +266,7 @@ impl CockpitShell {
             .center_webview
             .push_built_in_state_snapshot(&snapshot, force)
         {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.webviews", err.to_string());
             return true;
         }
         false
@@ -308,7 +308,7 @@ impl CockpitShell {
                             self.notify_panels(PanelDirtyMask::AMBIENT, cx);
                         }
                         if let Err(err) = self.close_session_inner(session_id, None, true, cx) {
-                            self.last_error = Some(err.to_string());
+                            self.set_last_error("cockpit.webviews", err.to_string());
                         }
                         self.pending_terminal_focus = true;
                         changed = true;
@@ -324,7 +324,7 @@ impl CockpitShell {
                             changed |= self.handle_kanban_webview_action(action, cx);
                         }
                         Err(err) => {
-                            self.last_error = Some(err.to_string());
+                            self.set_last_error("cockpit.webviews", err.to_string());
                             changed = true;
                         }
                     }
@@ -339,7 +339,7 @@ impl CockpitShell {
                             changed |= self.handle_ambient_webview_action(action, cx);
                         }
                         Err(err) => {
-                            self.last_error = Some(err.to_string());
+                            self.set_last_error("cockpit.webviews", err.to_string());
                             changed = true;
                         }
                     }
@@ -354,7 +354,7 @@ impl CockpitShell {
                             changed |= self.handle_session_tracker_webview_action(action, cx);
                         }
                         Err(err) => {
-                            self.last_error = Some(err.to_string());
+                            self.set_last_error("cockpit.webviews", err.to_string());
                             changed = true;
                         }
                     }
@@ -369,7 +369,7 @@ impl CockpitShell {
                             changed |= self.handle_system_monitor_webview_action(action, cx);
                         }
                         Err(err) => {
-                            self.last_error = Some(err.to_string());
+                            self.set_last_error("cockpit.webviews", err.to_string());
                             changed = true;
                         }
                     }
@@ -389,7 +389,7 @@ impl CockpitShell {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Err(err) = self.runtime.focus_session(session_id) {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.webviews", err.to_string());
         } else if let Some(surface_target) = self
             .runtime
             .controller()
@@ -406,7 +406,7 @@ impl CockpitShell {
                     false,
                     cx,
                 );
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.webviews", err.to_string());
             }
             self.pending_terminal_focus = true;
         } else {
@@ -492,7 +492,7 @@ impl CockpitShell {
                     .is_panel_visible(PanelSlot::Tickets)
                 {
                     if let Err(err) = self.runtime.toggle_panel(PanelSlot::Tickets) {
-                        self.last_error = Some(err.to_string());
+                        self.set_last_error("cockpit.webviews", err.to_string());
                         return true;
                     }
                     self.sync_right_drawer_side_effects(cx);
@@ -563,7 +563,7 @@ impl CockpitShell {
         match desired {
             owo_mux_core::CenterStageView::WebViewSession { session_id, target } => {
                 if let Err(err) = self.center_webview.show_webview_session(session_id, target) {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.webviews", err.to_string());
                 }
             }
             owo_mux_core::CenterStageView::BuiltInWebViewSession {
@@ -574,7 +574,7 @@ impl CockpitShell {
                     .center_webview
                     .show_built_in_webview_session(session_id, surface)
                 {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.webviews", err.to_string());
                 } else {
                     self.push_built_in_webview_snapshot_if_active(true);
                 }
@@ -642,7 +642,7 @@ impl CockpitShell {
     /// Reloads the active Center Stage `WKWebView` surface or local HTML artifact.
     pub(crate) fn reload_center_stage_view(&mut self, cx: &mut Context<Self>) {
         if let Err(err) = self.center_webview.reload() {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.webviews", err.to_string());
         }
         cx.notify();
     }
@@ -733,7 +733,7 @@ impl CockpitShell {
     /// Opens or focuses the built-in `owo-mux://system-monitor` WebView Session.
     pub(crate) fn open_system_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self.open_system_monitor_inner(Some(window), cx) {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.webviews", err.to_string());
         }
         cx.notify();
     }
@@ -758,7 +758,7 @@ impl CockpitShell {
     /// Closes any open `owo-mux://system-monitor` built-in WebView Session and restores terminal focus.
     pub(crate) fn close_system_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self.close_system_monitor_inner(cx) {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.webviews", err.to_string());
         }
         self.focus_center_terminal(window, cx);
         cx.notify();
@@ -983,7 +983,7 @@ impl CockpitShell {
                     self.attach_unattached_pane(pane, None, None, cx);
                     true
                 } else {
-                    self.last_error = Some(format!(
+                    self.set_last_error("cockpit.webviews", format!(
                         "Unattached pane `{tmux_pane_id}` on `{host_id}` is no longer available"
                     ));
                     let _ = self.push_built_in_webview_snapshot_if_active(true);
@@ -1007,7 +1007,7 @@ impl CockpitShell {
                     self.reopen_session_from_history(entry, None, cx);
                     true
                 } else {
-                    self.last_error = Some(format!(
+                    self.set_last_error("cockpit.webviews", format!(
                         "Session history entry `{title}` is no longer available"
                     ));
                     let _ = self.push_built_in_webview_snapshot_if_active(true);
@@ -1111,7 +1111,7 @@ impl CockpitShell {
                 }
                 self.sync_modal_webview_occlusion();
                 if let Err(err) = self.open_room_webview_session(window, cx) {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.webviews", err.to_string());
                 }
                 cx.notify();
                 Ok(())

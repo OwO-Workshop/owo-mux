@@ -990,7 +990,7 @@ impl CockpitShell {
                             });
                         }
                         Err(err) => {
-                            self.last_error = Some(err.to_string());
+                            self.set_last_error("terminal_pane.resize_center", err.to_string());
                         }
                     }
                 }
@@ -1012,7 +1012,7 @@ impl CockpitShell {
                                 }
                             }
                             Err(err) => {
-                                self.last_error = Some(err.to_string());
+                                self.set_last_error("terminal_pane.resize_helper", err.to_string());
                             }
                         }
                     }
@@ -1041,7 +1041,7 @@ impl CockpitShell {
                     });
                 }
                 Err(err) => {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("terminal_pane.snapshot", err.to_string());
                     pane_entity.update(cx, |pane, _| {
                         pane.cached_snapshot = None;
                     });
@@ -1211,7 +1211,7 @@ impl CockpitShell {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("terminal_pane.alt_scroll", err.to_string());
                     cx.notify();
                     return;
                 }
@@ -1233,7 +1233,7 @@ impl CockpitShell {
                 self.notify_panels(role.scroll_dirty_mask(dismissed_context_menu), cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("terminal_pane.scroll", err.to_string());
                 cx.notify();
             }
         }

@@ -291,6 +291,9 @@ impl CockpitShell {
                 )),
                 false,
             ),
+            ControlCommand::GetRecentLogs { limit, level } => {
+                (Ok(owo_mux_core::build_recent_logs_payload(limit, level)), false)
+            }
             ControlCommand::UpdateSettings {
                 theme_preset,
                 custom_palette_id,
@@ -1585,7 +1588,7 @@ impl CockpitShell {
                                 false,
                                 cx,
                             );
-                            self.last_error = Some(err.to_string());
+                            self.set_last_error("cockpit.control", err.to_string());
                             return (Err(ControlError::Core(err)), true);
                         }
                     };
@@ -1709,7 +1712,7 @@ impl CockpitShell {
                                     false,
                                     cx,
                                 );
-                                self.last_error = Some(err.to_string());
+                                self.set_last_error("cockpit.control", err.to_string());
                                 return (Err(ControlError::Core(err)), true);
                             }
                         }

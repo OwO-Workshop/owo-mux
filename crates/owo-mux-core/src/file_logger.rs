@@ -1,31 +1,103 @@
 //! Lightweight rolling file logger (`~/Library/Logs/owo-mux.log`, `0600`, ~5 MiB rotation with 1 backup).
 
+use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::SessionId;
 
 /// Default maximum log file size (~5 MiB) before rotating to `owo-mux.log.1`.
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Environment variable overriding the default log file path (used by headless/test runs).
+pub const LOG_PATH_ENV_VAR: &str = "OWO_MUX_LOG_PATH";
+/// Environment variable mirroring log lines to stderr when set to `1` or `true`.
+pub const LOG_STDERR_ENV_VAR: &str = "OWO_MUX_LOG_STDERR";
+/// Maximum number of recent log lines retained in memory for fast RPC / Debug HUD inspection.
+pub const RECENT_LOG_CAPACITY: usize = 200;
+/// Window during which identical `(level, source, msg)` repeats are coalesced into `repeated=N`.
+pub const REPEAT_SUPPRESS_WINDOW: Duration = Duration::from_secs(5);
 /// Relative log path inside `$HOME` for macOS GUI `.app` launches.
 const DEFAULT_LOG_RELATIVE_PATH: &str = "Library/Logs/owo-mux.log";
 
 static GLOBAL_FILE_LOGGER: OnceLock<Mutex<RollingFileLogger>> = OnceLock::new();
+static GLOBAL_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Resolves the default log path (`~/Library/Logs/owo-mux.log`), returning `None` when `HOME` is unset.
+/// Severity level for structured entries written to `owo-mux.log`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    /// Actionable runtime error, panic, or user-visible failure.
+    Error,
+    /// Recoverable anomaly or degraded fallback.
+    Warn,
+    /// Lifecycle marker such as process startup.
+    Info,
+}
+
+impl LogLevel {
+    /// Returns the uppercase wire/log token (`"ERROR"`, `"WARN"`, or `"INFO"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "ERROR",
+            Self::Warn => "WARN",
+            Self::Info => "INFO",
+        }
+    }
+
+    /// Parses a case-insensitive log level name (`error`, `warn`, `warning`, `info`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "error" | "err" => Some(Self::Error),
+            "warn" | "warning" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            _ => None,
+        }
+    }
+}
+
+/// Pure path resolver preferring `OWO_MUX_LOG_PATH` over `$HOME/Library/Logs/owo-mux.log`.
 #[must_use]
-pub fn default_log_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+pub fn resolve_log_path_from(
+    override_path: Option<&OsStr>,
+    home_dir: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(raw) = override_path {
+        let trimmed = raw.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let home = home_dir?;
     if home.is_empty() {
         return None;
     }
     Some(PathBuf::from(home).join(DEFAULT_LOG_RELATIVE_PATH))
 }
 
-/// Initializes the global rolling file logger at `~/Library/Logs/owo-mux.log` (`0600`, ~5 MiB).
+/// Resolves the default log path (`OWO_MUX_LOG_PATH` or `~/Library/Logs/owo-mux.log`), returning `None` when unset.
+#[must_use]
+pub fn default_log_path() -> Option<PathBuf> {
+    let override_path = std::env::var_os(LOG_PATH_ENV_VAR);
+    let home = std::env::var_os("HOME");
+    resolve_log_path_from(override_path.as_deref(), home.as_deref())
+}
+
+/// Returns whether `OWO_MUX_LOG_STDERR` requests mirroring log lines to `stderr`.
+#[must_use]
+fn log_stderr_enabled() -> bool {
+    std::env::var(LOG_STDERR_ENV_VAR)
+        .map(|val| matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Initializes the global rolling file logger at `OWO_MUX_LOG_PATH` or `~/Library/Logs/owo-mux.log` (`0600`, ~5 MiB).
 ///
 /// Safe to call multiple times; subsequent calls are no-ops once initialized.
 pub fn init_default_file_logger() -> Option<PathBuf> {
@@ -36,7 +108,62 @@ pub fn init_default_file_logger() -> Option<PathBuf> {
 
 /// Initializes the global rolling file logger at `path` with rotation threshold `max_bytes`.
 pub fn init_file_logger(path: PathBuf, max_bytes: u64) {
-    let _ = GLOBAL_FILE_LOGGER.set(Mutex::new(RollingFileLogger::new(path, max_bytes)));
+    let mut logger = RollingFileLogger::new(path, max_bytes);
+    logger.set_mirror_stderr(log_stderr_enabled());
+    let _ = GLOBAL_FILE_LOGGER.set(Mutex::new(logger));
+}
+
+/// Returns the active global log file path if initialized, otherwise the resolved default log path.
+#[must_use]
+pub fn current_log_path() -> Option<PathBuf> {
+    if let Some(logger) = GLOBAL_FILE_LOGGER.get() {
+        let guard = match logger.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        return Some(guard.path().to_path_buf());
+    }
+    default_log_path()
+}
+
+/// Returns the total number of `LogLevel::Error` events logged in this process.
+#[must_use]
+pub fn error_count() -> u64 {
+    GLOBAL_ERROR_COUNT.load(Ordering::Relaxed)
+}
+
+/// Returns up to `limit` most recent formatted log lines from the in-memory ring buffer, optionally filtered by `level`.
+#[must_use]
+pub fn recent_log_lines(limit: usize, level: Option<LogLevel>) -> Vec<String> {
+    let Some(logger) = GLOBAL_FILE_LOGGER.get() else {
+        return Vec::new();
+    };
+    let guard = match logger.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.recent_lines(limit, level)
+}
+
+/// Appends a structured log entry with `level` to the global rolling file logger when initialized.
+pub fn log_event(
+    level: LogLevel,
+    source: &str,
+    session_id: Option<SessionId>,
+    host_id: Option<&str>,
+    message: &str,
+) {
+    if level == LogLevel::Error {
+        GLOBAL_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    let Some(logger) = GLOBAL_FILE_LOGGER.get() else {
+        return;
+    };
+    let mut guard = match logger.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let _ = guard.record_event_at(SystemTime::now(), level, source, session_id, host_id, message);
 }
 
 /// Appends a structured error entry to the global rolling file logger when initialized.
@@ -46,22 +173,20 @@ pub fn log_session_error(
     host_id: Option<&str>,
     message: &str,
 ) {
-    let Some(logger) = GLOBAL_FILE_LOGGER.get() else {
-        return;
-    };
-    let timestamp = format_utc_timestamp(SystemTime::now());
-    let line = format_log_line(&timestamp, source, session_id, host_id, message);
-    let mut guard = match logger.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let _ = guard.append_line(&line);
+    log_event(LogLevel::Error, source, session_id, host_id, message);
 }
 
-/// Formats one single-line structured log record with timestamp, source, `session_id`, `host_id`, and sanitized message.
+/// Flattens whitespace in `message` so each log entry occupies exactly one line.
 #[must_use]
-pub fn format_log_line(
+fn sanitize_log_message(message: &str) -> String {
+    message.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Formats one single-line structured log record with timestamp, `level`, `source`, `session_id`, `host_id`, and sanitized message.
+#[must_use]
+pub fn format_log_line_with_level(
     timestamp_utc: &str,
+    level: LogLevel,
     source: &str,
     session_id: Option<SessionId>,
     host_id: Option<&str>,
@@ -74,9 +199,29 @@ pub fn format_log_line(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("-");
-    let sanitized = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sanitized = sanitize_log_message(message);
     format!(
-        "{timestamp_utc} ERROR source={source} session_id={session_part} host_id={host_part} msg={sanitized}"
+        "{timestamp_utc} {} source={source} session_id={session_part} host_id={host_part} msg={sanitized}",
+        level.as_str()
+    )
+}
+
+/// Formats one single-line structured `ERROR` log record with timestamp, source, `session_id`, `host_id`, and sanitized message.
+#[must_use]
+pub fn format_log_line(
+    timestamp_utc: &str,
+    source: &str,
+    session_id: Option<SessionId>,
+    host_id: Option<&str>,
+    message: &str,
+) -> String {
+    format_log_line_with_level(
+        timestamp_utc,
+        LogLevel::Error,
+        source,
+        session_id,
+        host_id,
+        message,
     )
 }
 
@@ -110,11 +255,27 @@ const fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-/// Single-backup size-bounded rolling file logger with `0600` Unix file permissions.
+#[derive(Debug, Clone)]
+struct LastLogEvent {
+    level: LogLevel,
+    source: String,
+    session_id: Option<SessionId>,
+    host_id: Option<String>,
+    sanitized_msg: String,
+    window_start: SystemTime,
+    suppressed_count: u64,
+}
+
+/// Single-backup size-bounded rolling file logger with `0600` Unix file permissions,
+/// bounded in-memory ring buffer, and 5-second identical-event repeat suppression.
 #[derive(Debug, Clone)]
 pub struct RollingFileLogger {
     path: PathBuf,
     max_bytes: u64,
+    mirror_stderr: bool,
+    ring: VecDeque<(LogLevel, String)>,
+    error_count: u64,
+    last_event: Option<LastLogEvent>,
 }
 
 impl RollingFileLogger {
@@ -124,7 +285,16 @@ impl RollingFileLogger {
         Self {
             path,
             max_bytes: max_bytes.max(1),
+            mirror_stderr: false,
+            ring: VecDeque::with_capacity(RECENT_LOG_CAPACITY),
+            error_count: 0,
+            last_event: None,
         }
+    }
+
+    /// Enables or disables mirroring written log lines to `stderr`.
+    pub fn set_mirror_stderr(&mut self, mirror: bool) {
+        self.mirror_stderr = mirror;
     }
 
     /// Returns the active log file path.
@@ -139,6 +309,101 @@ impl RollingFileLogger {
         let mut os = self.path.as_os_str().to_os_string();
         os.push(".1");
         PathBuf::from(os)
+    }
+
+    /// Returns the number of `LogLevel::Error` events recorded by this logger instance.
+    #[must_use]
+    pub fn recorded_error_count(&self) -> u64 {
+        self.error_count
+    }
+
+    /// Returns up to `limit` most recent formatted log lines from this logger's ring buffer, optionally filtered by `level`.
+    #[must_use]
+    pub fn recent_lines(&self, limit: usize, level: Option<LogLevel>) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut selected: Vec<String> = self
+            .ring
+            .iter()
+            .rev()
+            .filter(|(entry_level, _)| level.is_none_or(|wanted| *entry_level == wanted))
+            .take(limit)
+            .map(|(_, line)| line.clone())
+            .collect();
+        selected.reverse();
+        selected
+    }
+
+    /// Records a structured event at `now`, coalescing identical `(level, source, msg)` repeats within `REPEAT_SUPPRESS_WINDOW`.
+    pub fn record_event_at(
+        &mut self,
+        now: SystemTime,
+        level: LogLevel,
+        source: &str,
+        session_id: Option<SessionId>,
+        host_id: Option<&str>,
+        message: &str,
+    ) -> std::io::Result<()> {
+        if level == LogLevel::Error {
+            self.error_count = self.error_count.saturating_add(1);
+        }
+        let sanitized = sanitize_log_message(message);
+        if let Some(last) = self.last_event.as_mut()
+            && last.level == level
+            && last.source == source
+            && last.sanitized_msg == sanitized
+            && now
+                .duration_since(last.window_start)
+                .is_ok_and(|elapsed| elapsed < REPEAT_SUPPRESS_WINDOW)
+        {
+            last.suppressed_count = last.suppressed_count.saturating_add(1);
+            return Ok(());
+        }
+
+        let timestamp = format_utc_timestamp(now);
+        if let Some(prev) = self.last_event.take()
+            && prev.suppressed_count > 0
+        {
+            let summary_msg = format!("{} repeated={}", prev.sanitized_msg, prev.suppressed_count);
+            let summary_line = format_log_line_with_level(
+                &timestamp,
+                prev.level,
+                &prev.source,
+                prev.session_id,
+                prev.host_id.as_deref(),
+                &summary_msg,
+            );
+            self.push_ring(prev.level, &summary_line);
+            self.append_line(&summary_line)?;
+        }
+
+        let line =
+            format_log_line_with_level(&timestamp, level, source, session_id, host_id, &sanitized);
+        self.push_ring(level, &line);
+        self.last_event = Some(LastLogEvent {
+            level,
+            source: source.to_string(),
+            session_id,
+            host_id: host_id
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned),
+            sanitized_msg: sanitized,
+            window_start: now,
+            suppressed_count: 0,
+        });
+        self.append_line(&line)
+    }
+
+    fn push_ring(&mut self, level: LogLevel, line: &str) {
+        if self.ring.len() == RECENT_LOG_CAPACITY {
+            self.ring.pop_front();
+        }
+        self.ring.push_back((level, line.to_string()));
+        if self.mirror_stderr {
+            eprintln!("{line}");
+        }
     }
 
     /// Appends `line` (followed by `\n`) to `self.path`, rotating to `<path>.1` if the file would exceed `max_bytes`.
@@ -198,12 +463,20 @@ fn enforce_owner_only_permissions(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    fn temp_log_dir(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test-file-logger-{label}-{}-{nonce}", std::process::id()))
+    }
 
     #[test]
     fn format_utc_timestamp_renders_epoch_and_known_dates() {
         assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
-        // 2026-01-02T03:04:05.678Z == 1767323045s + 678ms
         let sample = UNIX_EPOCH + Duration::from_secs(1_767_323_045) + Duration::from_millis(678);
         assert_eq!(format_utc_timestamp(sample), "2026-01-02T03:04:05.678Z");
     }
@@ -236,15 +509,137 @@ mod tests {
     }
 
     #[test]
+    fn log_level_parse_and_format_with_level() {
+        assert_eq!(LogLevel::parse("error"), Some(LogLevel::Error));
+        assert_eq!(LogLevel::parse("WARN"), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse("warning"), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse("Info"), Some(LogLevel::Info));
+        assert_eq!(LogLevel::parse("debug"), None);
+
+        let warn_line = format_log_line_with_level(
+            "2026-01-02T03:04:05.000Z",
+            LogLevel::Warn,
+            "focus.recover",
+            Some(SessionId::new(2)),
+            None,
+            "restored firstResponder",
+        );
+        assert_eq!(
+            warn_line,
+            "2026-01-02T03:04:05.000Z WARN source=focus.recover session_id=2 host_id=- msg=restored firstResponder"
+        );
+    }
+
+    #[test]
+    fn resolve_log_path_prefers_env_override_over_home() {
+        assert_eq!(
+            resolve_log_path_from(
+                Some(OsStr::new("/Volumes/Tabletop/.tmp/custom.log")),
+                Some(OsStr::new("/Users/test"))
+            ),
+            Some(PathBuf::from("/Volumes/Tabletop/.tmp/custom.log"))
+        );
+        assert_eq!(
+            resolve_log_path_from(Some(OsStr::new("   ")), Some(OsStr::new("/Users/test"))),
+            Some(PathBuf::from("/Users/test/Library/Logs/owo-mux.log"))
+        );
+        assert_eq!(resolve_log_path_from(None, None), None);
+    }
+
+    #[test]
+    fn ring_buffer_caps_at_200_filters_by_level_and_counts_only_errors() -> std::io::Result<()> {
+        let dir = temp_log_dir("ring");
+        let log_path = dir.join("owo-mux.log");
+        let mut logger = RollingFileLogger::new(log_path, DEFAULT_LOG_MAX_BYTES);
+        let base = UNIX_EPOCH + Duration::from_secs(1_767_323_000);
+
+        for i in 0..215u64 {
+            let level = match i % 3 {
+                0 => LogLevel::Error,
+                1 => LogLevel::Warn,
+                _ => LogLevel::Info,
+            };
+            logger.record_event_at(
+                base + Duration::from_secs(i),
+                level,
+                "test.ring",
+                None,
+                None,
+                &format!("event-{i}"),
+            )?;
+        }
+
+        let all = logger.recent_lines(500, None);
+        assert_eq!(all.len(), RECENT_LOG_CAPACITY);
+        assert!(all.first().is_some_and(|line| line.contains("msg=event-15")));
+        assert!(all.last().is_some_and(|line| line.contains("msg=event-214")));
+
+        let last_three_errors = logger.recent_lines(3, Some(LogLevel::Error));
+        assert_eq!(last_three_errors.len(), 3);
+        assert!(last_three_errors.iter().all(|line| line.contains(" ERROR ")));
+        assert_eq!(logger.recorded_error_count(), 72);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn repeat_suppression_coalesces_identical_events_within_five_seconds() -> std::io::Result<()> {
+        let dir = temp_log_dir("repeat");
+        let log_path = dir.join("owo-mux.log");
+        let mut logger = RollingFileLogger::new(log_path.clone(), DEFAULT_LOG_MAX_BYTES);
+        let base = UNIX_EPOCH + Duration::from_secs(1_767_323_000);
+
+        logger.record_event_at(base, LogLevel::Error, "canvas.glyph", None, None, "glyph fail")?;
+        logger.record_event_at(
+            base + Duration::from_secs(1),
+            LogLevel::Error,
+            "canvas.glyph",
+            None,
+            None,
+            "glyph fail",
+        )?;
+        logger.record_event_at(
+            base + Duration::from_secs(4),
+            LogLevel::Error,
+            "canvas.glyph",
+            None,
+            None,
+            "glyph fail",
+        )?;
+
+        assert_eq!(logger.recent_lines(10, None).len(), 1);
+        assert_eq!(logger.recorded_error_count(), 3);
+
+        logger.record_event_at(
+            base + Duration::from_secs(5),
+            LogLevel::Info,
+            "startup",
+            None,
+            None,
+            "next event",
+        )?;
+
+        let lines = logger.recent_lines(10, None);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("msg=glyph fail"));
+        assert!(lines[1].contains("msg=glyph fail repeated=2"));
+        assert!(lines[2].contains("INFO source=startup"));
+
+        let disk_lines: Vec<String> = fs::read_to_string(&log_path)?
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(disk_lines, lines);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn rolling_file_logger_enforces_0600_permissions_and_rotates_with_one_backup()
     -> std::io::Result<()> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("test-file-logger-{}-{nonce}", std::process::id()));
+        let dir = temp_log_dir("rotate");
         let log_path = dir.join("owo-mux.log");
         let mut logger = RollingFileLogger::new(log_path.clone(), 64);
 
@@ -262,7 +657,6 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // Second write exceeds 64 bytes -> rotates first into `.1`.
         logger.append_line(second)?;
         assert_eq!(fs::read_to_string(&log_path)?, format!("{second}\n"));
         assert_eq!(
@@ -270,7 +664,6 @@ mod tests {
             format!("{first}\n")
         );
 
-        // Third write rotates second into `.1`, overwriting first (only 1 backup kept).
         logger.append_line(third)?;
         assert_eq!(fs::read_to_string(&log_path)?, format!("{third}\n"));
         assert_eq!(

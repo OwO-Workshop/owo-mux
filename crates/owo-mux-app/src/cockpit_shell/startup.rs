@@ -119,17 +119,13 @@ pub(super) fn restore_startup_session_history(
         Ok(Some(history)) => (history, true),
         Ok(None) => (SessionHistory::new(), true),
         Err(err @ SessionHistoryError::UnsupportedVersion(_)) => {
-            eprintln!(
-                "owo-mux refusing to overwrite newer session history ({}): {err}",
-                path.display()
-            );
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux refusing to overwrite newer session history ({}): {err}",
+                path.display()));
             (SessionHistory::new(), false)
         }
         Err(err) => {
-            eprintln!(
-                "owo-mux failed to load session history ({}): {err}; starting with empty history",
-                path.display()
-            );
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to load session history ({}): {err}; starting with empty history",
+                path.display()));
             (SessionHistory::new(), true)
         }
     }
@@ -202,15 +198,13 @@ pub(super) fn load_startup_sessions_state(
         Some(path) => match load_sessions_state(path) {
             Ok(state) => state,
             Err(err) => {
-                eprintln!(
-                    "owo-mux failed to load persisted sessions ({}): {err}; starting default session",
-                    path.display()
-                );
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to load persisted sessions ({}): {err}; starting default session",
+                    path.display()));
                 None
             }
         },
         None => {
-            eprintln!("owo-mux HOME environment variable unset; session persistence disabled");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "startup", None, None, "owo-mux HOME environment variable unset; session persistence disabled");
             None
         }
     }
@@ -310,17 +304,15 @@ pub(super) fn restore_startup_sessions(
                             session_id,
                             &entry,
                         ) {
-                            eprintln!("owo-mux failed to restore webview session metadata: {err}");
+                            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to restore webview session metadata: {err}"));
                         }
                         if let Some(custom_id) = entry.custom_buddy_id.clone() {
                             restored_custom_buddies.push((session_id, custom_id));
                         }
                     }
                     Err(err) => {
-                        eprintln!(
-                            "owo-mux failed to restore webview session `{}`: {err}",
-                            entry.title
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to restore webview session `{}`: {err}",
+                            entry.title));
                         if last_error.is_none() {
                             *last_error = Some(err.to_string());
                         }
@@ -353,10 +345,8 @@ pub(super) fn restore_startup_sessions(
                 let expanded_saved =
                     resolve_restored_working_directory(Some(saved_dir), home_dir, |_| true);
                 if expanded_saved != resolved_dir {
-                    eprintln!(
-                        "owo-mux persisted working directory `{saved_dir}` for `{}` no longer exists; falling back to HOME",
-                        entry.title
-                    );
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "startup", None, None, &format!("owo-mux persisted working directory `{saved_dir}` for `{}` no longer exists; falling back to HOME",
+                        entry.title));
                 }
             }
 
@@ -403,11 +393,9 @@ pub(super) fn restore_startup_sessions(
                     ) {
                         Ok(session_id) => Ok(session_id),
                         Err(err) => {
-                            eprintln!(
-                                "owo-mux failed to restore agent profile `{}` for `{}` ({err}); falling back to login shell",
+                            owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "startup", None, None, &format!("owo-mux failed to restore agent profile `{}` for `{}` ({err}); falling back to login shell",
                                 entry.agent_profile.as_deref().unwrap_or_default(),
-                                entry.title
-                            );
+                                entry.title));
                             runtime.spawn_local_session(entry.title.clone(), resolved_dir)
                         }
                     }
@@ -435,19 +423,15 @@ pub(super) fn restore_startup_sessions(
                         session_id,
                         &entry,
                     ) {
-                        eprintln!(
-                            "owo-mux failed to restore metadata for local session {session_id}: {err}"
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to restore metadata for local session {session_id}: {err}"));
                     }
                     if let Some(custom_id) = entry.custom_buddy_id.clone() {
                         restored_custom_buddies.push((session_id, custom_id));
                     }
                 }
                 Err(err) => {
-                    eprintln!(
-                        "owo-mux failed to restore local session `{}`: {err}",
-                        entry.title
-                    );
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to restore local session `{}`: {err}",
+                        entry.title));
                     if last_error.is_none() {
                         *last_error = Some(err.to_string());
                     }
@@ -545,12 +529,12 @@ fn reload_shared_mcp_policy(
 ) {
     let policy_outcome = load_default_mcp_policy();
     if let McpPolicyLoadOutcome::FailedClosed { reason } = &policy_outcome {
-        eprintln!("owo-mux mcp policy failed closed to off: {reason}");
+        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux mcp policy failed closed to off: {reason}"));
     }
     let mux_allow_orchestrate = match McpConfig::load_default() {
         Ok(cfg) => cfg.allow_orchestrate,
         Err(err) => {
-            eprintln!("owo-mux mcp policy reload failed reading mux.toml: {err}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux mcp policy reload failed reading mux.toml: {err}"));
             Some(false)
         }
     };
@@ -594,7 +578,7 @@ pub(super) fn start_control_socket_listener(
     };
     let policy_outcome = load_default_mcp_policy();
     if let McpPolicyLoadOutcome::FailedClosed { reason } = &policy_outcome {
-        eprintln!("owo-mux mcp policy failed closed to off: {reason}");
+        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux mcp policy failed closed to off: {reason}"));
     }
     let policy = McpPolicy::from_policy_file(
         &policy_outcome,
@@ -618,7 +602,7 @@ pub(super) fn start_control_socket_listener(
                 reply: reply_tx,
                 timed_out,
             }) {
-                eprintln!("owo-mux failed to enqueue approve surface request: {err}");
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to enqueue approve surface request: {err}"));
             }
             approve_wakeup.signal();
         }
@@ -713,10 +697,8 @@ pub(super) fn start_control_socket_listener(
     ) {
         Ok(listener) => (Some(rx), Some(listener), None),
         Err(ControlError::AlreadyListening { path }) => {
-            eprintln!(
-                "owo-mux control socket already owned by a live instance at {}; skipping bind",
-                path.display()
-            );
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux control socket already owned by a live instance at {}; skipping bind",
+                path.display()));
             (None, None, None)
         }
         Err(err) => (None, None, Some(err.to_string())),
@@ -730,10 +712,8 @@ pub(super) fn restore_startup_settings(path: Option<&Path>) -> AppSettings {
     };
     let (settings, err) = load_app_settings_or_default(path);
     if let Some(err) = err {
-        eprintln!(
-            "owo-mux failed to load persisted settings ({}): {err}; using defaults",
-            path.display()
-        );
+        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to load persisted settings ({}): {err}; using defaults",
+            path.display()));
     }
     settings
 }
@@ -747,10 +727,8 @@ pub(super) fn restore_startup_ambient_state(path: Option<&Path>) -> AmbientSlive
         Ok(Some(state)) => state,
         Ok(None) => AmbientSliverState::default(),
         Err(err) => {
-            eprintln!(
-                "owo-mux failed to load persisted ambient state ({}): {err}; using defaults",
-                path.display()
-            );
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to load persisted ambient state ({}): {err}; using defaults",
+                path.display()));
             AmbientSliverState::default()
         }
     }
@@ -958,20 +936,16 @@ impl CockpitShell {
                 let registry = match AssetRegistry::load_from_dir(&dir) {
                     Ok(reg) => reg,
                     Err(err) => {
-                        eprintln!(
-                            "owo-mux failed to load local assets registry ({}): {err}",
-                            dir.display()
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to load local assets registry ({}): {err}",
+                            dir.display()));
                         AssetRegistry::in_memory()
                     }
                 };
                 let selections = match AssetRegistry::load_selections(&dir) {
                     Ok(sel) => sel,
                     Err(err) => {
-                        eprintln!(
-                            "owo-mux failed to load asset selections ({}): {err}",
-                            dir.display()
-                        );
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to load asset selections ({}): {err}",
+                            dir.display()));
                         ActiveAssetSelections::default()
                     }
                 };
@@ -987,7 +961,7 @@ impl CockpitShell {
                     custom_buddy_characters.insert(id.clone(), character);
                 }
                 Err(err) => {
-                    eprintln!("owo-mux failed to decode custom buddy `{id}`: {err}");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to decode custom buddy `{id}`: {err}"));
                 }
             }
         }
@@ -1080,7 +1054,7 @@ impl CockpitShell {
         let keep_alive_error = if app_settings.keep_alive_enabled {
             let err = enable_startup_keep_alive(&mut keep_alive);
             if let Some(ref err_msg) = err {
-                eprintln!("owo-mux failed to enable default Keep Alive assertion: {err_msg}");
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to enable default Keep Alive assertion: {err_msg}"));
             }
             err
         } else {
@@ -1096,11 +1070,11 @@ impl CockpitShell {
         if let Err(err_msg) = hang_detector::install_on_current_thread(
             hang_detector::DEFAULT_HANG_THRESHOLD,
             move |report| {
-                eprintln!("{report}");
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup.hang", None, None, &format!("{report}"));
                 hang_heartbeat.record_ui_hang();
             },
         ) {
-            eprintln!("owo-mux hang detector unavailable: {err_msg}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux hang detector unavailable: {err_msg}"));
         }
 
         let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
@@ -1140,7 +1114,7 @@ impl CockpitShell {
             }
             shell.runtime.set_timestamp_ms(now_ms);
             if let Err(err) = shell.runtime.set_window_focused(is_active) {
-                shell.last_error = Some(err.to_string());
+                shell.set_last_error("startup.window_focus", err.to_string());
             }
             if !was_active && is_active {
                 if shell.is_tickets_visible() {
@@ -1192,7 +1166,7 @@ impl CockpitShell {
                     if let Err(err) = window_handle.update(cx, |_root, window, _cx| {
                         arm_next_frame_drain(window, frame_entity, frame_wakeup, generation);
                     }) {
-                        eprintln!("owo-mux failed to arm next-frame PTY drain: {err}");
+                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux failed to arm next-frame PTY drain: {err}"));
                         let _ = this.update(cx, |shell, _cx| {
                             if shell
                                 .active_frame_drain
@@ -1258,7 +1232,6 @@ impl CockpitShell {
             let msg =
                 "failed to attach macOS TerminalDropObserver; native drag-and-drop bridge disabled";
             owo_mux_core::log_session_error("dnd.attach", None, None, msg);
-            eprintln!("owo-mux: warning: {msg}");
         }
 
         let mut center_webview = CenterStageWebViewHost::new(theme_colors, false);
@@ -1332,7 +1305,7 @@ impl CockpitShell {
             ) {
                 Ok(watcher) => Some(watcher),
                 Err(err) => {
-                    eprintln!("owo-mux config kqueue watcher disabled: {err}");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "startup", None, None, &format!("owo-mux config kqueue watcher disabled: {err}"));
                     None
                 }
             }
@@ -1349,7 +1322,7 @@ impl CockpitShell {
             ) {
                 Ok(watcher) => Some(watcher),
                 Err(err) => {
-                    eprintln!("owo-mux Ghostty config kqueue watcher disabled: {err}");
+                    owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "startup", None, None, &format!("owo-mux Ghostty config kqueue watcher disabled: {err}"));
                     None
                 }
             }
@@ -1361,7 +1334,7 @@ impl CockpitShell {
             _watcher: ghostty_watcher,
         };
         if let Some(err_msg) = control_error {
-            eprintln!("owo-mux control socket startup error: {err_msg}");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "startup", None, None, &format!("owo-mux control socket startup error: {err_msg}"));
             if last_error.is_none() {
                 last_error = Some(err_msg);
             }

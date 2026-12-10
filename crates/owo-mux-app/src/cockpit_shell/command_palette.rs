@@ -936,7 +936,7 @@ impl CockpitShell {
                         match format_shell_path(&full_path) {
                             Ok(formatted) => self.paste_text_to_active(&formatted, cx),
                             Err(err) => {
-                                self.last_error = Some(err.to_string());
+                                self.set_last_error("cockpit.command_palette", err.to_string());
                                 cx.notify();
                             }
                         }
@@ -947,7 +947,7 @@ impl CockpitShell {
                     match format_shell_path(&relative_path) {
                         Ok(formatted) => self.paste_text_to_active(&formatted, cx),
                         Err(err) => {
-                            self.last_error = Some(err.to_string());
+                            self.set_last_error("cockpit.command_palette", err.to_string());
                             cx.notify();
                         }
                     }
@@ -1014,7 +1014,7 @@ impl CockpitShell {
                         Some(&mut *window),
                         cx,
                     ) {
-                        self.last_error = Some(err.to_string());
+                        self.set_last_error("cockpit.command_palette", err.to_string());
                     }
                     self.focus_center_terminal(window, cx);
                     cx.notify();
@@ -1050,7 +1050,7 @@ impl CockpitShell {
                 PaletteActionKind::LaunchConfiguredApp { app_id } => {
                     if let Err(err) = self.launch_or_focus_configured_app(&app_id, Some(window), cx)
                     {
-                        self.last_error = Some(err.to_string());
+                        self.set_last_error("cockpit.command_palette", err.to_string());
                     }
                     cx.notify();
                 }

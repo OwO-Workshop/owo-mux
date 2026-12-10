@@ -78,7 +78,7 @@ impl TerminalBridgeWorker {
         {
             Ok(handle) => Some(handle),
             Err(err) => {
-                eprintln!("owo-mux failed to spawn terminal bridge worker: {err}");
+                owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "terminal_bridge", None, None, &format!("owo-mux failed to spawn terminal bridge worker: {err}"));
                 return None;
             }
         };
@@ -123,7 +123,7 @@ impl TerminalBridgeWorker {
         if let Some(handle) = self.thread.take()
             && handle.join().is_err()
         {
-            eprintln!("owo-mux terminal bridge worker panicked during shutdown");
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "terminal_bridge", None, None, "owo-mux terminal bridge worker panicked during shutdown");
         }
     }
 }

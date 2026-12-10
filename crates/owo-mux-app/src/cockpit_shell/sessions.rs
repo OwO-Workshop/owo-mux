@@ -1159,7 +1159,7 @@ impl CockpitShell {
                     if let Some(window) = window {
                         self.focus_center_terminal(window, cx);
                     }
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.sessions", err.to_string());
                     cx.notify();
                     return None;
                 }
@@ -1308,7 +1308,7 @@ impl CockpitShell {
                 self.reschedule_deadline_timer_if_sooner(cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sessions", err.to_string());
             }
         }
         cx.notify();
@@ -1448,7 +1448,7 @@ impl CockpitShell {
                 Ok(())
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sessions", err.to_string());
                 Err(err)
             }
         }
@@ -1596,7 +1596,7 @@ impl CockpitShell {
             self.sidebar_rename = None;
             self.sidebar_context_menu = None;
             self.buddy_picker = None;
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.sessions", err.to_string());
         } else if let Some(surface_target) = self
             .runtime
             .controller()
@@ -1613,7 +1613,7 @@ impl CockpitShell {
                     false,
                     cx,
                 );
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sessions", err.to_string());
             }
         } else {
             let active_changed = previous_active != Some(session_id);
@@ -1624,7 +1624,7 @@ impl CockpitShell {
                 cx,
             );
             if !active_changed && let Err(err) = self.center_webview.reload_if_owo_ui_offline() {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sessions", err.to_string());
             }
         }
         cx.notify();
@@ -1681,7 +1681,7 @@ impl CockpitShell {
             return;
         }
         if let Err(err) = macos_window::activate_external_app(&target) {
-            self.last_error = Some(err);
+            self.set_last_error("cockpit.sessions", err);
         }
     }
 
@@ -1716,13 +1716,13 @@ impl CockpitShell {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    self.last_error = Some(err);
+                    self.set_last_error("cockpit.sessions", err);
                 }
             }
         } else if let Some(saved) = self.borderless_fullscreen.take()
             && let Err(err) = macos_window::exit_borderless_full_screen(window, saved)
         {
-            self.last_error = Some(err);
+            self.set_last_error("cockpit.sessions", err);
         }
         self.sync_stage_rect_from_window(window);
         cx.notify();
@@ -1796,7 +1796,7 @@ impl CockpitShell {
             .find(|host| host.id == target_host_id)
             .cloned()
         else {
-            self.last_error = Some(format!("unknown host `{target_host_id}`"));
+            self.set_last_error("cockpit.sessions", format!("unknown host `{target_host_id}`"));
             cx.notify();
             return;
         };
@@ -1809,7 +1809,7 @@ impl CockpitShell {
             &target_host,
             &login_shell,
         ) else {
-            self.last_error = Some(format!("unknown agent profile `{profile_id}`"));
+            self.set_last_error("cockpit.sessions", format!("unknown agent profile `{profile_id}`"));
             cx.notify();
             return;
         };
@@ -2093,7 +2093,7 @@ impl CockpitShell {
                         false,
                         cx,
                     );
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.sessions", err.to_string());
                 }
             } else {
                 self.finish_session_focus_change(
@@ -2251,7 +2251,7 @@ impl CockpitShell {
                 }
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sessions", err.to_string());
             }
         }
     }
@@ -2634,7 +2634,7 @@ impl CockpitShell {
         if is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::SessionTracker)
         {
             if let Err(err) = self.close_session_tracker_inner(cx) {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.sessions", err.to_string());
             }
             self.focus_center_terminal(window, cx);
             cx.notify();
@@ -2655,7 +2655,7 @@ impl CockpitShell {
     /// Opens or focuses the built-in `owo-mux://session-tracker` WebView Session.
     pub(crate) fn open_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self.open_session_tracker_inner(Some(window), cx) {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.sessions", err.to_string());
         }
         cx.notify();
     }
@@ -2689,7 +2689,7 @@ impl CockpitShell {
         if let Some(err) = close_session_batch(user_session_ids, |id| {
             self.close_session_inner(id, None, false, cx)
         }) {
-            self.last_error = Some(err);
+            self.set_last_error("cockpit.sessions", err);
         }
         if !self.pending_remote_sessions.is_empty() {
             self.pending_remote_sessions.clear();
@@ -2885,7 +2885,7 @@ impl CockpitShell {
             .iter()
             .any(|host| host.id == entry.host_id);
         if !host_registered {
-            self.last_error = Some(format!(
+            self.set_last_error("cockpit.sessions", format!(
                 "Cannot reopen `{}`: Host `{}` is not configured",
                 entry.title, entry.host_id
             ));

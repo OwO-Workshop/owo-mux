@@ -253,7 +253,7 @@ impl CockpitShell {
                 self.reschedule_deadline_timer(cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.ambient_theme", err.to_string());
             }
         }
         cx.notify();
@@ -526,7 +526,7 @@ impl CockpitShell {
                 if self.assets.ambient(&id).is_some() {
                     self.set_custom_ambient(&id, cx);
                 } else {
-                    self.last_error = Some(format!("custom ambient `{id}` no longer exists"));
+                    self.set_last_error("cockpit.ambient_theme", format!("custom ambient `{id}` no longer exists"));
                     self.push_ambient_webview_snapshot_if_active();
                 }
                 true
@@ -534,13 +534,13 @@ impl CockpitShell {
             AmbientWebViewAction::ToggleVisible => {
                 let next_visible = !self.ambient_sliver.is_visible();
                 if let Err(err) = self.set_ambient_visible(next_visible, cx) {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.ambient_theme", err.to_string());
                 }
                 true
             }
             AmbientWebViewAction::DeleteCustom { id } => {
                 if let Err(err) = self.delete_custom_ambient_inner(&id, cx) {
-                    self.last_error = Some(err.to_string());
+                    self.set_last_error("cockpit.ambient_theme", err.to_string());
                     self.push_ambient_webview_snapshot_if_active();
                 }
                 true
@@ -558,7 +558,7 @@ impl CockpitShell {
                 self.focus_center_terminal(window, cx);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.ambient_theme", err.to_string());
                 cx.notify();
             }
         }
@@ -587,7 +587,7 @@ impl CockpitShell {
     /// Opens or focuses the built-in `owo-mux://ambient` WebView Session.
     pub(crate) fn open_ambient_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self.open_ambient_picker_inner(Some(window), cx) {
-            self.last_error = Some(err.to_string());
+            self.set_last_error("cockpit.ambient_theme", err.to_string());
         }
         cx.notify();
     }
@@ -614,7 +614,7 @@ impl CockpitShell {
     pub(crate) fn toggle_ambient_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient) {
             if let Err(err) = self.close_ambient_picker_inner(cx) {
-                self.last_error = Some(err.to_string());
+                self.set_last_error("cockpit.ambient_theme", err.to_string());
             }
             self.focus_center_terminal(window, cx);
             cx.notify();

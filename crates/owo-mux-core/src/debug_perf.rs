@@ -607,6 +607,10 @@ pub struct DebugHudSnapshot {
     pub benchmark_running: bool,
     /// Latest completed in-app benchmark suite report, if run.
     pub latest_benchmark: Option<DebugBenchmarkSuiteReport>,
+    /// Total number of `LogLevel::Error` events recorded in this process.
+    pub error_count: u64,
+    /// Latest `ERROR` message summary from the in-memory log ring buffer, if any.
+    pub latest_error: Option<String>,
 }
 
 /// Runs the fast, repeatable 4-workload core benchmark suite (`< 80 ms` total) and returns a structured report.
