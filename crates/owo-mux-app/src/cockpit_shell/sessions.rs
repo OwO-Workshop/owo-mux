@@ -420,6 +420,26 @@ pub(super) fn build_helper_owo_mcp_config_json(owo_cli_binary: &Path) -> Option<
     Some(JsonValue::Object(root).to_json_string())
 }
 
+/// Resolves the canonical `(agent_profile_or_command, model)` pair for both Global OwO Helper and
+/// coupled Browser Driver Agent Terminals with precedence `owo.toml [defaults]` > `[dispatch].helper_*`
+/// > `fallback_agent` (`policies/ui-design-governance.md`).
+pub(super) fn resolve_effective_helper_agent_and_model(
+    shared_defaults: &OwoSharedDefaultsConfig,
+    tickets_config: &TicketsConfig,
+    fallback_agent: &str,
+) -> (String, Option<String>) {
+    let agent = shared_defaults
+        .default_coding_agent
+        .clone()
+        .or_else(|| tickets_config.helper_agent.clone())
+        .unwrap_or_else(|| fallback_agent.to_string());
+    let model = shared_defaults
+        .default_model
+        .clone()
+        .or_else(|| tickets_config.helper_model.clone());
+    (agent, model)
+}
+
 /// Resolves the local spawn command for the dedicated OwO Helper session, launching the configured
 /// `[dispatch].helper_agent` (or default coding agent profile) with `/owo-harness:owo` pre-loaded,
 /// `--model` / `--effort` (defaulting to fast Neon on `agy` and `low` effort on `agy` and `claude`),
@@ -1101,18 +1121,13 @@ impl CockpitShell {
                 message: format!("unknown local host `{local_host_id}`"),
             });
         };
-        let helper_agent = self
-            .tickets
-            .config
-            .helper_agent
-            .clone()
-            .unwrap_or_else(|| self.tickets.resolved_default_agent());
+        let (helper_agent, helper_model) = self.resolved_helper_agent_and_model();
         let login_shell = LocalPtySessionBackend::default_login_shell();
         let owo_cli_binary = resolve_owo_cli_binary();
         let (profile_id, spawn_command) = resolve_helper_session_spawn_command(
             &self.tickets.config.agents,
             &helper_agent,
-            self.tickets.config.helper_model.as_deref(),
+            helper_model.as_deref(),
             self.tickets.config.helper_effort.as_deref(),
             owo_cli_binary.as_deref(),
             self.app_settings.dangerously_skip_permissions,
@@ -1258,13 +1273,25 @@ impl CockpitShell {
         }
     }
 
-    /// Returns `true` when the Right Drawer is open and showing the docked `Helper` tile.
+    /// Resolves the canonical `(agent, model)` pair from `owo.toml [defaults]` with fallback to `[dispatch].helper_*`.
+    pub(super) fn resolved_helper_agent_and_model(&self) -> (String, Option<String>) {
+        let fallback = self.tickets.resolved_default_agent();
+        resolve_effective_helper_agent_and_model(
+            &self.shared_defaults,
+            &self.tickets.config,
+            &fallback,
+        )
+    }
+
+    /// Returns `true` when the Right Drawer is open and showing either the Global `Helper` terminal
+    /// or the Brass+Brass coupled Browser Driver Agent Terminal (`#679`).
     pub(super) fn is_docked_helper_visible(&self) -> bool {
         self.runtime
             .controller()
             .active_right_drawer_tab()
             .is_some()
-            && self.active_context_override == Some(ContextPluginId::Helper)
+            && (!self.center_webview.is_terminal()
+                || self.active_context_override == Some(ContextPluginId::Helper))
     }
 
     /// Synchronizes the shared `helper_session_ids` set read by `control.sock` `LOCAL_PEERPID` peer classification.

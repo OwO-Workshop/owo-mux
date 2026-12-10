@@ -1461,3 +1461,93 @@ logging.services.mux = "error"
     );
     Ok(())
 }
+
+#[test]
+fn parses_and_loads_shared_defaults_config_from_owo_toml() -> Result<(), Box<dyn std::error::Error>>
+{
+    let parsed = owo_mux_core::parse_shared_defaults_config_toml(
+        r#"
+schema_version = 1
+
+[theme]
+preset = "owo_brass"
+
+[defaults]
+default_coding_agent = "claude"
+default_model = "claude-sonnet-4-5"
+future_key = "ignored"
+
+[logging]
+level = "info"
+"#,
+    )?;
+    assert_eq!(parsed.default_coding_agent.as_deref(), Some("claude"));
+    assert_eq!(parsed.default_model.as_deref(), Some("claude-sonnet-4-5"));
+
+    let dotted = owo_mux_core::parse_shared_defaults_config_toml(
+        r#"
+defaults.default_coding_agent = "codex"
+defaults.default_model = "gpt-5"
+"#,
+    )?;
+    assert_eq!(dotted.default_coding_agent.as_deref(), Some("codex"));
+    assert_eq!(dotted.default_model.as_deref(), Some("gpt-5"));
+
+    let empty = owo_mux_core::parse_shared_defaults_config_toml("[theme]\npreset = \"nord\"\n")?;
+    assert_eq!(empty, owo_mux_core::OwoSharedDefaultsConfig::default());
+
+    for bad in [
+        "[defaults]\ndefault_coding_agent = \"\"\n",
+        "[defaults]\ndefault_coding_agent = \"claude --bad\"\n",
+        "[defaults]\ndefault_model = \"   \"\n",
+        "[defaults]\ndefault_model = \"bad model\"\n",
+    ] {
+        assert!(
+            owo_mux_core::parse_shared_defaults_config_toml(bad).is_err(),
+            "expected validation error for `{bad}`"
+        );
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let unique = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root_guard = TempDirGuard(std::env::temp_dir().join(format!(
+        "owo-mux-shared-defaults-test-{}-{unique}",
+        std::process::id()
+    )));
+    let root = &root_guard.0;
+    fs::create_dir_all(root)?;
+    let (missing, missing_err) = owo_mux_core::load_shared_defaults_config_from_config_dir(root);
+    assert_eq!(missing, owo_mux_core::OwoSharedDefaultsConfig::default());
+    assert!(missing_err.is_none());
+
+    let owo_path = root.join(owo_mux_core::OWO_SHARED_CONFIG_FILE_NAME);
+    fs::write(
+        &owo_path,
+        "[defaults]\ndefault_coding_agent = \"agy\"\ndefault_model = \"gemini-2.5-pro\"\n",
+    )?;
+    let (loaded, load_err) = owo_mux_core::load_shared_defaults_config_from_config_dir(root);
+    assert!(load_err.is_none());
+    assert_eq!(loaded.default_coding_agent.as_deref(), Some("agy"));
+    assert_eq!(loaded.default_model.as_deref(), Some("gemini-2.5-pro"));
+
+    #[cfg(unix)]
+    {
+        let target = root.join("real-defaults.toml");
+        fs::write(&target, "[defaults]\ndefault_coding_agent = \"claude\"\n")?;
+        let link_path = root.join("link-defaults.toml");
+        symlink(&target, &link_path)?;
+        assert!(matches!(
+            owo_mux_core::load_shared_defaults_config_from_path(&link_path),
+            Err(HostConfigError::Io { .. })
+        ));
+    }
+
+    Ok(())
+}

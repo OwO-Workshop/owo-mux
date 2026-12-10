@@ -1,22 +1,150 @@
-use gpui::{Context, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
-use owo_mux_core::{CockpitController, SessionStatus, ThemeColors};
+use gpui::{
+    Context, Div, Entity, FontWeight, MouseButton, Stateful, div, prelude::*, px, rgb, rgba,
+};
+use owo_mux_core::{CockpitController, ContextPluginId, SessionStatus, ThemeColors};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::{TerminalPane, simple_tooltip_builder, status_color};
 use crate::theme;
 
-/// Props for the docked always-on `OwO Helper` Right Panel body (`#515`, `#618`).
+/// Props for the docked always-on `OwO Helper` / coupled Browser Driver Right Panel body (`#515`, `#618`, `#679`).
 pub(crate) struct HelperPanelProps {
-    /// Unified GPUI terminal pane entity hosting the docked Helper PTY.
+    /// Unified GPUI terminal pane entity hosting the docked Helper or coupled Agent Driver PTY.
     pub(crate) pane: Entity<TerminalPane>,
 }
 
-/// Renders the docked always-on `OwO Helper` panel inside the Right Drawer:
-/// compact header (`OwO Helper`, `+` fresh session button, `Open Control` button)
-/// wrapping the unified `Entity<TerminalPane>`.
+/// Context describing the active Unified Browser (`WKWebView`) session coupled to Col 3's Agent Driver (`#679`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoupledBrowserDriverProps<'a> {
+    /// Active coding agent profile or command label (e.g. `"claude"`).
+    pub(crate) agent_label: &'a str,
+    /// Human-readable title of the active Browser session coupled in Col 2.
+    pub(crate) session_title: &'a str,
+}
+
+/// Resolves the Row 2 Col 3 card border RGBA token: Brass (`--accent-border`) when coupled to a
+/// Unified Browser session, or Purple (`--purple-border`) when showing Workspace Utility Drawers.
+pub(crate) const fn right_drawer_body_border_rgba(
+    coupled_driver: bool,
+    colors: ThemeColors,
+) -> u32 {
+    if coupled_driver {
+        theme::accent_card_border_rgba(colors)
+    } else {
+        theme::helper_card_border_rgba(colors)
+    }
+}
+
+/// Resolves the Row 3 Col 3 quiet monospace footer copy for either Coupled Driver or Purple utility mode.
+pub(crate) fn right_drawer_footer_status(
+    coupled_driver: Option<&CoupledBrowserDriverProps<'_>>,
+    active_plugin: &ContextPluginId,
+    helper_running: bool,
+) -> String {
+    if let Some(driver) = coupled_driver {
+        let agent = normalized_driver_agent_label(driver.agent_label);
+        return format!("\u{21c4} coupled: {agent}");
+    }
+    match active_plugin {
+        ContextPluginId::Helper if helper_running => "OwO Helper · ready".to_string(),
+        ContextPluginId::Helper => "OwO Helper · idle".to_string(),
+        ContextPluginId::Tickets => "Tickets · synced".to_string(),
+        ContextPluginId::Artifacts => "Artifacts · local".to_string(),
+        ContextPluginId::Dictation => "Dictation · ⌘O".to_string(),
+        ContextPluginId::Wasm(_) => "WASM · sandbox".to_string(),
+    }
+}
+
+/// Normalizes an agent label for Coupled Browser Driver chrome, falling back to `"agent"` when blank.
+fn normalized_driver_agent_label(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { "agent" } else { trimmed }
+}
+
+/// Renders the `56px` Row 1 Col 3 Brass-bordered Coupled Browser Driver header card (`#679`).
+pub(crate) fn render_coupled_driver_top_card(
+    driver: &CoupledBrowserDriverProps<'_>,
+    colors: ThemeColors,
+) -> Stateful<Div> {
+    let agent = normalized_driver_agent_label(driver.agent_label);
+    let session = driver.session_title.trim();
+    let session_label = if session.is_empty() {
+        "Browser"
+    } else {
+        session
+    };
+    let brass_fg = theme::contrasting_accent_fg(colors, colors.bg_panel);
+
+    div()
+        .id("right-drawer-coupled-driver-header")
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
+        .h(px(theme::PANEL_HEADER_HEIGHT_PX))
+        .px_3()
+        .rounded(px(theme::INSET_CARD_RADIUS_PX))
+        .border_1()
+        .border_color(rgba(theme::accent_card_border_rgba(colors)))
+        .bg(rgb(colors.bg_panel))
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .child(format!("{agent} · Browser Driver")),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(10.5))
+                        .text_color(rgb(colors.text_muted))
+                        .child(format!("Coupled to {session_label}")),
+                ),
+        )
+        .child(
+            div()
+                .id("right-drawer-coupled-badge")
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(5.0))
+                .bg(rgba(theme::accent_soft_rgba(colors)))
+                .border_1()
+                .border_color(rgba(theme::accent_card_border_rgba(colors)))
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(brass_fg))
+                .child("COUPLED"),
+        )
+}
+
+/// Renders the docked pure-terminal panel inside the Right Drawer for either Global `OwO Helper`
+/// (Purple accent) or a Brass+Brass coupled Browser `Agent Terminal` (`#679`).
 pub(crate) fn render_helper_context_panel(
     controller: &CockpitController,
     props: HelperPanelProps,
+    coupled_driver: Option<&CoupledBrowserDriverProps<'_>>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -25,6 +153,31 @@ pub(crate) fn render_helper_context_panel(
         .and_then(|id| controller.session(id));
     let helper_status = helper_session.map(|session| session.status);
     let helper_running = helper_session.is_some();
+    let is_coupled = coupled_driver.is_some();
+    let (glyph, title, glyph_color, btn_bg, btn_border, btn_fg, hover_border, new_tooltip) =
+        if is_coupled {
+            (
+                "\u{25c6}",
+                "Agent Terminal",
+                colors.accent_primary,
+                theme::accent_soft_rgba(colors),
+                theme::accent_card_border_rgba(colors),
+                theme::contrasting_accent_fg(colors, colors.bg_panel),
+                colors.accent_primary,
+                "Start a fresh Agent Driver session",
+            )
+        } else {
+            (
+                "\u{2726}",
+                "OwO Helper",
+                colors.helper_accent,
+                theme::helper_soft_rgba(colors),
+                theme::helper_card_border_rgba(colors),
+                colors.helper_text,
+                colors.helper_accent,
+                "Start a fresh OwO Helper session",
+            )
+        };
 
     let header = div()
         .id("right-drawer-helper-header")
@@ -56,8 +209,8 @@ pub(crate) fn render_helper_context_panel(
                         .flex_shrink_0()
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(colors.helper_accent))
-                        .child("\u{2726}"),
+                        .text_color(rgb(glyph_color))
+                        .child(glyph),
                 )
                 .child(
                     div()
@@ -67,7 +220,7 @@ pub(crate) fn render_helper_context_panel(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
-                        .child("OwO Helper"),
+                        .child(title),
                 )
                 .when_some(helper_status, |el, status| {
                     el.child(
@@ -99,20 +252,17 @@ pub(crate) fn render_helper_context_panel(
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .bg(rgba(theme::helper_soft_rgba(colors)))
+                        .bg(rgba(btn_bg))
                         .border_1()
-                        .border_color(rgba(theme::helper_card_border_rgba(colors)))
-                        .text_color(rgb(colors.helper_text))
-                        .hover(|style| {
+                        .border_color(rgba(btn_border))
+                        .text_color(rgb(btn_fg))
+                        .hover(move |style| {
                             style
                                 .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(colors.helper_accent))
+                                .border_color(rgb(hover_border))
                                 .text_color(rgb(colors.text_primary))
                         })
-                        .tooltip(simple_tooltip_builder(
-                            "Start a fresh OwO Helper session",
-                            colors,
-                        ))
+                        .tooltip(simple_tooltip_builder(new_tooltip, colors))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|shell, _, window, cx| {
@@ -139,10 +289,10 @@ pub(crate) fn render_helper_context_panel(
                         .border_1()
                         .border_color(rgb(colors.border_subtle))
                         .text_color(rgb(colors.text_secondary))
-                        .hover(|style| {
+                        .hover(move |style| {
                             style
                                 .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(colors.helper_accent))
+                                .border_color(rgb(hover_border))
                                 .text_color(rgb(colors.text_primary))
                         })
                         .tooltip(simple_tooltip_builder(
@@ -169,15 +319,20 @@ pub(crate) fn render_helper_context_panel(
             .rev()
             .find(|session| session.is_helper && session.pty_exited);
         let status_copy = format_helper_empty_state_copy(exited_helper);
+        let (action_label, action_tooltip) = if is_coupled {
+            ("Launch Driver", "Launch coupled Agent Driver terminal")
+        } else {
+            ("Launch Helper", "Launch OwO Helper session")
+        };
         super::render_empty_state_panel(
             super::EmptyStatePanelSpec {
                 id: "right-drawer-helper-empty",
                 heading: None,
                 body: gpui::SharedString::from(status_copy),
                 action_id: "helper-panel-launch-button",
-                action_label: "Launch Helper",
-                action_tooltip: "Launch OwO Helper session",
-                action_border_color: Some(colors.helper_accent),
+                action_label,
+                action_tooltip,
+                action_border_color: Some(glyph_color),
             },
             colors,
             |shell, window, cx| {
@@ -221,8 +376,14 @@ pub(crate) fn format_helper_empty_state_copy(exited_helper: Option<&owo_mux_core
 
 #[cfg(test)]
 mod tests {
-    use super::format_helper_empty_state_copy;
-    use owo_mux_core::{CockpitController, Host, HostId, SessionStatus};
+    use super::{
+        CoupledBrowserDriverProps, format_helper_empty_state_copy, right_drawer_body_border_rgba,
+        right_drawer_footer_status,
+    };
+    use crate::theme;
+    use owo_mux_core::{
+        CockpitController, ContextPluginId, Host, HostId, SessionStatus, ThemeColors, ThemePreset,
+    };
 
     #[test]
     fn helper_empty_state_copy_surfaces_error_message_or_fallback() -> Result<(), owo_mux_core::CoreError> {
@@ -252,5 +413,63 @@ mod tests {
             "OwO Helper exited with an error:\nProcess exited with code 127"
         );
         Ok(())
+    }
+
+    #[test]
+    fn right_drawer_context_switches_brass_vs_purple_borders_and_footer_copy() {
+        for preset in ThemePreset::ALL {
+            let colors = ThemeColors::from_preset(preset);
+            assert_eq!(
+                right_drawer_body_border_rgba(true, colors),
+                theme::accent_card_border_rgba(colors)
+            );
+            assert_eq!(
+                right_drawer_body_border_rgba(false, colors),
+                theme::helper_card_border_rgba(colors)
+            );
+        }
+
+        let driver = CoupledBrowserDriverProps {
+            agent_label: "claude",
+            session_title: "OwO Print",
+        };
+        assert_eq!(
+            right_drawer_footer_status(Some(&driver), &ContextPluginId::Tickets, true),
+            "\u{21c4} coupled: claude"
+        );
+        assert_eq!(
+            right_drawer_footer_status(None, &ContextPluginId::Tickets, true),
+            "Tickets · synced"
+        );
+        assert_eq!(
+            right_drawer_footer_status(None, &ContextPluginId::Helper, true),
+            "OwO Helper · ready"
+        );
+        assert_eq!(
+            right_drawer_footer_status(None, &ContextPluginId::Helper, false),
+            "OwO Helper · idle"
+        );
+    }
+
+    #[test]
+    fn helper_and_coupled_driver_render_pure_terminal_without_synthetic_input_boxes() {
+        let source = include_str!("helper.rs");
+        let prod = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        assert!(prod.contains("props.pane.into_any_element()"));
+        for forbidden in [
+            "helper-input",
+            "composer",
+            "Send\"",
+            "Dictate\"",
+            "Enter to send",
+        ] {
+            assert!(
+                !prod.contains(forbidden),
+                "pure right-column terminal must not contain synthetic input chrome `{forbidden}`"
+            );
+        }
     }
 }

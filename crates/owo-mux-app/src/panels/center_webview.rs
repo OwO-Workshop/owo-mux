@@ -905,7 +905,6 @@ impl CenterStageWebViewHost {
     }
 
     /// Returns the active arbitrary Browser title when an `http(s)://` / `about:blank` page is loaded.
-    #[cfg(test)]
     pub(crate) fn active_browser_title(&self) -> Option<&str> {
         self.browser_url_title
             .as_ref()

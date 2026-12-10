@@ -98,9 +98,34 @@ impl CockpitShell {
             && self.runtime.controller().helper_session_id().is_some()
     }
 
+    /// Returns `true` when the docked Helper / Coupled Driver pane holds live GPUI focus in `window`.
+    pub(crate) fn is_docked_helper_focused_in_window(&self, window: &Window, cx: &App) -> bool {
+        (self.helper_terminal_pane.read(cx).is_focused()
+            || self
+                .helper_terminal_pane
+                .read(cx)
+                .focus_handle()
+                .is_focused(window))
+            && self.is_docked_helper_visible()
+            && self.runtime.controller().helper_session_id().is_some()
+    }
+
     /// Returns which `TerminalPaneRole` currently owns keyboard input (`Helper` when docked Helper is focused, else `Center`).
     pub(super) fn focused_terminal_role(&self, cx: &App) -> TerminalPaneRole {
         if self.is_docked_helper_focused(cx) {
+            TerminalPaneRole::Helper
+        } else {
+            TerminalPaneRole::Center
+        }
+    }
+
+    /// Returns which `TerminalPaneRole` owns keyboard input using live `window` focus state.
+    pub(super) fn focused_terminal_role_in_window(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> TerminalPaneRole {
+        if self.is_docked_helper_focused_in_window(window, cx) {
             TerminalPaneRole::Helper
         } else {
             TerminalPaneRole::Center

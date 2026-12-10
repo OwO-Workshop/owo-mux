@@ -379,6 +379,7 @@ impl CockpitShell {
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             active_context_override: None,
+            shared_defaults: OwoSharedDefaultsConfig::default(),
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
             in_flight_audit_nudges: HashSet::new(),
@@ -1014,6 +1015,66 @@ impl CockpitShell {
     /// Focuses the Center Terminal pane using the production `focus_center_terminal` path (`#668`).
     pub fn sim_focus_center_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_center_terminal(window, cx);
+    }
+
+    /// Focuses the docked Right Panel Helper / Coupled Browser Driver pane (`#679`).
+    pub fn sim_focus_docked_helper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_docked_helper_pane(window, cx);
+    }
+
+    /// Switches Center Stage into Unified Browser mode with `url` and syncs Col 3 coupling (`#679`).
+    pub fn sim_navigate_browser(
+        &mut self,
+        url: &str,
+        title: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
+        let _ = self
+            .center_webview
+            .browser_navigate(url.to_string(), title.map(str::to_string))?;
+        self.sync_coupled_agent_driver_for_browser_session(cx);
+        self.notify_panels(
+            PanelDirtyMask::TERMINAL
+                .union(PanelDirtyMask::RIGHT_DRAWER)
+                .union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        cx.notify();
+        Ok(())
+    }
+
+    /// Returns Center Stage from Unified Browser mode back to the active Native PTY terminal (`#679`).
+    pub fn sim_return_to_terminal(&mut self, cx: &mut Context<Self>) {
+        self.center_webview.show_terminal();
+        self.sync_coupled_agent_driver_for_browser_session(cx);
+        self.notify_panels(
+            PanelDirtyMask::TERMINAL
+                .union(PanelDirtyMask::RIGHT_DRAWER)
+                .union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Clears `active_context_override` so Col 3 returns to its active Purple utility tab (e.g. `Tickets`) (`#679`).
+    pub fn sim_clear_context_override(&mut self, cx: &mut Context<Self>) {
+        self.active_context_override = None;
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        cx.notify();
+    }
+
+    /// Returns `(is_coupled_browser, is_docked_helper_visible, has_context_override)` for `#679` tests.
+    pub fn sim_right_drawer_coupling_state(&self) -> (bool, bool, bool) {
+        (
+            !self.center_webview.is_terminal(),
+            self.is_docked_helper_visible(),
+            self.active_context_override.is_some(),
+        )
+    }
+
+    /// Returns whether the docked Helper / Coupled Browser Driver pane currently holds focus (`#679`).
+    pub fn sim_is_docked_helper_focused(&self, window: &Window, cx: &App) -> bool {
+        self.is_docked_helper_focused_in_window(window, cx)
     }
 
     /// Returns whether the center `TerminalPane`'s native GPUI `FocusHandle` currently holds window focus (`#665`).

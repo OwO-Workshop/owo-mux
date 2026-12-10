@@ -864,7 +864,7 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let role = self.focused_terminal_role(cx);
+        let role = self.focused_terminal_role_in_window(window, cx);
         self.paste_clipboard_to_pane(role, window, cx);
     }
 
@@ -2400,7 +2400,7 @@ impl CockpitShell {
             return;
         }
 
-        let focused_role = self.focused_terminal_role(cx);
+        let focused_role = self.focused_terminal_role_in_window(window, cx);
         let key_modifiers = to_key_modifiers(modifiers);
         let key_kind = classify_input_key_kind(keystroke.key.as_str(), key_modifiers);
         let (pane_focus_handle, has_marked_text) = {
@@ -2498,14 +2498,18 @@ impl CockpitShell {
                 None
             },
         });
-        self.send_terminal_key_event(&TerminalKeyEvent::from_input(input).with_action(action), cx);
+        self.send_terminal_key_event_to_role(
+            focused_role,
+            &TerminalKeyEvent::from_input(input).with_action(action),
+            cx,
+        );
     }
 
     /// Forwards key-release events to the focused terminal PTY when Kitty Keyboard Protocol `REPORT_EVENTS` is active.
     pub(super) fn handle_key_up(
         &mut self,
         event: &KeyUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.command_palette.is_some()
@@ -2516,7 +2520,7 @@ impl CockpitShell {
         {
             return;
         }
-        let role = self.focused_terminal_role(cx);
+        let role = self.focused_terminal_role_in_window(window, cx);
         if self.pane_entity(role).read(cx).has_ime_marked_text() {
             return;
         }
@@ -2663,9 +2667,20 @@ impl CockpitShell {
         event: &TerminalKeyEvent,
         cx: &mut Context<Self>,
     ) {
+        let role = self.focused_terminal_role(cx);
+        self.send_terminal_key_event_to_role(role, event, cx);
+    }
+
+    /// Writes a validated terminal keyboard event directly to `role` (`Helper` or `Center`), clearing selection and refreshing timers (`RULE-027`).
+    pub(super) fn send_terminal_key_event_to_role(
+        &mut self,
+        role: TerminalPaneRole,
+        event: &TerminalKeyEvent,
+        cx: &mut Context<Self>,
+    ) {
         let now_ms = self.elapsed_ms();
         self.runtime.set_timestamp_ms(now_ms);
-        if self.focused_terminal_role(cx) == TerminalPaneRole::Helper {
+        if role == TerminalPaneRole::Helper {
             let Some(helper_id) = self.pane_session_id(TerminalPaneRole::Helper) else {
                 return;
             };
@@ -2783,7 +2798,9 @@ impl CockpitShell {
 
     /// Executes `Edit -> Paste` from the macOS menu bar when a terminal target is active.
     pub fn menu_edit_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.should_route_edit_shortcut_to_webview(cx) {
+        if !self.center_webview.is_terminal()
+            && !self.is_docked_helper_focused_in_window(window, cx)
+        {
             return;
         }
         self.paste_clipboard_to_active(window, cx);
@@ -2991,7 +3008,7 @@ impl CockpitShell {
             if should_defer_plain_command_shortcut_to_webview(
                 shortcut,
                 self.center_webview.is_terminal(),
-                self.is_docked_helper_focused(cx),
+                self.is_docked_helper_focused_in_window(window, cx),
             ) {
                 return false;
             }
@@ -3013,16 +3030,16 @@ impl CockpitShell {
                     self.cycle_panel_layout_panels(window, cx);
                 }
                 PlainCommandShortcut::ClearScrollback => {
-                    let role = self.focused_terminal_role(cx);
+                    let role = self.focused_terminal_role_in_window(window, cx);
                     self.clear_pane_scrollback(role, cx);
                 }
                 PlainCommandShortcut::SelectAll => {
-                    let role = self.focused_terminal_role(cx);
+                    let role = self.focused_terminal_role_in_window(window, cx);
                     self.select_all_pane_text(role, cx);
                 }
                 PlainCommandShortcut::Copy => {
                     let closed_menu = self.dismiss_all_terminal_context_menus(cx);
-                    let role = self.focused_terminal_role(cx);
+                    let role = self.focused_terminal_role_in_window(window, cx);
                     self.copy_selected_pane_text(role, cx);
                     if closed_menu {
                         cx.notify();

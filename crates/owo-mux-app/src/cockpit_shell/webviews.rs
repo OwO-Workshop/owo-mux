@@ -67,22 +67,176 @@ impl CockpitShell {
     }
 
     /// Couples the right-hand Agent Driver terminal when a unified Browser (`WKWebView`) session is active
-    /// and restores workspace utility drawers when returning to a Terminal session.
+    /// without clobbering `active_context_override`, so returning to a PTY session restores the user's prior tab.
     pub(super) fn sync_coupled_agent_driver_for_browser_session(&mut self, cx: &mut Context<Self>) {
         let is_browser = !self.center_webview.is_terminal();
         let drawer_open = self.runtime.controller().active_right_drawer_tab().is_some();
-        if is_browser {
-            if drawer_open && self.active_context_override != Some(ContextPluginId::Helper) {
-                self.active_context_override = Some(ContextPluginId::Helper);
-                if self.runtime.controller().helper_session_id().is_none() {
-                    let _ = self.ensure_docked_helper_session_inner(None, cx);
-                }
-                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
-            }
-        } else if self.active_context_override == Some(ContextPluginId::Helper) {
-            self.active_context_override = None;
-            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        if is_browser && drawer_open && self.runtime.controller().helper_session_id().is_none() {
+            let _ = self.ensure_docked_helper_session_inner(None, cx);
         }
+        self.sync_terminal_drop_bridge_acceptance(cx);
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+    }
+
+    /// Resolves the human-readable title of the active Unified Browser (`WKWebView`) session, if any.
+    pub(super) fn active_coupled_browser_session_title(&self) -> Option<String> {
+        if self.center_webview.is_terminal() {
+            return None;
+        }
+        if let Some(title) = self
+            .center_webview
+            .active_browser_title()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        {
+            return Some(title.to_string());
+        }
+        if let Some(title) = self
+            .runtime
+            .controller()
+            .active_session_id()
+            .and_then(|id| self.runtime.controller().session(id))
+            .map(|session| session.title.trim())
+            .filter(|title| !title.is_empty())
+        {
+            return Some(title.to_string());
+        }
+        Some(self.center_webview.active_view().title().to_string())
+    }
+
+    /// Renders the collapsible Context Drawer (or a zero-width empty element when hidden) inside `RightDrawerPanelView` for `AnyView::cached` isolation.
+    pub(super) fn render_right_drawer_panel_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        for retired in self.artifact_snapshot_cache.drain_droppable_images() {
+            cx.drop_image(retired, Some(window));
+        }
+        let viewport_width_px = f32::from(window.viewport_size().width);
+        let sidebar_width_px = self.effective_sidebar_width_px(viewport_width_px);
+        let active_right_tab = self.runtime.controller().active_right_drawer_tab();
+        let right_layout = resolve_right_drawer_layout_widths(
+            &self.right_drawer_resize,
+            active_right_tab,
+            viewport_width_px,
+            sidebar_width_px,
+        );
+        let Some((active_tab, drawer_width_px)) =
+            active_right_tab.zip(right_layout.open_drawer_width_px)
+        else {
+            self.dismiss_artifact_hover_preview_internal();
+            return div().w_0().h_0().into_any_element();
+        };
+        let wasm_plugins = self.context_drawer_wasm_plugin_summaries();
+        let dictation_visible = self.effective_speak_transcripts_enabled();
+        let active_plugin = resolve_active_context_plugin(
+            active_tab,
+            self.active_context_override.as_ref(),
+            dictation_visible,
+            &wasm_plugins,
+        );
+        let coupled_session_title = self.active_coupled_browser_session_title();
+        let coupled_agent_label = coupled_session_title.as_ref().map(|_| {
+            self.runtime
+                .controller()
+                .helper_session_id()
+                .and_then(|id| self.runtime.controller().session(id))
+                .and_then(|session| session.agent_profile.clone())
+                .unwrap_or_else(|| self.resolved_helper_agent_and_model().0)
+        });
+        let coupled_driver = coupled_session_title
+            .as_deref()
+            .zip(coupled_agent_label.as_deref())
+            .map(|(session_title, agent_label)| CoupledBrowserDriverProps {
+                agent_label,
+                session_title,
+            });
+        let viewport_height_px = f32::from(window.viewport_size().height);
+        let status_bar_height_px = if self.app_settings.status_bar.visible {
+            STATUS_BAR_HEIGHT_PX
+        } else {
+            0.0
+        };
+        let drawer_body_width_px =
+            (drawer_width_px - crate::theme::RIGHT_DRAWER_DIVIDER_WIDTH_PX).max(0.0);
+        let drawer_body_height_px =
+            (viewport_height_px - crate::theme::PANEL_HEADER_HEIGHT_PX - status_bar_height_px)
+                .max(0.0);
+        let preview_layout =
+            compute_artifact_preview_layout(drawer_body_width_px, drawer_body_height_px);
+        let preview_matches_open_session =
+            self.artifact_hover_preview
+                .active_preview()
+                .is_none_or(|active| {
+                    self.runtime
+                        .controller()
+                        .session(active.key.session_id)
+                        .is_some()
+                });
+        if coupled_driver.is_some()
+            || active_plugin != ContextPluginId::Artifacts
+            || !self.can_show_artifact_hover_preview()
+            || !preview_matches_open_session
+        {
+            self.dismiss_artifact_hover_preview_internal();
+        }
+        let preview = (coupled_driver.is_none()
+            && active_plugin == ContextPluginId::Artifacts
+            && self.can_show_artifact_hover_preview())
+        .then(|| self.artifact_hover_preview.active_preview())
+        .flatten()
+        .map(|active| ArtifactPreviewProps {
+            title: active.title.as_str(),
+            status: &active.status,
+            layout: preview_layout,
+        });
+        let now_ms = self.elapsed_ms();
+        let tickets_subtitle = self.tickets.current_repo.as_ref().map(RepoSlug::name);
+        let (all_artifacts, artifacts_count) =
+            if coupled_driver.is_none() && active_plugin == ContextPluginId::Artifacts {
+                let all = self.runtime.all_discovered_artifacts();
+                self.artifact_section_collapse
+                    .prune_closed(self.runtime.controller().sessions());
+                (all, 0)
+            } else {
+                (Vec::new(), self.runtime.total_discovered_artifact_count())
+            };
+        let controller = self.runtime.controller();
+        render_right_drawer(
+            controller,
+            RightDrawerProps {
+                active_plugin,
+                coupled_driver,
+                dictation_visible,
+                helper_panel: HelperPanelProps {
+                    pane: self.helper_terminal_pane.clone(),
+                },
+                addons: &self.addons_state,
+                width_px: drawer_width_px,
+                is_resizing: self.right_drawer_resize.is_dragging(),
+                tickets: &self.tickets,
+                tickets_subtitle,
+                now_ms,
+                artifact_list: ArtifactListProps {
+                    items: &all_artifacts,
+                    section_collapse: &self.artifact_section_collapse,
+                    local_host_id: self.runtime.local_host_id(),
+                    loading_status: self.remote_artifact_fetch.in_flight_label(),
+                    error_message: self.artifact_panel.error_message(),
+                    show_configure_hosts: self.artifact_panel.show_configure_hosts(),
+                    preview,
+                    sharing_keys: &self.in_flight_artifact_shares,
+                    is_refreshing: self.is_artifacts_refreshing(),
+                },
+                artifacts_count,
+                transcripts: &self.transcripts_panel,
+                wasm_plugins: &wasm_plugins,
+            },
+            self.theme_colors,
+            cx,
+        )
+        .into_any_element()
     }
 
     /// Routes `browser.navigate` across `owo-ui://`, `owo-mux://`, `http(s)://`, `about:blank`, and local HTML/WASM paths.

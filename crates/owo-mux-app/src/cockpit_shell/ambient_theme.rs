@@ -370,6 +370,20 @@ impl CockpitShell {
             {
                 changed |= self.apply_theme_update(Some(next_preset), None, None, cx);
             }
+            if event.file == OWO_SHARED_CONFIG_FILE_NAME {
+                let (next_defaults, defaults_err) =
+                    load_shared_defaults_config_from_config_dir(&config_dir);
+                if let Some(err) = defaults_err {
+                    eprintln!(
+                        "owo-mux: config hot-reload [defaults] parse warning ({}): {err}",
+                        event.file
+                    );
+                } else if next_defaults != self.shared_defaults {
+                    self.shared_defaults = next_defaults;
+                    self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                    changed = true;
+                }
+            }
         }
         if event.file == MUX_CONFIG_FILE_NAME {
             self.reload_configured_apps(cx);

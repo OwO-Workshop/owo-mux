@@ -38,7 +38,8 @@ use owo_mux_core::{
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS,
     MUX_CONFIG_FILE_NAME, McpConfig, McpPolicy, McpPolicyLoadOutcome, MuxBuiltInSurface,
     MuxLiveStateSnapshot, NotificationSettingsUpdate, OWO_SHARED_CONFIG_FILE_NAME, OwOAddonId,
-    OwOUiSurface, OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction,
+    OwOUiSurface, OwOUiWebViewTarget, OwoMuxConfig, OwoSharedDefaultsConfig, PaletteActionKind,
+    PaletteArtifactAction,
     PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter,
     PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource,
     PtyThroughputTracker, PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig,
@@ -76,7 +77,8 @@ use owo_mux_core::{
     is_unsafe_paste,
     is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
     load_default_configured_mux_apps, load_default_mcp_policy, load_session_history,
-    load_sessions_state, load_theme_preset_from_config_dir, match_configured_repo_for_dir,
+    load_sessions_state, load_shared_defaults_config_from_config_dir,
+    load_theme_preset_from_config_dir, match_configured_repo_for_dir,
     merge_repo_ticket_records, merge_session_telemetry_with_structured,
     normalize_html_artifact_path, open_artifact_in_browser_response, open_ui_surface_response,
     parse_local_pack_character_id, persisted_adoption_target_index,
@@ -163,7 +165,8 @@ use crate::panels::{
     AddonLifecycleState, AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps,
     ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState,
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CenterStageWebViewHost,
-    CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HelperPanelProps, HoverLeaveOutcome,
+    CommandPaletteState, CoupledBrowserDriverProps, DEFAULT_NEW_FOLDER_NAME, HelperPanelProps,
+    HoverLeaveOutcome,
     PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
     RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
     SessionSectionCollapseState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
@@ -786,6 +789,8 @@ pub struct CockpitShell {
     active_wasm_panel_id: Option<String>,
     /// Selected non-tab Context Drawer tile (`Helper` or `Wasm`), or `None` when a `RightDrawerTab` is active.
     active_context_override: Option<ContextPluginId>,
+    /// Canonical `[defaults]` from `~/.config/owo/owo.toml` inherited by Global OwO Helper and coupled Browser Drivers.
+    shared_defaults: OwoSharedDefaultsConfig,
     /// Tickets currently undergoing background worktree creation to block duplicate concurrent dispatches.
     in_flight_dispatches: HashSet<TicketId>,
     /// Active Sessions with a coordinated Ticket dispatch paste awaiting its delayed `\r` submit.
@@ -1923,121 +1928,6 @@ impl CockpitShell {
                 }
             })
             .collect()
-    }
-
-    /// Renders the collapsible Context Drawer (or a zero-width empty element when hidden) inside `RightDrawerPanelView` for `AnyView::cached` isolation.
-    fn render_right_drawer_panel_view(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        for retired in self.artifact_snapshot_cache.drain_droppable_images() {
-            cx.drop_image(retired, Some(window));
-        }
-        let viewport_width_px = f32::from(window.viewport_size().width);
-        let sidebar_width_px = self.effective_sidebar_width_px(viewport_width_px);
-        let active_right_tab = self.runtime.controller().active_right_drawer_tab();
-        let right_layout = resolve_right_drawer_layout_widths(
-            &self.right_drawer_resize,
-            active_right_tab,
-            viewport_width_px,
-            sidebar_width_px,
-        );
-        let Some((active_tab, drawer_width_px)) =
-            active_right_tab.zip(right_layout.open_drawer_width_px)
-        else {
-            self.dismiss_artifact_hover_preview_internal();
-            return div().w_0().h_0().into_any_element();
-        };
-        let wasm_plugins = self.context_drawer_wasm_plugin_summaries();
-        let dictation_visible = self.effective_speak_transcripts_enabled();
-        let active_plugin = resolve_active_context_plugin(
-            active_tab,
-            self.active_context_override.as_ref(),
-            dictation_visible,
-            &wasm_plugins,
-        );
-        let viewport_height_px = f32::from(window.viewport_size().height);
-        let status_bar_height_px = if self.app_settings.status_bar.visible {
-            STATUS_BAR_HEIGHT_PX
-        } else {
-            0.0
-        };
-        let drawer_body_width_px =
-            (drawer_width_px - crate::theme::RIGHT_DRAWER_DIVIDER_WIDTH_PX).max(0.0);
-        let drawer_body_height_px =
-            (viewport_height_px - crate::theme::PANEL_HEADER_HEIGHT_PX - status_bar_height_px)
-                .max(0.0);
-        let preview_layout =
-            compute_artifact_preview_layout(drawer_body_width_px, drawer_body_height_px);
-        let preview_matches_open_session =
-            self.artifact_hover_preview
-                .active_preview()
-                .is_none_or(|active| {
-                    self.runtime
-                        .controller()
-                        .session(active.key.session_id)
-                        .is_some()
-                });
-        if active_plugin != ContextPluginId::Artifacts
-            || !self.can_show_artifact_hover_preview()
-            || !preview_matches_open_session
-        {
-            self.dismiss_artifact_hover_preview_internal();
-        }
-        let preview = (active_plugin == ContextPluginId::Artifacts
-            && self.can_show_artifact_hover_preview())
-        .then(|| self.artifact_hover_preview.active_preview())
-        .flatten()
-        .map(|active| ArtifactPreviewProps {
-            title: active.title.as_str(),
-            status: &active.status,
-            layout: preview_layout,
-        });
-        let now_ms = self.elapsed_ms();
-        let tickets_subtitle = self.tickets.current_repo.as_ref().map(RepoSlug::name);
-        let (all_artifacts, artifacts_count) = if active_plugin == ContextPluginId::Artifacts {
-            let all = self.runtime.all_discovered_artifacts();
-            self.artifact_section_collapse
-                .prune_closed(self.runtime.controller().sessions());
-            (all, 0)
-        } else {
-            (Vec::new(), self.runtime.total_discovered_artifact_count())
-        };
-        let controller = self.runtime.controller();
-        render_right_drawer(
-            controller,
-            RightDrawerProps {
-                active_plugin,
-                dictation_visible,
-                helper_panel: HelperPanelProps {
-                    pane: self.helper_terminal_pane.clone(),
-                },
-                addons: &self.addons_state,
-                width_px: drawer_width_px,
-                is_resizing: self.right_drawer_resize.is_dragging(),
-                tickets: &self.tickets,
-                tickets_subtitle,
-                now_ms,
-                artifact_list: ArtifactListProps {
-                    items: &all_artifacts,
-                    section_collapse: &self.artifact_section_collapse,
-                    local_host_id: self.runtime.local_host_id(),
-                    loading_status: self.remote_artifact_fetch.in_flight_label(),
-                    error_message: self.artifact_panel.error_message(),
-                    show_configure_hosts: self.artifact_panel.show_configure_hosts(),
-                    preview,
-                    sharing_keys: &self.in_flight_artifact_shares,
-                    is_refreshing: self.is_artifacts_refreshing(),
-                },
-                artifacts_count,
-                transcripts: &self.transcripts_panel,
-                wasm_plugins: &wasm_plugins,
-            },
-            self.theme_colors,
-            cx,
-        )
-        .into_any_element()
     }
 
     /// Renders the Bottom Status Bar inside `StatusBarPanelView` for `AnyView::cached` isolation.

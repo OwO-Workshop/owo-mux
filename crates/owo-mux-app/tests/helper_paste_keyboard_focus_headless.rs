@@ -321,6 +321,79 @@ fn main() {
                     );
                 }
 
+                window_handle
+                    .update(cx, |shell, _window, cx| {
+                        shell.sim_clear_context_override(cx);
+                        shell
+                            .sim_navigate_browser("about:blank", Some("Demo Browser"), cx)
+                            .map_err(|err| format!("sim_navigate_browser failed: {err}"))?;
+                        Ok::<_, String>(())
+                    })
+                    .map_err(|err| format!("browser switch update failed: {err}"))??;
+                capture_ns_view_png(ns_view)
+                    .map_err(|err| format!("draw coupled-driver frame failed: {err}"))?;
+
+                let (coupled_state, helper_focused) = window_handle
+                    .update(cx, |shell, window, cx| {
+                        let state = shell.sim_right_drawer_coupling_state();
+                        shell.sim_focus_docked_helper(window, cx);
+                        cx.notify();
+                        window.refresh();
+                        (state, shell.sim_is_docked_helper_focused(window, cx))
+                    })
+                    .map_err(|err| format!("focus coupled driver update failed: {err}"))?;
+                if coupled_state != (true, true, false) {
+                    return Err(format!(
+                        "Scenario 3: expected coupled browser state (true, true, false), got {coupled_state:?}"
+                    ));
+                }
+                if !helper_focused {
+                    return Err(
+                        "Scenario 3: expected is_docked_helper_focused(cx) == true after focusing coupled driver"
+                            .to_owned(),
+                    );
+                }
+                capture_ns_view_png(ns_view)
+                    .map_err(|err| format!("draw coupled-driver focused frame failed: {err}"))?;
+
+                let driver_paste = "driver-paste";
+                write_plain_text_clipboard(driver_paste)?;
+                send_cmd_v(ns_view)?;
+                send_key_down(ns_view, KVK_ANSI_B, "b")?;
+                send_key_down(ns_view, KVK_DELETE, "\x7f")?;
+                capture_ns_view_png(ns_view)
+                    .map_err(|err| format!("draw coupled-driver post-type frame failed: {err}"))?;
+
+                let (center_bytes_3, helper_bytes_3, restored_state) = window_handle
+                    .update(cx, |shell, _window, cx| {
+                        let center = shell.sim_written_input(center_id);
+                        let helper = shell.sim_written_input(helper_id);
+                        shell.sim_return_to_terminal(cx);
+                        let restored = shell.sim_right_drawer_coupling_state();
+                        (center, helper, restored)
+                    })
+                    .map_err(|err| format!("read coupled driver output failed: {err}"))?;
+                let expected_driver = format!("{driver_paste}b\x7f");
+                if helper_bytes_3 != expected_driver.as_bytes() {
+                    return Err(format!(
+                        "Scenario 3: expected Coupled Driver PTY bytes {:?}, got {:?}",
+                        expected_driver,
+                        String::from_utf8_lossy(&helper_bytes_3),
+                    ));
+                }
+                if center_bytes_3 != expected_2.as_bytes() {
+                    return Err(format!(
+                        "Scenario 3: expected Center PTY unchanged ({:?}), got {:?}",
+                        expected_2,
+                        String::from_utf8_lossy(&center_bytes_3),
+                    ));
+                }
+                if restored_state != (false, false, false) {
+                    return Err(format!(
+                        "Scenario 3: expected restored PTY state (false, false, false), got {restored_state:?}"
+                    ));
+                }
+
                 Ok(())
             })();
 

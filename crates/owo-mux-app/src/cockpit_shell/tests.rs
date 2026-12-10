@@ -5118,6 +5118,36 @@ fn resolve_helper_session_spawn_command_loads_owo_skill_or_falls_back_to_shell()
 }
 
 #[test]
+fn resolve_effective_helper_agent_and_model_honors_owo_toml_defaults_precedence() {
+    let mut tickets_cfg = TicketsConfig::default();
+    let empty_shared = OwoSharedDefaultsConfig::default();
+    assert_eq!(
+        sessions::resolve_effective_helper_agent_and_model(&empty_shared, &tickets_cfg, "claude"),
+        ("claude".to_string(), None)
+    );
+
+    tickets_cfg.helper_agent = Some("codex".to_string());
+    tickets_cfg.helper_model = Some("gpt-5".to_string());
+    assert_eq!(
+        sessions::resolve_effective_helper_agent_and_model(&empty_shared, &tickets_cfg, "claude"),
+        ("codex".to_string(), Some("gpt-5".to_string()))
+    );
+
+    let shared_override = OwoSharedDefaultsConfig {
+        default_coding_agent: Some("agy".to_string()),
+        default_model: Some("claude-sonnet-4-5".to_string()),
+    };
+    assert_eq!(
+        sessions::resolve_effective_helper_agent_and_model(
+            &shared_override,
+            &tickets_cfg,
+            "claude"
+        ),
+        ("agy".to_string(), Some("claude-sonnet-4-5".to_string()))
+    );
+}
+
+#[test]
 fn restore_startup_sessions_forwards_helper_model_and_effort_to_helper_spawn()
 -> Result<(), Box<dyn std::error::Error>> {
     let local_id = HostId::new("local");
