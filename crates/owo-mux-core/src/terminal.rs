@@ -894,6 +894,9 @@ pub struct SimTerminalBackend {
         bool,
     )>,
     applied_config: Option<TerminalVtConfig>,
+    osc_fg_override: Option<TerminalRgb>,
+    osc_bg_override: Option<TerminalRgb>,
+    osc_cursor_override: Option<TerminalRgb>,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -928,6 +931,9 @@ impl SimTerminalBackend {
             current_style: TerminalCellStyle::default(),
             last_mouse_motion_report: None,
             applied_config: None,
+            osc_fg_override: None,
+            osc_bg_override: None,
+            osc_cursor_override: None,
         }
     }
 
@@ -1291,8 +1297,8 @@ impl TerminalBackend for SimTerminalBackend {
                         if terminated
                             && let Ok(osc_body) =
                                 std::str::from_utf8(&bytes[payload_start..payload_end])
-                            && let Some((code, value)) = osc_body.split_once(';')
                         {
+                            let (code, value) = osc_body.split_once(';').unwrap_or((osc_body, ""));
                             match code {
                                 "0" | "2" => {
                                     self.events
@@ -1303,6 +1309,24 @@ impl TerminalBackend for SimTerminalBackend {
                                         value.to_string(),
                                     ));
                                 }
+                                "10" => {
+                                    if let Some(rgb) = parse_osc_color_value(value) {
+                                        self.osc_fg_override = Some(rgb);
+                                    }
+                                }
+                                "11" => {
+                                    if let Some(rgb) = parse_osc_color_value(value) {
+                                        self.osc_bg_override = Some(rgb);
+                                    }
+                                }
+                                "12" => {
+                                    if let Some(rgb) = parse_osc_color_value(value) {
+                                        self.osc_cursor_override = Some(rgb);
+                                    }
+                                }
+                                "110" => self.osc_fg_override = None,
+                                "111" => self.osc_bg_override = None,
+                                "112" => self.osc_cursor_override = None,
                                 "52" => {
                                     if let Some(clipboard_text) = parse_osc52_write_payload(value) {
                                         self.events
@@ -1466,7 +1490,7 @@ impl TerminalBackend for SimTerminalBackend {
     }
 
     fn snapshot(&mut self) -> Result<TerminalSnapshot, CoreError> {
-        let (cursor_style, cursor_blinking, palette) = match &self.applied_config {
+        let (cursor_style, cursor_blinking, mut palette) = match &self.applied_config {
             Some(cfg) => (
                 cfg.cursor_style,
                 cfg.cursor_blink.unwrap_or(false),
@@ -1482,6 +1506,15 @@ impl TerminalBackend for SimTerminalBackend {
                 TerminalPalette::default(),
             ),
         };
+        if let Some(fg) = self.osc_fg_override {
+            palette.default_fg = fg;
+        }
+        if let Some(bg) = self.osc_bg_override {
+            palette.default_bg = bg;
+        }
+        if let Some(cursor) = self.osc_cursor_override {
+            palette.cursor = Some(cursor);
+        }
         Ok(TerminalSnapshot {
             cols: self.size.cols(),
             rows: self.size.rows(),
@@ -1629,6 +1662,35 @@ impl TerminalBackend for SimTerminalBackend {
 
     fn apply_terminal_config(&mut self, config: &TerminalVtConfig) {
         self.applied_config = Some(config.clone());
+    }
+}
+
+/// Parses an OSC 10/11/12 `#RRGGBB` or `rgb:RR/GG/BB` color value for `SimTerminalBackend`.
+#[cfg(any(test, feature = "sim"))]
+fn parse_osc_color_value(raw: &str) -> Option<TerminalRgb> {
+    let trimmed = raw.trim();
+    if let Some(rgb) = crate::theme::parse_hex_rgb_color(trimmed) {
+        return Some(TerminalRgb::from_u32(rgb));
+    }
+    let body = trimmed.strip_prefix("rgb:")?;
+    let mut parts = body.split('/');
+    let r = parse_osc_channel(parts.next()?)?;
+    let g = parse_osc_channel(parts.next()?)?;
+    let b = parse_osc_channel(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(TerminalRgb { r, g, b })
+}
+
+#[cfg(any(test, feature = "sim"))]
+fn parse_osc_channel(raw: &str) -> Option<u8> {
+    if raw.len() == 2 {
+        u8::from_str_radix(raw, 16).ok()
+    } else if raw.len() == 4 {
+        u16::from_str_radix(raw, 16).ok().map(|v| (v >> 8) as u8)
+    } else {
+        None
     }
 }
 

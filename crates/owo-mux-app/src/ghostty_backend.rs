@@ -1504,6 +1504,12 @@ impl TerminalBackend for GhosttyTerminalBackend {
                 );
             }
         }
+        for (&slot, &rgb) in &config.extended_palette_overrides {
+            palette.set(
+                PaletteIndex(slot),
+                to_ghostty_rgb(TerminalRgb::from_u32(rgb)),
+            );
+        }
         if let Err(err) = self.terminal.set_default_color_palette(Some(palette)) {
             eprintln!("owo-mux failed to set ghostty default color palette: {err}");
         }
@@ -3338,6 +3344,8 @@ mod tests {
         };
         settings.ansi_palette_overrides[1] = Some(0xAA1122);
         settings.ansi_palette_overrides[9] = Some(0xFF5566);
+        settings.extended_palette_overrides.insert(200, 0x123456);
+        settings.extended_palette_overrides.insert(255, 0xABCDEF);
         let mocha_vt = settings.to_vt_config(&ThemeColors::default());
         backend.apply_terminal_config(&mocha_vt);
 
@@ -3383,6 +3391,36 @@ mod tests {
             "set_default_cursor_blink(Some(true)) must update live cursor blinking immediately"
         );
         drop(after);
+
+        // Verify extended 256-slot palette overrides (16..=255) and live OSC 10/11/12 precedence.
+        backend.feed_bytes(b"\r\n\x1b[38;5;200;48;5;255mX\x1b[0m")?;
+        backend.feed_bytes(b"\x1b]10;#112233\x07\x1b]11;#445566\x07\x1b]12;#778899\x07")?;
+        let osc_snap = backend.snapshot_shared()?;
+        let ext_cell = osc_snap
+            .cell(1, 0)
+            .ok_or_else(|| CoreError::backend("ghostty_test", "missing extended palette cell"))?;
+        assert_eq!(ext_cell.style.fg, Some(TerminalRgb::from_u32(0x123456)));
+        assert_eq!(ext_cell.style.bg, Some(TerminalRgb::from_u32(0xABCDEF)));
+        assert_eq!(osc_snap.palette.default_fg, TerminalRgb::from_u32(0x112233));
+        assert_eq!(osc_snap.palette.default_bg, TerminalRgb::from_u32(0x445566));
+        assert_eq!(
+            osc_snap.palette.cursor,
+            Some(TerminalRgb::from_u32(0x778899))
+        );
+        let render_cfg =
+            crate::terminal_canvas::TerminalRenderConfig::from_terminal_settings(&settings, true);
+        let painted_palette = crate::terminal_canvas::resolve_terminal_surface_palette_with_config(
+            osc_snap.palette,
+            ThemeColors::default(),
+            &render_cfg,
+        );
+        assert_eq!(painted_palette.default_fg, TerminalRgb::from_u32(0x112233));
+        assert_eq!(painted_palette.default_bg, TerminalRgb::from_u32(0x445566));
+        assert_eq!(
+            painted_palette.cursor,
+            Some(TerminalRgb::from_u32(0x778899))
+        );
+        drop(osc_snap);
 
         backend.feed_bytes(b"\x1b[2 q")?;
         let decscusr_block = backend.snapshot_shared()?;

@@ -408,9 +408,79 @@ fn terminal_settings_json_round_trip_and_v1_backward_compat() -> TestResult {
     ));
     assert!(parse_terminal_settings_update_json_map(unknown_map, false)?.is_empty());
 
-    let bad_palette = parse_json(r##"{"ansi_palette_overrides": {"16": "#FFFFFF"}}"##)?;
+    let valid_extended_palette =
+        parse_json(r##"{"ansi_palette_overrides": {"16": "#112233", "255": "#ABCDEF"}}"##)?;
+    let valid_extended_map = valid_extended_palette.as_object().ok_or("expected object")?;
+    let ext_update = parse_terminal_settings_update_json_map(valid_extended_map, true)?;
+    assert_eq!(
+        ext_update.extended_palette_overrides.get(&16),
+        Some(&Some(0x112233))
+    );
+    assert_eq!(
+        ext_update.extended_palette_overrides.get(&255),
+        Some(&Some(0xABCDEF))
+    );
+
+    let bad_palette = parse_json(r##"{"ansi_palette_overrides": {"256": "#FFFFFF"}}"##)?;
     let bad_palette_map = bad_palette.as_object().ok_or("expected object")?;
     assert!(parse_terminal_settings_update_json_map(bad_palette_map, true).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn five_layer_precedence_and_sim_osc_10_11_12_overrides() -> TestResult {
+    use owo_mux_core::{
+        SimTerminalBackend, TerminalBackend, TerminalRgb, TerminalSize,
+        resolve_effective_terminal_settings,
+    };
+
+    // Layer 3 (Ghostty overlay) < Layer 4 (sparse user overrides).
+    let (ghostty_overlay, _) = owo_mux_core::parse_ghostty_config(
+        "font-family = JetBrains Mono\nfont-size = 15\nbackground = #112233\npalette = 200=#445566\n",
+    );
+    let mut user_overrides = TerminalSettingsUpdate {
+        font_size_px: Some(18),
+        ..TerminalSettingsUpdate::default()
+    };
+    let effective = resolve_effective_terminal_settings(Some(&ghostty_overlay), &user_overrides);
+    assert_eq!(effective.font_family, "JetBrains Mono");
+    assert_eq!(effective.font_size_px, 18);
+    assert_eq!(effective.background_color, Some(0x112233));
+    assert_eq!(effective.extended_palette_overrides.get(&200), Some(&0x445566));
+
+    // diff_from_defaults captures only non-default user fields; merge_from layers higher overrides.
+    let mut persisted_user = TerminalSettings::default();
+    persisted_user.apply_update(&user_overrides);
+    assert_eq!(persisted_user.diff_from_defaults(), user_overrides);
+    user_overrides.merge_from(&TerminalSettingsUpdate {
+        font_family: Some("Iosevka".into()),
+        ..TerminalSettingsUpdate::default()
+    });
+    let effective_after_merge =
+        resolve_effective_terminal_settings(Some(&ghostty_overlay), &user_overrides);
+    assert_eq!(effective_after_merge.font_family, "Iosevka");
+    assert_eq!(effective_after_merge.font_size_px, 18);
+
+    // Layer 5: runtime TUI OSC 10/11/12 overrides win over TerminalVtConfig, and OSC 110/111/112 reset back.
+    let mut sim = SimTerminalBackend::new(TerminalSize::new(80, 24, 640, 456)?);
+    let vt_cfg = effective.to_vt_config(&ThemeColors::default());
+    sim.apply_terminal_config(&vt_cfg);
+    let base_snap = sim.snapshot()?;
+    assert_eq!(base_snap.palette.default_bg, TerminalRgb::from_u32(0x112233));
+
+    sim.feed_bytes(b"\x1b]10;#AABBCC\x07\x1b]11;#223344\x07\x1b]12;#DDEEFF\x07")?;
+    let osc_snap = sim.snapshot()?;
+    assert_eq!(osc_snap.palette.default_fg, TerminalRgb::from_u32(0xAABBCC));
+    assert_eq!(osc_snap.palette.default_bg, TerminalRgb::from_u32(0x223344));
+    assert_eq!(
+        osc_snap.palette.cursor,
+        Some(TerminalRgb::from_u32(0xDDEEFF))
+    );
+
+    sim.feed_bytes(b"\x1b]110\x07\x1b]111\x07\x1b]112\x07")?;
+    let reset_snap = sim.snapshot()?;
+    assert_eq!(reset_snap.palette.default_bg, TerminalRgb::from_u32(0x112233));
 
     Ok(())
 }

@@ -377,10 +377,22 @@ impl CockpitShell {
         before: &TerminalSettings,
         cx: &mut Context<Self>,
     ) {
+        self.finish_terminal_settings_change_with_persist(before, true, cx);
+    }
+
+    /// Finalizes a live `app_settings.terminal` mutation, optionally skipping `settings.json` persistence
+    /// (used for in-memory Ghostty config overlay hot-reloads).
+    pub(super) fn finish_terminal_settings_change_with_persist(
+        &mut self,
+        before: &TerminalSettings,
+        persist: bool,
+        cx: &mut Context<Self>,
+    ) {
         let after = &self.app_settings.terminal;
         let layout_changed = before.font_family != after.font_family
             || before.font_size_px != after.font_size_px
             || before.line_height_percent != after.line_height_percent
+            || before.cell_height_adjust_px != after.cell_height_adjust_px
             || before.padding_x_px != after.padding_x_px
             || before.padding_y_px != after.padding_y_px;
         let font_metrics_changed =
@@ -408,7 +420,9 @@ impl CockpitShell {
         let now_ms = self.elapsed_ms();
         self.reset_focused_pane_cursor_blink_solid(now_ms, cx);
         self.reschedule_deadline_timer(cx);
-        self.persist_settings_now();
+        if persist {
+            self.persist_settings_now();
+        }
         cx.notify();
     }
 
@@ -422,17 +436,24 @@ impl CockpitShell {
             let _ = validate_font_family(raw_family).map_err(|err| err.to_string())?;
         }
         let before = self.app_settings.terminal.clone();
-        self.app_settings.terminal.apply_update(&update);
-        self.app_settings.terminal = self.app_settings.terminal.sanitized();
+        self.ghostty_config.user_overrides.merge_from(&update);
+        self.app_settings.terminal = owo_mux_core::resolve_effective_terminal_settings(
+            self.ghostty_config.overlay.as_ref(),
+            &self.ghostty_config.user_overrides,
+        );
         self.app_settings.terminal_font_size_px = self.app_settings.terminal.font_size_px;
         self.finish_terminal_settings_change(&before, cx);
         Ok(())
     }
 
-    /// Resets every terminal typography, color, cursor, padding, scrollback, and input preference back to defaults live.
+    /// Resets explicit user terminal overrides back to defaults (restoring Ghostty overlay or defaults live).
     pub(crate) fn reset_terminal_settings(&mut self, cx: &mut Context<Self>) {
         let before = self.app_settings.terminal.clone();
-        self.app_settings.terminal = TerminalSettings::default();
+        self.ghostty_config.user_overrides = TerminalSettingsUpdate::default();
+        self.app_settings.terminal = owo_mux_core::resolve_effective_terminal_settings(
+            self.ghostty_config.overlay.as_ref(),
+            &self.ghostty_config.user_overrides,
+        );
         self.app_settings.terminal_font_size_px = self.app_settings.terminal.font_size_px;
         self.finish_terminal_settings_change(&before, cx);
     }
@@ -454,6 +475,7 @@ impl CockpitShell {
         {
             return;
         }
+        self.ghostty_config.user_overrides.font_size_px = Some(clamped);
         self.app_settings.terminal_font_size_px = clamped;
         self.app_settings.terminal.font_size_px = clamped;
         self.cached_cell_width = None;

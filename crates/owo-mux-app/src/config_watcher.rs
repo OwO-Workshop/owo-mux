@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use owo_mux_core::{
-    MUX_CONFIG_FILE_NAME, OWO_SHARED_CONFIG_FILE_NAME, read_config_file_blake3_bounded,
+    MUX_CONFIG_FILE_NAME, OWO_SHARED_CONFIG_FILE_NAME, find_active_ghostty_config_path,
+    load_ghostty_config_snapshot, read_config_file_blake3_bounded,
 };
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
@@ -19,6 +20,8 @@ use crate::owod_client::EchoSuppressor;
 
 /// Config filenames watched inside `~/.config/owo/`.
 const WATCHED_CONFIG_FILES: [&str; 2] = [OWO_SHARED_CONFIG_FILE_NAME, MUX_CONFIG_FILE_NAME];
+/// Synthetic `ConfigReloadEvent::file` identifier emitted by `GhosttyConfigWatcher`.
+pub const GHOSTTY_CONFIG_RELOAD_KEY: &str = "ghostty-config";
 
 /// Non-echo config change event emitted by `owod` or the standalone `kqueue` watcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +114,188 @@ impl Drop for ConfigDirWatcher {
     }
 }
 
+/// Owned background `QOS_CLASS_UTILITY` `kqueue` (`EVFILT_VNODE`) watcher for Ghostty config files,
+/// symlink parent directories, canonical target vnodes, and `config-file` includes.
+pub struct GhosttyConfigWatcher {
+    stop: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    kq_fd: Arc<std::os::fd::OwnedFd>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl GhosttyConfigWatcher {
+    /// Registers `kqueue` watchers across `candidate_paths` (e.g. `~/.config/ghostty/config`),
+    /// their symlink parent directories, and canonical target/include vnodes.
+    pub fn spawn(
+        candidate_paths: Vec<PathBuf>,
+        on_reload: ConfigReloadCallback,
+    ) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+
+        #[cfg(target_os = "macos")]
+        {
+            let kq = Arc::new(macos_kq::create_kqueue()?);
+            macos_kq::register_stop_event(&kq)?;
+            let mut watched = macos_kq::WatchedGhosttyDescriptors::new();
+            let initial_state = inspect_ghostty_watch_state(&candidate_paths);
+            watched.refresh(&kq, &initial_state.watch_dirs, &initial_state.watch_files);
+            let initial_digest = initial_state.combined_blake3.unwrap_or_default();
+            let thread_kq = Arc::clone(&kq);
+            let thread = thread::Builder::new()
+                .name("owo-mux-ghostty-kqueue".into())
+                .spawn(move || {
+                    apply_thread_qos(ThreadQosClass::Utility);
+                    macos_kq::run_ghostty_kqueue_loop(
+                        &thread_kq,
+                        watched,
+                        &candidate_paths,
+                        initial_digest,
+                        &on_reload,
+                        &thread_stop,
+                    );
+                })
+                .map_err(|err| format!("failed to spawn ghostty kqueue watcher thread: {err}"))?;
+            Ok(Self {
+                stop,
+                kq_fd: kq,
+                thread: Some(thread),
+            })
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let initial_digest = inspect_ghostty_watch_state(&candidate_paths)
+                .combined_blake3
+                .unwrap_or_default();
+            let thread = thread::Builder::new()
+                .name("owo-mux-ghostty-watch".into())
+                .spawn(move || {
+                    apply_thread_qos(ThreadQosClass::Utility);
+                    fallback::run_ghostty_fallback_loop(
+                        &candidate_paths,
+                        initial_digest,
+                        &on_reload,
+                        &thread_stop,
+                    );
+                })
+                .map_err(|err| format!("failed to spawn ghostty watcher thread: {err}"))?;
+            Ok(Self {
+                stop,
+                thread: Some(thread),
+            })
+        }
+    }
+}
+
+impl Drop for GhosttyConfigWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        macos_kq::trigger_stop_event(&self.kq_fd);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct GhosttyWatchState {
+    /// `Some("")` when no config file exists, `Some(hex)` on clean load, `None` on transient read error.
+    combined_blake3: Option<String>,
+    watch_dirs: Vec<PathBuf>,
+    watch_files: Vec<PathBuf>,
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
+    }
+}
+
+fn nearest_existing_dir_following_symlinks(path: &Path) -> Option<PathBuf> {
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if fs::metadata(dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn record_watch_dir_and_symlink_parent(watch_dirs: &mut Vec<PathBuf>, parent: &Path) {
+    if let Some(dir) = nearest_existing_dir_following_symlinks(parent) {
+        push_unique_path(watch_dirs, dir);
+    }
+    if fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_symlink())
+        && let Some(grandparent) = parent.parent()
+        && let Some(dir) = nearest_existing_dir_following_symlinks(grandparent)
+    {
+        push_unique_path(watch_dirs, dir);
+    }
+}
+
+fn inspect_ghostty_watch_state(candidate_paths: &[PathBuf]) -> GhosttyWatchState {
+    let mut watch_dirs = Vec::new();
+    let mut watch_files = Vec::new();
+
+    for candidate in candidate_paths {
+        if let Some(parent) = candidate.parent() {
+            record_watch_dir_and_symlink_parent(&mut watch_dirs, parent);
+        }
+    }
+
+    let Some(active_path) = find_active_ghostty_config_path(candidate_paths) else {
+        return GhosttyWatchState {
+            combined_blake3: Some(String::new()),
+            watch_dirs,
+            watch_files,
+        };
+    };
+
+    match load_ghostty_config_snapshot(active_path) {
+        Ok(snapshot) => {
+            for p in &snapshot.watch_paths {
+                if let Some(parent) = p.parent() {
+                    record_watch_dir_and_symlink_parent(&mut watch_dirs, parent);
+                }
+                if let Ok(canonical) = fs::canonicalize(p) {
+                    if let Some(parent) = canonical.parent()
+                        && let Some(dir) = nearest_existing_dir_following_symlinks(parent)
+                    {
+                        push_unique_path(&mut watch_dirs, dir);
+                    }
+                    if fs::metadata(&canonical).is_ok_and(|meta| meta.file_type().is_file()) {
+                        push_unique_path(&mut watch_files, canonical);
+                    }
+                }
+            }
+            GhosttyWatchState {
+                combined_blake3: Some(snapshot.combined_blake3),
+                watch_dirs,
+                watch_files,
+            }
+        }
+        Err(_) => {
+            if let Ok(canonical) = fs::canonicalize(active_path) {
+                if let Some(parent) = canonical.parent()
+                    && let Some(dir) = nearest_existing_dir_following_symlinks(parent)
+                {
+                    push_unique_path(&mut watch_dirs, dir);
+                }
+                if fs::metadata(&canonical).is_ok_and(|meta| meta.file_type().is_file()) {
+                    push_unique_path(&mut watch_files, canonical);
+                }
+            }
+            GhosttyWatchState {
+                combined_blake3: None,
+                watch_dirs,
+                watch_files,
+            }
+        }
+    }
+}
+
 fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
@@ -183,8 +368,8 @@ mod macos_kq {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        ConfigReloadCallback, WATCHED_CONFIG_FILES, is_real_dir, nearest_existing_dir,
-        scan_config_dir,
+        ConfigReloadCallback, ConfigReloadEvent, GHOSTTY_CONFIG_RELOAD_KEY, WATCHED_CONFIG_FILES,
+        inspect_ghostty_watch_state, is_real_dir, nearest_existing_dir, scan_config_dir,
     };
     use crate::owod_client::EchoSuppressor;
 
@@ -310,6 +495,21 @@ mod macos_kq {
     fn open_evtonly(path: &Path, is_dir: bool) -> Option<OwnedFd> {
         let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
         let mut flags = O_EVTONLY | O_NOFOLLOW | O_CLOEXEC;
+        if is_dir {
+            flags |= O_DIRECTORY;
+        }
+        let raw = unsafe { open(c_path.as_ptr(), flags) };
+        if raw < 0 {
+            return None;
+        }
+        Some(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    /// Opens `path` with `O_EVTONLY | O_CLOEXEC` (without `O_NOFOLLOW`) so symlinked Nix/Stow
+    /// Ghostty configs watch their canonical target vnode read-only.
+    fn open_evtonly_following_symlinks(path: &Path, is_dir: bool) -> Option<OwnedFd> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut flags = O_EVTONLY | O_CLOEXEC;
         if is_dir {
             flags |= O_DIRECTORY;
         }
@@ -474,6 +674,119 @@ mod macos_kq {
             }
         }
     }
+
+    pub(super) struct WatchedGhosttyDescriptors {
+        fds: Vec<OwnedFd>,
+    }
+
+    impl WatchedGhosttyDescriptors {
+        pub(super) fn new() -> Self {
+            Self { fds: Vec::new() }
+        }
+
+        pub(super) fn refresh(&mut self, kq: &OwnedFd, dirs: &[PathBuf], files: &[PathBuf]) {
+            self.fds.clear();
+            for dir in dirs {
+                if let Some(fd) = open_evtonly_following_symlinks(dir, true)
+                    && register_vnode(kq, &fd)
+                {
+                    self.fds.push(fd);
+                }
+            }
+            for file in files {
+                if let Some(fd) = open_evtonly_following_symlinks(file, false)
+                    && register_vnode(kq, &fd)
+                {
+                    self.fds.push(fd);
+                }
+            }
+        }
+    }
+
+    pub(super) fn run_ghostty_kqueue_loop(
+        kq: &OwnedFd,
+        mut watched: WatchedGhosttyDescriptors,
+        candidate_paths: &[PathBuf],
+        mut last_blake3: String,
+        on_reload: &ConfigReloadCallback,
+        stop: &Arc<AtomicBool>,
+    ) {
+        let mut events = [zero_kevent(); 8];
+        let debounce = Timespec {
+            tv_sec: 0,
+            tv_nsec: DEBOUNCE_NS,
+        };
+
+        while !stop.load(Ordering::Acquire) {
+            let n = unsafe {
+                kevent(
+                    kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as c_int,
+                    std::ptr::null(),
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                continue;
+            }
+
+            let count = (n as usize).min(events.len());
+            if events[..count]
+                .iter()
+                .any(|ev| ev.filter == EVFILT_USER && ev.ident == STOP_USER_IDENT)
+                || stop.load(Ordering::Acquire)
+            {
+                break;
+            }
+
+            for _ in 0..MAX_DEBOUNCE_PASSES {
+                let more = unsafe {
+                    kevent(
+                        kq.as_raw_fd(),
+                        std::ptr::null(),
+                        0,
+                        events.as_mut_ptr(),
+                        events.len() as c_int,
+                        &debounce,
+                    )
+                };
+                if more <= 0 {
+                    break;
+                }
+                let more_count = (more as usize).min(events.len());
+                if events[..more_count]
+                    .iter()
+                    .any(|ev| ev.filter == EVFILT_USER && ev.ident == STOP_USER_IDENT)
+                {
+                    return;
+                }
+            }
+
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let state = inspect_ghostty_watch_state(candidate_paths);
+            watched.refresh(kq, &state.watch_dirs, &state.watch_files);
+            if let Some(next_blake3) = state.combined_blake3
+                && next_blake3 != last_blake3
+            {
+                last_blake3 = next_blake3.clone();
+                on_reload(ConfigReloadEvent {
+                    file: GHOSTTY_CONFIG_RELOAD_KEY.into(),
+                    blake3: next_blake3,
+                });
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -486,7 +799,10 @@ mod fallback {
 
     use owo_ctl::DirWatcher;
 
-    use super::{ConfigReloadCallback, is_real_dir, nearest_existing_dir, scan_config_dir};
+    use super::{
+        ConfigReloadCallback, ConfigReloadEvent, GHOSTTY_CONFIG_RELOAD_KEY,
+        inspect_ghostty_watch_state, is_real_dir, nearest_existing_dir, scan_config_dir,
+    };
     use crate::owod_client::EchoSuppressor;
 
     const FALLBACK_WAIT_SLICE: Duration = Duration::from_millis(250);
@@ -515,6 +831,30 @@ mod fallback {
                 }
             } else {
                 thread::sleep(FALLBACK_WAIT_SLICE);
+            }
+        }
+    }
+
+    pub(super) fn run_ghostty_fallback_loop(
+        candidate_paths: &[PathBuf],
+        mut last_blake3: String,
+        on_reload: &ConfigReloadCallback,
+        stop: &Arc<AtomicBool>,
+    ) {
+        while !stop.load(Ordering::SeqCst) {
+            thread::sleep(FALLBACK_WAIT_SLICE);
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let state = inspect_ghostty_watch_state(candidate_paths);
+            if let Some(next_blake3) = state.combined_blake3
+                && next_blake3 != last_blake3
+            {
+                last_blake3 = next_blake3.clone();
+                on_reload(ConfigReloadEvent {
+                    file: GHOSTTY_CONFIG_RELOAD_KEY.into(),
+                    blake3: next_blake3,
+                });
             }
         }
     }
@@ -639,6 +979,67 @@ mod tests {
 
         fs::write(dir.join("owo.toml"), owo_body).map_err(|err| err.to_string())?;
         assert!(rx.recv_timeout(Duration::from_millis(350)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ghostty_kqueue_watcher_follows_symlinks_swaps_and_includes() -> Result<(), String> {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_config_dir("ghostty-symlink")?;
+        let xdg_dir = dir.join("xdg");
+        let store_dir = dir.join("store");
+        fs::create_dir_all(&xdg_dir).map_err(|err| err.to_string())?;
+        fs::create_dir_all(&store_dir).map_err(|err| err.to_string())?;
+
+        let include_file = store_dir.join("colors.conf");
+        fs::write(&include_file, "theme = Nord\n").map_err(|err| err.to_string())?;
+        let target_v1 = store_dir.join("ghostty-v1.conf");
+        fs::write(&target_v1, "font-size = 14\nconfig-file = colors.conf\n")
+            .map_err(|err| err.to_string())?;
+        let link_path = xdg_dir.join("config");
+        symlink(&target_v1, &link_path).map_err(|err| err.to_string())?;
+
+        let (tx, rx) = mpsc::channel();
+        let _watcher = GhosttyConfigWatcher::spawn(
+            vec![link_path.clone()],
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )?;
+
+        // 1. In-place edit to symlinked target fires reload with updated combined BLAKE3.
+        fs::write(&target_v1, "font-size = 16\nconfig-file = colors.conf\n")
+            .map_err(|err| err.to_string())?;
+        let ev1 = rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|err| format!("timed out waiting for symlink target edit: {err}"))?;
+        assert_eq!(ev1.file, GHOSTTY_CONFIG_RELOAD_KEY);
+        assert!(!ev1.blake3.is_empty());
+
+        // 2. Edit to included config-file fires reload with different combined BLAKE3.
+        fs::write(&include_file, "theme = Dracula\n").map_err(|err| err.to_string())?;
+        let ev2 = rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|err| format!("timed out waiting for included file edit: {err}"))?;
+        assert_eq!(ev2.file, GHOSTTY_CONFIG_RELOAD_KEY);
+        assert_ne!(ev2.blake3, ev1.blake3);
+
+        // 3. Atomic symlink swap (Nix home-manager generation switch) fires reload.
+        let target_v2 = store_dir.join("ghostty-v2.conf");
+        fs::write(&target_v2, "font-size = 18\ntheme = Tokyo Night\n")
+            .map_err(|err| err.to_string())?;
+        let tmp_link = xdg_dir.join("config.next");
+        symlink(&target_v2, &tmp_link).map_err(|err| err.to_string())?;
+        fs::rename(&tmp_link, &link_path).map_err(|err| err.to_string())?;
+        let ev3 = rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|err| format!("timed out waiting for symlink swap: {err}"))?;
+        assert_eq!(ev3.file, GHOSTTY_CONFIG_RELOAD_KEY);
+        assert_ne!(ev3.blake3, ev2.blake3);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

@@ -1,5 +1,31 @@
 use super::*;
 
+/// In-memory Ghostty config overlay state paired with sparse explicit user overrides and live `kqueue` watcher.
+#[derive(Default)]
+pub(super) struct GhosttyConfigOverlayState {
+    pub(super) candidate_paths: Vec<PathBuf>,
+    pub(super) overlay: Option<TerminalSettingsUpdate>,
+    pub(super) user_overrides: TerminalSettingsUpdate,
+    pub(super) _watcher: Option<GhosttyConfigWatcher>,
+}
+
+/// Loads the first existing Ghostty config from `candidate_paths` into an in-memory overlay update.
+pub(super) fn load_ghostty_overlay_from_candidates(
+    candidate_paths: &[PathBuf],
+) -> Option<TerminalSettingsUpdate> {
+    let active = owo_mux_core::find_active_ghostty_config_path(candidate_paths)?;
+    match owo_mux_core::load_ghostty_config_snapshot(active) {
+        Ok(snapshot) => Some(snapshot.update),
+        Err(err) => {
+            eprintln!(
+                "owo-mux: Ghostty config overlay load warning ({}): {err}",
+                active.display()
+            );
+            None
+        }
+    }
+}
+
 /// Pure outcome of a live theme update separating in-memory token changes from persisted `settings.json` changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ResolvedThemeTransition {
@@ -275,7 +301,8 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Synchronizes live preferences and enqueues `self.app_settings` for atomic persistence to `settings.json` (`0o600`) on the coalescing E-core writer.
+    /// Synchronizes live preferences and enqueues `self.app_settings` (with only explicit user terminal
+    /// overrides, never the in-memory Ghostty overlay) for atomic persistence to `settings.json` (`0o600`).
     pub(super) fn persist_settings_now(&mut self) {
         self.app_settings.icon_pack = self.buddies.controller.active_pack();
         self.app_settings.theme_preset = self.theme_preset;
@@ -286,8 +313,93 @@ impl CockpitShell {
         let Some(path) = self.settings_path.as_deref() else {
             return;
         };
-        let payload = serialize_app_settings(&self.app_settings);
+        let mut persisted = self.app_settings.clone();
+        // shortcut: settings.json v1 stores materialized TerminalSettings, so default-valued user overrides do not survive restart when Ghostty sets a different value; upgrade to a sparse override key set in schema v2.
+        persisted.terminal = owo_mux_core::resolve_effective_terminal_settings(
+            None,
+            &self.ghostty_config.user_overrides,
+        );
+        persisted.terminal_font_size_px = persisted.terminal.font_size_px;
+        let payload = serialize_app_settings(&persisted);
         self.persistence_worker.enqueue(path.to_path_buf(), payload);
+    }
+
+    /// Applies one non-echo `owo.toml`, `mux.toml`, or Ghostty config reload event on the UI thread.
+    pub(super) fn apply_config_reload_event(
+        &mut self,
+        event: &ConfigReloadEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.sim_mode {
+            return false;
+        }
+        let mut changed = false;
+        if event.file == GHOSTTY_CONFIG_RELOAD_KEY {
+            return self.reload_ghostty_config_overlay(cx);
+        }
+        if (event.file == OWO_SHARED_CONFIG_FILE_NAME || event.file == MUX_CONFIG_FILE_NAME)
+            && let Some(config_dir) = default_owo_config_dir()
+        {
+            let (preset, err) = load_theme_preset_from_config_dir(&config_dir);
+            if let Some(err) = err {
+                eprintln!(
+                    "owo-mux: config hot-reload theme parse warning ({}): {err}",
+                    event.file
+                );
+            }
+            if let Some(next_preset) = preset
+                && next_preset != self.theme_preset
+            {
+                changed |= self.apply_theme_update(Some(next_preset), None, None, cx);
+            }
+        }
+        if event.file == MUX_CONFIG_FILE_NAME {
+            self.reload_configured_apps(cx);
+            match TerminalBridgeConfig::load_default() {
+                Ok(bridge_cfg) if bridge_cfg.enabled != self.terminal_bridge.is_some() => {
+                    self.terminal_bridge = TerminalBridgeController::start_if_enabled(bridge_cfg);
+                    self.sync_terminal_bridge(self.elapsed_ms());
+                    changed = true;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("owo-mux: config hot-reload terminal_bridge warning: {err}");
+                }
+            }
+            if let Some(config_path) = self.host_config_path.clone() {
+                match OwoMuxConfig::load_from_path(&config_path) {
+                    Ok(parsed) => {
+                        changed |= self.reconcile_remote_hosts_from_config(parsed.hosts, cx);
+                    }
+                    Err(err) => {
+                        eprintln!("owo-mux: config hot-reload hosts warning: {err}");
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Reloads the in-memory Ghostty config overlay and reapplies 5-layer precedence live without persisting it.
+    pub(super) fn reload_ghostty_config_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+        let next_overlay =
+            load_ghostty_overlay_from_candidates(&self.ghostty_config.candidate_paths);
+        if next_overlay == self.ghostty_config.overlay {
+            return false;
+        }
+        let before = self.app_settings.terminal.clone();
+        self.ghostty_config.overlay = next_overlay;
+        let effective = owo_mux_core::resolve_effective_terminal_settings(
+            self.ghostty_config.overlay.as_ref(),
+            &self.ghostty_config.user_overrides,
+        );
+        if effective == before {
+            return false;
+        }
+        self.app_settings.terminal = effective;
+        self.app_settings.terminal_font_size_px = self.app_settings.terminal.font_size_px;
+        self.finish_terminal_settings_change_with_persist(&before, false, cx);
+        true
     }
 
     /// Sets ambient bar visibility from Settings, control commands, or shortcuts, persisting `ambient.json` and updating the 24 FPS timer (`RULE-027`).

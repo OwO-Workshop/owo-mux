@@ -879,6 +879,18 @@ impl CockpitShell {
             .map(|home| default_settings_path(Path::new(home)));
         let mut app_settings = restore_startup_settings(settings_path.as_deref());
         sync_app_settings_terminal_font_size(&mut app_settings);
+        let user_terminal_overrides = app_settings.terminal.diff_from_defaults();
+        let ghostty_candidates = home_dir
+            .as_deref()
+            .map(|home| owo_mux_core::default_ghostty_config_paths(Path::new(home)))
+            .unwrap_or_default();
+        let ghostty_overlay =
+            ambient_theme::load_ghostty_overlay_from_candidates(&ghostty_candidates);
+        app_settings.terminal = owo_mux_core::resolve_effective_terminal_settings(
+            ghostty_overlay.as_ref(),
+            &user_terminal_overrides,
+        );
+        app_settings.terminal_font_size_px = app_settings.terminal.font_size_px;
         let (theme_preset, mut theme_colors) = match apply_startup_app_settings(
             &mut runtime,
             &mut buddies.controller,
@@ -1263,6 +1275,29 @@ impl CockpitShell {
                 }
             }
         });
+        let ghostty_watcher = (!ghostty_candidates.is_empty()).then(|| {
+            let ghostty_reload_tx = config_reload_tx.clone();
+            let ghostty_reload_wakeup = control_wakeup_signal.clone();
+            match GhosttyConfigWatcher::spawn(
+                ghostty_candidates.clone(),
+                Arc::new(move |event| {
+                    let _ = ghostty_reload_tx.send(event);
+                    ghostty_reload_wakeup.signal();
+                }),
+            ) {
+                Ok(watcher) => Some(watcher),
+                Err(err) => {
+                    eprintln!("owo-mux Ghostty config kqueue watcher disabled: {err}");
+                    None
+                }
+            }
+        }).flatten();
+        let ghostty_config = ambient_theme::GhosttyConfigOverlayState {
+            candidate_paths: ghostty_candidates,
+            overlay: ghostty_overlay,
+            user_overrides: user_terminal_overrides,
+            _watcher: ghostty_watcher,
+        };
         if let Some(err_msg) = control_error {
             eprintln!("owo-mux control socket startup error: {err_msg}");
             if last_error.is_none() {
@@ -1452,6 +1487,7 @@ impl CockpitShell {
             ecosystem_badges: Vec::new(),
             last_owod_live_state: None,
             _config_watcher: config_watcher,
+            ghostty_config,
             helper_session_ids,
             stage_rect_hub,
             _stage_workspace_observer: stage_workspace_observer,

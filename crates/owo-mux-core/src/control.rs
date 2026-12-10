@@ -5284,6 +5284,13 @@ pub fn parse_terminal_settings_update_strict(
     validate_optional_numeric_range(
         tool,
         map,
+        "cell_height_adjust_px",
+        f64::from(crate::terminal_settings::MIN_CELL_HEIGHT_ADJUST_PX),
+        f64::from(crate::terminal_settings::MAX_CELL_HEIGHT_ADJUST_PX),
+    )?;
+    validate_optional_numeric_range(
+        tool,
+        map,
         "minimum_contrast_tenths",
         f64::from(MIN_MINIMUM_CONTRAST_TENTHS),
         f64::from(MAX_MINIMUM_CONTRAST_TENTHS),
@@ -5358,6 +5365,12 @@ fn terminal_settings_update_to_json_map(
             JsonValue::Integer(i64::from(line_height)),
         );
     }
+    if let Some(adjust_px) = update.cell_height_adjust_px {
+        obj.insert(
+            "cell_height_adjust_px".into(),
+            JsonValue::Integer(i64::from(adjust_px)),
+        );
+    }
     if let Some(ligatures) = update.font_ligatures {
         obj.insert("font_ligatures".into(), JsonValue::Bool(ligatures));
     }
@@ -5378,9 +5391,29 @@ fn terminal_settings_update_to_json_map(
             JsonValue::String(preset.slug().into()),
         );
     }
-    let has_slot_overrides = update.ansi_palette_overrides.iter().any(Option::is_some);
+    let has_ansi_overrides = update.ansi_palette_overrides.iter().any(Option::is_some);
+    let has_extended_overrides = !update.extended_palette_overrides.is_empty();
+    let has_slot_overrides = has_ansi_overrides || has_extended_overrides;
     if update.clear_ansi_palette_overrides {
-        if has_slot_overrides {
+        if has_extended_overrides {
+            let mut full = BTreeMap::new();
+            for (idx, slot) in update.ansi_palette_overrides.iter().enumerate() {
+                let value = match slot {
+                    Some(Some(rgb)) => JsonValue::String(format_hex_rgb_color(*rgb)),
+                    _ => JsonValue::Null,
+                };
+                full.insert(idx.to_string(), value);
+            }
+            for (&idx, &color_opt) in &update.extended_palette_overrides {
+                full.insert(
+                    idx.to_string(),
+                    color_opt.map_or(JsonValue::Null, |rgb| {
+                        JsonValue::String(format_hex_rgb_color(rgb))
+                    }),
+                );
+            }
+            obj.insert("ansi_palette_overrides".into(), JsonValue::Object(full));
+        } else if has_ansi_overrides {
             let mut items = Vec::with_capacity(ANSI_PALETTE_LEN);
             for slot in &update.ansi_palette_overrides {
                 match slot {
@@ -5404,6 +5437,14 @@ fn terminal_settings_update_to_json_map(
                     },
                 );
             }
+        }
+        for (&idx, &color_opt) in &update.extended_palette_overrides {
+            sparse.insert(
+                idx.to_string(),
+                color_opt.map_or(JsonValue::Null, |rgb| {
+                    JsonValue::String(format_hex_rgb_color(rgb))
+                }),
+            );
         }
         obj.insert("ansi_palette_overrides".into(), JsonValue::Object(sparse));
     }
@@ -7698,8 +7739,8 @@ pub fn serialize_ghostty_import_payload(
 /// Resolves and safely parses a Ghostty configuration from inline `content`, an explicit `path`,
 /// or the first existing default macOS Ghostty config path (`RULE-027`, `PROG-064`).
 ///
-/// Uses `symlink_metadata` when probing default paths so symlinked default configs are surfaced
-/// to `load_ghostty_config_file` and rejected fail-closed rather than silently skipped.
+/// Uses `symlink_metadata` when probing default paths so symlinked Nix/Stow/dotfiles configs are
+/// discovered and resolved read-only by `load_ghostty_config_file`.
 pub fn resolve_and_parse_ghostty_import(
     path: Option<&str>,
     content: Option<&str>,
@@ -9943,7 +9984,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "terminal",
                         SchemaType::Scalar("object"),
-                        "Optional nested Ghostty-compatible terminal settings patch (keys: font_family, font_size_px [9..=28], line_height_percent [100..=200], font_ligatures, font_features, ansi_palette_preset, ansi_palette_overrides, background_color, foreground_color, selection_background, selection_foreground, bold_is_bright, minimum_contrast_tenths [10..=210], cursor_style, cursor_blink, cursor_opacity_percent [10..=100], cursor_color, cursor_text_color, padding_x_px [0..=48], padding_y_px [0..=48], scrollback_limit_bytes [0..=104857600], mouse_scroll_multiplier [1..=10], copy_on_select, macos_option_as_alt, mouse_hide_while_typing, clipboard_write_policy, clipboard_paste_protection, predictive_echo)",
+                        "Optional nested Ghostty-compatible terminal settings patch (keys: font_family, font_size_px [9..=28], line_height_percent [100..=200], cell_height_adjust_px [-32..=32], font_ligatures, font_features, ansi_palette_preset, ansi_palette_overrides, background_color, foreground_color, selection_background, selection_foreground, bold_is_bright, minimum_contrast_tenths [10..=210], cursor_style, cursor_blink, cursor_opacity_percent [10..=100], cursor_color, cursor_text_color, padding_x_px [0..=48], padding_y_px [0..=48], scrollback_limit_bytes [0..=104857600], mouse_scroll_multiplier [1..=10], copy_on_select, macos_option_as_alt, mouse_hide_while_typing, clipboard_write_policy, clipboard_paste_protection, predictive_echo)",
                     ),
                     (
                         "reset_terminal_defaults",
