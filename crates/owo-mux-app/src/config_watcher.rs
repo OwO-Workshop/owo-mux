@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use owo_mux_core::{
-    MUX_CONFIG_FILE_NAME, OWO_SHARED_CONFIG_FILE_NAME, load_ghostty_config_snapshot,
-    read_config_file_blake3_bounded,
+    MUX_CONFIG_FILE_NAME, OWO_SHARED_CONFIG_FILE_NAME, find_active_ghostty_config_path,
+    load_ghostty_config_snapshot, read_config_file_blake3_bounded,
 };
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
@@ -223,23 +223,29 @@ fn nearest_existing_dir_following_symlinks(path: &Path) -> Option<PathBuf> {
     None
 }
 
+fn record_watch_dir_and_symlink_parent(watch_dirs: &mut Vec<PathBuf>, parent: &Path) {
+    if let Some(dir) = nearest_existing_dir_following_symlinks(parent) {
+        push_unique_path(watch_dirs, dir);
+    }
+    if fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_symlink())
+        && let Some(grandparent) = parent.parent()
+        && let Some(dir) = nearest_existing_dir_following_symlinks(grandparent)
+    {
+        push_unique_path(watch_dirs, dir);
+    }
+}
+
 fn inspect_ghostty_watch_state(candidate_paths: &[PathBuf]) -> GhosttyWatchState {
     let mut watch_dirs = Vec::new();
     let mut watch_files = Vec::new();
 
     for candidate in candidate_paths {
-        if let Some(parent) = candidate.parent()
-            && let Some(dir) = nearest_existing_dir_following_symlinks(parent)
-        {
-            push_unique_path(&mut watch_dirs, dir);
+        if let Some(parent) = candidate.parent() {
+            record_watch_dir_and_symlink_parent(&mut watch_dirs, parent);
         }
     }
 
-    let active_candidate = candidate_paths
-        .iter()
-        .find(|candidate| fs::symlink_metadata(candidate).is_ok());
-
-    let Some(active_path) = active_candidate else {
+    let Some(active_path) = find_active_ghostty_config_path(candidate_paths) else {
         return GhosttyWatchState {
             combined_blake3: Some(String::new()),
             watch_dirs,
@@ -250,10 +256,8 @@ fn inspect_ghostty_watch_state(candidate_paths: &[PathBuf]) -> GhosttyWatchState
     match load_ghostty_config_snapshot(active_path) {
         Ok(snapshot) => {
             for p in &snapshot.watch_paths {
-                if let Some(parent) = p.parent()
-                    && let Some(dir) = nearest_existing_dir_following_symlinks(parent)
-                {
-                    push_unique_path(&mut watch_dirs, dir);
+                if let Some(parent) = p.parent() {
+                    record_watch_dir_and_symlink_parent(&mut watch_dirs, parent);
                 }
                 if let Ok(canonical) = fs::canonicalize(p) {
                     if let Some(parent) = canonical.parent()

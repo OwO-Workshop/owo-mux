@@ -13,9 +13,7 @@ pub(super) struct GhosttyConfigOverlayState {
 pub(super) fn load_ghostty_overlay_from_candidates(
     candidate_paths: &[PathBuf],
 ) -> Option<TerminalSettingsUpdate> {
-    let active = candidate_paths
-        .iter()
-        .find(|candidate| std::fs::symlink_metadata(candidate).is_ok())?;
+    let active = owo_mux_core::find_active_ghostty_config_path(candidate_paths)?;
     match owo_mux_core::load_ghostty_config_snapshot(active) {
         Ok(snapshot) => Some(snapshot.update),
         Err(err) => {
@@ -316,6 +314,7 @@ impl CockpitShell {
             return;
         };
         let mut persisted = self.app_settings.clone();
+        // shortcut: settings.json v1 stores materialized TerminalSettings, so default-valued user overrides do not survive restart when Ghostty sets a different value; upgrade to a sparse override key set in schema v2.
         persisted.terminal = owo_mux_core::resolve_effective_terminal_settings(
             None,
             &self.ghostty_config.user_overrides,

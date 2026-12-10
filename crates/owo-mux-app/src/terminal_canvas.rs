@@ -136,18 +136,12 @@ pub struct TerminalRenderConfig {
     pub padding_y_px: f32,
     /// Focused cursor fill opacity in `0.1..=1.0` (default `0.65`).
     pub cursor_opacity: f32,
-    /// Optional explicit cursor color override.
-    pub cursor_color: Option<TerminalRgb>,
     /// Optional explicit glyph color rendered on top of an opaque `Block` cursor.
     pub cursor_text_color: Option<TerminalRgb>,
     /// Active cursor blink visibility phase (`true` = drawn, `false` = hidden during blink-off half-period).
     pub cursor_blink_visible: bool,
     /// Minimum WCAG 2.1 contrast ratio (`1.0..=21.0`; `<= 1.0` keeps default light-surface `4.5:1` readability).
     pub minimum_contrast: f64,
-    /// Optional explicit terminal canvas background color override.
-    pub background_override: Option<TerminalRgb>,
-    /// Optional explicit default terminal foreground color override.
-    pub foreground_override: Option<TerminalRgb>,
     /// Optional explicit selection highlight background override.
     pub selection_bg_override: Option<TerminalRgb>,
     /// Optional explicit selection highlight foreground override.
@@ -165,12 +159,9 @@ impl Default for TerminalRenderConfig {
             padding_x_px: TERMINAL_PADDING_PX,
             padding_y_px: TERMINAL_PADDING_PX,
             cursor_opacity: FOCUSED_CURSOR_OPACITY,
-            cursor_color: None,
             cursor_text_color: None,
             cursor_blink_visible: true,
             minimum_contrast: 1.0,
-            background_override: None,
-            foreground_override: None,
             selection_bg_override: None,
             selection_fg_override: None,
         }
@@ -200,12 +191,9 @@ impl TerminalRenderConfig {
             padding_x_px: f32::from(clean.padding_x_px),
             padding_y_px: f32::from(clean.padding_y_px),
             cursor_opacity: f32::from(clean.cursor_opacity_percent) / 100.0,
-            cursor_color: clean.cursor_color.map(TerminalRgb::from_u32),
             cursor_text_color: clean.cursor_text_color.map(TerminalRgb::from_u32),
             cursor_blink_visible,
             minimum_contrast: f64::from(clean.minimum_contrast_tenths) / 10.0,
-            background_override: clean.background_color.map(TerminalRgb::from_u32),
-            foreground_override: clean.foreground_color.map(TerminalRgb::from_u32),
             selection_bg_override,
             selection_fg_override,
         }
@@ -5923,7 +5911,6 @@ mod tests {
 
         let opaque_block_cfg = TerminalRenderConfig {
             cursor_opacity: 1.0,
-            cursor_color: Some(TerminalRgb::from_u32(0xFFAA00)),
             cursor_text_color: Some(TerminalRgb::from_u32(0x112233)),
             ..TerminalRenderConfig::default()
         };

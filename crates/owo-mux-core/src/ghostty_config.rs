@@ -116,11 +116,17 @@ pub fn default_ghostty_config_paths(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// Returns the first existing Ghostty config path from `candidates` (including symlinks).
+pub fn find_active_ghostty_config_path(candidates: &[PathBuf]) -> Option<&PathBuf> {
+    candidates
+        .iter()
+        .find(|candidate| fs::symlink_metadata(candidate).is_ok())
+}
+
 /// Returns the first existing default Ghostty config path under `home` (including symlinks).
 pub fn discover_default_ghostty_config_path(home: &Path) -> Option<PathBuf> {
-    default_ghostty_config_paths(home)
-        .into_iter()
-        .find(|candidate| fs::symlink_metadata(candidate).is_ok())
+    let candidates = default_ghostty_config_paths(home);
+    find_active_ghostty_config_path(&candidates).cloned()
 }
 
 /// Safely reads and parses a Ghostty configuration file from `path`, following read-only symlinks
@@ -217,6 +223,14 @@ impl GhosttyIncludeLoader {
         #[cfg(not(unix))]
         let identity: FileIdentity = canonical.clone();
 
+        if self.active_stack.contains(&identity) {
+            parser.report.warnings.push(format!(
+                "cyclic `config-file` include detected for {}",
+                canonical.display()
+            ));
+            return Ok(());
+        }
+
         let remaining = MAX_GHOSTTY_CONFIG_BYTES.saturating_sub(self.total_bytes);
         let mut buffer = Vec::new();
         let max_read = u64::try_from(remaining.saturating_add(1)).unwrap_or(u64::MAX);
@@ -291,6 +305,14 @@ impl GhosttyIncludeLoader {
         let target = resolve_include_path(raw_path, canonical_parent, logical_parent);
         self.record_watch_path(&target);
 
+        if optional
+            && fs::canonicalize(&target)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            push_unique(&mut parser.report.applied_keys, "config-file");
+            return;
+        }
+
         if depth >= MAX_INCLUDE_DEPTH {
             parser.report.warnings.push(format!(
                 "line {line_no}: `config-file` include depth limit ({MAX_INCLUDE_DEPTH}) exceeded for {}",
@@ -302,54 +324,6 @@ impl GhosttyIncludeLoader {
             parser.report.warnings.push(format!(
                 "line {line_no}: `config-file` include count limit ({MAX_INCLUDED_FILES}) exceeded for {}",
                 target.display()
-            ));
-            return;
-        }
-
-        let canonical = match fs::canonicalize(&target) {
-            Ok(path) => path,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound && optional => {
-                push_unique(&mut parser.report.applied_keys, "config-file");
-                return;
-            }
-            Err(err) => {
-                parser.report.warnings.push(format!(
-                    "line {line_no}: failed to resolve `config-file` `{raw_path}`: {err}"
-                ));
-                return;
-            }
-        };
-
-        let meta = match fs::metadata(&canonical) {
-            Ok(m) => m,
-            Err(err) => {
-                parser.report.warnings.push(format!(
-                    "line {line_no}: failed to stat `config-file` {}: {err}",
-                    canonical.display()
-                ));
-                return;
-            }
-        };
-        if !meta.file_type().is_file() {
-            parser.report.warnings.push(format!(
-                "line {line_no}: `config-file` is not a regular file: {}",
-                canonical.display()
-            ));
-            return;
-        }
-
-        #[cfg(unix)]
-        let identity: FileIdentity = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
-        #[cfg(not(unix))]
-        let identity: FileIdentity = canonical.clone();
-
-        if self.active_stack.contains(&identity) {
-            parser.report.warnings.push(format!(
-                "line {line_no}: cyclic `config-file` include detected for {}",
-                canonical.display()
             ));
             return;
         }

@@ -250,7 +250,8 @@ pub use ghostty_config::{
     DEFAULT_GHOSTTY_MACOS_RELATIVE_PATH, DEFAULT_GHOSTTY_XDG_RELATIVE_PATH, GhosttyConfigError,
     GhosttyConfigSnapshot, GhosttyImportReport, MAX_GHOSTTY_CONFIG_BYTES, MAX_INCLUDE_DEPTH,
     MAX_INCLUDED_FILES, default_ghostty_config_paths, discover_default_ghostty_config_path,
-    load_ghostty_config_file, load_ghostty_config_snapshot, parse_ghostty_config,
+    find_active_ghostty_config_path, load_ghostty_config_file, load_ghostty_config_snapshot,
+    parse_ghostty_config,
 };
 pub use host_config::{
     DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_LOCAL_HOST_ID, DEFAULT_LOCAL_HOST_LABEL,
