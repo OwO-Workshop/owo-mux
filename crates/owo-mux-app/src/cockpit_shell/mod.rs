@@ -2296,7 +2296,7 @@ impl Render for CockpitShell {
                     width_px: viewport_width_px,
                     height_px: f32::from(viewport_size.height),
                     sidebar_width_px,
-                    ambient_visible,
+                    ambient_visible: ambient_visible || !self.center_webview.is_terminal(),
                     artifact_right_inset_px: right_layout.artifact_right_inset_px,
                 },
                 colors,
@@ -2309,7 +2309,7 @@ impl Render for CockpitShell {
             RunbookPopoverViewport {
                 width_px: viewport_width_px,
                 height_px: f32::from(viewport_size.height),
-                ambient_visible,
+                ambient_visible: ambient_visible || !self.center_webview.is_terminal(),
             },
             colors,
             cx,
@@ -2335,9 +2335,10 @@ impl Render for CockpitShell {
         );
         let debug_hud_overlays = (self.app_settings.debug_mode && self.debug_hud_open).then(|| {
             let hud_snapshot = self.build_debug_hud_snapshot(now_ms);
+            let top_bar_visible = ambient_visible || !self.center_webview.is_terminal();
             (
-                render_debug_hud_left_overlay(&hud_snapshot, ambient_visible, colors, window, cx),
-                render_debug_hud_right_overlay(&hud_snapshot, ambient_visible, colors, window, cx),
+                render_debug_hud_left_overlay(&hud_snapshot, top_bar_visible, colors, window, cx),
+                render_debug_hud_right_overlay(&hud_snapshot, top_bar_visible, colors, window, cx),
             )
         });
         if let Some(start) = debug_render_start {

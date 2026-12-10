@@ -103,27 +103,30 @@ const DOCUMENT_ICON_LINE_WIDTHS_PX: [f32; 2] = [6.0, 4.0];
 const DICTATION_WAVEFORM_BAR_HEIGHTS_PX: [f32; 4] = [6.0, 12.0, 9.0, 5.0];
 /// Font size in logical pixels for micro-labels such as the WASM plugin revision badge.
 const CONTEXT_MICRO_LABEL_FONT_PX: f32 = 10.5;
-/// Canonical OwO Mux product icon SVG embedded directly from `.owo-spec/assets/product-icons/svg/owo-mux.svg`.
-const PRODUCT_LOGO_SVG_BYTES: &[u8] =
-    include_bytes!("../../../../.owo-spec/assets/product-icons/svg/owo-mux.svg");
+/// Canonical OwO Mux product icon embedded from `.owo-spec/assets/product-icons/png/owo-mux.png`
+/// (1024×1024 Retina rasterization of `.owo-spec/assets/product-icons/svg/owo-mux.svg`).
+/// shortcut: GPUI 0.2.2 `ImageFormat::Svg` skips RGBA→BGRA swizzle on macOS Metal (`platform.rs:1779`),
+/// rendering purple `#7C5CFF` as pink; switch back to `owo-mux.svg` directly once GPUI fixes SVG swizzling.
+const PRODUCT_LOGO_PNG_BYTES: &[u8] =
+    include_bytes!("../../../../.owo-spec/assets/product-icons/png/owo-mux.png");
 /// Logical width and height in pixels of the OwO Mux product logo badge in the sidebar header.
-const PRODUCT_LOGO_SIZE_PX: f32 = 28.0;
+pub(super) const PRODUCT_LOGO_SIZE_PX: f32 = 28.0;
 /// Logical width and height in pixels of the OwO Mux product logo inside the top-right chrome badge.
 const TOP_RIGHT_PRODUCT_LOGO_SIZE_PX: f32 = 20.0;
 
-static PRODUCT_LOGO_SVG_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+static PRODUCT_LOGO_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 
-/// Caches the canonical `.owo-spec/assets/product-icons/svg/owo-mux.svg` vector mark as a GPUI `Image`.
-fn cached_product_logo_svg_image() -> Arc<Image> {
-    Arc::clone(PRODUCT_LOGO_SVG_IMAGE.get_or_init(|| {
+/// Caches the canonical synced OwO Mux product icon as a GPUI `Image`.
+fn cached_product_logo_image() -> Arc<Image> {
+    Arc::clone(PRODUCT_LOGO_IMAGE.get_or_init(|| {
         Arc::new(Image::from_bytes(
-            ImageFormat::Svg,
-            PRODUCT_LOGO_SVG_BYTES.to_vec(),
+            ImageFormat::Png,
+            PRODUCT_LOGO_PNG_BYTES.to_vec(),
         ))
     }))
 }
 
-/// Renders a crisp canonical OwO Mux SVG logo badge with `id` at `size_px` × `size_px`.
+/// Renders a crisp canonical OwO Mux logo badge with `id` at `size_px` × `size_px`.
 pub(super) fn render_product_logo_badge_sized(id: &'static str, size_px: f32) -> Stateful<Div> {
     div()
         .id(id)
@@ -133,18 +136,15 @@ pub(super) fn render_product_logo_badge_sized(id: &'static str, size_px: f32) ->
         .rounded_md()
         .overflow_hidden()
         .child(
-            img(ImageSource::Image(cached_product_logo_svg_image()))
+            img(ImageSource::Image(cached_product_logo_image()))
                 .size_full()
                 .object_fit(ObjectFit::Contain),
         )
 }
 
-/// Renders the crisp `#owo-mux-product-logo` canonical SVG badge for the sidebar header.
-pub(super) fn render_product_logo_badge() -> Option<Stateful<Div>> {
-    Some(render_product_logo_badge_sized(
-        "owo-mux-product-logo",
-        PRODUCT_LOGO_SIZE_PX,
-    ))
+/// Renders the crisp `#owo-mux-product-logo` canonical badge for the sidebar header.
+pub(super) fn render_product_logo_badge() -> Stateful<Div> {
+    render_product_logo_badge_sized("owo-mux-product-logo", PRODUCT_LOGO_SIZE_PX)
 }
 
 /// Renders the canonical top-right OwO Mux product badge (`SVG` + `OwO Mux` label) aligned to the `56 px` top bar.
@@ -1150,10 +1150,9 @@ mod tests {
     use super::{
         CONTEXT_TILE_HEIGHT_PX, CONTEXT_TILE_ICON_SIZE_PX, ContextTileIconKind,
         DICTATION_WAVEFORM_BAR_HEIGHTS_PX, DOCUMENT_ICON_FOLD_SIZE_PX, DOCUMENT_ICON_HEIGHT_PX,
-        DOCUMENT_ICON_LINE_WIDTHS_PX, DOCUMENT_ICON_WIDTH_PX, PRODUCT_LOGO_SIZE_PX,
-        PRODUCT_LOGO_SVG_BYTES, SimpleTooltip, TICKETS_ICON_BAR_WIDTHS_PX,
-        cached_product_logo_svg_image, context_plugin_tile_colors, context_plugin_tile_element_id,
-        context_tile_icon_kind,
+        DOCUMENT_ICON_LINE_WIDTHS_PX, DOCUMENT_ICON_WIDTH_PX, PRODUCT_LOGO_SIZE_PX, SimpleTooltip,
+        TICKETS_ICON_BAR_WIDTHS_PX, cached_product_logo_image, context_plugin_tile_colors,
+        context_plugin_tile_element_id, context_tile_icon_kind,
     };
     use crate::theme;
 
@@ -1278,9 +1277,6 @@ mod tests {
             );
         }
 
-        assert!(PRODUCT_LOGO_SVG_BYTES.starts_with(b"<svg"));
-        assert_eq!(cached_product_logo_svg_image().format(), ImageFormat::Svg);
-
         const {
             assert!(CONTEXT_TILE_HEIGHT_PX == 32.0);
             assert!(CONTEXT_TILE_ICON_SIZE_PX == 14.0);
@@ -1311,14 +1307,14 @@ mod tests {
 
     #[test]
     fn embedded_product_logo_decodes_with_valid_dimensions_and_caches_arc() {
-        let first = cached_product_logo_svg_image();
-        let second = cached_product_logo_svg_image();
+        let first = cached_product_logo_image();
+        let second = cached_product_logo_image();
         assert!(
             std::sync::Arc::ptr_eq(&first, &second),
-            "product logo SVG Image must be initialized once and reused across frames"
+            "product logo Image must be initialized once and reused across frames"
         );
-        assert_eq!(first.format(), ImageFormat::Svg);
-        assert!(first.bytes().starts_with(b"<svg"));
+        assert_eq!(first.format(), ImageFormat::Png);
+        assert!(first.bytes().starts_with(b"\x89PNG\r\n\x1a\n"));
         const {
             assert!(PRODUCT_LOGO_SIZE_PX <= theme::PANEL_HEADER_HEIGHT_PX);
         }

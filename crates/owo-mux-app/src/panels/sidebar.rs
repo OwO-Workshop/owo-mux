@@ -2934,7 +2934,7 @@ fn render_condensed_sidebar_panel(
                 .justify_center()
                 .child(super::render_product_logo_badge_sized(
                     "owo-mux-condensed-product-logo",
-                    28.0,
+                    super::PRODUCT_LOGO_SIZE_PX,
                 )),
         )
         .child(
@@ -4035,9 +4035,7 @@ pub(crate) fn render_sidebar_panel(
                 .h(px(theme::PANEL_HEADER_HEIGHT_PX))
                 .border_b_1()
                 .border_color(rgb(theme::top_bar_hairline_color(colors)))
-                .when_some(super::render_product_logo_badge(), |el, logo| {
-                    el.child(logo)
-                })
+                .child(super::render_product_logo_badge())
                 .child(
                     div()
                         .min_w_0()

@@ -1781,11 +1781,6 @@ impl CockpitShell {
         self.reschedule_deadline_timer(cx);
     }
 
-    /// Returns the current logical pixel width occupied by the Left Sessions Sidebar (`264.0` or `60.0`).
-    pub(super) fn current_sidebar_width_px(&self) -> f32 {
-        sidebar_width_px(self.sidebar_mode)
-    }
-
     /// Resolves the effective `SidebarMode` for `viewport_width_px`, auto-condensing when `< 824 px` and the Right Drawer is open.
     pub(super) fn effective_sidebar_mode_for_viewport(&self, viewport_width_px: f32) -> SidebarMode {
         let right_drawer_open = self.runtime.controller().active_right_drawer_tab().is_some();
@@ -1898,7 +1893,7 @@ impl CockpitShell {
         }
 
         let viewport_width_px = f32::from(window.viewport_size().width);
-        let sidebar_width_px = self.current_sidebar_width_px();
+        let sidebar_width_px = self.effective_sidebar_width_px(viewport_width_px);
         match self.right_drawer_resize.handle_divider_mouse_down(
             active_tab,
             f32::from(event.position.x),
@@ -2050,7 +2045,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let viewport_width_px = f32::from(window.viewport_size().width);
-        let sidebar_width_px = self.current_sidebar_width_px();
+        let sidebar_width_px = self.effective_sidebar_width_px(viewport_width_px);
         let changed = self.right_drawer_resize.handle_mouse_move(
             f32::from(event.position.x),
             event.dragging(),

@@ -847,7 +847,15 @@ fn render_transcript_detail_view(
             let speaker_color = match segment.speaker {
                 SpeakSpeaker::Me => crate::theme::contrasting_accent_fg(colors, colors.bg_surface),
                 SpeakSpeaker::Others => {
-                    crate::theme::contrasting_accent_fg(colors, colors.bg_surface)
+                    if crate::theme::wcag_contrast_ratio(
+                        crate::theme::rgb_from_u32(colors.border_accent),
+                        crate::theme::rgb_from_u32(colors.bg_surface),
+                    ) >= 4.5
+                    {
+                        colors.border_accent
+                    } else {
+                        crate::theme::contrasting_accent_fg(colors, colors.bg_surface)
+                    }
                 }
                 SpeakSpeaker::Speaker(_) => colors.text_secondary,
             };

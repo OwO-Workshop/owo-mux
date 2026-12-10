@@ -43,8 +43,8 @@ const DEBUG_HUD_GRAPH_BOX_HEIGHT_PX: f32 = 52.0;
 const DEBUG_HUD_FONT_SIZE_PX: f32 = 11.0;
 /// Monospace line height in logical pixels for primary F3 telemetry lines.
 const DEBUG_HUD_LINE_HEIGHT_PX: f32 = 15.0;
-/// Compact monospace font size in logical pixels for benchmark rows and graph axis labels.
-const DEBUG_HUD_COMPACT_FONT_PX: f32 = 10.0;
+/// Compact monospace font size in logical pixels for benchmark rows and graph axis labels (`10.5 px` compact floor).
+const DEBUG_HUD_COMPACT_FONT_PX: f32 = 10.5;
 /// Compact monospace line height in logical pixels for benchmark rows.
 const DEBUG_HUD_COMPACT_LINE_HEIGHT_PX: f32 = 14.0;
 /// Maximum character count displayed for the active Session title inside the F3 overlay.
@@ -402,6 +402,7 @@ pub(crate) fn render_debug_hud_right_overlay(
         }
     }
 
+    let (hud_bg_rgba, hud_graph_bg_rgba, hud_border_rgba) = debug_hud_surface_rgba(colors);
     let graph_well = div()
         .relative()
         .w_full()
@@ -409,9 +410,9 @@ pub(crate) fn render_debug_hud_right_overlay(
         .px_1()
         .py(px(3.0))
         .rounded_sm()
-        .bg(rgba(debug_hud_surface_rgba(colors).1))
+        .bg(rgba(hud_graph_bg_rgba))
         .border_1()
-        .border_color(rgba(debug_hud_surface_rgba(colors).2))
+        .border_color(rgba(hud_border_rgba))
         .overflow_hidden()
         .child(bars_row)
         .child(
@@ -457,8 +458,6 @@ pub(crate) fn render_debug_hud_right_overlay(
                 .child("Click Run Bench or ⌘K -> Run Performance Benchmark"),
         );
     }
-
-    let (hud_bg_rgba, _hud_graph_bg_rgba, hud_border_rgba) = debug_hud_surface_rgba(colors);
 
     div()
         .id("debug-hud-right")

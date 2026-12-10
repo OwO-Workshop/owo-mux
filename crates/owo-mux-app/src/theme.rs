@@ -448,7 +448,16 @@ pub fn contrasting_accent_fg(colors: ThemeColors, bg_rgb: u32) -> u32 {
     if wcag_contrast_ratio(rgb_from_u32(colors.border_accent), bg) >= WCAG_AA_TEXT_RATIO {
         return colors.border_accent;
     }
-    contrasting_foreground_for_bg(bg_rgb)
+    let candidate = contrasting_foreground_for_bg(bg_rgb);
+    if wcag_contrast_ratio(rgb_from_u32(candidate), bg) >= WCAG_AA_TEXT_RATIO {
+        return candidate;
+    }
+    let black = rgb_from_u32(0x000000);
+    if wcag_contrast_ratio(black, bg) >= wcag_contrast_ratio(SELECTION_LIGHT_FG, bg) {
+        0x000000
+    } else {
+        SELECTION_LIGHT_FG.to_u32()
+    }
 }
 
 /// Resolves an accent UI icon or border color guaranteed to meet WCAG AA (`>= 3.0:1`) on `bg_rgb`.

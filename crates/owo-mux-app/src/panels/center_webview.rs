@@ -571,24 +571,20 @@ impl CenterStageWebViewHost {
         self.last_error.as_deref()
     }
 
-    /// Updates the theme palette used for offline fallback HTML rendering and live-syncs any mounted `WKWebView`.
+    /// Updates the theme palette used for offline fallback HTML rendering and live-syncs any mounted `owo-ui://`/`owo-mux://` `WKWebView`.
     pub(crate) fn set_theme(&mut self, theme: ThemeColors) {
         self.protocol_state.set_theme(theme);
         if let Some(webview) = self.webview.as_ref() {
             if let Err(err) = webview.set_background_color(webview_background_rgba(theme)) {
                 eprintln!("owo-mux failed to update center webview background color: {err}");
             }
-            let script = build_live_theme_sync_script(theme);
-            if let Err(err) = webview.evaluate_script(&script) {
-                eprintln!("owo-mux failed to push live theme tokens to center webview: {err}");
+            if !matches!(self.active_view, CenterStageView::Artifact { .. }) {
+                let script = build_live_theme_sync_script(theme);
+                if let Err(err) = webview.evaluate_script(&script) {
+                    eprintln!("owo-mux failed to push live theme tokens to center webview: {err}");
+                }
             }
         }
-    }
-
-    /// Returns the latest resolved `ThemeColors` stored in the protocol state.
-    #[cfg(test)]
-    pub(crate) fn current_theme(&self) -> ThemeColors {
-        self.protocol_state.current_theme()
     }
 
     /// Shows webview Session `session_id`'s `owo-ui://` page in Center Stage (no sidebar tab: the Session is its row).
@@ -961,11 +957,9 @@ impl CenterStageWebViewHost {
         };
 
         let initial_theme = self.protocol_state.current_theme();
-        let init_theme_script = build_live_theme_sync_script(initial_theme);
         let webview = WebViewBuilder::new()
             .with_bounds(rect)
             .with_background_color(webview_background_rgba(initial_theme))
-            .with_initialization_script(&init_theme_script)
             .with_asynchronous_custom_protocol(
                 OWO_UI_SCHEME.to_string(),
                 move |_id, req, responder| {
@@ -1490,13 +1484,7 @@ pub(crate) fn build_live_theme_sync_script(colors: ThemeColors) -> String {
     let hex = |c: u32| format!("#{:06X}", c & 0x00FF_FFFF);
     let accent_ink = crate::theme::contrasting_foreground_for_bg(colors.accent_primary);
     let accent_text = crate::theme::contrasting_accent_fg(colors, colors.bg_surface);
-    let is_light = crate::theme::wcag_contrast_ratio(
-        crate::theme::rgb_from_u32(colors.bg_window),
-        crate::theme::rgb_from_u32(0x000000),
-    ) > crate::theme::wcag_contrast_ratio(
-        crate::theme::rgb_from_u32(colors.bg_window),
-        crate::theme::rgb_from_u32(0xFFFFFF),
-    );
+    let is_light = crate::theme::is_light_rgb(crate::theme::rgb_from_u32(colors.bg_window));
     let color_scheme = if is_light { "light" } else { "dark" };
     let bg_window = hex(colors.bg_window);
     format!(
@@ -2116,8 +2104,8 @@ mod tests {
         assert!(dark_js.contains("color-scheme"));
 
         let mut host = CenterStageWebViewHost::new(dark, true);
-        assert_eq!(host.current_theme(), dark);
+        assert_eq!(host.protocol_state.current_theme(), dark);
         host.set_theme(light);
-        assert_eq!(host.current_theme(), light);
+        assert_eq!(host.protocol_state.current_theme(), light);
     }
 }
