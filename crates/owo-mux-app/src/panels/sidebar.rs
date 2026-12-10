@@ -1824,7 +1824,6 @@ pub(super) fn recording_indicator_opacity(now_ms: u64) -> f32 {
     0.35 + 0.65 * breath
 }
 
-/// Renders a pulsing red (`colors.status_error`) top-left corner `●` dot when `SessionIndicator::Recording` is active.
 /// Returns the theme accent color for an active `SessionShareMode` (`context_warn` amber for `Watch`, `status_error` red for `Drive`).
 fn share_mode_badge_color(
     share_mode: &owo_mux_core::SessionShareMode,
@@ -1862,6 +1861,7 @@ fn render_sidebar_share_badge(
     )
 }
 
+/// Renders a pulsing red (`colors.status_error`) top-left corner `●` dot when `SessionIndicator::Recording` is active.
 fn render_recording_indicator_dot(
     row_bg_hex: u32,
     inset_px: f32,

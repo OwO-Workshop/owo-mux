@@ -840,7 +840,6 @@ impl Render for TerminalPane {
                 let fg = crate::theme::contrasting_foreground_for_bg(accent);
                 el.child(
                     div()
-                        .id("terminal-share-mode-badge")
                         .absolute()
                         .top_2()
                         .right_2()

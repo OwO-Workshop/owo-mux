@@ -661,14 +661,11 @@ pub(super) fn start_control_socket_listener(
 
     let share_mode_tx = tx.clone();
     let share_mode_wakeup = control_wakeup.clone();
-    pty_stream_hub.set_share_mode_listener(Arc::new(move |session_id, share_mode| {
+    pty_stream_hub.set_share_mode_listener(Arc::new(move |session_id, _share_mode| {
         let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
         let timed_out = Arc::new(AtomicBool::new(false));
         let _ = share_mode_tx.send(PendingControlRequest {
-            action: super::control::PendingControlAction::PtyStreamShareMode {
-                session_id,
-                share_mode,
-            },
+            action: super::control::PendingControlAction::PtyStreamShareMode { session_id },
             reply: reply_tx,
             timed_out,
         });

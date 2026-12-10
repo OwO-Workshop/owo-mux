@@ -9717,14 +9717,6 @@ impl PtyStreamMode {
             _ => None,
         }
     }
-
-    /// Converts this stream mode and optional sanitized peer label into a `SessionShareMode`.
-    pub fn into_share_mode(self, peer_label: Option<String>) -> SessionShareMode {
-        match self {
-            Self::Watch => SessionShareMode::Watch { peer_label },
-            Self::Drive => SessionShareMode::Drive { peer_label },
-        }
-    }
 }
 
 /// Validated `ctl/pty_stream_attach` request parameters parsed purely from a `control.sock` JSON-RPC line.

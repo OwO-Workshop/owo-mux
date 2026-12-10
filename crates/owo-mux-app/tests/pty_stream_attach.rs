@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use owo_mux_app::control_socket::{PtySessionPidProvider, PtyStreamBridge, UnixControlListener};
 use owo_mux_app::owod_client::EchoSuppressor;
 use owo_mux_core::{
-    ActivePtyPidSnapshot, JsonValue, McpPolicy, McpPolicyTier, PtyStreamAttachRequest,
-    PtyStreamFrame, PtyStreamHub, PtyStreamMode, SessionId, SessionShareMode, TerminalSize,
-    UiHeartbeat, current_epoch_ms, encode_control_pty_stream_attach_request, parse_json,
-    parse_pty_stream_frame,
+    ActivePtyPidSnapshot, JsonValue, MAX_PTY_STREAM_FRAME_BYTES, McpPolicy, McpPolicyTier,
+    PtyStreamAttachRequest, PtyStreamFrame, PtyStreamHub, PtyStreamMode, SessionId,
+    SessionShareMode, TerminalSize, UiHeartbeat, current_epoch_ms,
+    encode_control_pty_stream_attach_request, parse_json, parse_pty_stream_frame,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -262,9 +262,21 @@ fn pty_stream_attach_enforces_external_origin_allow_orchestrate_and_pillar5_appr
         current_epoch_ms() + 60_000,
     )?;
 
+    let missing_args_token = "apr_55555555555555555555555555555555";
+    let missing_args_path = auth_approvals.join(format!("{missing_args_token}.json"));
+    fs::write(
+        &missing_args_path,
+        format!(
+            r#"{{"status":"approved","expires_at_epoch_ms":{},"command":"mux.pty_stream_attach"}}"#,
+            current_epoch_ms() + 60_000
+        ),
+    )?;
+    fs::set_permissions(&missing_args_path, Permissions::from_mode(0o600))?;
+
     for (bad_token, mode) in [
         (expired_token, PtyStreamMode::Watch),
         (mismatch_token, PtyStreamMode::Drive),
+        (missing_args_token, PtyStreamMode::Watch),
         ("apr_44444444444444444444444444444444", PtyStreamMode::Watch),
     ] {
         let mut stream = UnixStream::connect(&sock_auth)?;
@@ -368,6 +380,26 @@ fn pty_stream_attach_watch_drive_elevation_rejections_and_disconnect_autoclear()
             bytes: b"prompt$ ".to_vec()
         }
     );
+
+    let big_burst: Vec<u8> = (0..(MAX_PTY_STREAM_FRAME_BYTES + 12_345))
+        .map(|i| b'a' + (i % 26) as u8)
+        .collect();
+    hub.publish_output(session_id, &big_burst);
+    let mut reassembled = Vec::new();
+    let mut chunk_count = 0usize;
+    while reassembled.len() < big_burst.len() {
+        let frame = parse_pty_stream_frame(&read_line_with_timeout(&mut reader)?)?;
+        match frame {
+            PtyStreamFrame::Output { bytes } => {
+                assert!(bytes.len() <= MAX_PTY_STREAM_FRAME_BYTES);
+                reassembled.extend_from_slice(&bytes);
+                chunk_count += 1;
+            }
+            other => return Err(format!("expected Output chunk, got {other:?}").into()),
+        }
+    }
+    assert!(chunk_count >= 2);
+    assert_eq!(reassembled, big_burst);
 
     writeln!(
         writer,

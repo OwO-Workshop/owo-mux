@@ -1970,7 +1970,14 @@ fn verify_on_disk_approval(
     if !approval_matches_command(recorded_cmd, full_command, action) {
         return Ok(false);
     }
-    if let Some(recorded_args) = obj.get("arguments").and_then(Value::as_object)
+    if !raw_arguments.is_empty() {
+        let Some(recorded_args) = obj.get("arguments").and_then(Value::as_object) else {
+            return Ok(false);
+        };
+        if recorded_args != raw_arguments {
+            return Ok(false);
+        }
+    } else if let Some(recorded_args) = obj.get("arguments").and_then(Value::as_object)
         && recorded_args != raw_arguments
     {
         return Ok(false);

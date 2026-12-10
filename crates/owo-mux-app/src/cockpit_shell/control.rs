@@ -1,6 +1,5 @@
 use super::*;
 
-/// Queued `control.sock` request sent from the socket listener thread to the GPUI main thread.
 /// Queued work item forwarded from `control.sock` or `PtyStreamHub` onto the GPUI thread.
 pub(super) enum PendingControlAction {
     /// Validated, capability-authorized control command to execute on `CockpitShell`.
@@ -12,12 +11,10 @@ pub(super) enum PendingControlAction {
         /// Raw terminal input bytes.
         bytes: Vec<u8>,
     },
-    /// Active external PTY share mode update emitted by `PtyStreamHub`.
+    /// Notification that `PtyStreamHub`'s effective share mode changed for `session_id`.
     PtyStreamShareMode {
-        /// Target Session identifier.
+        /// Target Session identifier whose share mode should be synced from `PtyStreamHub`.
         session_id: SessionId,
-        /// New effective share mode (`None`, `Watch`, or `Drive`).
-        share_mode: owo_mux_core::SessionShareMode,
     },
 }
 
@@ -113,11 +110,14 @@ impl CockpitShell {
                     }
                     let _ = request.reply.send(result);
                 }
-                PendingControlAction::PtyStreamShareMode {
-                    session_id,
-                    share_mode,
-                } => {
-                    if let Ok(changed) = self.runtime.set_session_share_mode(session_id, share_mode)
+                PendingControlAction::PtyStreamShareMode { session_id } => {
+                    let current_share_mode = self
+                        .runtime
+                        .pty_stream_hub()
+                        .effective_share_mode(session_id);
+                    if let Ok(changed) = self
+                        .runtime
+                        .set_session_share_mode(session_id, current_share_mode)
                     {
                         ui_changed |= changed;
                     }

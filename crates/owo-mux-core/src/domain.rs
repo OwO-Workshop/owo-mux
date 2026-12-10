@@ -217,11 +217,6 @@ impl SessionShareMode {
         }
     }
 
-    /// Returns `true` when this Session is actively shared in `Watch` or `Drive` mode.
-    pub const fn is_shared(&self) -> bool {
-        !matches!(self, Self::None)
-    }
-
     /// Formats the canonical Sidebar and Terminal header badge (`SHARED: WATCH [· <peer>]` or `SHARED: DRIVE [· <peer>]`).
     pub fn badge_text(&self) -> Option<String> {
         match self {

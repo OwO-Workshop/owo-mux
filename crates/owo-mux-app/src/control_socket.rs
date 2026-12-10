@@ -19,9 +19,10 @@ use std::time::Duration;
 use owo_mux_core::{
     ActivePtyPidSnapshot, CapabilityTier, ControlCommand, ControlError, ControlPeerOrigin,
     ControlServer, CoreError, HealthReport, HealthStatus, JSONRPC_INTERNAL_ERROR,
-    JSONRPC_PARSE_ERROR, JsonValue, MAX_CONTROL_MESSAGE_BYTES, McpApprovalQueue, McpPolicy,
-    McpPolicyTier, PtyStreamAttachRequest, PtyStreamEvent, PtyStreamFrame, PtyStreamHub,
-    PtyStreamMode, ScreenshotWindow, SessionId, StagedApprovalCard, UiHeartbeat,
+    JSONRPC_PARSE_ERROR, JsonValue, MAX_CONTROL_MESSAGE_BYTES, MAX_PTY_STREAM_FRAME_BYTES,
+    McpApprovalQueue, McpPolicy, McpPolicyTier, PtyStreamAttachRequest, PtyStreamEvent,
+    PtyStreamFrame, PtyStreamHub, PtyStreamMode, ScreenshotWindow, SessionId, StagedApprovalCard,
+    UiHeartbeat,
     UiNavigationTarget, classify_peer_origin_with_session, current_epoch_ms,
     decode_control_health_response, decode_control_socket_response, encode_control_ctl_request,
     encode_control_health_request, encode_control_socket_request,
@@ -292,6 +293,8 @@ pub struct UnixControlListener {
     shutdown: Arc<AtomicBool>,
     /// Optional zero-polling stage-rect pub/sub hub backing `ctl/watch_stage` streams.
     stage_hub: Option<Arc<StageRectHub>>,
+    /// Optional bounded non-blocking PTY output/resize hub backing `ctl/pty_stream_attach` streams.
+    pty_stream_hub: Option<Arc<PtyStreamHub>>,
     /// Shared queue of staged Pillar 5 `prompt-user` Micro-Approval Cards.
     approvals: Arc<Mutex<McpApprovalQueue>>,
     /// Optional background `QOS_CLASS_UTILITY` `owod.sock` client (Pillar 1 standalone-first).
@@ -581,6 +584,7 @@ impl UnixControlListener {
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_socket_path = Arc::new(socket_path.clone());
         let thread_stage_hub = stage_hub.clone();
+        let listener_pty_stream_hub = pty_stream_bridge.as_ref().map(|bridge| Arc::clone(&bridge.hub));
         let thread_approvals = Arc::clone(&approvals);
         let thread_consumed_tokens = Arc::clone(&consumed_approval_tokens);
 
@@ -643,6 +647,7 @@ impl UnixControlListener {
             bound_identity,
             shutdown,
             stage_hub,
+            pty_stream_hub: listener_pty_stream_hub,
             approvals,
             owod_client,
             accept_thread: Some(accept_thread),
@@ -675,6 +680,9 @@ impl Drop for UnixControlListener {
         self.owod_client.take();
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(hub) = &self.stage_hub {
+            hub.shutdown();
+        }
+        if let Some(hub) = &self.pty_stream_hub {
             hub.shutdown();
         }
         // Verify socket identity BEFORE connecting to wake the blocking `accept()` so we never poke another instance.
@@ -1506,6 +1514,21 @@ fn write_pty_stream_frame(writer: &mut UnixStream, frame: &PtyStreamFrame) -> bo
     writeln!(writer, "{}", frame.to_ndjson_line()).is_ok() && writer.flush().is_ok()
 }
 
+/// Emits PTY output bytes in bounded `<= MAX_PTY_STREAM_FRAME_BYTES` NDJSON `output` frames.
+fn write_chunked_pty_output(writer: &mut UnixStream, bytes: &[u8]) -> bool {
+    for chunk in bytes.chunks(MAX_PTY_STREAM_FRAME_BYTES) {
+        if !write_pty_stream_frame(
+            writer,
+            &PtyStreamFrame::Output {
+                bytes: chunk.to_vec(),
+            },
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Handles one incoming peer NDJSON line on an upgraded `ctl/pty_stream_attach` stream.
 #[allow(clippy::too_many_arguments)]
 fn process_pty_stream_peer_line(
@@ -1586,6 +1609,15 @@ fn process_pty_stream_peer_line(
                     &PtyStreamFrame::Error {
                         code: "stdin_forbidden".into(),
                         message: "stdin frames are hard-rejected in watch mode".into(),
+                    },
+                );
+            }
+            if !read_policy_or_fail_closed(policy).allow_orchestrate {
+                return write_pty_stream_frame(
+                    writer,
+                    &PtyStreamFrame::Error {
+                        code: "unauthorized".into(),
+                        message: "allow_orchestrate was revoked".into(),
                     },
                 );
             }
@@ -1771,7 +1803,7 @@ fn handle_pty_stream_attach(
             loop {
                 match subscription.try_recv() {
                     Ok(PtyStreamEvent::Output(bytes)) => {
-                        if !write_pty_stream_frame(writer, &PtyStreamFrame::Output { bytes }) {
+                        if !write_chunked_pty_output(writer, &bytes) {
                             return;
                         }
                     }
@@ -1898,7 +1930,7 @@ fn handle_pty_stream_attach(
     while !shutdown.load(Ordering::SeqCst) {
         match subscription.recv() {
             Some(PtyStreamEvent::Output(bytes)) => {
-                if !write_pty_stream_frame(writer, &PtyStreamFrame::Output { bytes }) {
+                if !write_chunked_pty_output(writer, &bytes) {
                     break;
                 }
             }

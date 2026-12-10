@@ -359,6 +359,40 @@ impl PtyStreamHub {
         state.dropped_slow_ids.remove(&subscriber_id)
     }
 
+    /// Closes and wakes every active PTY stream subscriber during control-socket shutdown.
+    pub fn shutdown(&self) {
+        let (wakes, mode_updates) = {
+            let mut state = self.lock_state();
+            let drained: Vec<(SessionId, Vec<PtyStreamSubscriberEntry>)> =
+                state.subscribers.drain().collect();
+            let mut wakes = Vec::new();
+            let mut mode_updates = Vec::new();
+            let mut removed = 0usize;
+            for (session_id, entries) in drained {
+                removed += entries.len();
+                for entry in entries {
+                    let _ = entry.tx.try_send(PtyStreamEvent::Closed);
+                    if let Some(wake) = entry.wake {
+                        wakes.push(wake);
+                    }
+                }
+                if let Some((cb, next_mode)) = state.reconcile_share_mode(session_id) {
+                    mode_updates.push((cb, session_id, next_mode));
+                }
+            }
+            if removed > 0 {
+                self.total_subscribers.fetch_sub(removed, Ordering::Relaxed);
+            }
+            (wakes, mode_updates)
+        };
+        for wake in wakes {
+            wake();
+        }
+        for (cb, session_id, next_mode) in mode_updates {
+            cb(session_id, next_mode);
+        }
+    }
+
     /// Non-blockingly fans out `event` to all subscribers of `session_id`, pruning disconnected and slow subscribers.
     fn broadcast_locked(
         &self,
