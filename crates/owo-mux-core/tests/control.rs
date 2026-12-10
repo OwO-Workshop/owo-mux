@@ -4045,7 +4045,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         cleared
             .get("effective_attention_color")
             .and_then(JsonValue::as_str),
-        Some("#D97706")
+        Some("#92400E")
     );
     assert_eq!(
         cleared

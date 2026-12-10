@@ -458,7 +458,10 @@ fn render_speak_filter_strip(
                 })
                 .border_1()
                 .border_color(if active {
-                    rgb(colors.accent_primary)
+                    rgb(crate::theme::contrasting_accent_ui(
+                        colors,
+                        colors.bg_surface_active,
+                    ))
                 } else {
                     rgb(colors.border_subtle)
                 })
@@ -529,7 +532,9 @@ fn render_transcript_list_view(
         };
         let transcript_id = item.id.clone();
         let mode_border = match item.mode {
-            SpeakTranscriptMode::Meeting => colors.accent_primary,
+            SpeakTranscriptMode::Meeting => {
+                crate::theme::contrasting_accent_ui(colors, colors.bg_surface)
+            }
             SpeakTranscriptMode::Dictation => colors.border_subtle,
         };
         let mode_text_color = match item.mode {
@@ -686,7 +691,10 @@ fn render_snippets_list_view(
                                 .whitespace_nowrap()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.accent_primary))
+                                .text_color(rgb(crate::theme::contrasting_accent_fg(
+                                    colors,
+                                    colors.bg_surface,
+                                )))
                                 .child(snippet.trigger.clone()),
                         )
                         .child(
@@ -741,7 +749,10 @@ fn render_snippets_list_view(
                                         .font_weight(FontWeight::MEDIUM)
                                         .bg(rgb(colors.bg_surface_active))
                                         .border_1()
-                                        .border_color(rgb(colors.accent_primary))
+                                        .border_color(rgb(crate::theme::contrasting_accent_ui(
+                                            colors,
+                                            colors.bg_surface_active,
+                                        )))
                                         .text_color(rgb(colors.text_primary))
                                         .hover(|style| {
                                             style
@@ -834,8 +845,18 @@ fn render_transcript_detail_view(
             .take(MAX_RENDERED_TRANSCRIPT_SEGMENTS)
         {
             let speaker_color = match segment.speaker {
-                SpeakSpeaker::Me => colors.accent_primary,
-                SpeakSpeaker::Others => colors.border_accent,
+                SpeakSpeaker::Me => crate::theme::contrasting_accent_fg(colors, colors.bg_surface),
+                SpeakSpeaker::Others => {
+                    if crate::theme::wcag_contrast_ratio(
+                        crate::theme::rgb_from_u32(colors.border_accent),
+                        crate::theme::rgb_from_u32(colors.bg_surface),
+                    ) >= 4.5
+                    {
+                        colors.border_accent
+                    } else {
+                        crate::theme::contrasting_accent_fg(colors, colors.bg_surface)
+                    }
+                }
                 SpeakSpeaker::Speaker(_) => colors.text_secondary,
             };
             let header_label = format!(
@@ -988,7 +1009,10 @@ fn render_transcript_detail_view(
                                 .font_weight(FontWeight::MEDIUM)
                                 .bg(rgb(colors.bg_surface_active))
                                 .border_1()
-                                .border_color(rgb(colors.accent_primary))
+                                .border_color(rgb(crate::theme::contrasting_accent_ui(
+                                    colors,
+                                    colors.bg_surface_active,
+                                )))
                                 .text_color(rgb(colors.text_primary))
                                 .hover(|style| {
                                     style

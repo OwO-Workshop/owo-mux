@@ -1065,7 +1065,7 @@ pub(crate) fn render_ambient_sliver(
         .size_full()
         .bg(rgb(colors.bg_window))
         .border_b_1()
-        .border_color(rgb(colors.border_subtle))
+        .border_color(rgb(crate::theme::top_bar_hairline_color(colors)))
         .shadow(ambient_bar_drop_shadows())
         .cursor_pointer()
         .hover(|style| style.opacity(AMBIENT_BAR_HOVER_OPACITY))
@@ -1084,6 +1084,16 @@ pub(crate) fn render_ambient_sliver(
         .relative()
         .size_full()
         .child(bar)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_3()
+                .flex()
+                .items_center()
+                .child(super::render_top_right_product_badge(colors)),
+        )
 }
 
 #[cfg(test)]

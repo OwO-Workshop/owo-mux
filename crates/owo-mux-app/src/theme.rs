@@ -14,10 +14,10 @@ pub(crate) const BREATHING_FRAME_INTERVAL_MS: u64 = 50;
 pub(crate) const CMD_B_BREATH_PERIOD_MS: u64 = 2_400;
 /// Maximum logical width in pixels of floating GPUI hover tooltips (240 px wraps descriptive copy into compact 1–2 line bubbles).
 pub const TOOLTIP_MAX_WIDTH_PX: f32 = 240.0;
-/// Font size in logical pixels for plain unbordered Sidebar Session status and inline telemetry text (10 px stays crisp at 2× Retina beneath 14 px titles).
-pub const SIDEBAR_META_FONT_PX: f32 = 10.0;
-/// Line height in logical pixels for plain unbordered Sidebar Session status and inline telemetry text (12 px gives 2 px vertical breathing room).
-pub const SIDEBAR_META_LINE_HEIGHT_PX: f32 = 12.0;
+/// Font size in logical pixels for plain unbordered Sidebar Session status and inline telemetry text (11 px meets the ui-kit legibility floor).
+pub const SIDEBAR_META_FONT_PX: f32 = 11.0;
+/// Line height in logical pixels for plain unbordered Sidebar Session status and inline telemetry text (14 px gives 3 px vertical breathing room).
+pub const SIDEBAR_META_LINE_HEIGHT_PX: f32 = 14.0;
 /// Border width in logical pixels reserved around each inline Sidebar Buddy button so hover accent borders never shift or shrink the 32×32 Retina sprite.
 pub const SIDEBAR_BUDDY_BORDER_PX: f32 = 1.0;
 /// Fixed Panel header height in logical pixels shared by Sidebar, Center Ambient bar, and Right Drawer headers (56 px matches macOS toolbar height).
@@ -34,6 +34,9 @@ pub const MIN_RIGHT_DRAWER_WIDTH_PX: f32 = 240.0;
 pub const RIGHT_DRAWER_DIVIDER_WIDTH_PX: f32 = 6.0;
 /// Minimum logical width reserved for the center Terminal Panel when clamping the Right Drawer on narrow windows (320 px preserves ~37 monospace columns at 8 px/cell plus padding).
 pub const MIN_TERMINAL_WIDTH_PX: f32 = 320.0;
+/// Viewport width threshold in logical pixels below which an Expanded Sidebar auto-condenses when the Right Drawer is open (`264 + 320 + 240 = 824 px`).
+pub const NARROW_VIEWPORT_AUTO_CONDENSE_PX: f32 =
+    SIDEBAR_WIDTH_PX + MIN_TERMINAL_WIDTH_PX + MIN_RIGHT_DRAWER_WIDTH_PX;
 /// Mouse click count threshold on the Right Drawer resize divider that resets the right drawer back to its default width (2 matches macOS standard double-click).
 const RIGHT_DRAWER_RESET_CLICK_COUNT: usize = 2;
 /// Default desktop window width in logical pixels (sized for 14-inch laptop displays).
@@ -143,6 +146,26 @@ pub const fn sidebar_width_px(mode: SidebarMode) -> f32 {
     match mode {
         SidebarMode::Expanded => SIDEBAR_WIDTH_PX,
         SidebarMode::Condensed => SIDEBAR_CONDENSED_WIDTH_PX,
+    }
+}
+
+/// Resolves the effective `SidebarMode` for `viewport_width_px`, auto-condensing an `Expanded`
+/// Sidebar when `viewport_width_px < NARROW_VIEWPORT_AUTO_CONDENSE_PX` (`824 px`) and the Right
+/// Context Drawer is open so the drawer is not crushed before the sidebar condenses.
+pub fn effective_sidebar_mode(
+    requested: SidebarMode,
+    viewport_width_px: f32,
+    right_drawer_open: bool,
+) -> SidebarMode {
+    if right_drawer_open
+        && requested == SidebarMode::Expanded
+        && viewport_width_px.is_finite()
+        && viewport_width_px > 0.0
+        && viewport_width_px < NARROW_VIEWPORT_AUTO_CONDENSE_PX
+    {
+        SidebarMode::Condensed
+    } else {
+        requested
     }
 }
 
@@ -404,6 +427,65 @@ pub fn contrasting_foreground_for_bg(bg_rgb: u32) -> u32 {
         SELECTION_DARK_FG.to_u32()
     } else {
         SELECTION_LIGHT_FG.to_u32()
+    }
+}
+
+/// Minimum WCAG AA contrast ratio required for normal-size accent text (`4.5:1`).
+const WCAG_AA_TEXT_RATIO: f64 = 4.5;
+/// Minimum WCAG AA contrast ratio required for UI icons and borders (`3.0:1`).
+const WCAG_AA_UI_RATIO: f64 = 3.0;
+/// Satin Brass hairline blend weight on dark top bars (`BRAND-KIT.md` 1 px hairline motif).
+const TOP_BAR_HAIRLINE_DARK_BLEND: f32 = 0.34;
+/// Accent hairline blend weight on light top bars.
+const TOP_BAR_HAIRLINE_LIGHT_BLEND: f32 = 0.45;
+
+/// Resolves an accent foreground text color guaranteed to meet WCAG AA (`>= 4.5:1`) on `bg_rgb`.
+pub fn contrasting_accent_fg(colors: ThemeColors, bg_rgb: u32) -> u32 {
+    let bg = rgb_from_u32(bg_rgb);
+    if wcag_contrast_ratio(rgb_from_u32(colors.accent_primary), bg) >= WCAG_AA_TEXT_RATIO {
+        return colors.accent_primary;
+    }
+    if wcag_contrast_ratio(rgb_from_u32(colors.border_accent), bg) >= WCAG_AA_TEXT_RATIO {
+        return colors.border_accent;
+    }
+    let candidate = contrasting_foreground_for_bg(bg_rgb);
+    if wcag_contrast_ratio(rgb_from_u32(candidate), bg) >= WCAG_AA_TEXT_RATIO {
+        return candidate;
+    }
+    let black = rgb_from_u32(0x000000);
+    if wcag_contrast_ratio(black, bg) >= wcag_contrast_ratio(SELECTION_LIGHT_FG, bg) {
+        0x000000
+    } else {
+        SELECTION_LIGHT_FG.to_u32()
+    }
+}
+
+/// Resolves an accent UI icon or border color guaranteed to meet WCAG AA (`>= 3.0:1`) on `bg_rgb`.
+pub fn contrasting_accent_ui(colors: ThemeColors, bg_rgb: u32) -> u32 {
+    let bg = rgb_from_u32(bg_rgb);
+    if wcag_contrast_ratio(rgb_from_u32(colors.border_accent), bg) >= WCAG_AA_UI_RATIO {
+        return colors.border_accent;
+    }
+    if wcag_contrast_ratio(rgb_from_u32(colors.accent_primary), bg) >= WCAG_AA_UI_RATIO {
+        return colors.accent_primary;
+    }
+    contrasting_foreground_for_bg(bg_rgb)
+}
+
+/// Computes the `BRAND-KIT.md` Satin Brass `1 px` top-bar hairline color for `colors`.
+pub fn top_bar_hairline_color(colors: ThemeColors) -> u32 {
+    if is_light_rgb(rgb_from_u32(colors.bg_panel)) {
+        blend_rgb(
+            colors.border_subtle,
+            colors.border_accent,
+            TOP_BAR_HAIRLINE_LIGHT_BLEND,
+        )
+    } else {
+        blend_rgb(
+            colors.border_subtle,
+            colors.accent_primary,
+            TOP_BAR_HAIRLINE_DARK_BLEND,
+        )
     }
 }
 
@@ -1216,5 +1298,94 @@ mod tests {
                 "huge uptime {huge_ms} must stay bounded and finite, got {value}"
             );
         }
+    }
+
+    #[test]
+    fn effective_sidebar_mode_auto_condenses_below_824px_when_right_drawer_open() {
+        assert_eq!(NARROW_VIEWPORT_AUTO_CONDENSE_PX, 824.0);
+        assert_eq!(
+            effective_sidebar_mode(SidebarMode::Expanded, 824.0, true),
+            SidebarMode::Expanded
+        );
+        assert_eq!(
+            effective_sidebar_mode(SidebarMode::Expanded, 823.0, true),
+            SidebarMode::Condensed
+        );
+        assert_eq!(
+            effective_sidebar_mode(SidebarMode::Expanded, 700.0, false),
+            SidebarMode::Expanded
+        );
+        assert_eq!(
+            effective_sidebar_mode(SidebarMode::Condensed, 1360.0, true),
+            SidebarMode::Condensed
+        );
+        for invalid in [0.0, -100.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                effective_sidebar_mode(SidebarMode::Expanded, invalid, true),
+                SidebarMode::Expanded
+            );
+        }
+    }
+
+    #[test]
+    fn contrast_helpers_and_top_bar_hairline_hold_across_all_nine_presets() {
+        const {
+            assert!(PANEL_HEADER_HEIGHT_PX == 56.0);
+            assert!(AMBIENT_SLIVER_HEIGHT_PX == 56.0);
+            assert!(SIDEBAR_META_FONT_PX >= 11.0);
+            assert!(SIDEBAR_META_LINE_HEIGHT_PX >= 14.0);
+        }
+
+        for preset in owo_mux_core::ThemePreset::ALL {
+            let colors = ThemeColors::from_preset(preset);
+            for bg in [
+                colors.bg_window,
+                colors.bg_panel,
+                colors.bg_surface,
+                colors.bg_surface_active,
+            ] {
+                let fg = contrasting_accent_fg(colors, bg);
+                let fg_ratio = wcag_contrast_ratio(rgb_from_u32(fg), rgb_from_u32(bg));
+                assert!(
+                    fg_ratio >= 4.5,
+                    "{preset:?} contrasting_accent_fg ratio {fg_ratio:.2}:1 < 4.5:1"
+                );
+                let ui = contrasting_accent_ui(colors, bg);
+                let ui_ratio = wcag_contrast_ratio(rgb_from_u32(ui), rgb_from_u32(bg));
+                assert!(
+                    ui_ratio >= 3.0,
+                    "{preset:?} contrasting_accent_ui ratio {ui_ratio:.2}:1 < 3.0:1"
+                );
+            }
+            let filled_fg = contrasting_foreground_for_bg(colors.accent_primary);
+            let filled_ratio = wcag_contrast_ratio(
+                rgb_from_u32(filled_fg),
+                rgb_from_u32(colors.accent_primary),
+            );
+            assert!(
+                filled_ratio >= 4.5,
+                "{preset:?} filled accent_primary fg contrast {filled_ratio:.2}:1 < 4.5:1"
+            );
+            let hairline = top_bar_hairline_color(colors);
+            assert_ne!(
+                hairline, colors.border_subtle,
+                "{preset:?} top_bar_hairline_color should blend accent into border_subtle"
+            );
+        }
+
+        // Adversarial low-contrast custom palette fallback
+        let bad_custom = ThemeColors {
+            accent_primary: 0x1A1A1A,
+            border_accent: 0x1B1B1B,
+            bg_surface: 0x181818,
+            ..ThemeColors::default()
+        };
+        let fallback_fg = contrasting_accent_fg(bad_custom, bad_custom.bg_surface);
+        assert!(
+            wcag_contrast_ratio(
+                rgb_from_u32(fallback_fg),
+                rgb_from_u32(bad_custom.bg_surface)
+            ) >= 4.5
+        );
     }
 }

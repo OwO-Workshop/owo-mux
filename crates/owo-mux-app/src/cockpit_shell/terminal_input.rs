@@ -1977,6 +1977,8 @@ impl CockpitShell {
             return;
         }
 
+        let effective_sidebar_mode =
+            self.effective_sidebar_mode_for_viewport(f32::from(window.viewport_size().width));
         if let Some(rename) = self.sidebar_rename.as_mut() {
             let controller = self.runtime.controller();
             let target_exists = match rename.target() {
@@ -1985,7 +1987,7 @@ impl CockpitShell {
                 }
                 SidebarRenameTarget::Folder(folder_id) => controller.folder(folder_id).is_some(),
             };
-            let rename_still_valid = self.sidebar_mode == SidebarMode::Expanded
+            let rename_still_valid = effective_sidebar_mode == SidebarMode::Expanded
                 && controller.is_panel_visible(PanelSlot::Sidebar)
                 && target_exists;
             if !rename_still_valid {

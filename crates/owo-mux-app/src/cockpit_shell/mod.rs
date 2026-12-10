@@ -1841,7 +1841,8 @@ impl CockpitShell {
         let colors = self.theme_colors;
         let controller = self.runtime.controller();
         let right_drawer_hidden = controller.active_right_drawer_tab().is_none();
-        let sidebar_mode = self.sidebar_mode;
+        let sidebar_mode =
+            self.effective_sidebar_mode_for_viewport(f32::from(window.viewport_size().width));
         let active_sidebar_rename = if sidebar_mode == SidebarMode::Expanded {
             self.sidebar_rename
                 .as_ref()
@@ -1945,7 +1946,7 @@ impl CockpitShell {
             cx.drop_image(retired, Some(window));
         }
         let viewport_width_px = f32::from(window.viewport_size().width);
-        let sidebar_width_px = self.current_sidebar_width_px();
+        let sidebar_width_px = self.effective_sidebar_width_px(viewport_width_px);
         let active_right_tab = self.runtime.controller().active_right_drawer_tab();
         let right_layout = resolve_right_drawer_layout_widths(
             &self.right_drawer_resize,
@@ -2112,17 +2113,18 @@ impl Render for CockpitShell {
         }
         self.sync_center_stage_to_active_session(cx);
         self.sync_modal_webview_occlusion();
-        let ambient_visible = self.ambient_sliver.is_visible();
+        let ambient_visible =
+            self.ambient_sliver.is_visible() && self.center_webview.is_terminal();
         if !ambient_visible {
             for retired in self.ambient_sliver.drain_droppable_frames() {
                 cx.drop_image(retired, Some(window));
             }
         }
         let controller = self.runtime.controller();
-        let sidebar_width_px = self.current_sidebar_width_px();
         let active_right_tab = controller.active_right_drawer_tab();
         let viewport_size = window.viewport_size();
         let viewport_width_px = f32::from(viewport_size.width);
+        let sidebar_width_px = self.effective_sidebar_width_px(viewport_width_px);
         self.sync_terminal_drop_bridge_acceptance(cx);
         let sidebar_context_menu =
             self.sidebar_context_menu
@@ -2294,7 +2296,7 @@ impl Render for CockpitShell {
                     width_px: viewport_width_px,
                     height_px: f32::from(viewport_size.height),
                     sidebar_width_px,
-                    ambient_visible,
+                    ambient_visible: ambient_visible || !self.center_webview.is_terminal(),
                     artifact_right_inset_px: right_layout.artifact_right_inset_px,
                 },
                 colors,
@@ -2307,7 +2309,7 @@ impl Render for CockpitShell {
             RunbookPopoverViewport {
                 width_px: viewport_width_px,
                 height_px: f32::from(viewport_size.height),
-                ambient_visible,
+                ambient_visible: ambient_visible || !self.center_webview.is_terminal(),
             },
             colors,
             cx,
@@ -2333,9 +2335,10 @@ impl Render for CockpitShell {
         );
         let debug_hud_overlays = (self.app_settings.debug_mode && self.debug_hud_open).then(|| {
             let hud_snapshot = self.build_debug_hud_snapshot(now_ms);
+            let top_bar_visible = ambient_visible || !self.center_webview.is_terminal();
             (
-                render_debug_hud_left_overlay(&hud_snapshot, ambient_visible, colors, window, cx),
-                render_debug_hud_right_overlay(&hud_snapshot, ambient_visible, colors, window, cx),
+                render_debug_hud_left_overlay(&hud_snapshot, top_bar_visible, colors, window, cx),
+                render_debug_hud_right_overlay(&hud_snapshot, top_bar_visible, colors, window, cx),
             )
         });
         if let Some(start) = debug_render_start {

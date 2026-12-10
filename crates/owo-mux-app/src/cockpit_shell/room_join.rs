@@ -333,7 +333,12 @@ pub(super) fn render_room_join_sheet(
                                                 .border_1()
                                                 .border_color(rgb(colors.border_subtle))
                                                 .text_size(px(12.0))
-                                                .text_color(rgb(colors.accent_primary))
+                                                .text_color(rgb(
+                                                    crate::theme::contrasting_accent_fg(
+                                                        colors,
+                                                        colors.bg_surface,
+                                                    ),
+                                                ))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|shell, _, _, cx| {
@@ -385,7 +390,9 @@ pub(super) fn render_room_join_sheet(
                                 .bg(rgb(colors.accent_primary))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.bg_window))
+                                .text_color(rgb(crate::theme::contrasting_foreground_for_bg(
+                                    colors.accent_primary,
+                                )))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|shell, _, window, cx| {

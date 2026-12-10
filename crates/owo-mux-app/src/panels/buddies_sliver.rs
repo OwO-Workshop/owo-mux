@@ -28,10 +28,10 @@ const BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX: f32 = 24.0;
 const SIDEBAR_POPOVER_HORIZONTAL_GAP_PX: f32 = 8.0;
 /// Minimum viewport inset in logical pixels keeping Sidebar-anchored popovers clear of window edges (8 px matches `p_2` chrome padding).
 const SIDEBAR_POPOVER_EDGE_MARGIN_PX: f32 = 8.0;
-/// Font size in logical pixels for compact Buddy character picker labels (9 px fits species names beneath 32 px sprites).
-const BUDDY_META_FONT_PX: f32 = 9.0;
-/// Line height in logical pixels for compact Buddy character picker labels (11 px gives 2 px vertical breathing room for 9 px labels).
-const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
+/// Font size in logical pixels for compact Buddy character picker labels (11 px meets the ui-kit typography floor).
+const BUDDY_META_FONT_PX: f32 = 11.0;
+/// Line height in logical pixels for compact Buddy character picker labels (14 px gives 3 px vertical breathing room for 11 px labels).
+const BUDDY_META_LINE_HEIGHT_PX: f32 = 14.0;
 /// Hover opacity applied to the Condensed unread attention badge so GPUI 0.2.2 refreshes tooltip dismissal on mouse-leave.
 const CONDENSED_BADGE_HOVER_OPACITY: f32 = 0.85;
 
@@ -1054,7 +1054,9 @@ pub(crate) fn render_buddy_character_picker(
                                     .text_size(px(BUDDY_META_FONT_PX))
                                     .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
                                     .text_color(if is_all_active {
-                                        rgb(colors.text_primary)
+                                        rgb(theme::contrasting_foreground_for_bg(
+                                            colors.accent_primary,
+                                        ))
                                     } else {
                                         rgb(colors.text_muted)
                                     })

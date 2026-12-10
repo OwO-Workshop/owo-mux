@@ -477,6 +477,11 @@ pub(crate) fn render_status_bar(
             .border_1()
             .border_color(rgb(colors.border_subtle))
             .bg(rgb(colors.bg_surface))
+            .hover(|style| {
+                style
+                    .bg(rgb(colors.bg_surface_hover))
+                    .border_color(rgb(colors.border_accent))
+            })
             .tooltip(simple_tooltip_builder(pill.tooltip, colors))
             .child(
                 div()

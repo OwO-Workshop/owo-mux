@@ -943,7 +943,8 @@ fn render_inline_rename_input(
         .bg(rgb(colors.bg_window))
         .border_1()
         .border_color(rgb(colors.border_accent))
-        .text_sm()
+        .text_size(px(SIDEBAR_TITLE_FONT_PX))
+        .line_height(px(SIDEBAR_TITLE_LINE_HEIGHT_PX))
         .text_color(rgb(colors.text_primary))
         .cursor_text()
         .on_mouse_down(
@@ -1852,7 +1853,7 @@ fn render_sidebar_share_badge(
             .rounded(px(3.0))
             .bg(rgb(accent))
             .text_color(rgb(fg))
-            .text_size(px(9.5))
+            .text_size(px(11.0))
             .font_weight(FontWeight::SEMIBOLD)
             .overflow_hidden()
             .whitespace_nowrap()
@@ -2196,7 +2197,7 @@ fn render_expanded_sidebar_menu_card(
     let close_button_id = format!("close-{}", item.id);
     let active = item.active;
     let icon_color = if active {
-        colors.accent_primary
+        theme::contrasting_accent_ui(colors, colors.bg_surface_active)
     } else {
         colors.text_secondary
     };
@@ -2337,7 +2338,7 @@ fn render_expanded_sidebar_menu_card(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_xs()
+                                .text_size(px(SIDEBAR_TITLE_FONT_PX))
                                 .line_height(px(SIDEBAR_TITLE_LINE_HEIGHT_PX))
                                 .font_weight(if active {
                                     FontWeight::SEMIBOLD
@@ -2379,7 +2380,7 @@ fn render_condensed_sidebar_menu_button(
     let target = item.target.clone();
     let active = item.active;
     let icon_color = if active {
-        colors.accent_primary
+        theme::contrasting_accent_ui(colors, colors.bg_surface_active)
     } else {
         colors.text_secondary
     };
@@ -2733,7 +2734,7 @@ fn render_condensed_sidebar_panel(
                     .when(is_drop_into_folder, |el| {
                         el.border(px(DROP_TARGET_BORDER_PX))
                     })
-                    .when(!is_drop_into_folder, |el| el.border_2())
+                    .when(!is_drop_into_folder, |el| el.border_1())
                     .border_color(rgb(border_color))
                     .bg(rgb(bg_color))
                     .when(is_dragged_folder, |el| el.opacity(DRAGGED_SESSION_OPACITY))
@@ -2927,17 +2928,14 @@ fn render_condensed_sidebar_panel(
                 .h(px(theme::PANEL_HEADER_HEIGHT_PX))
                 .px_1()
                 .border_b_1()
-                .border_color(rgb(colors.border_subtle))
+                .border_color(rgb(theme::top_bar_hairline_color(colors)))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.text_primary))
-                        .child("OwO"),
-                ),
+                .child(super::render_product_logo_badge_sized(
+                    "owo-mux-condensed-product-logo",
+                    super::PRODUCT_LOGO_SIZE_PX,
+                )),
         )
         .child(
             div()
@@ -3057,6 +3055,11 @@ fn render_expanded_ecosystem_status_strip(
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.border_accent))
+                })
                 .tooltip(simple_tooltip_builder(badge.tooltip.clone(), colors))
                 .child(
                     div()
@@ -3068,7 +3071,8 @@ fn render_expanded_ecosystem_status_strip(
                 )
                 .child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(px(theme::SIDEBAR_META_FONT_PX))
+                        .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(colors.text_secondary))
                         .child(badge.display_label.clone()),
@@ -3111,6 +3115,7 @@ fn render_condensed_ecosystem_status_strip(
                 .h(px(ECOSYSTEM_STATUS_DOT_PX))
                 .rounded_full()
                 .bg(rgb(dot_color))
+                .hover(|style| style.opacity(0.8))
                 .tooltip(simple_tooltip_builder(badge.tooltip.clone(), colors)),
         );
     }
@@ -3367,6 +3372,11 @@ pub(crate) fn render_sidebar_panel(
                 .min_w_0()
                 .text_size(px(SIDEBAR_TITLE_FONT_PX))
                 .line_height(px(SIDEBAR_TITLE_LINE_HEIGHT_PX))
+                .font_weight(if is_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
                 .text_color(rgb(title_color))
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -3408,11 +3418,11 @@ pub(crate) fn render_sidebar_panel(
             .justify_between()
             .gap_1p5()
             .px_2()
-            .py_1()
+            .py_1p5()
             .rounded_md()
             .cursor_pointer()
             .when(is_group_target, |el| el.border(px(DROP_TARGET_BORDER_PX)))
-            .when(!is_group_target, |el| el.border_2())
+            .when(!is_group_target, |el| el.border_1())
             .border_color(rgb(row_border_color))
             .bg(rgb(row_bg_hex))
             .when(session.is_helper && !is_group_target, |el| {
@@ -3510,7 +3520,7 @@ pub(crate) fn render_sidebar_panel(
                                 .py_0p5()
                                 .rounded_sm()
                                 .bg(rgb(HELPER_ACCENT_PURPLE))
-                                .text_size(px(9.0))
+                                .text_size(px(10.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme::contrasting_foreground_for_bg(
                                     HELPER_ACCENT_PURPLE,
@@ -3645,7 +3655,7 @@ pub(crate) fn render_sidebar_panel(
                 } else if *collapsed && *has_unread_attention {
                     colors.status_attention
                 } else {
-                    colors.bg_panel
+                    colors.border_subtle
                 };
                 let header_bg_color = if is_drop_into_folder {
                     drop_target_bg_color(colors)
@@ -3683,6 +3693,7 @@ pub(crate) fn render_sidebar_panel(
                         .w_full()
                         .min_w_0()
                         .text_xs()
+                        .line_height(px(16.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
                         .overflow_hidden()
@@ -3707,7 +3718,7 @@ pub(crate) fn render_sidebar_panel(
                     .when(is_drop_into_folder, |el| {
                         el.border(px(DROP_TARGET_BORDER_PX))
                     })
-                    .when(!is_drop_into_folder, |el| el.border_2())
+                    .when(!is_drop_into_folder, |el| el.border_1())
                     .border_color(rgb(header_border_color))
                     .bg(rgb(header_bg_color))
                     .when(is_dragged_folder, |el| el.opacity(DRAGGED_SESSION_OPACITY))
@@ -3942,7 +3953,7 @@ pub(crate) fn render_sidebar_panel(
                             .flex_col()
                             .w_full()
                             .flex_shrink_0()
-                            .pl_2()
+                            .pl_1()
                             .child(
                                 div()
                                     .flex()
@@ -4023,10 +4034,8 @@ pub(crate) fn render_sidebar_panel(
                 .px_3()
                 .h(px(theme::PANEL_HEADER_HEIGHT_PX))
                 .border_b_1()
-                .border_color(rgb(colors.border_subtle))
-                .when_some(super::render_product_logo_badge(), |el, logo| {
-                    el.child(logo)
-                })
+                .border_color(rgb(theme::top_bar_hairline_color(colors)))
+                .child(super::render_product_logo_badge())
                 .child(
                     div()
                         .min_w_0()
@@ -4044,7 +4053,7 @@ pub(crate) fn render_sidebar_panel(
                 .flex()
                 .items_center()
                 .justify_between()
-                .px_3()
+                .px_2()
                 .pt_2()
                 .pb_1()
                 .child(
@@ -4474,8 +4483,8 @@ mod tests {
             BUDDY_SPRITE_LOGICAL_PX + 2.0 * theme::SIDEBAR_BUDDY_BORDER_PX
         );
         const {
-            assert!(theme::SIDEBAR_META_FONT_PX >= 9.0 && theme::SIDEBAR_META_FONT_PX <= 10.0);
-            assert!(theme::SIDEBAR_META_LINE_HEIGHT_PX == 12.0);
+            assert!(theme::SIDEBAR_META_FONT_PX == 11.0);
+            assert!(theme::SIDEBAR_META_LINE_HEIGHT_PX == 14.0);
             assert!(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX == 44.0);
         }
     }
@@ -5328,13 +5337,14 @@ mod tests {
             owo_mux_core::CoreError::backend("test", "missing expanded session row definition")
         })?;
         let expanded_row_window =
-            &sidebar_prod[expanded_row_idx..(expanded_row_idx + 420).min(sidebar_prod.len())];
+            &sidebar_prod[expanded_row_idx..(expanded_row_idx + 700).min(sidebar_prod.len())];
         assert!(
             expanded_row_window.contains(".w_full()")
                 && expanded_row_window.contains(".flex_shrink_0()")
-                && expanded_row_window.contains(".py_1()")
+                && expanded_row_window.contains(".py_1p5()")
+                && expanded_row_window.contains(".border_1()")
                 && !expanded_row_window.contains(".py_0p5()"),
-            "expanded session row must set w_full + flex_shrink_0 + balanced py_1 vertical padding"
+            "expanded session row must set w_full + flex_shrink_0 + standardized py_1p5 + border_1 rhythm"
         );
 
         assert!(
