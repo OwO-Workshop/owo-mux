@@ -684,7 +684,7 @@ impl Render for TerminalPane {
         let shaped_row_cache = Rc::clone(&self.shaped_row_cache);
         let focus_handle_for_input = self.focus_handle.clone();
         let pane_entity_for_input = cx.entity();
-        let register_ime_handler = is_focused && !props.has_open_overlay;
+        let register_ime_handler = !props.has_open_overlay;
 
         let shell_for_prepaint = self.shell.clone();
         let terminal_surface = canvas(
