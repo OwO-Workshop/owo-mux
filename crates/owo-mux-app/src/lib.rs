@@ -215,8 +215,8 @@ pub fn build_app_menus() -> Vec<Menu> {
 /// Runtime launch options controlling the desktop app's `0o600` Unix control socket and visibility.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchOptions {
-    /// Explicitly opts into `orchestrate` MCP tools on the desktop app's control socket.
-    pub allow_orchestrate: bool,
+    /// Optional CLI override for `orchestrate` MCP tools (`None` inherits `mcp-policy.toml` / default-open).
+    pub allow_orchestrate: Option<bool>,
     /// Launches hidden with `NSApplicationActivationPolicyProhibited` (no Dock icon or focus steal).
     pub headless: bool,
     /// Optional override for the control Unix domain socket path.

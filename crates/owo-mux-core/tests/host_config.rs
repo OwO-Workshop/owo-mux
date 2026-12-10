@@ -767,7 +767,7 @@ fn config_loader_reads_canonical_owo_mux_toml_only() -> Result<(), Box<dyn std::
             .map_err(|(p, err)| format!("{}: {err}", p.display()))?
             .is_none()
     );
-    assert!(!McpConfig::load_from_path(&primary)?.allow_orchestrate);
+    assert_eq!(McpConfig::load_from_path(&primary)?.allow_orchestrate, None);
 
     fs::create_dir_all(dir.path.join("owo"))?;
     fs::write(
@@ -777,7 +777,7 @@ fn config_loader_reads_canonical_owo_mux_toml_only() -> Result<(), Box<dyn std::
     let primary_cfg = OwoMuxConfig::load_from_path(&primary)?;
     assert_eq!(primary_cfg.hosts.len(), 1);
     assert_eq!(primary_cfg.hosts[0].id, HostId::new("newbox"));
-    assert!(McpConfig::load_from_path(&primary)?.allow_orchestrate);
+    assert_eq!(McpConfig::load_from_path(&primary)?.allow_orchestrate, Some(true));
 
     if let Some(default_path) = OwoMuxConfig::default_path() {
         assert!(default_path.ends_with("mux.toml"));
@@ -807,7 +807,7 @@ fn host_mutations_preserve_existing_sections_in_canonical_config()
     assert_eq!(updated.hosts.len(), 2);
     assert_eq!(updated.hosts[0].id, HostId::new("alpha"));
     assert_eq!(updated.hosts[1].id, HostId::new("beta"));
-    assert!(McpConfig::load_from_path(&primary)?.allow_orchestrate);
+    assert_eq!(McpConfig::load_from_path(&primary)?.allow_orchestrate, Some(true));
     assert_eq!(
         parse_tickets_config(&fs::read_to_string(&primary)?)?
             .watched_repos

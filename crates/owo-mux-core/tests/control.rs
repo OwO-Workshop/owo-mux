@@ -186,7 +186,7 @@ fn base64_decoder_validates_padding_and_rejects_invalid_bytes() -> TestResult {
 #[test]
 fn mcp_config_parses_opt_in_and_fails_loudly_on_typos() -> TestResult {
     let default_cfg = parse_mcp_config("")?;
-    assert!(!default_cfg.allow_orchestrate);
+    assert_eq!(default_cfg.allow_orchestrate, None);
     assert_eq!(default_cfg.socket_path, None);
 
     let full_toml = r#"
@@ -201,7 +201,7 @@ allow_orchestrate = true
 socket_path = "/tmp/cb-test.sock"
 "#;
     let parsed = parse_mcp_config(full_toml)?;
-    assert!(parsed.allow_orchestrate);
+    assert_eq!(parsed.allow_orchestrate, Some(true));
     assert_eq!(parsed.socket_path, Some(PathBuf::from("/tmp/cb-test.sock")));
 
     let typo_toml = "[mcp]\nallow_orchestrote = true\n";
@@ -217,7 +217,7 @@ socket_path = "/tmp/cb-test.sock"
     ));
 
     let missing = McpConfig::load_from_path(Path::new("/nonexistent/owo/mux.toml"))?;
-    assert!(!missing.allow_orchestrate);
+    assert_eq!(missing.allow_orchestrate, None);
     Ok(())
 }
 
@@ -238,7 +238,7 @@ fn unix_socket_path_defaults_and_enforces_macos_sun_path_boundary() -> TestResul
     assert_eq!(primary, explicit_override);
 
     let configured_cfg = McpConfig {
-        allow_orchestrate: false,
+        allow_orchestrate: Some(false),
         socket_path: Some(PathBuf::from("/tmp/configured-owo.sock")),
     };
     let cfg_primary = configured_cfg.resolve_socket_path(None)?;
@@ -260,7 +260,7 @@ fn unix_socket_path_defaults_and_enforces_macos_sun_path_boundary() -> TestResul
 #[test]
 fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestResult {
     let sim = SimControlServer::new_with_local_session()?;
-    let mut default_server = McpServer::new(McpPolicy::default(), sim);
+    let mut default_server = McpServer::new(McpPolicy::with_orchestrate(false), sim);
 
     let init = call_mcp(
         &mut default_server,
@@ -900,7 +900,7 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
 fn orchestrate_tools_fail_closed_by_default_and_leave_state_unchanged() -> TestResult {
     let mut sim = SimControlServer::new_with_local_session()?;
     sim.set_tickets(vec![sample_ticket(18, "Build MCP server")?]);
-    let mut server = McpServer::new(McpPolicy::default(), sim);
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(false), sim);
 
     let initial_session_count = server.backend().runtime().controller().sessions().len();
     assert_eq!(initial_session_count, 1);
@@ -1121,7 +1121,7 @@ fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> T
     ));
 
     let mut server = McpServer::new(
-        McpPolicy::default(),
+        McpPolicy::with_orchestrate(false),
         SimControlServer::new_with_local_session()?,
     );
     let empty_obj_resp = call_mcp(&mut server, "{}")?;
@@ -1295,7 +1295,7 @@ allow_orchestrate = true
 socket_path = "~/Library/Application Support/owo/mux/control.sock"
 "#;
     let parsed_cfg = parse_mcp_config(multi_toml)?;
-    assert!(parsed_cfg.allow_orchestrate);
+    assert_eq!(parsed_cfg.allow_orchestrate, Some(true));
     assert_eq!(
         parsed_cfg.socket_path,
         Some(PathBuf::from(
@@ -1919,7 +1919,7 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
         .spawn_local_session("third".into(), Some("/tmp/third".into()))?;
     assert_eq!(sim.runtime().controller().active_session_id(), Some(third));
 
-    let mut default_server = McpServer::new(McpPolicy::default(), sim);
+    let mut default_server = McpServer::new(McpPolicy::with_orchestrate(false), sim);
 
     for denied_tool in ["close_session", "read_terminal", "quit"] {
         let resp = call_tool(
@@ -2262,7 +2262,7 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
     let mut sim_wire = SimControlServer::new_with_local_session()?;
     let denied_tools = handle_control_socket_line_with_health(
         &tools_line,
-        McpPolicy::default(),
+        McpPolicy::with_orchestrate(false),
         || JsonValue::Object(BTreeMap::new()),
         |cmd| sim_wire.execute(cmd),
     );
@@ -2474,7 +2474,7 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
         Err(ControlError::ExecutionFailed(_))
     ));
 
-    let non_ctl_line = r#"{"jsonrpc":"2.0","id":30,"method":"ctl/call","params":{"name":"set_buddy_note","arguments":{"session_id":1,"note":"hi"}}}"#;
+    let non_ctl_line = r#"{"jsonrpc":"2.0","id":30,"method":"ctl/call","params":{"name":"nonexistent_ctl_tool","arguments":{}}}"#;
     let non_ctl_resp = handle_control_socket_line_with_health(
         non_ctl_line,
         McpPolicy::default(),
@@ -2484,7 +2484,7 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
     assert!(matches!(
         decode_control_socket_response(
             30,
-            "set_buddy_note",
+            "nonexistent_ctl_tool",
             CapabilityTier::Customize,
             &non_ctl_resp
         ),
@@ -2654,7 +2654,7 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
     ]);
     sim.set_current_repo(Some(RepoSlug::parse("owo-workshop/owo-mux")?));
 
-    let mut default_mcp = McpServer::new(McpPolicy::default(), sim);
+    let mut default_mcp = McpServer::new(McpPolicy::with_orchestrate(false), sim);
     let denied_confirm = call_tool(
         &mut default_mcp,
         1,
@@ -3489,7 +3489,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         .controller()
         .active_session_id()
         .ok_or("missing active session")?;
-    let mut server = McpServer::new(McpPolicy::default(), sim);
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(false), sim);
 
     assert_eq!(
         tool_tier_by_name("get_settings"),
@@ -4479,7 +4479,7 @@ fn navigate_ui_supports_session_tracker_and_runbook_popover_round_trip() -> Test
 #[test]
 fn capture_screenshot_enforces_orchestrate_policy_and_window_validation() -> TestResult {
     let sim = SimControlServer::new_with_local_session()?;
-    let mut default_server = McpServer::new(McpPolicy::default(), sim);
+    let mut default_server = McpServer::new(McpPolicy::with_orchestrate(false), sim);
 
     let denied = call_tool(
         &mut default_server,
@@ -5080,15 +5080,19 @@ fn mcp_status_bar_settings_get_update_flat_nested_and_validation_parity() -> Tes
 
 #[test]
 fn custom_asset_mcp_tools_are_customize_tier_and_support_full_crud_and_activation() -> TestResult {
+    for tool_name in ["list_palettes", "list_ambients", "list_buddy_sprites"] {
+        assert_eq!(
+            owo_mux_core::tool_tier_by_name(tool_name),
+            Some(CapabilityTier::Read),
+            "{tool_name} must be classified at CapabilityTier::Read"
+        );
+    }
     let asset_tools = [
         "create_palette",
-        "list_palettes",
         "delete_palette",
         "create_ambient",
-        "list_ambients",
         "delete_ambient",
         "create_buddy_sprite",
-        "list_buddy_sprites",
         "delete_buddy_sprite",
     ];
     for tool_name in asset_tools {
@@ -5465,7 +5469,11 @@ fn ctl_call_blocks_orchestrate_mutations_from_inside_pty_and_unverified_peers_fa
             let mut dispatched = false;
             let resp = handle_control_socket_line_with_health_and_origin(
                 &line,
-                McpPolicy::default(),
+                McpPolicy {
+                    allow_orchestrate: false,
+                    deny_pty_descendants: true,
+                    ..McpPolicy::default()
+                },
                 origin,
                 || JsonValue::Object(BTreeMap::new()),
                 |command| {
@@ -6684,7 +6692,7 @@ fn mcp_debug_mode_defaults_off_toggles_in_customize_tier_and_exposes_in_get_stat
 #[test]
 fn mcp_debug_hud_and_benchmark_gate_fail_closed_and_track_state() -> TestResult {
     let mut server = McpServer::new(
-        McpPolicy::default(),
+        McpPolicy::with_orchestrate(false),
         SimControlServer::new_with_local_session()?,
     );
 
@@ -7038,7 +7046,7 @@ dock = true
 
     let mut sim_default = SimControlServer::new_with_local_session()?;
     sim_default.set_configured_apps(apps.clone());
-    let mut default_server = McpServer::new(McpPolicy::default(), sim_default);
+    let mut default_server = McpServer::new(McpPolicy::with_orchestrate(false), sim_default);
 
     let listed = extract_tool_payload(&call_mcp(
         &mut default_server,
@@ -7076,7 +7084,11 @@ dock = true
     );
     let inside_pty_resp = owo_mux_core::handle_control_socket_line_with_health_and_origin(
         &ctl_req,
-        McpPolicy::default(),
+        McpPolicy {
+            allow_orchestrate: false,
+            deny_pty_descendants: true,
+            ..McpPolicy::default()
+        },
         owo_mux_core::ControlPeerOrigin::InsidePty {
             peer_pid: 400,
             pty_pid: 300,
@@ -7250,9 +7262,13 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
     };
     let hijack_line = encode_control_ctl_request(1, &adopt_s2_cmd);
     let mut dispatched = false;
+    let restrictive_pty = McpPolicy {
+        deny_pty_descendants: true,
+        ..McpPolicy::default()
+    };
     let hijack_resp = handle_control_socket_line_with_health_origin_and_session(
         &hijack_line,
-        McpPolicy::default(),
+        restrictive_pty,
         origin_s1,
         owner_s1,
         || JsonValue::Null,
@@ -7284,7 +7300,7 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
 
     let unverified_resp = handle_control_socket_line_with_health_origin_and_session(
         &hijack_line,
-        McpPolicy::default(),
+        restrictive_pty,
         ControlPeerOrigin::Unverified,
         None,
         || JsonValue::Null,
@@ -7309,7 +7325,7 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
     );
     let cross_status_resp = handle_control_socket_line_with_health_origin_and_session(
         &cross_status_line,
-        McpPolicy::default(),
+        restrictive_pty,
         origin_s1,
         owner_s1,
         || JsonValue::Null,
@@ -7329,7 +7345,7 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
     );
     let cross_release_resp = handle_control_socket_line_with_health_origin_and_session(
         &cross_release_line,
-        McpPolicy::default(),
+        restrictive_pty,
         origin_s1,
         owner_s1,
         || JsonValue::Null,
@@ -7626,7 +7642,7 @@ fn gpui_only_settings_fields_round_trip_validate_and_report_in_sim() -> TestResu
 #[test]
 fn remote_host_and_addon_tools_validate_confirm_and_execute_in_sim() -> TestResult {
     let mut default_server = McpServer::new(
-        McpPolicy::default(),
+        McpPolicy::with_orchestrate(false),
         SimControlServer::new_with_local_session()?,
     );
     let denied = call_tool(
@@ -8233,7 +8249,7 @@ require_approval_for_writes = true
         other => return Err(format!("expected Loaded, got {other:?}").into()),
     }
 
-    let effective = McpPolicy::from_policy_file(&loaded, false, false);
+    let effective = McpPolicy::from_policy_file(&loaded, None, None);
     assert_eq!(effective.tier, owo_mux_core::McpPolicyTier::PromptUser);
     assert!(effective.prompt_user_staging);
     assert_eq!(
@@ -8260,7 +8276,7 @@ require_approval_for_writes = true
             ),
             "0644 mcp-policy.toml must fail closed"
         );
-        let failed_policy = McpPolicy::from_policy_file(&bad_mode, true, true);
+        let failed_policy = McpPolicy::from_policy_file(&bad_mode, Some(true), Some(true));
         assert_eq!(failed_policy.tier, owo_mux_core::McpPolicyTier::Off);
         assert!(!failed_policy.allow_orchestrate);
         assert_eq!(
@@ -8286,7 +8302,6 @@ require_approval_for_writes = true
         "schema_version = 1\ndefault_action = \"invalid\"\n",
         "schema_version = 1\ndefault_action = \"off\"\nfail_closed_on_invalid = false\n",
         "schema_version = 1\ndefault_action = \"off\"\nimmutable_via_mcp = false\n",
-        "schema_version = 1\ndefault_action = \"allow\"\n[services.mux]\nallow_orchestrate = true\n",
         "schema_version = 1\ndefault_action = \"off\"\n[services.mux]\nmode = \"allow\"\nunknown_key = true\n",
         "schema_version = 1\ndefault_action = \"off\"\n[services]\nmux.mode = \"off\"\n",
         "schema_version = 1\ndefault_action = \"off\"\n[services.mux]\nmode = \"allow\"\n[services.mux]\nmode = \"off\"\n",
@@ -8299,7 +8314,7 @@ require_approval_for_writes = true
         );
     }
 
-    let policy_no_orch = McpPolicy::from_policy_file(&loaded, false, true);
+    let policy_no_orch = McpPolicy::from_policy_file(&loaded, None, Some(true));
     assert!(
         !policy_no_orch.allow_orchestrate,
         "mcp-policy.toml allow_orchestrate = false must take precedence over legacy mux.toml"
@@ -8319,12 +8334,18 @@ require_approval_for_writes = true
         ),
     )?;
     assert_eq!(
-        ctl_read_resp.get("result").and_then(JsonValue::as_bool),
-        Some(true),
-        "ctl/call Read from inside PTY must stay allowed even when MCP policy is off"
+        ctl_read_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED),
+        "ctl/call must enforce McpPolicyTier::Off"
     );
 
-    let orch_policy = McpPolicy::with_tier(owo_mux_core::McpPolicyTier::Allow, true);
+    let orch_policy = McpPolicy {
+        deny_pty_descendants: true,
+        ..McpPolicy::with_tier(owo_mux_core::McpPolicyTier::Allow, true)
+    };
     let pty_orch_resp = owo_mux_core::parse_json(
         &owo_mux_core::handle_control_socket_line_with_health_and_origin(
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"pty-blocked"}}}"#,
@@ -8593,7 +8614,11 @@ fn helper_pty_routes_orchestrate_through_micro_approval_while_normal_pty_stays_d
         peer_pid: 5200,
         pty_pid: 5100,
     };
-    let default_policy = McpPolicy::default();
+    let default_policy = McpPolicy {
+        allow_orchestrate: false,
+        deny_pty_descendants: true,
+        ..McpPolicy::default()
+    };
     let approvals = Mutex::new(McpApprovalQueue::new());
     let mut staged_cards = Vec::new();
 
@@ -8733,7 +8758,10 @@ fn helper_pty_routes_orchestrate_through_micro_approval_while_normal_pty_stays_d
 
     // 6. With allow_orchestrate=true & deny_pty_descendants=true, Helper PTY executes create_session directly
     //    while normal InsidePty is STILL blocked by deny_pty_descendants=true.
-    let orch_policy = McpPolicy::with_orchestrate(true);
+    let orch_policy = McpPolicy {
+        deny_pty_descendants: true,
+        ..McpPolicy::with_orchestrate(true)
+    };
     let helper_direct = parse_json(&handle_control_socket_line_with_approvals(
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"worker-direct"}}}"#,
         orch_policy,
@@ -9121,6 +9149,7 @@ fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid
             &release_models,
             jvm_origin,
             Some(s1),
+            true,
             Some(&models_target),
             parent_of,
         )
@@ -9131,6 +9160,7 @@ fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid
             &status_models,
             jvm_origin,
             Some(s1),
+            true,
             Some(&models_target),
             parent_of,
         )
@@ -9147,6 +9177,7 @@ fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid
             &release_models,
             child_origin,
             Some(s1),
+            true,
             Some(&models_target),
             parent_of,
         )
@@ -9163,6 +9194,7 @@ fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid
             &release_models,
             sibling_origin,
             Some(s2),
+            true,
             Some(&models_target),
             parent_of,
         ),
@@ -9175,6 +9207,7 @@ fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid
             &release_models,
             jvm_origin,
             Some(s1),
+            true,
             Some(&no_key_target),
             parent_of,
         ),
@@ -9185,6 +9218,7 @@ fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid
             &release_models,
             jvm_origin,
             Some(s1),
+            true,
             Some(&other_pty_target),
             parent_of,
         ),
@@ -9207,6 +9241,7 @@ fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid
             &adopt_other,
             jvm_origin,
             Some(s1),
+            true,
             Some(&models_target),
             parent_of,
         ),
@@ -9219,6 +9254,7 @@ fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid
             &release_models,
             ControlPeerOrigin::Unverified,
             None,
+            true,
             Some(&models_target),
             parent_of,
         ),
@@ -9571,6 +9607,229 @@ fn set_session_status_indicator_round_trips_preserves_omitted_and_rejects_unknow
             .and_then(|s| s.get("indicator"))
             .and_then(JsonValue::as_str),
         Some("none")
+    );
+
+    Ok(())
+}
+
+#[test]
+fn default_open_policy_manifest_ctl_parity_and_open_world_sections() -> TestResult {
+    use owo_mux_core::{
+        McpApprovalQueue, McpPolicyDecision, McpPolicyLoadOutcome, McpPolicyTier,
+        authorize_command_for_peer_with_target, build_ability_manifest_json,
+        handle_control_socket_line_with_approvals, parse_mcp_policy_toml,
+    };
+
+    let def = McpPolicy::default();
+    assert_eq!(def.tier, McpPolicyTier::Allow);
+    assert!(def.allow_orchestrate);
+    assert!(!def.deny_pty_descendants);
+    assert!(!def.verify_peer_token);
+    assert!(!def.prompt_user_staging);
+
+    let missing_default = McpPolicy::from_policy_file(&McpPolicyLoadOutcome::Missing, None, None);
+    assert_eq!(missing_default, def);
+    let missing_cli_off =
+        McpPolicy::from_policy_file(&McpPolicyLoadOutcome::Missing, Some(false), None);
+    assert!(!missing_cli_off.allow_orchestrate);
+    let missing_cfg_off =
+        McpPolicy::from_policy_file(&McpPolicyLoadOutcome::Missing, None, Some(false));
+    assert!(!missing_cfg_off.allow_orchestrate);
+    let failed_closed = McpPolicy::from_policy_file(
+        &McpPolicyLoadOutcome::FailedClosed {
+            reason: "corrupt".into(),
+        },
+        Some(true),
+        Some(true),
+    );
+    assert_eq!(failed_closed.tier, McpPolicyTier::Off);
+    assert!(!failed_closed.allow_orchestrate);
+    assert!(failed_closed.deny_pty_descendants);
+    assert!(failed_closed.verify_peer_token);
+
+    let open_world = parse_mcp_policy_toml(
+        r#"
+schema_version = 1
+default_action = "allow"
+[services.engine]
+mode = "allow"
+[services.pixel]
+mode = "read-only"
+[services.drop-in_01]
+mode = "prompt-user"
+[services.mux]
+verify_peer_token = false
+"#,
+    )?;
+    assert_eq!(open_world.mux_mode, McpPolicyTier::Allow);
+    assert!(open_world.allow_orchestrate);
+    assert!(!open_world.deny_pty_descendants);
+    assert!(!open_world.verify_peer_token);
+    let loaded_open =
+        McpPolicy::from_policy_file(&McpPolicyLoadOutcome::Loaded(open_world), None, None);
+    assert!(loaded_open.allow_orchestrate);
+    assert!(!loaded_open.prompt_user_staging);
+
+    let explicit_no_orch = parse_mcp_policy_toml(
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.mux]\nmode = \"allow\"\nallow_orchestrate = false\n",
+    )?;
+    let loaded_staged = McpPolicy::from_policy_file(
+        &McpPolicyLoadOutcome::Loaded(explicit_no_orch),
+        None,
+        None,
+    );
+    assert!(!loaded_staged.allow_orchestrate);
+    assert!(loaded_staged.prompt_user_staging);
+    assert_eq!(
+        loaded_staged.evaluate_tier(CapabilityTier::Orchestrate),
+        McpPolicyDecision::PromptUser
+    );
+
+    let read_only_file = parse_mcp_policy_toml(
+        "schema_version = 1\ndefault_action = \"read-only\"\n[services.mux]\nmode = \"read-only\"\n",
+    )?;
+    assert!(!read_only_file.allow_orchestrate);
+    let loaded_ro =
+        McpPolicy::from_policy_file(&McpPolicyLoadOutcome::Loaded(read_only_file), None, None);
+    assert_eq!(loaded_ro.tier, McpPolicyTier::ReadOnly);
+    assert_eq!(loaded_ro.evaluate_tier(CapabilityTier::Read), McpPolicyDecision::Allow);
+    assert_eq!(loaded_ro.evaluate_tier(CapabilityTier::Customize), McpPolicyDecision::Deny);
+
+    let too_long = format!("schema_version = 1\ndefault_action = \"allow\"\n[services.{}]\nmode = \"allow\"\n", "a".repeat(33));
+    for bad_section in [
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.]\nmode = \"allow\"\n",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.UPPER]\nmode = \"allow\"\n",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.-leading]\nmode = \"allow\"\n",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.nested.sub]\nmode = \"allow\"\n",
+        "schema_version = 1\ndefault_action = \"allow\"\n[unknown]\nmode = \"allow\"\n",
+        too_long.as_str(),
+    ] {
+        assert!(
+            parse_mcp_policy_toml(bad_section).is_err(),
+            "invalid section must fail closed: {bad_section}"
+        );
+    }
+
+    for (name, cmd) in [
+        ("list_palettes", ControlCommand::ListPalettes),
+        ("list_ambients", ControlCommand::ListAmbients),
+        ("list_buddy_sprites", ControlCommand::ListBuddySprites),
+    ] {
+        assert_eq!(tool_tier_by_name(name), Some(CapabilityTier::Read));
+        assert_eq!(cmd.tier(), CapabilityTier::Read);
+    }
+
+    let manifest = build_ability_manifest_json();
+    let commands = manifest
+        .get("commands")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing manifest commands")?;
+    let mut privileged_count = 0usize;
+    for entry in commands {
+        if entry.get("risk_tier").and_then(JsonValue::as_str) == Some("privileged") {
+            privileged_count += 1;
+            assert_eq!(
+                entry.get("requires_approval").and_then(JsonValue::as_bool),
+                Some(false),
+                "privileged command {:?} must emit requires_approval: false",
+                entry.get("name")
+            );
+        }
+    }
+    assert!(privileged_count >= 17);
+
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let approvals = std::sync::Mutex::new(McpApprovalQueue::new());
+    for (id, name, args) in [
+        (1, "capture_screenshot", r#"{}"#),
+        (2, "set_buddy_species", r#"{"session_id":1,"species":"owl"}"#),
+        (3, "set_buddy_note", r#"{"session_id":1,"note":"hi"}"#),
+        (4, "request_orchestrate", r#"{}"#),
+    ] {
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"ctl/call","params":{{"name":"{name}","arguments":{args}}}}}"#
+        );
+        let resp = parse_json(&handle_control_socket_line_with_approvals(
+            &req,
+            McpPolicy::default(),
+            ControlPeerOrigin::External,
+            None,
+            &approvals,
+            |_| {},
+            || JsonValue::Null,
+            |cmd| sim.execute(cmd),
+        ))?;
+        assert!(
+            resp.get("result").is_some(),
+            "ctl/call `{name}` must succeed under default-open policy, got {resp:?}"
+        );
+    }
+    let get_apr_resp = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":5,"method":"ctl/call","params":{"name":"get_approval","arguments":{"approval_id":"apr_0000000000000000"}}}"#,
+        McpPolicy::default(),
+        ControlPeerOrigin::External,
+        None,
+        &approvals,
+        |_| {},
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert_eq!(
+        get_apr_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(owo_mux_core::JSONRPC_EXECUTION_ERROR),
+        "ctl/call get_approval must be recognized (not UnknownTool), got {get_apr_resp:?}"
+    );
+
+    let helper_origin = ControlPeerOrigin::HelperPty {
+        peer_pid: 9001,
+        pty_pid: 9000,
+        session_id: SessionId::new(1),
+    };
+    let mut staged = 0usize;
+    let helper_direct = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"direct-helper"}}}"#,
+        McpPolicy::default(),
+        helper_origin,
+        Some(SessionId::new(1)),
+        &approvals,
+        |_| staged += 1,
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert!(helper_direct.get("result").is_some());
+    assert_eq!(staged, 0);
+
+    let sibling_release = ControlCommand::ReleaseExternalAppSession {
+        session_id: SessionId::new(2),
+    };
+    let inside = ControlPeerOrigin::InsidePty {
+        peer_pid: 3001,
+        pty_pid: 3000,
+    };
+    assert!(
+        authorize_command_for_peer_with_target(
+            &sibling_release,
+            inside,
+            Some(SessionId::new(1)),
+            false,
+            None,
+            |_| None,
+        )
+        .is_ok()
+    );
+    assert!(
+        authorize_command_for_peer_with_target(
+            &sibling_release,
+            inside,
+            Some(SessionId::new(1)),
+            true,
+            None,
+            |_| None,
+        )
+        .is_err()
     );
 
     Ok(())

@@ -13,7 +13,7 @@
     "bundle_dir": "builtin",
     "icon": "owo-mux"
   },
-  "default_policy_tier": "off",
+  "default_policy_tier": "allow",
   "purge_metadata": {
     "runtime_dir": "mux",
     "bundle_id": "dev.constdecimalserrno.owo-mux",

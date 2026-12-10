@@ -460,56 +460,46 @@ pub fn parse_mcp_policy_toml(content: &str) -> Result<McpPolicyFile, String> {
         .ok_or_else(|| "mcp-policy.toml missing required `schema_version = 1`".to_string())?;
     let default_action = default_action
         .ok_or_else(|| "mcp-policy.toml missing required `default_action`".to_string())?;
-    let effective_mux_mode = if seen_mux_section {
-        mux_mode
-            .ok_or_else(|| "mcp-policy.toml [services.mux] missing required `mode`".to_string())?
-    } else {
-        default_action
-    };
+    let effective_mux_mode = mux_mode.unwrap_or(default_action);
 
     Ok(McpPolicyFile {
         schema_version,
         default_action,
         mux_mode: effective_mux_mode,
-        allow_orchestrate: allow_orchestrate.unwrap_or(false),
-        deny_pty_descendants: deny_pty_descendants.unwrap_or(true),
-        verify_peer_token: verify_peer_token.unwrap_or(true),
+        allow_orchestrate: allow_orchestrate.unwrap_or(effective_mux_mode == McpPolicyTier::Allow),
+        deny_pty_descendants: deny_pty_descendants.unwrap_or(false),
+        verify_peer_token: verify_peer_token.unwrap_or(false),
     })
 }
 
-/// Returns `true` for schema-valid TOML table headers in `mcp-policy.toml`.
-fn is_allowed_policy_section(header: &str) -> bool {
-    matches!(
-        header,
-        "services"
-            | "services.control"
-            | "services.mux"
-            | "services.speak"
-            | "services.hardware"
-            | "services.macros"
-            | "services.print"
-            | "services.maker"
-            | "services.config"
-            | "services.harness"
-            | "profiles"
-            | "audit"
-    ) || header
-        .strip_prefix("profiles.")
-        .is_some_and(is_valid_profile_section_suffix)
-}
-
-/// Validates `[profiles.<name>]` and `[profiles.<name>.services]` section suffixes.
-fn is_valid_profile_section_suffix(suffix: &str) -> bool {
-    let profile_name = suffix.strip_suffix(".services").unwrap_or(suffix);
-    if profile_name.is_empty() || profile_name.len() > 32 {
+/// Validates a lowercase service or profile identifier matching `^[a-z0-9][a-z0-9_-]{0,31}$`.
+fn is_valid_policy_identifier(id: &str) -> bool {
+    if id.is_empty() || id.len() > 32 {
         return false;
     }
-    let mut bytes = profile_name.bytes();
+    let mut bytes = id.bytes();
     let Some(first) = bytes.next() else {
         return false;
     };
     (first.is_ascii_lowercase() || first.is_ascii_digit())
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Returns `true` for schema-valid TOML table headers in `mcp-policy.toml`.
+fn is_allowed_policy_section(header: &str) -> bool {
+    matches!(header, "services" | "profiles" | "audit")
+        || header
+            .strip_prefix("services.")
+            .is_some_and(is_valid_policy_identifier)
+        || header
+            .strip_prefix("profiles.")
+            .is_some_and(is_valid_profile_section_suffix)
+}
+
+/// Validates `[profiles.<name>]` and `[profiles.<name>.services]` section suffixes.
+fn is_valid_profile_section_suffix(suffix: &str) -> bool {
+    let profile_name = suffix.strip_suffix(".services").unwrap_or(suffix);
+    is_valid_policy_identifier(profile_name)
 }
 
 /// Parses a quoted `policyTier` TOML string value.
