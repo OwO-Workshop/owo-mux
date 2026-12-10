@@ -321,6 +321,104 @@ fn main() {
                     );
                 }
 
+                window_handle
+                    .update(cx, |shell, window, cx| {
+                        shell.sim_select_tickets_drawer(cx);
+                        if shell.sim_is_coupled_browser_driver_active() {
+                            return Err(
+                                "Scenario 3: PTY session must render Purple utility drawers, not coupled driver"
+                                    .to_owned(),
+                            );
+                        }
+                        if shell.sim_is_docked_helper_visible() {
+                            return Err(
+                                "Scenario 3: Tickets tab on PTY session should not mark docked helper visible"
+                                    .to_owned(),
+                            );
+                        }
+                        shell
+                            .sim_open_browser_session(
+                                owo_mux_core::MuxBuiltInSurface::Kanban,
+                                window,
+                                cx,
+                            )
+                            .map_err(|err| format!("sim_open_browser_session failed: {err}"))?;
+                        if !shell.sim_is_coupled_browser_driver_active() {
+                            return Err(
+                                "Scenario 3: Browser session must switch Col 3 to Brass+Brass coupled driver"
+                                    .to_owned(),
+                            );
+                        }
+                        if !shell.sim_is_docked_helper_visible() {
+                            return Err(
+                                "Scenario 3: Coupled Browser Driver must mark right-column pure terminal visible"
+                                    .to_owned(),
+                            );
+                        }
+                        shell.sim_focus_docked_helper_pane(window, cx);
+                        cx.notify();
+                        window.refresh();
+                        Ok::<_, String>(())
+                    })
+                    .map_err(|err| format!("scenario 3 browser switch failed: {err}"))??;
+                capture_ns_view_png(ns_view)
+                    .map_err(|err| format!("draw coupled-driver frame failed: {err}"))?;
+
+                let diag = window_handle
+                    .update(cx, |shell, window, cx| {
+                        let (cached, handle) = shell.sim_helper_focus_state(window, cx);
+                        format!(
+                            "coupled={} visible={} cached_focused={} handle_focused={}",
+                            shell.sim_is_coupled_browser_driver_active(),
+                            shell.sim_is_docked_helper_visible(),
+                            cached,
+                            handle,
+                        )
+                    })
+                    .map_err(|err| format!("diag update failed: {err}"))?;
+
+                let driver_paste = "driver-cmd";
+                write_plain_text_clipboard(driver_paste)?;
+                send_cmd_v(ns_view)
+                    .map_err(|err| format!("Scenario 3 send_cmd_v failed ({diag}): {err}"))?;
+                send_key_down(ns_view, KVK_ANSI_A, "a")?;
+                send_key_down(ns_view, KVK_DELETE, "\x7f")?;
+                capture_ns_view_png(ns_view)
+                    .map_err(|err| format!("draw post-driver-type frame failed: {err}"))?;
+
+                let helper_bytes_3 = window_handle
+                    .update(cx, |shell, _window, _cx| shell.sim_written_input(helper_id))
+                    .map_err(|err| format!("read sim_written_input 3 failed: {err}"))?;
+                let expected_3 = format!("{driver_paste}a\x7f");
+                if helper_bytes_3 != expected_3.as_bytes() {
+                    return Err(format!(
+                        "Scenario 3: expected Coupled Driver PTY bytes {:?}, got {:?}",
+                        expected_3,
+                        String::from_utf8_lossy(&helper_bytes_3),
+                    ));
+                }
+
+                window_handle
+                    .update(cx, |shell, _window, cx| {
+                        shell
+                            .sim_focus_session(center_id, cx)
+                            .map_err(|err| format!("return to PTY session failed: {err}"))?;
+                        if shell.sim_is_coupled_browser_driver_active() {
+                            return Err(
+                                "Scenario 3: returning to PTY session must restore Purple utility drawers"
+                                    .to_owned(),
+                            );
+                        }
+                        if shell.sim_is_docked_helper_visible() {
+                            return Err(
+                                "Scenario 3: returning to PTY session must preserve prior non-Helper drawer tab"
+                                    .to_owned(),
+                            );
+                        }
+                        Ok::<_, String>(())
+                    })
+                    .map_err(|err| format!("scenario 3 return-to-pty failed: {err}"))??;
+
                 Ok(())
             })();
 

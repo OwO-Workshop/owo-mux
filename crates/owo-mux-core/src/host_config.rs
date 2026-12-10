@@ -996,6 +996,175 @@ pub fn load_shared_logging_config_from_config_dir(
     }
 }
 
+/// Canonical `[defaults]` agent and model configuration shared from `~/.config/owo/owo.toml`
+/// (`policies/ui-design-governance.md` §5, `#679`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwoSharedDefaultsConfig {
+    /// Canonical default coding agent profile or command (`defaults.default_coding_agent`).
+    pub default_coding_agent: Option<String>,
+    /// Canonical default model identifier (`defaults.default_model`).
+    pub default_model: Option<String>,
+}
+
+/// Extracts and validates `[defaults]` (`default_coding_agent`, `default_model`) from `owo.toml`.
+///
+/// Ignores all sibling tables and unknown keys for forward compatibility.
+pub fn parse_shared_defaults_config_toml(
+    source: &str,
+) -> Result<OwoSharedDefaultsConfig, HostConfigError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Root,
+        Defaults,
+        Other,
+    }
+
+    let mut section = Section::Root;
+    let mut multiline = MultilineQuote::None;
+    let mut config = OwoSharedDefaultsConfig::default();
+
+    for (index, raw_line) in source.lines().enumerate() {
+        let line_num = index + 1;
+        if multiline != MultilineQuote::None {
+            multiline = advance_multiline_quote_state(raw_line, multiline);
+            continue;
+        }
+        let next_multiline = advance_multiline_quote_state(raw_line, MultilineQuote::None);
+        let stripped = strip_toml_comment(raw_line).trim();
+        if stripped.is_empty() {
+            multiline = next_multiline;
+            continue;
+        }
+        if stripped.starts_with("[[") && stripped.ends_with("]]") {
+            section = Section::Other;
+            multiline = next_multiline;
+            continue;
+        }
+        if let Some(inner) = stripped
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        {
+            let parts: Vec<&str> = inner
+                .split('.')
+                .map(|part| part.trim().trim_matches('"').trim_matches('\''))
+                .collect();
+            section = match parts.as_slice() {
+                ["defaults"] => Section::Defaults,
+                _ => Section::Other,
+            };
+            multiline = next_multiline;
+            continue;
+        }
+
+        if section != Section::Other
+            && let Ok((key, value)) = parse_key_value(stripped, line_num)
+        {
+            let parts: Vec<&str> = key
+                .split('.')
+                .map(|part| part.trim().trim_matches('"').trim_matches('\''))
+                .collect();
+            match (section, parts.as_slice()) {
+                (Section::Defaults, ["default_coding_agent"])
+                | (Section::Root, ["defaults", "default_coding_agent"]) => {
+                    let parsed = parse_toml_string(value, line_num)?;
+                    let trimmed = parsed.trim();
+                    if !crate::is_valid_agent_command(trimmed) {
+                        return Err(HostConfigError::InvalidField {
+                            host_id: "defaults".into(),
+                            field: "default_coding_agent",
+                            reason: format!(
+                                "default_coding_agent `{trimmed}` must be a single command name or path without whitespace"
+                            ),
+                        });
+                    }
+                    config.default_coding_agent = Some(trimmed.to_string());
+                }
+                (Section::Defaults, ["default_model"])
+                | (Section::Root, ["defaults", "default_model"]) => {
+                    let parsed = parse_toml_string(value, line_num)?;
+                    let trimmed = parsed.trim();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with('-')
+                        || trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+                    {
+                        return Err(HostConfigError::InvalidField {
+                            host_id: "defaults".into(),
+                            field: "default_model",
+                            reason: format!(
+                                "default_model `{trimmed}` must be a non-empty model identifier without whitespace or leading `-`"
+                            ),
+                        });
+                    }
+                    config.default_model = Some(trimmed.to_string());
+                }
+                _ => {}
+            }
+        }
+        multiline = next_multiline;
+    }
+
+    Ok(config)
+}
+
+/// Reads and parses `[defaults]` from `path` with non-symlink `O_NOFOLLOW` and `MAX_OWO_SHARED_CONFIG_BYTES` bounds.
+pub fn load_shared_defaults_config_from_path(
+    path: &Path,
+) -> Result<OwoSharedDefaultsConfig, HostConfigError> {
+    let Some(content) = read_regular_config_file_bounded(path, MAX_OWO_SHARED_CONFIG_BYTES)? else {
+        return Ok(OwoSharedDefaultsConfig::default());
+    };
+    parse_shared_defaults_config_toml(&content)
+}
+
+/// Loads `[defaults]` from `config_dir/owo.toml` with graceful fallback to empty defaults on missing or invalid config.
+#[must_use]
+pub fn load_shared_defaults_config_from_config_dir(
+    config_dir: &Path,
+) -> (OwoSharedDefaultsConfig, Option<HostConfigError>) {
+    if !config_dir.is_absolute() {
+        return (
+            OwoSharedDefaultsConfig::default(),
+            Some(HostConfigError::Io {
+                path: config_dir.display().to_string(),
+                message: "config directory must be an absolute path".into(),
+            }),
+        );
+    }
+    if let Err(err) = validate_config_path_safety(config_dir) {
+        return (OwoSharedDefaultsConfig::default(), Some(err));
+    }
+    match fs::symlink_metadata(config_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return (
+                OwoSharedDefaultsConfig::default(),
+                Some(HostConfigError::Io {
+                    path: config_dir.display().to_string(),
+                    message: "config directory must be a real directory, not a symlink".into(),
+                }),
+            );
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return (OwoSharedDefaultsConfig::default(), None);
+        }
+        Err(err) => {
+            return (
+                OwoSharedDefaultsConfig::default(),
+                Some(HostConfigError::Io {
+                    path: config_dir.display().to_string(),
+                    message: format!("stat config directory failed: {err}"),
+                }),
+            );
+        }
+    }
+
+    let owo_path = config_dir.join(OWO_SHARED_CONFIG_FILE_NAME);
+    match load_shared_defaults_config_from_path(&owo_path) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => (OwoSharedDefaultsConfig::default(), Some(err)),
+    }
+}
+
 /// Resolves `mux`'s configured log level from an `owod` `("control", "logging")` `StateTable` or `logging.changed` payload.
 #[must_use]
 pub fn resolve_logging_level_from_state_payload(

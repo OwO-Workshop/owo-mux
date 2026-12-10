@@ -379,6 +379,7 @@ impl CockpitShell {
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             active_context_override: None,
+            shared_defaults: OwoSharedDefaultsConfig::default(),
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
             in_flight_audit_nudges: HashSet::new(),
@@ -1014,6 +1015,59 @@ impl CockpitShell {
     /// Focuses the Center Terminal pane using the production `focus_center_terminal` path (`#668`).
     pub fn sim_focus_center_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_center_terminal(window, cx);
+    }
+
+    /// Focuses the right-column pure terminal pane (Global Helper or Coupled Browser Driver) (`#679`).
+    pub fn sim_focus_docked_helper_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_docked_helper_pane(window, cx);
+    }
+
+    /// Selects a non-Helper Purple utility drawer tab (`Tickets`) without closing the right drawer (`#679`).
+    pub fn sim_select_tickets_drawer(&mut self, cx: &mut Context<Self>) {
+        self.active_context_override = None;
+        if self
+            .runtime
+            .controller()
+            .active_right_drawer_tab()
+            .is_none()
+        {
+            let _ = self.runtime.toggle_right_drawer();
+        }
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+    }
+
+    /// Opens and focuses a built-in Unified Browser (`WKWebView`) session for headless context-switching tests (`#679`).
+    pub fn sim_open_browser_session(
+        &mut self,
+        surface: MuxBuiltInSurface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<SessionId, CoreError> {
+        let (session_id, _) = self.open_built_in_webview_session(surface, Some(window), cx)?;
+        self.sync_center_stage_to_active_session(cx);
+        self.sync_coupled_agent_driver_for_browser_session(cx);
+        Ok(session_id)
+    }
+
+    /// Returns `true` when Col 3 is currently in Brass+Brass Coupled Browser Driver mode (`#679`).
+    pub fn sim_is_coupled_browser_driver_active(&self) -> bool {
+        self.active_coupled_browser_driver_props().is_some()
+    }
+
+    /// Returns `true` when the right-column pure terminal (Global Helper or Coupled Driver) is visible (`#679`).
+    pub fn sim_is_docked_helper_visible(&self) -> bool {
+        self.is_docked_helper_visible()
+    }
+
+    /// Returns `(is_docked_helper_focused, handle_is_focused)` for right-column focus diagnostics (`#679`).
+    pub fn sim_helper_focus_state(&self, window: &Window, cx: &App) -> (bool, bool) {
+        (
+            self.is_docked_helper_focused(cx),
+            self.helper_terminal_pane
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+        )
     }
 
     /// Returns whether the center `TerminalPane`'s native GPUI `FocusHandle` currently holds window focus (`#665`).
