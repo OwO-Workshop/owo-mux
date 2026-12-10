@@ -425,6 +425,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "show_terminal_keep_tabs"
         | "open_sample_artifact"
         | "open_ui_surface"
+        | "close_ui_surface"
         | "close_center_view"
         | "register_wasm_panel"
         | "reload_panel"
@@ -2237,6 +2238,13 @@ pub enum ControlCommand {
         /// Allowlisted surface plus optional validated deep-link route.
         target: OwOUiWebViewTarget,
     },
+    /// Closes hosted `owo-ui://` WebView surface(s), or closes all UI surfaces/artifact tabs and hides GPUI windows without quitting.
+    CloseUiSurface {
+        /// Optional validated `surfaceId` slug to close (`None` when `all == true`).
+        surface: Option<String>,
+        /// When `true`, closes all hosted `owo-ui://` WebViews, artifact tabs, secondary GPUI windows, and hides the main window without quitting.
+        all: bool,
+    },
     /// Closes the active Center Stage artifact tab, or else the active webview Session (like `Cmd+W`).
     CloseCenterView,
     /// Registers a local Rust -> WASM Panel bundle and optionally opens it immediately.
@@ -2793,6 +2801,7 @@ impl ControlCommand {
             | Self::ShowTerminalKeepTabs
             | Self::OpenSampleArtifact { .. }
             | Self::OpenUiSurface { .. }
+            | Self::CloseUiSurface { .. }
             | Self::CloseCenterView
             | Self::RegisterWasmPanel { .. }
             | Self::ReloadPanel { .. }
@@ -2896,6 +2905,7 @@ impl ControlCommand {
             Self::OpenArtifact { .. } => "open_artifact",
             Self::CloseArtifact => "close_artifact",
             Self::OpenUiSurface { .. } => "open_ui_surface",
+            Self::CloseUiSurface { .. } => "close_ui_surface",
             Self::CloseCenterView => "close_center_view",
             Self::RegisterWasmPanel { .. } => "register_wasm_panel",
             Self::ReloadPanel { .. } => "reload_panel",
@@ -3882,6 +3892,37 @@ impl ControlCommand {
                     }
                 })?;
                 Ok(Self::OpenUiSurface { target })
+            }
+            "close_ui_surface" => {
+                reject_unknown_keys(name, args, &["surface", "all"])?;
+                let surface = optional_non_empty_string(name, args, "surface")?;
+                let all = optional_bool(name, args, "all")?;
+                match (surface, all) {
+                    (Some(surface), None | Some(false)) => {
+                        if !is_valid_ui_surface_id(&surface) {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: format!("invalid surface id `{surface}`"),
+                            });
+                        }
+                        Ok(Self::CloseUiSurface {
+                            surface: Some(surface),
+                            all: false,
+                        })
+                    }
+                    (None, Some(true)) => Ok(Self::CloseUiSurface {
+                        surface: None,
+                        all: true,
+                    }),
+                    (Some(_), Some(true)) => Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "cannot specify both `surface` and `all: true`".into(),
+                    }),
+                    (None, None | Some(false)) => Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "must specify either `surface` or `all: true`".into(),
+                    }),
+                }
             }
             "close_center_view" => {
                 reject_unknown_keys(name, args, &[])?;
@@ -5471,6 +5512,13 @@ impl ControlCommand {
                 map.insert("surface".into(), target.surface.to_json());
                 if let Some(path) = &target.path {
                     map.insert("path".into(), JsonValue::String(path.clone()));
+                }
+            }
+            Self::CloseUiSurface { surface, all } => {
+                if *all {
+                    map.insert("all".into(), JsonValue::Bool(true));
+                } else if let Some(surface) = surface {
+                    map.insert("surface".into(), JsonValue::String(surface.clone()));
                 }
             }
             Self::RegisterWasmPanel {
@@ -11978,6 +12026,25 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             ),
         ),
         tool_descriptor(
+            "close_ui_surface",
+            "Close hosted owo-ui:// WebView surface(s), or close all UI surfaces/artifact tabs and hide GPUI windows without quitting.",
+            json_object_schema(
+                &[
+                    (
+                        "surface",
+                        SchemaType::Scalar("string"),
+                        "Optional UI surface slug (^[a-z0-9][a-z0-9_-]{0,31}$) to close; mutually exclusive with all=true",
+                    ),
+                    (
+                        "all",
+                        SchemaType::Scalar("boolean"),
+                        "When true, closes all hosted owo-ui:// WebViews, artifact tabs, secondary GPUI windows, and hides the main window without quitting",
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
             "close_center_view",
             "Close the active Center Stage artifact tab, or else the active owo ui webview Session (like Cmd+W).",
             json_object_schema(&[], &[]),
@@ -13524,7 +13591,23 @@ pub const MUX_ABILITY_CAPABILITIES: &[&str] = &[
     "config",
     "updates",
     "events",
+    "lifecycle",
 ];
+
+/// Validates an open-world UI surface identifier (`^[a-z0-9][a-z0-9_-]{0,31}$`) per `[LIFE-01]`.
+pub fn is_valid_ui_surface_id(surface: &str) -> bool {
+    let bytes = surface.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
 
 /// Builds the canonical `service/describe` response payload matching `owo-ctl/v1` `RegisterParams`
 /// so standalone `owo/mux/control.sock` fallback exposes the exact same `AbilityManifest`.
@@ -15155,6 +15238,47 @@ impl ControlServer for SimControlServer {
                     &self.effective_center_view(),
                 ))
             }
+            ControlCommand::CloseUiSurface { surface, all } => {
+                let target_ids: Vec<SessionId> = self
+                    .runtime
+                    .controller()
+                    .sessions()
+                    .iter()
+                    .filter(|session| {
+                        session.webview.as_ref().is_some_and(|target| {
+                            all || surface
+                                .as_deref()
+                                .is_some_and(|slug| target.surface.as_str() == slug)
+                        })
+                    })
+                    .map(|session| session.id)
+                    .collect();
+                let mut closed_count: u64 = 0;
+                for session_id in target_ids {
+                    self.runtime.close_session(session_id)?;
+                    closed_count += 1;
+                }
+                if all {
+                    let had_artifact = matches!(self.center_view, CenterStageView::Artifact { .. })
+                        || self.active_artifact.is_some()
+                        || self.active_wasm_id.is_some();
+                    self.center_view = CenterStageView::Terminal;
+                    self.active_artifact = None;
+                    self.active_wasm_id = None;
+                    if had_artifact {
+                        closed_count += 1;
+                    }
+                    // Simulated main GPUI window is hidden (never quits).
+                    closed_count += 1;
+                }
+                let mut out = BTreeMap::new();
+                out.insert(
+                    "closed_count".into(),
+                    JsonValue::Integer(i64::try_from(closed_count).unwrap_or(i64::MAX)),
+                );
+                out.insert("hidden".into(), JsonValue::Bool(all));
+                Ok(JsonValue::Object(out))
+            }
             ControlCommand::CloseCenterView => {
                 let had_active_view = match self.effective_center_view() {
                     CenterStageView::Terminal => false,
@@ -16535,6 +16659,8 @@ impl ControlServer for SimControlServer {
                 self.quit_requested = true;
                 let mut out = BTreeMap::new();
                 out.insert("quitting".into(), JsonValue::Bool(true));
+                out.insert("accepted".into(), JsonValue::Bool(true));
+                out.insert("exiting".into(), JsonValue::Bool(true));
                 Ok(JsonValue::Object(out))
             }
         }

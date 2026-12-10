@@ -306,7 +306,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 86);
+    assert_eq!(tool_names.len(), 87);
     for expected in [
         "owo_mux_get_state",
         "owo_mux_get_settings",
@@ -325,6 +325,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "owo_mux_open_artifact",
         "owo_mux_close_artifact",
         "owo_mux_open_ui_surface",
+        "owo_mux_close_ui_surface",
         "owo_mux_close_center_view",
         "owo_mux_register_wasm_panel",
         "owo_mux_reload_panel",
@@ -407,7 +408,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 114);
+    assert_eq!(opt_in_names.len(), 115);
     for orchestrate_tool in [
         "owo_mux_create_session",
         "owo_mux_dispatch_ticket",
@@ -9938,9 +9939,9 @@ fn mcp_action_parity_tool_catalog_and_ability_manifest_match_exact_counts()
         .and_then(JsonValue::as_array)
         .ok_or("missing manifest commands")?;
 
-    assert_eq!(default_tools.len(), 86);
-    assert_eq!(full_tools.len(), 114);
-    assert_eq!(manifest_cmds.len(), 118);
+    assert_eq!(default_tools.len(), 87);
+    assert_eq!(full_tools.len(), 115);
+    assert_eq!(manifest_cmds.len(), 119);
 
     assert_eq!(tool_tier_by_name("set_keep_alive_popover"), None);
     assert!(!full_tools.iter().any(|t| {
@@ -10711,5 +10712,140 @@ fn get_recent_logs_rpc_returns_log_path_error_count_and_lines()
             .is_some()
     );
     assert!(payload.get("lines").and_then(JsonValue::as_array).is_some());
+    Ok(())
+}
+
+#[test]
+fn lifecycle_capability_and_close_ui_surface_and_quit_parity() -> TestResult {
+    assert!(
+        owo_mux_core::MUX_ABILITY_CAPABILITIES.contains(&"lifecycle"),
+        "MUX_ABILITY_CAPABILITIES must advertise lifecycle per LIFE-01"
+    );
+    let described = owo_mux_core::build_service_describe_result("0.2.0", 42, "/tmp/mux.sock");
+    let caps: Vec<&str> = described
+        .get("capabilities")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing capabilities")?
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(caps.contains(&"lifecycle"));
+
+    let by_surface = ControlCommand::from_tool_call(
+        "close_ui_surface",
+        &json_args(&[("surface", JsonValue::String("speak".into()))]),
+    )?;
+    assert_eq!(
+        by_surface,
+        ControlCommand::CloseUiSurface {
+            surface: Some("speak".into()),
+            all: false,
+        }
+    );
+    assert_eq!(
+        ControlCommand::from_tool_call("close_ui_surface", &by_surface.to_wire_params())?,
+        by_surface
+    );
+
+    let close_all = ControlCommand::from_tool_call(
+        "close_ui_surface",
+        &json_args(&[("all", JsonValue::Bool(true))]),
+    )?;
+    assert_eq!(
+        close_all,
+        ControlCommand::CloseUiSurface {
+            surface: None,
+            all: true,
+        }
+    );
+    assert_eq!(
+        ControlCommand::from_tool_call("close_ui_surface", &close_all.to_wire_params())?,
+        close_all
+    );
+
+    // Fail-closed validation: empty, all=false, conflicting surface+all=true, invalid surface id.
+    for invalid in [
+        JsonValue::Object(BTreeMap::new()),
+        json_args(&[("all", JsonValue::Bool(false))]),
+        json_args(&[
+            ("surface", JsonValue::String("speak".into())),
+            ("all", JsonValue::Bool(true)),
+        ]),
+        json_args(&[("surface", JsonValue::String("Speak/Bad".into()))]),
+        json_args(&[("unknown", JsonValue::Bool(true))]),
+    ] {
+        assert!(
+            ControlCommand::from_tool_call("close_ui_surface", &invalid).is_err(),
+            "expected close_ui_surface to reject invalid args: {invalid:?}"
+        );
+    }
+
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
+
+    let _ = call_tool(
+        &mut server,
+        1,
+        "open_ui_surface",
+        json_args(&[("surface", JsonValue::String("speak".into()))]),
+    )?;
+    let _ = call_tool(
+        &mut server,
+        2,
+        "open_ui_surface",
+        json_args(&[("surface", JsonValue::String("mux".into()))]),
+    )?;
+
+    let closed_speak = extract_tool_payload(&call_tool(
+        &mut server,
+        3,
+        "close_ui_surface",
+        json_args(&[("surface", JsonValue::String("speak".into()))]),
+    )?)?;
+    assert_eq!(
+        closed_speak.get("closed_count").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        closed_speak.get("hidden").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert!(!server.backend().quit_requested());
+
+    let closed_all = extract_tool_payload(&call_tool(
+        &mut server,
+        4,
+        "close_ui_surface",
+        json_args(&[("all", JsonValue::Bool(true))]),
+    )?)?;
+    assert_eq!(
+        closed_all.get("closed_count").and_then(JsonValue::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        closed_all.get("hidden").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(!server.backend().quit_requested());
+
+    let quit_payload = extract_tool_payload(&call_tool(
+        &mut server,
+        5,
+        "quit",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        quit_payload.get("quitting").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        quit_payload.get("accepted").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        quit_payload.get("exiting").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(server.backend().quit_requested());
     Ok(())
 }
