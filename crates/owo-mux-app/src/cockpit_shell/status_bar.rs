@@ -2471,7 +2471,6 @@ impl CockpitShell {
             &pill.recommended_audit,
             pill.days_overdue,
         );
-        self.predictive_echo.rollback();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Err(err) = self
             .runtime

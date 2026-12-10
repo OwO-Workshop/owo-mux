@@ -5,6 +5,7 @@ use crate::terminal::{
     ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent, TerminalEvent,
     TerminalProgressState,
 };
+use crate::viewport_observer::{ViewportActivity, ViewportObserver};
 
 /// Capability response written back to the PTY when an agent probes OSC 7501 (`ESC ] 7501 ; ? ST`).
 pub const OSC_7501_CAPABILITY_RESPONSE: &[u8] =
@@ -58,146 +59,6 @@ const BASE64_DIGIT_OFFSET: u8 = 52;
 const BASE64_PLUS_VALUE: u8 = 62;
 /// Base64 sextet value for `/` and URL-safe `_`.
 const BASE64_SLASH_VALUE: u8 = 63;
-/// Unicode braille spinner frames rendered by coding-agent TUIs while actively working.
-const BRAILLE_SPINNER_CHARS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-/// Claude Code spinner frames leading its live `Verb… (Ns · …)` status row; `*` replaces `✳`/`✽` on Linux and Ghostty.
-const CLAUDE_SPINNER_GLYPHS: [char; 7] = ['·', '✢', '✳', '✶', '✻', '✽', '*'];
-/// Delimiters separating TUI statusline segments inside bottom viewport rows (`PROG-051`).
-const STATUS_SEGMENT_DELIMITERS: [char; 3] = ['│', '·', '•'];
-/// Leading active-status symbols stripped before matching `thinking…` / `working…` prefixes (`PROG-051`).
-const ACTIVE_STATUS_LEADING_SYMBOLS: [char; 18] = [
-    '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '·', '•', '✳', '✽', '✶', '✢', '✻', '●',
-];
-/// Case-insensitive interrupt hints rendered by coding-agent TUIs while an active turn is executing.
-const ACTIVE_INTERRUPT_HINTS: &[&str] = &[
-    "esc to interrupt",
-    "ctrl+c to interrupt",
-    "ctrl-c to interrupt",
-    "ctrl+c to stop",
-    "ctrl-c to stop",
-    "ctrl+c to cancel",
-    "ctrl-c to cancel",
-];
-/// Case-insensitive active status verbs rendered on live coding-agent progress rows (`PROG-051`).
-const ACTIVE_WORK_STATUS_VERBS: &[&str] = &[
-    "reading file",
-    "running command",
-    "writing file",
-    "editing file",
-];
-/// Ambiguous cancel hint treated as active work only when no interactive prompt cue appears in the tail rows (`PROG-051`).
-const ESC_TO_CANCEL_HINT: &str = "esc to cancel";
-/// Case-insensitive confirmation/selection/navigation cues distinguishing interactive dialogs from active work (`PROG-051`).
-const INTERACTIVE_PROMPT_CUES: &[&str] = &[
-    "enter to confirm",
-    "enter to select",
-    "enter to submit",
-    "enter to approve",
-    "tab to amend",
-    "tab amend",
-    "to navigate",
-    "↑/↓ navigate",
-    "↑↓ navigate",
-    "do you want to ",
-    "yes, run command",
-    "allow once",
-    "allow always",
-    "always allow",
-    "allow for this session",
-    "approve once",
-    "approve always",
-    "approve command",
-    "approve edit",
-    "y to approve",
-    "[a]pprove",
-    "yes, and don't ask again",
-    "(y/n)",
-    "[y/n]",
-    "[y/n/a]",
-    "(yes/no)",
-    "yes/no",
-];
-/// Prompt glyphs marking bare coding-agent input boxes (`>` / `›` / `❯` / `✨`) (`PROG-051`).
-const BARE_TUI_PROMPT_GLYPHS: [&str; 4] = [">", "›", "❯", "✨"];
-/// Numbered/selected approval choice prefixes distinguishing live option menus from prose (`PROG-051`).
-const INTERACTIVE_MENU_OPTION_PREFIXES: &[&str] = &[
-    "> 1. yes",
-    "❯ 1. yes",
-    "› 1. yes",
-    "> 1. approve",
-    "❯ 1. approve",
-    "› 1. approve",
-];
-/// Maximum non-empty content lines scanned upward from a bare TUI prompt when detecting an explicit error block (`PROG-051`).
-const MAX_ERROR_BLOCK_SCAN_LINES: usize = 6;
-/// Leading glyphs indicating a fresh non-error assistant turn that stops upward error-block scanning (`PROG-051`).
-const NON_ERROR_TURN_PREFIX_GLYPHS: [char; 6] = ['●', '•', '✓', '✔', '✦', '◆'];
-/// Explicit lowercased continuation prefixes belonging to a TUI error banner block (`PROG-051`).
-const ERROR_BLOCK_CONTINUATION_PREFIXES: &[&str] = &[
-    "full logs at:",
-    "logs at:",
-    "see logs:",
-    "error id:",
-    "request id:",
-    "trace id:",
-    "correlation id:",
-    "caused by:",
-];
-/// Lowercased error keywords qualifying a `⚠`-prefixed TUI banner as an explicit `ErrorPrompt` (`PROG-051`).
-const WARNING_BANNER_ERROR_KEYWORDS: &[&str] = &[
-    "error",
-    "quota reached",
-    "quota exceeded",
-    "rate limit",
-    "failed",
-    "timed out",
-    "timeout",
-];
-/// Cross glyphs introducing explicit TUI error banners (`PROG-051`).
-const CROSS_ERROR_GLYPHS: [char; 5] = ['✕', '✗', '✘', '✖', '❌'];
-/// Lowercased prefixes qualifying a cross-glyph (`✕` / `✗` / `❌`) banner as an explicit `ErrorPrompt` (`PROG-051`).
-const CROSS_BANNER_ERROR_PREFIXES: &[&str] = &[
-    "error:",
-    "error ",
-    "api error",
-    "fatal error",
-    "statusline error",
-    "request failed",
-    "command failed",
-    "connection failed",
-    "authentication failed",
-];
-/// Lowercased quota/rate-limit substrings qualifying a cross-glyph banner as an explicit `ErrorPrompt` (`PROG-051`).
-const CROSS_BANNER_ERROR_CONTAINS: &[&str] = &["quota reached", "quota exceeded", "rate limit"];
-/// Explicit un-glyphed lowercased prefixes starting a TUI error banner line (`PROG-051`).
-const EXPLICIT_ERROR_LINE_PREFIXES: &[&str] = &[
-    "error id:",
-    "fatal error:",
-    "api error:",
-    "statusline error:",
-    "command failed: exit status",
-    "rate limit exceeded",
-    "rate limit error",
-    "individual quota reached",
-];
-/// Exact lowercased un-glyphed headings matching a standalone TUI error banner line (`PROG-051`).
-const EXPLICIT_ERROR_LINE_EXACT: &[&str] = &["fatal error", "api error", "statusline error"];
-
-/// 4-way (+ `Unknown`) activity classification derived from bottom visible terminal rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ViewportActivity {
-    /// Active coding-agent execution (`● Agent(...)` tray rows, braille spinner, interrupt hints, or active status verbs).
-    ActiveWork,
-    /// Explicit interactive permission/choice UI or an unanswered question directly above a bare input prompt.
-    InteractivePrompt,
-    /// Explicit TUI error banner (statusline, quota, API, or fatal error block) directly above a bare input prompt.
-    ErrorPrompt,
-    /// Calm bare input box (`>` / `›` / `❯` or shell prompt) with zero active work and no interactive or error prompt.
-    IdlePrompt,
-    /// Tail rows do not match a recognizable active work, interactive prompt, error prompt, or idle prompt pattern.
-    #[default]
-    Unknown,
-}
 
 /// Byte-level state machine for `OscSignalScanner` across chunk boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -785,8 +646,6 @@ pub struct SessionStateDetector {
     /// `true` when Layer 3 silence debounce settled an `Unknown` viewport to `Stopped`, allowing small resumed output bursts to wake back to `Running`.
     settled_from_silence: bool,
     had_work: bool,
-    /// `true` when the current `SessionStatus::Error` originated from a visible `ViewportActivity::ErrorPrompt` banner.
-    error_from_viewport: bool,
     last_liveness: Option<SessionProcessLiveness>,
     last_output_ms: Option<u64>,
     idle_prompt_since_ms: Option<u64>,
@@ -814,7 +673,6 @@ impl SessionStateDetector {
             shell_at_prompt: false,
             settled_from_silence: false,
             had_work: false,
-            error_from_viewport: false,
             last_liveness: None,
             last_output_ms: None,
             idle_prompt_since_ms: None,
@@ -850,70 +708,9 @@ impl SessionStateDetector {
         self.status == SessionStatus::Running && self.awaiting_post_enter_burst && in_grace
     }
 
-    /// Classifies bottom visible terminal rows into `ActiveWork`, `InteractivePrompt`, `ErrorPrompt`, `IdlePrompt`, or `Unknown`.
-    ///
-    /// Scans bottom-up so the lowest (most recent) active work or permission UI takes precedence over
-    /// older answered prompts, requires `"esc to cancel"` to appear without any interactive prompt cue,
-    /// promotes a direct trailing `?` question immediately above a bare input box when no work is active,
-    /// and flags explicit TUI error blocks directly above a bare TUI input prompt as `ErrorPrompt`.
+    /// Classifies bottom visible terminal rows via `ViewportObserver::classify_activity`.
     pub fn classify_viewport_activity(lines: &[String]) -> ViewportActivity {
-        let mut saw_esc_to_cancel = false;
-        let mut bare_prompt_index: Option<usize> = None;
-
-        for (index, line) in lines.iter().enumerate().rev() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            if line_has_interactive_prompt_cue(&lower) {
-                return ViewportActivity::InteractivePrompt;
-            }
-            if crate::telemetry::is_agy_subagent_tray_line(trimmed)
-                || ACTIVE_INTERRUPT_HINTS
-                    .iter()
-                    .any(|hint| lower.contains(hint))
-                || line_has_braille_spinner(trimmed)
-                || line_is_claude_spinner_row(trimmed)
-                || line_has_active_work_status(&lower)
-            {
-                return ViewportActivity::ActiveWork;
-            }
-            if lower.contains(ESC_TO_CANCEL_HINT) {
-                saw_esc_to_cancel = true;
-            }
-            if bare_prompt_index.is_none()
-                && (is_tui_input_prompt_line(lines, index) || is_bare_shell_prompt_line(trimmed))
-            {
-                bare_prompt_index = Some(index);
-            }
-        }
-
-        if saw_esc_to_cancel {
-            return ViewportActivity::ActiveWork;
-        }
-
-        if let Some(prompt_index) = bare_prompt_index {
-            if is_tui_input_prompt_line(lines, prompt_index) {
-                let above_lines = &lines[..prompt_index];
-                if let Some(above_line) = above_lines
-                    .iter()
-                    .rev()
-                    .map(|line| line.trim())
-                    .find(|trimmed| !trimmed.is_empty() && !is_divider_or_border_line(trimmed))
-                    && line_is_direct_question(above_line)
-                    && !line_is_explicit_tui_error(above_line)
-                {
-                    return ViewportActivity::InteractivePrompt;
-                }
-                if has_error_block_above_prompt(above_lines) {
-                    return ViewportActivity::ErrorPrompt;
-                }
-            }
-            return ViewportActivity::IdlePrompt;
-        }
-
-        ViewportActivity::Unknown
+        ViewportObserver::classify_activity(lines)
     }
 
     /// Returns `true` when bottom visible viewport rows display an active working/thinking/interrupt indicator
@@ -954,11 +751,10 @@ impl SessionStateDetector {
             self.shell_at_prompt = false;
             self.last_output_ms = Some(now_ms);
             self.suppress_redraw_output_until_ms = None;
-            if (self.status != SessionStatus::Error || self.error_from_viewport)
+            if self.status != SessionStatus::Error
                 && !self.explicitly_blocked
                 && !self.is_viewport_interactive_prompt()
             {
-                self.error_from_viewport = false;
                 self.status = SessionStatus::Running;
             }
         } else if was_active {
@@ -968,16 +764,12 @@ impl SessionStateDetector {
                 && !self.explicitly_blocked
             {
                 self.finish_cleanly();
-            } else if !self.is_layer1_status_owned() && !self.explicitly_blocked {
-                match self.viewport_activity {
-                    ViewportActivity::IdlePrompt if self.status == SessionStatus::Running => {
-                        self.idle_prompt_since_ms = Some(now_ms);
-                    }
-                    ViewportActivity::ErrorPrompt if !self.in_idle_enter_grace(now_ms) => {
-                        self.apply_viewport_error_prompt();
-                    }
-                    _ => {}
-                }
+            } else if !self.is_layer1_status_owned()
+                && !self.explicitly_blocked
+                && self.viewport_activity == ViewportActivity::IdlePrompt
+                && self.status == SessionStatus::Running
+            {
+                self.idle_prompt_since_ms = Some(now_ms);
             }
         }
 
@@ -1013,11 +805,10 @@ impl SessionStateDetector {
                 self.shell_at_prompt = false;
                 self.last_output_ms = Some(now_ms);
                 self.suppress_redraw_output_until_ms = None;
-                if (self.status != SessionStatus::Error || self.error_from_viewport)
+                if self.status != SessionStatus::Error
                     && !self.explicitly_blocked
                     && !self.is_layer1_status_owned()
                 {
-                    self.error_from_viewport = false;
                     self.status = SessionStatus::Running;
                 }
             }
@@ -1029,21 +820,8 @@ impl SessionStateDetector {
                 self.enter_grace_until_ms = None;
                 let layer1_working =
                     self.is_layer1_status_owned() && self.status == SessionStatus::Running;
-                if (self.status != SessionStatus::Error || self.error_from_viewport)
-                    && !layer1_working
-                {
-                    self.error_from_viewport = false;
+                if self.status != SessionStatus::Error && !layer1_working {
                     self.status = SessionStatus::NeedsAttention;
-                }
-            }
-            ViewportActivity::ErrorPrompt => {
-                self.settled_from_silence = false;
-                self.idle_prompt_since_ms = None;
-                self.awaiting_post_enter_burst = false;
-                let layer1_working =
-                    self.is_layer1_status_owned() && self.status == SessionStatus::Running;
-                if !self.active_subagents && !layer1_working && !self.in_idle_enter_grace(now_ms) {
-                    self.apply_viewport_error_prompt();
                 }
             }
             ViewportActivity::IdlePrompt => {
@@ -1052,9 +830,7 @@ impl SessionStateDetector {
                     self.last_output_ms = Some(now_ms);
                 }
                 if !self.is_layer1_status_owned() && !self.explicitly_blocked {
-                    if (self.error_from_viewport && self.status == SessionStatus::Error)
-                        || (was_interactive && self.status == SessionStatus::NeedsAttention)
-                    {
+                    if was_interactive && self.status == SessionStatus::NeedsAttention {
                         self.finish_cleanly();
                     } else if self.status == SessionStatus::Running
                         && !self.has_active_work_signal()
@@ -1225,7 +1001,6 @@ impl SessionStateDetector {
             self.had_work = true;
             self.settled_from_silence = false;
             self.shell_at_prompt = false;
-            self.error_from_viewport = false;
             self.clear_attention_for_work(true);
             self.status = SessionStatus::Running;
         } else if self.status == SessionStatus::NeedsAttention && !self.osc7501_active {
@@ -1257,7 +1032,6 @@ impl SessionStateDetector {
                 self.had_work = true;
                 self.settled_from_silence = false;
                 self.idle_prompt_since_ms = None;
-                self.error_from_viewport = false;
                 self.shell_at_prompt = false;
                 self.last_output_ms = Some(now_ms);
                 if !self.is_layer1_status_owned() && self.status != SessionStatus::NeedsAttention {
@@ -1290,7 +1064,6 @@ impl SessionStateDetector {
                 self.enter_grace_until_ms = None;
                 self.idle_enter_grace_until_ms = None;
                 self.idle_prompt_since_ms = None;
-                self.error_from_viewport = false;
                 self.awaiting_post_enter_burst = false;
                 self.suppress_redraw_output_until_ms = None;
                 self.settled_from_silence = false;
@@ -1322,7 +1095,6 @@ impl SessionStateDetector {
         self.shell_at_prompt = false;
         self.settled_from_silence = false;
         self.had_work = false;
-        self.error_from_viewport = false;
         self.idle_prompt_since_ms = None;
         self.enter_grace_until_ms = None;
         self.idle_enter_grace_until_ms = None;
@@ -1341,7 +1113,6 @@ impl SessionStateDetector {
         self.viewport_activity = ViewportActivity::Unknown;
         self.pending_completion_on_subagents_idle = false;
         self.settled_from_silence = false;
-        self.error_from_viewport = false;
         self.idle_prompt_since_ms = None;
         self.idle_enter_grace_until_ms = None;
         self.awaiting_post_enter_burst = false;
@@ -1404,7 +1175,6 @@ impl SessionStateDetector {
                     None => settle_deadline,
                 })
             }
-            ViewportActivity::ErrorPrompt => self.idle_enter_grace_until_ms,
             ViewportActivity::ActiveWork => None,
             ViewportActivity::InteractivePrompt | ViewportActivity::Unknown => {
                 if !self.had_work {
@@ -1440,12 +1210,6 @@ impl SessionStateDetector {
         match self.viewport_activity {
             ViewportActivity::IdlePrompt => {
                 self.maybe_settle_idle_prompt(now_ms);
-                return self.status;
-            }
-            ViewportActivity::ErrorPrompt => {
-                if !self.in_idle_enter_grace(now_ms) {
-                    self.apply_viewport_error_prompt();
-                }
                 return self.status;
             }
             ViewportActivity::ActiveWork => return self.status,
@@ -1491,12 +1255,9 @@ impl SessionStateDetector {
         matches!(self.viewport_activity, ViewportActivity::InteractivePrompt)
     }
 
-    /// Returns `true` when bottom visible viewport rows currently show a calm `IdlePrompt` or `ErrorPrompt`.
+    /// Returns `true` when bottom visible viewport rows currently show a calm `IdlePrompt`.
     const fn is_viewport_calm_prompt(&self) -> bool {
-        matches!(
-            self.viewport_activity,
-            ViewportActivity::IdlePrompt | ViewportActivity::ErrorPrompt
-        )
+        matches!(self.viewport_activity, ViewportActivity::IdlePrompt)
     }
 
     /// Returns `true` when `now_ms` falls inside the short post-Enter grace window for calm prompt viewports.
@@ -1525,29 +1286,15 @@ impl SessionStateDetector {
         self.finish_cleanly();
     }
 
-    /// Applies `SessionStatus::Error` sourced from a visible `ViewportActivity::ErrorPrompt` banner (`RULE-027`).
-    fn apply_viewport_error_prompt(&mut self) {
-        self.had_work = false;
-        self.settled_from_silence = false;
-        self.awaiting_post_enter_burst = false;
-        self.idle_prompt_since_ms = None;
-        self.idle_enter_grace_until_ms = None;
-        self.error_from_viewport = true;
-        self.status = SessionStatus::Error;
-    }
-
     /// Clears stale attention/progress flags when active work resumes, optionally releasing non-running OSC 7501 ownership.
     fn clear_attention_for_work(&mut self, clear_osc7501_if_not_running: bool) {
         self.settled_from_silence = false;
         self.progress_active = false;
         self.explicitly_blocked = false;
         self.pending_completion_on_subagents_idle = false;
-        self.error_from_viewport = false;
         if matches!(
             self.viewport_activity,
-            ViewportActivity::InteractivePrompt
-                | ViewportActivity::ErrorPrompt
-                | ViewportActivity::IdlePrompt
+            ViewportActivity::InteractivePrompt | ViewportActivity::IdlePrompt
         ) {
             self.viewport_activity = ViewportActivity::Unknown;
         }
@@ -1563,7 +1310,6 @@ impl SessionStateDetector {
     fn apply_program_status(&mut self, event: &ProgramStatusEvent, now_ms: u64) {
         self.idle_prompt_since_ms = None;
         self.idle_enter_grace_until_ms = None;
-        self.error_from_viewport = false;
         self.settled_from_silence = false;
         match event.state {
             ProgramStatusState::Working => {
@@ -1630,7 +1376,6 @@ impl SessionStateDetector {
     fn apply_progress_report(&mut self, state: TerminalProgressState, now_ms: u64) {
         self.idle_prompt_since_ms = None;
         self.idle_enter_grace_until_ms = None;
-        self.error_from_viewport = false;
         self.settled_from_silence = false;
         match state {
             TerminalProgressState::Set | TerminalProgressState::Indeterminate => {
@@ -1691,7 +1436,6 @@ impl SessionStateDetector {
                 self.shell_at_prompt = false;
                 self.settled_from_silence = false;
                 self.had_work = true;
-                self.error_from_viewport = false;
                 self.idle_prompt_since_ms = None;
                 self.idle_enter_grace_until_ms = None;
                 self.last_output_ms = Some(now_ms);
@@ -1709,7 +1453,6 @@ impl SessionStateDetector {
                 self.enter_grace_until_ms = None;
                 self.idle_enter_grace_until_ms = None;
                 self.idle_prompt_since_ms = None;
-                self.error_from_viewport = false;
                 self.settled_from_silence = false;
                 if exit_code.is_some_and(|code| code != 0) {
                     self.had_work = false;
@@ -1728,7 +1471,6 @@ impl SessionStateDetector {
     fn finish_cleanly(&mut self) {
         self.had_work = false;
         self.settled_from_silence = false;
-        self.error_from_viewport = false;
         self.idle_prompt_since_ms = None;
         self.idle_enter_grace_until_ms = None;
         self.awaiting_post_enter_burst = false;
@@ -1736,333 +1478,3 @@ impl SessionStateDetector {
     }
 }
 
-/// Returns `true` when `lower` matches an explicit interactive permission, confirmation, or menu cue.
-fn line_has_interactive_prompt_cue(lower: &str) -> bool {
-    INTERACTIVE_PROMPT_CUES
-        .iter()
-        .any(|cue| lower.contains(cue))
-        || INTERACTIVE_MENU_OPTION_PREFIXES
-            .iter()
-            .any(|prefix| lower.starts_with(prefix))
-}
-
-/// Returns `true` when `trimmed` is a bare coding-agent input box (`>`, `›`, or `❯`, optionally inside box borders).
-fn is_bare_tui_prompt_line(trimmed: &str) -> bool {
-    let inner = trimmed.trim_matches(['│', '┃']).trim();
-    BARE_TUI_PROMPT_GLYPHS.contains(&inner)
-}
-
-/// Returns `true` when `lines[index]` is a coding-agent input box: a bare prompt glyph, one holding a
-/// placeholder or unsent draft (`❯ Try "…"`) between horizontal rules (as Claude Code draws it), or a
-/// borderless Codex composer (`› <placeholder or draft>`) directly above a Codex statusline row. A multi-line
-/// or wrapped draft's indented continuation rows sit between the prompt row and the closing rule or statusline.
-/// shortcut: a draft taller than the 14-row footer tail pushes its `❯` row out of view and reads Unknown; key on the closing rule and footer if that matters.
-/// Rules are only the heavy box glyphs Claude draws, so ASCII `---` around a `> quote` never reads as an input box.
-fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {
-    let Some(trimmed) = lines.get(index).map(|line| line.trim()) else {
-        return false;
-    };
-    if is_bare_tui_prompt_line(trimmed) {
-        return true;
-    }
-    let holds_text = BARE_TUI_PROMPT_GLYPHS.iter().any(|glyph| {
-        trimmed
-            .strip_prefix(glyph)
-            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-    });
-    let is_rule = |line: Option<&String>| {
-        line.is_some_and(|line| line.trim().chars().all(|ch| matches!(ch, '─' | '━' | '═')))
-    };
-    let has_content = |line: &&String| !line.trim().is_empty();
-    let ends_draft = |line: &&String| has_content(line) && !line.starts_with(char::is_whitespace);
-    if holds_text
-        && is_rule(lines[..index].iter().rev().find(has_content))
-        && is_rule(lines[index + 1..].iter().find(ends_draft))
-    {
-        return true;
-    }
-    if trimmed
-        .strip_prefix('›')
-        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        && has_agent_statusline_below(&lines[index + 1..], crate::agent_detect::DetectedAgentKind::Codex)
-    {
-        return true;
-    }
-    trimmed
-        .strip_prefix('✨')
-        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        && has_agent_statusline_below(&lines[index + 1..], crate::agent_detect::DetectedAgentKind::Kimi)
-}
-
-/// Returns `true` when `line` is a statusline row matching `expected_agent` (`is_statusline_row` + footer token).
-fn is_agent_statusline_row(line: &str, expected_agent: crate::agent_detect::DetectedAgentKind) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    crate::telemetry::is_statusline_row(&lower, &[])
-        && crate::agent_detect::classify_statusline_footer_line(&lower) == Some(expected_agent)
-}
-
-/// Returns `true` when a statusline row for `expected_agent` appears below a borderless composer without
-/// intervening non-indented prose rows (allowing blank lines, wrapped continuations, and `?` shortcut hints).
-fn has_agent_statusline_below(
-    below: &[String],
-    expected_agent: crate::agent_detect::DetectedAgentKind,
-) -> bool {
-    for line in below {
-        if is_agent_statusline_row(line, expected_agent) {
-            return true;
-        }
-        let trimmed = line.trim();
-        if !trimmed.is_empty()
-            && !line.starts_with(char::is_whitespace)
-            && !trimmed.starts_with('?')
-        {
-            return false;
-        }
-    }
-    false
-}
-
-/// Returns `true` when `trimmed` is an idle POSIX shell prompt ending with `%` or `$`.
-fn is_bare_shell_prompt_line(trimmed: &str) -> bool {
-    if matches!(trimmed, "$" | "%") {
-        return true;
-    }
-    (trimmed.ends_with(" %") || trimmed.ends_with(" $"))
-        && !trimmed.contains('│')
-        && (trimmed.contains('@') || trimmed.contains('~') || trimmed.contains('/'))
-}
-
-/// Returns `true` when `trimmed` consists solely of horizontal rule / box-drawing chrome and whitespace.
-fn is_divider_or_border_line(trimmed: &str) -> bool {
-    !trimmed.is_empty()
-        && trimmed.chars().all(|ch| {
-            ch.is_whitespace()
-                || matches!(
-                    ch,
-                    '─' | '━'
-                        | '═'
-                        | '-'
-                        | '_'
-                        | '╭'
-                        | '╮'
-                        | '╰'
-                        | '╯'
-                        | '┌'
-                        | '┐'
-                        | '└'
-                        | '┘'
-                        | '├'
-                        | '┤'
-                        | '┬'
-                        | '┴'
-                        | '┼'
-                        | '│'
-                        | '┃'
-                )
-        })
-}
-
-/// Returns `true` when `trimmed` is a direct prose question ending with `?` above an input prompt.
-fn line_is_direct_question(trimmed: &str) -> bool {
-    trimmed.ends_with('?') && !trimmed.contains('│') && trimmed.chars().any(char::is_alphabetic)
-}
-
-/// Strips vertical box borders and leading `⎿` continuation glyphs from a candidate TUI error line (`RULE-027`).
-fn strip_error_line_decorations(trimmed: &str) -> &str {
-    trimmed
-        .trim_matches(['│', '┃'])
-        .trim()
-        .trim_start_matches('⎿')
-        .trim()
-}
-
-/// Returns `true` when `trimmed` starts with a fresh non-error assistant turn bullet or completion glyph.
-fn line_starts_non_error_turn(trimmed: &str) -> bool {
-    trimmed
-        .chars()
-        .next()
-        .is_some_and(|ch| NON_ERROR_TURN_PREFIX_GLYPHS.contains(&ch))
-}
-
-/// Returns `true` when `raw_line` / `trimmed` is an indented or labelled continuation inside a TUI error block.
-fn is_error_block_continuation_line(raw_line: &str, trimmed: &str) -> bool {
-    if trimmed.starts_with('⎿') {
-        return true;
-    }
-    let cleaned = strip_error_line_decorations(trimmed);
-    let lower = cleaned.to_ascii_lowercase();
-    if ERROR_BLOCK_CONTINUATION_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-    {
-        return true;
-    }
-    (raw_line.starts_with(' ') || raw_line.starts_with('\t'))
-        && !cleaned.starts_with("- ")
-        && !cleaned.starts_with("* ")
-}
-
-/// Returns `true` when `trimmed` matches an explicit TUI error banner line without false-positiving on normal prose.
-fn line_is_explicit_tui_error(trimmed: &str) -> bool {
-    let cleaned = strip_error_line_decorations(trimmed);
-    if cleaned.is_empty() {
-        return false;
-    }
-    let lower = cleaned.to_ascii_lowercase();
-
-    if let Some(after_warn) = lower.strip_prefix('⚠') {
-        let rest = after_warn.trim_start_matches('\u{fe0f}').trim_start();
-        return !rest.contains("0 error")
-            && WARNING_BANNER_ERROR_KEYWORDS
-                .iter()
-                .any(|keyword| rest.contains(keyword));
-    }
-
-    if let Some(first_ch) = cleaned.chars().next()
-        && CROSS_ERROR_GLYPHS.contains(&first_ch)
-    {
-        let rest = lower
-            .trim_start_matches(|ch: char| CROSS_ERROR_GLYPHS.contains(&ch) || ch == '\u{fe0f}')
-            .trim_start();
-        return rest == "error"
-            || CROSS_BANNER_ERROR_PREFIXES
-                .iter()
-                .any(|prefix| rest.starts_with(prefix))
-            || CROSS_BANNER_ERROR_CONTAINS
-                .iter()
-                .any(|needle| rest.contains(needle));
-    }
-
-    EXPLICIT_ERROR_LINE_EXACT.contains(&lower.as_str())
-        || EXPLICIT_ERROR_LINE_PREFIXES
-            .iter()
-            .any(|prefix| lower.starts_with(prefix))
-        || lower.contains(": command failed: exit status")
-}
-
-/// Returns `true` when the block immediately above a bare TUI input prompt is an explicit TUI error banner.
-fn has_error_block_above_prompt(lines_above: &[String]) -> bool {
-    let mut scanned_content_lines = 0usize;
-    let mut all_seen_are_continuations = true;
-
-    for raw_line in lines_above.iter().rev() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            if scanned_content_lines > 0 && !all_seen_are_continuations {
-                break;
-            }
-            continue;
-        }
-        if is_divider_or_border_line(trimmed) {
-            if scanned_content_lines > 0 {
-                break;
-            }
-            continue;
-        }
-
-        if line_is_explicit_tui_error(trimmed) {
-            return true;
-        }
-        if line_starts_non_error_turn(trimmed) {
-            break;
-        }
-
-        scanned_content_lines += 1;
-        if !is_error_block_continuation_line(raw_line, trimmed) {
-            all_seen_are_continuations = false;
-        }
-        if scanned_content_lines >= MAX_ERROR_BLOCK_SCAN_LINES {
-            break;
-        }
-    }
-
-    false
-}
-
-/// Returns `true` when any status segment in `trimmed` begins with a Unicode braille spinner frame.
-fn line_has_braille_spinner(trimmed: &str) -> bool {
-    trimmed.split(STATUS_SEGMENT_DELIMITERS).any(|segment| {
-        let cleaned = segment.trim_start().trim_start_matches(['[', '(']);
-        cleaned
-            .chars()
-            .next()
-            .is_some_and(|ch| BRAILLE_SPINNER_CHARS.contains(&ch))
-    })
-}
-
-/// Returns `true` for Claude Code's live spinner row (`✢ Embellishing… (2s · …)` or multi-word/hyphenated
-/// `✢ Auto-compacting… (4s · …)`), the only work cue left once a queued draft in the input box hides the footer's
-/// `esc to interrupt`.
-fn line_is_claude_spinner_row(trimmed: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix(CLAUDE_SPINNER_GLYPHS) else {
-        return false;
-    };
-    let Some((raw_verb, timer)) = rest.trim_start().split_once("\u{2026} (") else {
-        return false;
-    };
-    let verb = raw_verb.trim();
-    !verb.is_empty()
-        && verb.len() <= 64
-        && verb.chars().any(char::is_alphabetic)
-        && verb
-            .chars()
-            .all(|ch| ch.is_alphabetic() || matches!(ch, ' ' | '-' | '\'' | '\u{2019}'))
-        && timer.starts_with(|ch: char| ch.is_ascii_digit())
-        && timer
-            .trim_start_matches(|ch: char| ch.is_ascii_digit())
-            .starts_with(['s', 'm', 'h'])
-}
-
-/// Returns `true` when `lower` contains an active coding-agent `thinking…` / `working…` / timed `working (` / active verb indicator.
-fn line_has_active_work_status(lower: &str) -> bool {
-    if lower.contains("· thinking)") || lower.contains("(thinking)") {
-        return true;
-    }
-    lower.split(STATUS_SEGMENT_DELIMITERS).any(|segment| {
-        let raw_trimmed = segment.trim();
-        let had_leading_symbol = raw_trimmed
-            .chars()
-            .next()
-            .is_some_and(|ch| ACTIVE_STATUS_LEADING_SYMBOLS.contains(&ch));
-        let cleaned = raw_trimmed
-            .trim_start_matches(|ch: char| {
-                ch.is_whitespace() || ACTIVE_STATUS_LEADING_SYMBOLS.contains(&ch)
-            })
-            .trim_start();
-        let ellipsis_rest = cleaned
-            .strip_prefix("thinking\u{2026}")
-            .or_else(|| cleaned.strip_prefix("thinking..."))
-            .or_else(|| cleaned.strip_prefix("working\u{2026}"))
-            .or_else(|| cleaned.strip_prefix("working..."));
-        if let Some(rest) = ellipsis_rest {
-            let trimmed_rest = rest.trim_start();
-            return trimmed_rest.is_empty() || trimmed_rest.starts_with('(');
-        }
-        let timed_paren_rest = cleaned
-            .strip_prefix("working (")
-            .or_else(|| cleaned.strip_prefix("thinking ("));
-        if timed_paren_rest
-            .and_then(|rest| rest.as_bytes().first())
-            .is_some_and(u8::is_ascii_digit)
-        {
-            return true;
-        }
-        ACTIVE_WORK_STATUS_VERBS.iter().any(|verb| {
-            let Some(rest) = cleaned.strip_prefix(verb) else {
-                return false;
-            };
-            let rest_trimmed = rest.trim_start();
-            if rest_trimmed.is_empty()
-                || rest_trimmed.starts_with('\u{2026}')
-                || rest_trimmed.starts_with("...")
-            {
-                return true;
-            }
-            had_leading_symbol && (rest.starts_with(' ') || rest.starts_with(':'))
-        })
-    })
-}

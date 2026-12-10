@@ -1800,36 +1800,6 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
         ));
     }
 
-    assert!(is_selection_delete_key(&TerminalKeyInput {
-        key: "backspace".into(),
-        key_char: None,
-        modifiers: key_modifiers(false, false, false, false),
-    }));
-    assert!(is_selection_delete_key(&TerminalKeyInput {
-        key: "delete".into(),
-        key_char: None,
-        modifiers: key_modifiers(false, false, false, false),
-    }));
-    for (key, mods) in [
-        ("backspace", key_modifiers(true, false, false, false)),
-        ("backspace", key_modifiers(false, true, false, false)),
-        ("backspace", key_modifiers(false, false, true, false)),
-        ("backspace", key_modifiers(false, false, false, true)),
-        ("delete", key_modifiers(true, false, false, false)),
-        ("delete", key_modifiers(false, false, false, true)),
-        ("a", key_modifiers(false, false, false, false)),
-        ("x", key_modifiers(true, false, false, false)),
-    ] {
-        assert!(
-            !is_selection_delete_key(&TerminalKeyInput {
-                key: key.into(),
-                key_char: None,
-                modifiers: mods,
-            }),
-            "unexpected selection-delete trigger for {key} {mods:?}"
-        );
-    }
-
     assert_eq!(
         resolve_plain_command_shortcut("n", key_modifiers(true, true, false, false)),
         None

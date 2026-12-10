@@ -924,7 +924,6 @@ impl CockpitShell {
                     match self.runtime.resize_viewport(target_size) {
                         Ok(()) => {
                             if target_size != previous_size {
-                                self.predictive_echo.rollback();
                                 let had_menu = pane_entity.update(cx, |pane, _| {
                                     let had_menu = pane.selection.dismiss_context_menu();
                                     pane.selection.clear();
@@ -1065,16 +1064,6 @@ impl CockpitShell {
             });
             (snapshot, selection, smooth_scroll)
         });
-        let snapshot = if role == TerminalPaneRole::Center {
-            let now_ms = self.elapsed_ms();
-            snapshot.map(|real| {
-                self.predictive_echo
-                    .reconcile(Some(session_id), &real, now_ms);
-                self.predictive_echo.overlay(Some(session_id), real)
-            })
-        } else {
-            snapshot
-        };
         TerminalPanePrepaint {
             cell_width,
             session_id: Some(session_id),
@@ -1094,7 +1083,6 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        self.runtime.cancel_pending_prompt_edits();
         let Some(session_id) = self.pane_session_id(role) else {
             return;
         };

@@ -776,17 +776,27 @@ fn ghostty_tail_visible_lines_reads_bottom_rows_and_preserves_snapshot() -> Resu
     let size = TerminalSize::new(80, 12, 8, 16)?;
     let mut terminal = GhosttyTerminalBackend::new(size)?;
 
-    assert_eq!(terminal.tail_visible_lines(0)?, Vec::<String>::new());
-    assert_eq!(terminal.tail_visible_lines(8)?, Vec::<String>::new());
+    let empty_snap = terminal.snapshot_shared()?;
+    assert_eq!(
+        owo_mux_core::ViewportObserver::tail_visible_lines(&empty_snap, 0),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        owo_mux_core::ViewportObserver::tail_visible_lines(&empty_snap, 8),
+        Vec::<String>::new()
+    );
+    drop(empty_snap);
 
     terminal.feed_bytes(b"line 0\r\nopus \xe2\x94\x82 ctx 27% \xe2\x94\x82 2 subagents")?;
+    let snap1 = terminal.snapshot_shared()?;
     assert_eq!(
-        terminal.tail_visible_lines(4)?,
+        owo_mux_core::ViewportObserver::tail_visible_lines(&snap1, 4),
         vec![
             "line 0".to_string(),
             "opus │ ctx 27% │ 2 subagents".to_string(),
         ]
     );
+    drop(snap1);
 
     let mut partial_terminal = GhosttyTerminalBackend::new(size)?;
     let mut partial_payload = String::new();
@@ -797,8 +807,9 @@ fn ghostty_tail_visible_lines_reads_bottom_rows_and_preserves_snapshot() -> Resu
         partial_payload.push_str(&format!("partial-{idx:02}"));
     }
     partial_terminal.feed_bytes(partial_payload.as_bytes())?;
+    let partial_snap = partial_terminal.snapshot_shared()?;
     assert_eq!(
-        partial_terminal.tail_visible_lines(4)?,
+        owo_mux_core::ViewportObserver::tail_visible_lines(&partial_snap, 4),
         vec![
             "partial-06".to_string(),
             "partial-07".to_string(),
@@ -814,7 +825,9 @@ fn ghostty_tail_visible_lines_reads_bottom_rows_and_preserves_snapshot() -> Resu
     scroll_payload.push_str("footer ctx 64%");
     terminal.feed_bytes(scroll_payload.as_bytes())?;
 
-    let tail = terminal.tail_visible_lines(4)?;
+    let scrolled_snap = terminal.snapshot_shared()?;
+    let tail = owo_mux_core::ViewportObserver::tail_visible_lines(&scrolled_snap, 4);
+    drop(scrolled_snap);
     assert_eq!(
         tail,
         vec![

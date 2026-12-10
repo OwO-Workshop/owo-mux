@@ -184,7 +184,6 @@ use crate::panels::{
 use crate::panels::{DRAG_AUTOSCROLL_INTERVAL, DragAutoscrollTick, viewport_moved_without_wheel};
 use crate::panels::{DragAutoscroll, DragAutoscrollTick as PaneDragAutoscrollTick};
 use crate::persistence_worker::PersistenceWorker;
-use crate::predictive_echo::{PredictionGate, PredictiveEcho};
 use crate::remote_artifact::{
     FetchedRemoteArtifact, RemoteArtifactCache, RemoteArtifactError, RemoteArtifactExistence,
     RemoteArtifactFetchTracker, RemoteArtifactRequest, build_remote_artifact_fetch_command,
@@ -640,8 +639,6 @@ pub struct CockpitShell {
     mouse_hidden_while_typing: bool,
     /// `true` while the previous frame preserved a native `WKWebView` OS cursor via `set_window_cursor_style`, so the first GPUI `MouseMoveEvent` after leaving the WebView triggers a refresh.
     webview_cursor_preserved: bool,
-    /// Dimmed typed characters awaiting a slow remote echo (`terminal.predictive_echo`).
-    pub(crate) predictive_echo: PredictiveEcho,
     /// Active inline rename editor state for a Sidebar Session row or Folder header, if any.
     sidebar_rename: Option<InlineSidebarRename>,
     /// Current 2-state display mode of the Left Sessions Sidebar (`Expanded` or `Condensed`).
@@ -1251,10 +1248,6 @@ impl CockpitShell {
         } else {
             with_cursor_blink
         };
-        let with_predictive_echo = self
-            .predictive_echo
-            .deadline_ms()
-            .map_or(with_adopted_pid, |deadline| with_adopted_pid.min(deadline));
         match debug_hud_next_deadline_ms(
             self.app_settings.debug_mode,
             self.debug_hud_open,
@@ -1264,9 +1257,9 @@ impl CockpitShell {
         ) {
             Some(fallback_deadline) => {
                 let hud_deadline = self.debug_hud_next_refresh_ms.unwrap_or(fallback_deadline);
-                with_predictive_echo.min(hud_deadline)
+                with_adopted_pid.min(hud_deadline)
             }
-            None => with_predictive_echo,
+            None => with_adopted_pid,
         }
     }
 
@@ -1462,10 +1455,6 @@ impl CockpitShell {
             dirty_mask.union(self.tick_pane_cursor_blink(TerminalPaneRole::Center, now_ms, cx));
         dirty_mask =
             dirty_mask.union(self.tick_pane_cursor_blink(TerminalPaneRole::Helper, now_ms, cx));
-
-        if self.predictive_echo.expire_due(now_ms) {
-            dirty_mask = dirty_mask.union(PanelDirtyMask::TERMINAL);
-        }
 
         if self.has_pid_tracked_adopted_session() {
             match self.adopted_pid_check_next_ms {
@@ -1732,7 +1721,6 @@ impl CockpitShell {
     /// Dismisses competing full-window modals, transient popovers, terminal selection drags, and right-drawer drags
     /// before opening `Cmd+K` or `Cmd+Shift+S` (`RULE-027`).
     fn prepare_for_full_window_modal(&mut self, cx: &mut Context<Self>) {
-        self.runtime.cancel_pending_prompt_edits();
         self.dismiss_transient_overlays(cx);
         self.end_all_pane_interactions(cx);
         if self.right_drawer_resize.end_drag() {
@@ -2361,7 +2349,6 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, _window, cx| {
-                    shell.runtime.cancel_pending_prompt_edits();
                     let mut changed = false;
                     if shell.dismiss_all_terminal_context_menus(cx) {
                         changed = true;
@@ -2392,7 +2379,6 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|shell, _, _window, cx| {
-                    shell.runtime.cancel_pending_prompt_edits();
                     let mut changed = false;
                     if shell.dismiss_all_terminal_context_menus(cx) {
                         changed = true;

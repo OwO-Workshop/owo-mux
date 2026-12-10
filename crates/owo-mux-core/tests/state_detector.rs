@@ -1089,7 +1089,7 @@ fn detector_classifies_viewport_3_way_promotes_interactive_prompts_and_settles_i
             "────────────────────────────────────────",
             "agy · ctx 22% · ? for shortcuts",
         ])),
-        ViewportActivity::InteractivePrompt
+        ViewportActivity::IdlePrompt
     );
     assert_eq!(
         SessionStateDetector::classify_viewport_activity(&to_lines(&[
@@ -1245,167 +1245,6 @@ fn detector_focus_clears_silence_attention_and_suppresses_focus_redraw_bursts() 
 }
 
 #[test]
-fn detector_classifies_visible_error_banners_above_bare_prompt_without_prose_false_positives() {
-    let to_lines = |slice: &[&str]| -> Vec<String> { slice.iter().map(|s| (*s).into()).collect() };
-
-    let error_cases: [&[&str]; 9] = [
-        &[
-            "⚠ Statusline Error",
-            "⎿  ⚠ Statusline error: command failed: exit status 127",
-            "   Full logs at: /var/log/agent/statusline.log",
-            "────────────────────────────────────────",
-            ">",
-            "────────────────────────────────────────",
-            "agy · ctx 22% · ? for shortcuts",
-        ],
-        &[
-            "⚠ Individual quota reached. Your quota will reset in 3h 15m.",
-            "Error ID: req-987654",
-            "────────────────────────────────────────",
-            ">",
-            "────────────────────────────────────────",
-            "agy · ctx 30% · main",
-        ],
-        &[
-            "⚠ Individual quota reached. Your quota will reset",
-            "at 14:30 UTC.",
-            "────────────────────────────────────────",
-            "›",
-        ],
-        &[
-            "✕ Error: API request failed with HTTP 529",
-            "────────────────────────────────────────",
-            "❯",
-        ],
-        &[
-            "✗ Error: Connection refused",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "⚠ API Error",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "Fatal error: worker runtime crashed",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "⎿  command failed: exit status 127: missing-helper",
-            "   Full logs at: /var/log/agent/helper.log",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "╭──────────────────────────────────────╮",
-            "│ ⚠ API Error: upstream timeout        │",
-            "╰──────────────────────────────────────╯",
-            ">",
-        ],
-    ];
-    for lines in error_cases {
-        let owned = to_lines(lines);
-        assert_eq!(
-            SessionStateDetector::classify_viewport_activity(&owned),
-            ViewportActivity::ErrorPrompt,
-            "expected ErrorPrompt for {owned:?}"
-        );
-    }
-
-    assert_eq!(
-        SessionStateDetector::classify_viewport_activity(&to_lines(&[
-            "⚠ Statusline Error",
-            "● Agent(self: Worker) · Model X  Running command · 12s",
-            "────────────────────────────────────────",
-            ">",
-        ])),
-        ViewportActivity::ActiveWork
-    );
-    assert_eq!(
-        SessionStateDetector::classify_viewport_activity(&to_lines(&[
-            "⚠ Statusline Error",
-            "Allow Bash(cargo test)? (y/n)",
-            "Enter to confirm · Esc to cancel",
-        ])),
-        ViewportActivity::InteractivePrompt
-    );
-    assert_eq!(
-        SessionStateDetector::classify_viewport_activity(&to_lines(&[
-            "⚠ Statusline Error",
-            "",
-            "Should I retry with a fallback command?",
-            "────────────────────────────────────────",
-            ">",
-        ])),
-        ViewportActivity::InteractivePrompt
-    );
-
-    let idle_prose_cases: [&[&str]; 10] = [
-        &[
-            "Fixed the error handling in parser.rs.",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "0 errors, 0 warnings across the workspace.",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "Updated Error ID formatting and API error retries.",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "⚠ Warning: 3 unused imports in lib.rs",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "⚠ 0 errors found",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "✗ error-prone helper replaced",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "⚠ API Error: 529 Overloaded",
-            "",
-            "All unit tests now pass.",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "⚠ API Error: 529 Overloaded",
-            "────────────────────────────────────────",
-            "All unit tests now pass.",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &[
-            "⚠ Statusline Error",
-            "● All unit tests now pass.",
-            "────────────────────────────────────────",
-            ">",
-        ],
-        &["Fatal error: build failed", "dev@host ~/repo %"],
-    ];
-    for lines in idle_prose_cases {
-        let owned = to_lines(lines);
-        assert_eq!(
-            SessionStateDetector::classify_viewport_activity(&owned),
-            ViewportActivity::IdlePrompt,
-            "expected IdlePrompt (not ErrorPrompt) for {owned:?}"
-        );
-    }
-}
-
-#[test]
 fn detector_settles_calm_idle_prompt_in_2s_with_repaint_immunity_and_no_false_attach_alert() {
     let mut attached_idle = SessionStateDetector::new(false);
     attached_idle.on_output_bytes(480, 1_000);
@@ -1515,121 +1354,6 @@ fn detector_settles_calm_idle_prompt_in_2s_with_repaint_immunity_and_no_false_at
     );
 }
 
-#[test]
-fn detector_error_prompt_transitions_survive_redraws_and_clear_on_retry_or_work() {
-    let mut detector = SessionStateDetector::new(false);
-    assert_eq!(
-        detector.on_viewport_activity_changed(ViewportActivity::ErrorPrompt, 1_000),
-        SessionStatus::Error
-    );
-    assert_eq!(
-        detector.on_process_liveness(
-            SessionProcessLiveness {
-                foreground_job_active: true,
-            },
-            1_000,
-        ),
-        SessionStatus::Error
-    );
-    assert_eq!(detector.on_output_bytes(256, 11_000), SessionStatus::Error);
-    assert_eq!(
-        detector.on_focus_changed_at(true, 12_000),
-        SessionStatus::Error
-    );
-    assert_eq!(detector.next_tick_deadline_ms(), None);
-
-    assert_eq!(
-        detector.on_user_input(b"\r", 15_000),
-        SessionStatus::Running
-    );
-    assert_eq!(
-        detector.on_viewport_activity_changed(ViewportActivity::ErrorPrompt, 15_500),
-        SessionStatus::Running
-    );
-    assert_eq!(
-        detector.next_tick_deadline_ms(),
-        Some(15_000 + IDLE_PROMPT_ENTER_GRACE_MS)
-    );
-    assert_eq!(
-        detector.on_tick(15_000 + IDLE_PROMPT_ENTER_GRACE_MS - 1),
-        SessionStatus::Running
-    );
-    assert_eq!(
-        detector.on_tick(15_000 + IDLE_PROMPT_ENTER_GRACE_MS),
-        SessionStatus::Error
-    );
-
-    assert_eq!(
-        detector.on_viewport_activity_changed(ViewportActivity::ActiveWork, 30_000),
-        SessionStatus::Running
-    );
-    assert_eq!(
-        detector.on_viewport_activity_changed(ViewportActivity::ErrorPrompt, 31_000),
-        SessionStatus::Error
-    );
-    assert_eq!(
-        detector.on_active_subagents_changed(1, 32_000),
-        SessionStatus::Running
-    );
-    assert_eq!(
-        detector.on_viewport_activity_changed(ViewportActivity::ErrorPrompt, 32_500),
-        SessionStatus::Running
-    );
-    assert_eq!(
-        detector.on_active_subagents_changed(0, 33_000),
-        SessionStatus::Error
-    );
-    assert_eq!(
-        detector.on_viewport_activity_changed(ViewportActivity::IdlePrompt, 34_000),
-        SessionStatus::Stopped
-    );
-
-    assert_eq!(
-        detector.on_viewport_activity_changed(ViewportActivity::ErrorPrompt, 35_000),
-        SessionStatus::Error
-    );
-    assert_eq!(
-        detector.on_terminal_event(
-            &TerminalEvent::ProgramStatus(ProgramStatusEvent {
-                state: ProgramStatusState::Working,
-                kind: None,
-                progress: None,
-                message: None,
-            }),
-            36_000,
-        ),
-        SessionStatus::Running
-    );
-    assert_eq!(
-        detector.on_viewport_activity_changed(ViewportActivity::ErrorPrompt, 36_500),
-        SessionStatus::Running
-    );
-
-    assert_eq!(
-        detector.on_terminal_event(
-            &TerminalEvent::ProgramStatus(ProgramStatusEvent {
-                state: ProgramStatusState::Error,
-                kind: None,
-                progress: None,
-                message: Some("fatal".into()),
-            }),
-            37_000,
-        ),
-        SessionStatus::Error
-    );
-    assert_eq!(
-        detector.on_viewport_activity_changed(ViewportActivity::ActiveWork, 37_500),
-        SessionStatus::Error
-    );
-
-    let mut exited_error = SessionStateDetector::new(true);
-    assert_eq!(exited_error.on_process_exit(Some(1)), SessionStatus::Error);
-    assert_eq!(
-        exited_error.on_user_input(b"\r", 1_000),
-        SessionStatus::Error
-    );
-}
-
 /// Fixtures are the bottom 14 rows of real Claude Code 2.1.337 screens (`tmux capture-pane -p`, ANSI stripped, path scrubbed).
 #[test]
 fn detector_classifies_real_claude_code_screens_with_and_without_harness_statusline() {
@@ -1670,19 +1394,9 @@ fn detector_classifies_real_claude_code_screens_with_and_without_harness_statusl
             ViewportActivity::IdlePrompt,
         ),
         (
-            "working_queued_draft_72",
-            include_str!("fixtures/claude_code/working_queued_draft_72.txt"),
-            ViewportActivity::ActiveWork,
-        ),
-        (
-            "working_queued_draft_120",
-            include_str!("fixtures/claude_code/working_queued_draft_120.txt"),
-            ViewportActivity::ActiveWork,
-        ),
-        (
             "error_api_statusline",
             include_str!("fixtures/claude_code/error_api_statusline.txt"),
-            ViewportActivity::ErrorPrompt,
+            ViewportActivity::IdlePrompt,
         ),
         (
             "working_thinking_statusline",
@@ -1715,23 +1429,6 @@ fn detector_classifies_real_claude_code_screens_with_and_without_harness_statusl
         &["› Explain this codebase", "", "  ⏎ send   ⌃J newline"],
         &["────", "❯ quoted", "  indented", "prose"],
     ];
-    let spinner_cases: [(&[&str], ViewportActivity); 2] = [
-        (
-            &["* Generating… (1m 2s · ↓ 3)", "────", "❯ draft", "────"],
-            ViewportActivity::ActiveWork,
-        ),
-        (
-            &["· Loading… (3 files)", "────", "❯ draft", "────"],
-            ViewportActivity::IdlePrompt,
-        ),
-    ];
-    for (lines, expected) in spinner_cases {
-        assert_eq!(
-            SessionStateDetector::classify_viewport_activity(&to_lines(lines)),
-            expected,
-            "{lines:?}"
-        );
-    }
     for lines in not_input_box_cases {
         assert_eq!(
             SessionStateDetector::classify_viewport_activity(&to_lines(lines)),
@@ -1767,25 +1464,6 @@ fn runtime_settles_fresh_claude_code_session_at_placeholder_prompt_to_stopped()
         "a fresh Claude Code prompt must settle idle well before the {SILENCE_DEBOUNCE_MS} ms silence debounce"
     );
     Ok(())
-}
-
-#[test]
-fn claude_spinner_row_recognizes_multi_word_and_hyphenated_status_verbs() {
-    let active_rows = [
-        "✢ Embellishing… (2s · ↑ 1.2k tokens)",
-        "✢ Auto-compacting… (4s · thinking)",
-        "✽ Running tests… (12s)",
-        "✻ Pre-processing files… (1m 2s)",
-        "* Co-authoring patch… (3h 1m)",
-    ];
-    for row in active_rows {
-        let lines = vec![row.to_string(), "────────────────────".to_string(), "❯ ".to_string()];
-        assert_eq!(
-            SessionStateDetector::classify_viewport_activity(&lines),
-            ViewportActivity::ActiveWork,
-            "expected ActiveWork for Claude spinner row: {row}"
-        );
-    }
 }
 
 #[test]
