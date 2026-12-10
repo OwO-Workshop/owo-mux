@@ -89,10 +89,10 @@ pub use artifact_discovery::{
 pub use artifacts::{
     ArtifactError, ArtifactKind, ArtifactOpenRoute, ArtifactResolver, DEFAULT_ENTRY_FILENAME,
     DirectoryFingerprint, RENDERABLE_FILE_EXTENSIONS, RenderableFileCategory, ResolvedArtifact,
-    ResolvedAsset, WebViewBounds, classify_renderable_extension, compute_artifact_fingerprint,
-    encode_url_path_segments, expand_tilde_path, expand_tilde_path_with_home,
-    is_allowed_navigation_url, is_renderable_artifact_file, is_renderable_file_extension,
-    mime_type_for_path,
+    ResolvedAsset, WebViewBounds, artifact_file_modified_epoch_secs, classify_renderable_extension,
+    compute_artifact_fingerprint, encode_url_path_segments, expand_tilde_path,
+    expand_tilde_path_with_home, format_artifacts_last_updated_label, is_allowed_navigation_url,
+    is_renderable_artifact_file, is_renderable_file_extension, mime_type_for_path,
 };
 pub use assets::{
     ASSET_SCHEMA_VERSION, ActiveAssetSelections, AmbientEventKind, AmbientGradientStop,
@@ -590,9 +590,10 @@ pub use tickets::{
     agent_skip_permissions_flag, apply_skip_permissions_flag, build_agent_invocation,
     build_agent_invocation_with_options, build_ticket_dispatch_prompt, classify_ticket_sync_error,
     decode_working_directory_path, default_config_path, extract_fallback_blockers,
-    extract_fallback_parent, format_relative_sync_age, group_tickets, is_ticket_sync_stale,
-    is_valid_agent_command, match_configured_repo_for_dir, merge_repo_ticket_records,
-    merge_watched_repos, next_relative_age_boundary_ms, parse_github_remote_url,
+    extract_fallback_parent, format_compact_relative_age, format_relative_sync_age,
+    format_ticket_relative_updated_at, group_tickets, is_ticket_sync_stale, is_valid_agent_command,
+    match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
+    next_relative_age_boundary_ms, parse_github_remote_url, parse_iso8601_utc_epoch_secs,
     parse_runbook_rollout_checklist, parse_runbook_step_label, parse_tickets_config,
     plan_worktree_dispatch, plan_worktree_dispatch_with_registry,
     plan_worktree_dispatch_with_skip_permissions, project_kanban_columns,

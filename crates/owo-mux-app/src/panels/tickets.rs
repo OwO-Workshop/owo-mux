@@ -3,10 +3,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     Context, Div, FontWeight, MouseButton, SharedString, Stateful, Task, div, prelude::*, px,
-    relative, rgb, rgba,
+    relative, rgb,
 };
 use owo_mux_core::{
     AgentRegistry, BUILTIN_AGENT_IDS, CockpitController, DispatchPlan, DispatchRequest,
@@ -15,8 +16,9 @@ use owo_mux_core::{
     RunbookProgressPopoverView, RunbookStepProgress, RunbookStepStatus, Session, SessionId,
     SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter, TicketId,
     TicketRecord, TicketSource, TicketSyncPhase, TicketsConfig, TicketsStatusBarInput,
-    TicketsStatusBarView, TicketsStatusTone, decode_working_directory_path, group_tickets,
-    match_configured_repo_for_dir, merge_watched_repos, parse_runbook_step_label,
+    TicketsStatusBarView, TicketsStatusTone, decode_working_directory_path,
+    format_ticket_relative_updated_at, group_tickets, match_configured_repo_for_dir,
+    merge_watched_repos, parse_iso8601_utc_epoch_secs, parse_runbook_step_label,
     plan_worktree_dispatch_with_registry, project_kanban_columns, project_runbook_progress_popover,
     project_tickets_status_bar, relative_sync_age_bucket, resolve_default_agent,
 };
@@ -390,103 +392,78 @@ struct KanbanCacheKey {
     linked_session_states: Vec<(TicketId, SessionId, SessionStatus)>,
 }
 
-/// Deterministic 6-hue accent palette distinguishing non-active Session Ticket groups across dark and light themes (`#549`).
-const SESSION_GROUP_ACCENT_PALETTE: [u32; 6] = [
-    0x39C5CF, // cyan
-    0x7C5CFF, // violet
-    0x56D364, // emerald
-    0xE3B341, // amber
-    0xF472B6, // rose
-    0x60A5FA, // sky
-];
+/// Horizontal left margin aligning the 1 px vertical tree rail directly beneath the workspace chevron (Treatment A).
+const TREE_RAIL_MARGIN_LEFT_PX: f32 = 11.0;
 
-/// Border alpha for the active Session's Ticket group container (`#549`).
-const SESSION_GROUP_ACTIVE_BORDER_ALPHA: u8 = 0xB8;
-/// Border alpha for non-active Sessions' Ticket group containers (`#549`).
-const SESSION_GROUP_INACTIVE_BORDER_ALPHA: u8 = 0x78;
-/// Subtle fill alpha for the active Session's expanded Ticket group container (`#549`).
-const SESSION_GROUP_ACTIVE_EXPANDED_BG_ALPHA: u8 = 0x16;
-/// Subtle fill alpha for the active Session's collapsed Ticket group header (`#549`).
-const SESSION_GROUP_ACTIVE_COLLAPSED_BG_ALPHA: u8 = 0x12;
-/// Subtle fill alpha for a non-active Session's expanded Ticket group container (`#549`).
-const SESSION_GROUP_INACTIVE_EXPANDED_BG_ALPHA: u8 = 0x0E;
-/// Subtle fill alpha for a non-active Session's collapsed Ticket group header (`#549`).
-const SESSION_GROUP_INACTIVE_COLLAPSED_BG_ALPHA: u8 = 0x08;
-/// Subtle header/body divider alpha inside expanded Session Ticket group containers (`#549`).
-const SESSION_GROUP_DIVIDER_ALPHA: u8 = 0x44;
+/// Horizontal left padding separating tree children from the 1 px vertical tree rail (Treatment A).
+const TREE_RAIL_PADDING_LEFT_PX: f32 = 9.0;
 
-/// Combines a 24-bit `0xRRGGBB` color with an 8-bit alpha channel into a GPUI `0xRRGGBBAA` color.
-const fn rgb_with_alpha(rgb_hex: u32, alpha: u8) -> u32 {
-    ((rgb_hex & 0x00FF_FFFF) << 8) | (alpha as u32)
+/// Vertical gap in logical pixels between consecutive rows inside a collapsible workspace tree (Treatment A).
+const TREE_RAIL_ROW_GAP_PX: f32 = 3.0;
+
+/// Persists explicit expand/collapse overrides for collapsible workspace groups keyed by stable workspace ID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WorkspaceCollapseState {
+    overrides: HashMap<String, bool>,
 }
 
-/// Visual containment colors for one per-Session Ticket group in Global Context (`#549`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SessionGroupStyle {
-    /// Solid 24-bit RGB hue used for the Session's dot and chevron indicator.
-    accent_rgb: u32,
-    /// `0xRRGGBBAA` border color framing the rounded Session group container.
-    border_rgba: u32,
-    /// `0xRRGGBBAA` subtle background tint differentiating the Session group from neighboring groups.
-    background_rgba: u32,
-    /// `0xRRGGBBAA` hairline separating the Session header from its inset Ticket list when expanded.
-    header_divider_rgba: u32,
-}
+impl WorkspaceCollapseState {
+    /// Returns whether `workspace_key` should render expanded (`default_expanded` unless toggled by the user).
+    pub(crate) fn is_expanded(&self, workspace_key: &str, default_expanded: bool) -> bool {
+        self.overrides
+            .get(workspace_key)
+            .copied()
+            .unwrap_or(default_expanded)
+    }
 
-/// Resolves deterministic per-Session container colors for Global Context Ticket groups (`#549`).
-///
-/// The active Session uses `colors.accent_primary` with stronger framing; other Sessions cycle
-/// deterministically through `SESSION_GROUP_ACCENT_PALETTE` keyed by `session_id.raw()`.
-const fn resolve_session_group_style(
-    session_id: SessionId,
-    is_active: bool,
-    is_expanded: bool,
-    colors: ThemeColors,
-) -> SessionGroupStyle {
-    let accent_rgb = if is_active {
-        colors.accent_primary & 0x00FF_FFFF
-    } else {
-        SESSION_GROUP_ACCENT_PALETTE
-            [(session_id.raw() as usize) % SESSION_GROUP_ACCENT_PALETTE.len()]
-    };
-    let border_alpha = if is_active {
-        SESSION_GROUP_ACTIVE_BORDER_ALPHA
-    } else {
-        SESSION_GROUP_INACTIVE_BORDER_ALPHA
-    };
-    let bg_alpha = match (is_active, is_expanded) {
-        (true, true) => SESSION_GROUP_ACTIVE_EXPANDED_BG_ALPHA,
-        (true, false) => SESSION_GROUP_ACTIVE_COLLAPSED_BG_ALPHA,
-        (false, true) => SESSION_GROUP_INACTIVE_EXPANDED_BG_ALPHA,
-        (false, false) => SESSION_GROUP_INACTIVE_COLLAPSED_BG_ALPHA,
-    };
-    SessionGroupStyle {
-        accent_rgb,
-        border_rgba: rgb_with_alpha(accent_rgb, border_alpha),
-        background_rgba: rgb_with_alpha(accent_rgb, bg_alpha),
-        header_divider_rgba: rgb_with_alpha(accent_rgb, SESSION_GROUP_DIVIDER_ALPHA),
+    /// Toggles `workspace_key` from its current effective expanded state and returns the new state.
+    pub(crate) fn toggle(&mut self, workspace_key: String, default_expanded: bool) -> bool {
+        let next = !self.is_expanded(&workspace_key, default_expanded);
+        self.overrides.insert(workspace_key, next);
+        next
+    }
+
+    /// Drops overrides for workspaces no longer present in the current workspace list.
+    pub(crate) fn prune_missing(&mut self, active_keys: &HashSet<&str>) {
+        self.overrides
+            .retain(|key, _| active_keys.contains(key.as_str()));
     }
 }
 
-/// Renders one clickable Session header inside its colored Ticket group container (`#549`).
+/// One workspace's deduplicated open Tickets rendered under a collapsible Treatment A workspace header (`#680`).
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceTicketGroup {
+    /// Stable workspace identifier (`folder:<id>` for a Sidebar folder, or `repo:<owner/name>`).
+    pub(crate) workspace_key: String,
+    /// User-visible workspace name displayed in the collapsible header.
+    pub(crate) workspace_label: String,
+    /// Deduplicated GitHub repositories included in this workspace.
+    pub(crate) repos: Vec<RepoSlug>,
+    /// Open Sessions currently associated with this workspace.
+    pub(crate) session_ids: Vec<SessionId>,
+    /// `true` when the currently active Session belongs to this workspace (pinned first and expanded by default).
+    pub(crate) is_active: bool,
+    /// Deduplicated Frontier / Active / Blocked open Tickets for this workspace, ordered newest-updated first.
+    pub(crate) grouped: GroupedTickets,
+}
+
+/// Renders one calm clickable Treatment A collapsible workspace header (`▾`/`▸` chevron, label, count) using theme tokens only (`#680`).
 #[allow(clippy::too_many_arguments)]
-fn render_session_ticket_group_header(
+fn render_workspace_tree_header(
     element_id: SharedString,
-    session_title: &str,
-    secondary_label: Option<&str>,
+    workspace_label: &str,
     count: usize,
     is_active: bool,
     is_expanded: bool,
-    style: SessionGroupStyle,
     colors: ThemeColors,
     on_toggle: impl Fn(&mut CockpitShell, &mut Context<CockpitShell>) + 'static,
     cx: &mut Context<CockpitShell>,
 ) -> Stateful<Div> {
     let chevron = if is_expanded { "▾" } else { "▸" };
-    let display_title = if session_title.trim().is_empty() {
-        "Session"
+    let display_label = if workspace_label.trim().is_empty() {
+        "Workspace"
     } else {
-        session_title
+        workspace_label
     };
 
     div()
@@ -494,19 +471,15 @@ fn render_session_ticket_group_header(
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .px_2()
-        .py_1p5()
+        .px(px(7.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
         .cursor_pointer()
-        .when(is_expanded, |header| {
-            header
-                .border_b_1()
-                .border_color(rgba(style.header_divider_rgba))
-        })
         .hover(move |hover| hover.bg(rgb(colors.bg_surface_hover)))
         .flex()
         .items_center()
         .justify_between()
-        .gap_1p5()
+        .gap(px(6.0))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |shell, _, _window, cx| {
@@ -520,76 +493,214 @@ fn render_session_ticket_group_header(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap(px(6.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_xs()
-                        .text_color(rgb(style.accent_rgb))
+                        .text_size(px(10.0))
+                        .text_color(rgb(if is_active {
+                            colors.helper_accent
+                        } else {
+                            colors.text_muted
+                        }))
                         .child(chevron),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .size(px(TICKET_STATUS_DOT_PX))
-                        .rounded_full()
-                        .bg(rgb(style.accent_rgb)),
                 )
                 .child(
                     div()
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_xs()
+                        .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.text_primary))
-                        .child(display_title.to_string()),
-                )
-                .when_some(secondary_label, |row, label| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgb(colors.text_muted))
-                            .child("·"),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .text_color(rgb(colors.text_secondary))
-                            .child(label.to_string()),
-                    )
-                }),
+                        .text_color(rgb(if is_active {
+                            colors.text_primary
+                        } else {
+                            colors.text_secondary
+                        }))
+                        .child(display_label.to_string()),
+                ),
         )
         .child(
             div()
                 .flex_shrink_0()
-                .text_xs()
+                .text_size(px(10.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(if is_active {
-                    colors.text_primary
-                } else {
-                    colors.text_muted
-                }))
+                .text_color(rgb(colors.text_muted))
                 .child(format!("{count}")),
         )
+}
+
+/// Sorts grouped Tickets newest-updated first (falling back to ascending issue number when timestamps match or are absent).
+fn sort_grouped_tickets_by_recency(grouped: &mut GroupedTickets) {
+    let cmp = |left: &GroupedTicket, right: &GroupedTicket| {
+        let left_ts = left
+            .record
+            .updated_at
+            .as_deref()
+            .and_then(parse_iso8601_utc_epoch_secs);
+        let right_ts = right
+            .record
+            .updated_at
+            .as_deref()
+            .and_then(parse_iso8601_utc_epoch_secs);
+        right_ts
+            .cmp(&left_ts)
+            .then_with(|| left.record.number.cmp(&right.record.number))
+    };
+    grouped.active.sort_by(cmp);
+    grouped.frontier.sort_by(cmp);
+    grouped.blocked.sort_by(cmp);
+}
+
+/// Builds deduplicated collapsible workspace Ticket groups from open Sessions/folders and remaining watched repos (`#680`).
+///
+/// Sessions inside a Sidebar `SessionFolder` share that folder's workspace group; ungrouped Sessions
+/// and watched repositories without open Sessions group by repository name. The active Session's
+/// workspace is pinned first.
+pub(crate) fn build_workspace_ticket_groups(
+    controller: &CockpitController,
+    records: &[TicketRecord],
+    linked: &HashMap<TicketId, SessionId>,
+    filter: TicketFilter,
+    repo_paths: &BTreeMap<RepoSlug, String>,
+    dir_repo_cache: &HashMap<(HostId, String), Option<RepoSlug>>,
+) -> Vec<WorkspaceTicketGroup> {
+    struct Accumulator {
+        workspace_key: String,
+        workspace_label: String,
+        repos: Vec<RepoSlug>,
+        session_ids: Vec<SessionId>,
+        is_active: bool,
+    }
+
+    let folder_names: HashMap<&str, &str> = controller
+        .folders()
+        .iter()
+        .map(|folder| (folder.id.as_str(), folder.name.as_str()))
+        .collect();
+    let active_id = controller.active_session_id();
+    let mut order: Vec<String> = Vec::new();
+    let mut by_key: HashMap<String, Accumulator> = HashMap::new();
+    let mut covered_repos: HashSet<RepoSlug> = HashSet::new();
+
+    for session in controller.sessions() {
+        let Some(repo) = resolve_session_repo(session, repo_paths, dir_repo_cache) else {
+            continue;
+        };
+        covered_repos.insert(repo.clone());
+        let (workspace_key, workspace_label) = session
+            .folder_id
+            .as_deref()
+            .and_then(|folder_id| {
+                folder_names
+                    .get(folder_id)
+                    .map(|name| (format!("folder:{folder_id}"), (*name).to_string()))
+            })
+            .unwrap_or_else(|| (format!("repo:{}", repo.full_name()), repo.name().to_string()));
+        let is_active = active_id == Some(session.id);
+
+        if let Some(existing) = by_key.get_mut(&workspace_key) {
+            if !existing.repos.contains(&repo) {
+                existing.repos.push(repo);
+            }
+            existing.session_ids.push(session.id);
+            existing.is_active |= is_active;
+        } else {
+            order.push(workspace_key.clone());
+            by_key.insert(
+                workspace_key.clone(),
+                Accumulator {
+                    workspace_key,
+                    workspace_label,
+                    repos: vec![repo],
+                    session_ids: vec![session.id],
+                    is_active,
+                },
+            );
+        }
+    }
+
+    if filter != TicketFilter::CurrentRepo {
+        let mut extra_repos: BTreeSet<RepoSlug> = BTreeSet::new();
+        for record in records {
+            if record.is_open && !covered_repos.contains(&record.repository) {
+                extra_repos.insert(record.repository.clone());
+            }
+        }
+        for repo in extra_repos {
+            let workspace_key = format!("repo:{}", repo.full_name());
+            if !by_key.contains_key(&workspace_key) {
+                order.push(workspace_key.clone());
+                by_key.insert(
+                    workspace_key.clone(),
+                    Accumulator {
+                        workspace_key,
+                        workspace_label: repo.name().to_string(),
+                        repos: vec![repo],
+                        session_ids: Vec::new(),
+                        is_active: false,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut groups: Vec<WorkspaceTicketGroup> = Vec::with_capacity(order.len());
+    for key in order {
+        let Some(acc) = by_key.remove(&key) else {
+            continue;
+        };
+        let repo_set: HashSet<&RepoSlug> = acc.repos.iter().collect();
+        let workspace_records: Vec<TicketRecord> = records
+            .iter()
+            .filter(|record| repo_set.contains(&record.repository))
+            .cloned()
+            .collect();
+        let mut grouped = filter_grouped_for_bucket(
+            group_tickets(&workspace_records, linked, TicketFilter::AllWatchedRepos, None),
+            filter,
+        );
+        sort_grouped_tickets_by_recency(&mut grouped);
+        let group = WorkspaceTicketGroup {
+            workspace_key: acc.workspace_key,
+            workspace_label: acc.workspace_label,
+            repos: acc.repos,
+            session_ids: acc.session_ids,
+            is_active: acc.is_active,
+            grouped,
+        };
+        if group.is_active {
+            groups.insert(0, group);
+        } else {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+/// Returns the current Unix epoch time in whole seconds, saturating cleanly to `0` if the system clock precedes `UNIX_EPOCH`.
+fn current_unix_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 /// One open Session's grouped open Tickets rendered under a collapsible header in Global Context (`#513`).
 #[derive(Debug, Clone)]
 pub(crate) struct SessionTicketGroup {
     /// Owning open Session identifier.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) session_id: SessionId,
     /// User-visible Session title displayed in the collapsible header.
+    #[allow(dead_code)]
     pub(crate) session_title: String,
     /// Resolved GitHub repository slug associated with this Session.
+    #[allow(dead_code)]
     pub(crate) repo: RepoSlug,
     /// `true` when this Session is the currently active Session (pinned first and expanded by default).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) is_active: bool,
     /// Grouped Frontier / Active / Blocked open Tickets for `repo` (respecting any bucket filter).
     pub(crate) grouped: GroupedTickets,
@@ -711,8 +822,12 @@ pub(crate) struct TicketsPanelState {
     pub cached_grouped: GroupedTickets,
     /// Cached Global Context per-Session Ticket groups (active Session first) rebuilt alongside `cached_grouped` (`#513`).
     pub cached_session_groups: Vec<SessionTicketGroup>,
+    /// Cached workspace-grouped collapsible Ticket lists (active workspace first) rebuilt alongside `cached_grouped` (`#680`).
+    pub cached_workspace_groups: Vec<WorkspaceTicketGroup>,
     /// Per-Session collapsible section state for Global Context Tickets (`#513`).
     pub section_collapse: SessionSectionCollapseState,
+    /// Per-workspace collapsible section state for workspace-grouped Tickets (`#680`).
+    pub workspace_collapse: WorkspaceCollapseState,
     /// Cached parsed `RunbookStepProgress` per Ticket id rebuilt alongside `cached_grouped` so 120 Hz renders never re-scan markdown bodies.
     cached_runbook_steps: HashMap<TicketId, RunbookStepProgress>,
     /// Wrapping monotonic generation bumped on `rebuild_grouped` to invalidate `cached_kanban`.
@@ -776,7 +891,9 @@ impl TicketsPanelState {
             records: Vec::new(),
             cached_grouped: GroupedTickets::default(),
             cached_session_groups: Vec::new(),
+            cached_workspace_groups: Vec::new(),
             section_collapse: SessionSectionCollapseState::default(),
+            workspace_collapse: WorkspaceCollapseState::default(),
             cached_runbook_steps: HashMap::new(),
             records_generation: 0,
             cached_kanban: KanbanBoardColumns::default(),
@@ -1069,7 +1186,22 @@ impl TicketsPanelState {
             &self.config.repo_paths,
             &self.dir_repo_cache,
         );
+        self.cached_workspace_groups = build_workspace_ticket_groups(
+            controller,
+            &self.records,
+            &linked,
+            effective_filter,
+            &self.config.repo_paths,
+            &self.dir_repo_cache,
+        );
         self.section_collapse.prune_closed(controller.sessions());
+        let active_workspace_keys: HashSet<&str> = self
+            .cached_workspace_groups
+            .iter()
+            .map(|group| group.workspace_key.as_str())
+            .collect();
+        self.workspace_collapse
+            .prune_missing(&active_workspace_keys);
         self.cached_runbook_steps.clear();
         for record in &self.records {
             if let Some(progress) = record.runbook_step_progress() {
@@ -1259,6 +1391,7 @@ pub(crate) fn project_panel_tickets_status_bar(
 }
 
 /// Resolves the concise header title for the Tickets drawer (`<repo-name>` when scoped to an active repo, else `"Tickets"`).
+#[cfg(test)]
 pub(crate) fn tickets_header_title(
     effective_filter: TicketFilter,
     current_repo: Option<&RepoSlug>,
@@ -1272,8 +1405,8 @@ pub(crate) fn tickets_header_title(
     }
 }
 
-/// Renders the Tickets tab body (repo title, right-aligned `Board` + `↻ Sync`, scrollable Frontier / Active / Blocked sections,
-/// and compact pinned live sync status footer) inside the unified right-hand drawer.
+/// Renders the Tickets tab body (40 px mirrored sub-bar, calm workspace-grouped collapsible lists with
+/// concise relative timestamps and status indicators, and compact pinned live sync status footer).
 pub(crate) fn render_tickets_tab_content(
     controller: &CockpitController,
     state: &TicketsPanelState,
@@ -1285,15 +1418,10 @@ pub(crate) fn render_tickets_tab_content(
     let watched_repos = state.watched_repos();
     let effective_filter = state.effective_filter();
     let show_repo_badge = effective_filter != TicketFilter::CurrentRepo && watched_repos.len() > 1;
-    let header_title = if state.cached_session_groups.len() > 1
-        || (!state.cached_session_groups.is_empty() && state.current_repo.is_none())
-    {
-        "Tickets".to_string()
-    } else {
-        tickets_header_title(effective_filter, state.current_repo.as_ref())
-    };
+    let now_epoch_secs = current_unix_epoch_secs();
+    let total_ticket_count = state.global_context_ticket_count();
 
-    let empty_state = if state.cached_session_groups.is_empty() {
+    let empty_state = if state.cached_workspace_groups.is_empty() {
         tickets_empty_state_copy(
             effective_filter,
             state.current_repo.as_ref(),
@@ -1314,7 +1442,7 @@ pub(crate) fn render_tickets_tab_content(
         .min_h_0()
         .flex()
         .flex_col()
-        .when(!bypass_scroll, |el| el.overflow_y_scroll().p_2p5().gap_3());
+        .when(!bypass_scroll, |el| el.overflow_y_scroll().p_2().gap_2());
 
     let has_top_banners = state.dispatch_launcher.is_some()
         || state.config_error.is_some()
@@ -1369,123 +1497,111 @@ pub(crate) fn render_tickets_tab_content(
         }
     }
 
-    if !state.cached_session_groups.is_empty() {
-        for group in &state.cached_session_groups {
-            let session_id = group.session_id;
+    let workspace_group_count = state.cached_workspace_groups.len();
+    if !state.cached_workspace_groups.is_empty() {
+        for (group_idx, group) in state.cached_workspace_groups.iter().enumerate() {
+            let workspace_key = group.workspace_key.clone();
+            let default_expanded = group.is_active || workspace_group_count == 1;
             let is_expanded = state
-                .section_collapse
-                .is_expanded(session_id, group.is_active);
-            let group_style =
-                resolve_session_group_style(session_id, group.is_active, is_expanded, colors);
-            let secondary_label = (!group
-                .session_title
-                .trim()
-                .eq_ignore_ascii_case(group.repo.name()))
-            .then_some(group.repo.name());
-            let header = render_session_ticket_group_header(
-                SharedString::from(format!("tickets-session-header-{}", session_id.raw())),
-                &group.session_title,
-                secondary_label,
+                .workspace_collapse
+                .is_expanded(&workspace_key, default_expanded);
+            let show_group_repo = group.repos.len() > 1;
+            let toggle_key = workspace_key.clone();
+            let header = render_workspace_tree_header(
+                SharedString::from(format!("tickets-workspace-header-{group_idx}")),
+                &group.workspace_label,
                 group.grouped.total_count(),
                 group.is_active,
                 is_expanded,
-                group_style,
                 colors,
-                move |shell, cx| shell.toggle_ticket_session_section(session_id, cx),
+                move |shell, cx| {
+                    shell.toggle_ticket_workspace_section(toggle_key.clone(), default_expanded, cx);
+                },
                 cx,
             );
-            let mut session_section = div()
+
+            let mut workspace_section = div()
                 .id(SharedString::from(format!(
-                    "tickets-session-group-{}",
-                    session_id.raw()
+                    "tickets-workspace-group-{group_idx}"
                 )))
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
-                .rounded_md()
-                .overflow_hidden()
-                .bg(rgba(group_style.background_rgba))
-                .border_1()
-                .border_l_2()
-                .border_color(rgba(group_style.border_rgba))
                 .flex()
                 .flex_col()
+                .gap(px(TREE_RAIL_ROW_GAP_PX))
                 .child(header);
+
             if is_expanded {
-                let mut inset_body = div()
+                let mut tree_children = div()
                     .w_full()
                     .min_w_0()
-                    .pl_3()
-                    .pr_2()
-                    .py_2()
+                    .flex_shrink_0()
+                    .ml(px(TREE_RAIL_MARGIN_LEFT_PX))
+                    .pl(px(TREE_RAIL_PADDING_LEFT_PX))
+                    .border_l_1()
+                    .border_color(rgb(colors.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap_2();
+                    .gap(px(TREE_RAIL_ROW_GAP_PX));
+
                 if group.grouped.total_count() == 0 {
-                    inset_body = inset_body.child(
+                    tree_children = tree_children.child(
                         div()
-                            .px_1()
-                            .py_0p5()
+                            .px_2()
+                            .py_1()
                             .text_xs()
                             .text_color(rgb(colors.text_muted))
                             .child(format!(
-                                "Clean slate — no open GitHub Issues in {}.",
-                                group.repo.name()
+                                "Clean slate — no open issues in {}.",
+                                group.workspace_label
                             )),
                     );
                 } else {
-                    if !group.grouped.frontier.is_empty() {
-                        inset_body = inset_body.child(render_section(
-                            SectionDisplay {
-                                title: "FRONTIER",
-                                accent_color: colors.status_running,
-                                show_repo_badge: false,
-                                kind: SectionKind::Frontier,
-                                scope_session_id: Some(session_id),
-                                cached_runbook_steps: &state.cached_runbook_steps,
-                                colors,
-                            },
-                            &group.grouped.frontier,
+                    let scope_session = group.session_ids.first().copied();
+                    for ticket in &group.grouped.active {
+                        tree_children = tree_children.child(render_ticket_row(
+                            ticket,
                             controller,
+                            show_group_repo,
+                            SectionKind::Active,
+                            scope_session,
+                            state.cached_runbook_steps.get(&ticket.record.id),
+                            now_epoch_secs,
+                            colors,
                             cx,
                         ));
                     }
-                    if !group.grouped.active.is_empty() {
-                        inset_body = inset_body.child(render_section(
-                            SectionDisplay {
-                                title: "ACTIVE",
-                                accent_color: colors.border_accent,
-                                show_repo_badge: false,
-                                kind: SectionKind::Active,
-                                scope_session_id: Some(session_id),
-                                cached_runbook_steps: &state.cached_runbook_steps,
-                                colors,
-                            },
-                            &group.grouped.active,
+                    for ticket in &group.grouped.frontier {
+                        tree_children = tree_children.child(render_ticket_row(
+                            ticket,
                             controller,
+                            show_group_repo,
+                            SectionKind::Frontier,
+                            scope_session,
+                            state.cached_runbook_steps.get(&ticket.record.id),
+                            now_epoch_secs,
+                            colors,
                             cx,
                         ));
                     }
-                    if !group.grouped.blocked.is_empty() {
-                        inset_body = inset_body.child(render_section(
-                            SectionDisplay {
-                                title: "BLOCKED",
-                                accent_color: colors.status_attention,
-                                show_repo_badge: false,
-                                kind: SectionKind::Blocked,
-                                scope_session_id: Some(session_id),
-                                cached_runbook_steps: &state.cached_runbook_steps,
-                                colors,
-                            },
-                            &group.grouped.blocked,
+                    for ticket in &group.grouped.blocked {
+                        tree_children = tree_children.child(render_ticket_row(
+                            ticket,
                             controller,
+                            show_group_repo,
+                            SectionKind::Blocked,
+                            scope_session,
+                            state.cached_runbook_steps.get(&ticket.record.id),
+                            now_epoch_secs,
+                            colors,
                             cx,
                         ));
                     }
                 }
-                session_section = session_section.child(inset_body);
+                workspace_section = workspace_section.child(tree_children);
             }
-            content = content.child(session_section);
+            content = content.child(workspace_section);
         }
     } else if let Some(empty_state) = empty_state {
         let heading = empty_state.heading.map(SharedString::from);
@@ -1524,29 +1640,31 @@ pub(crate) fn render_tickets_tab_content(
         content = content
             .child(render_section(
                 SectionDisplay {
-                    title: "FRONTIER",
-                    accent_color: colors.status_running,
-                    show_repo_badge,
-                    kind: SectionKind::Frontier,
-                    scope_session_id: None,
-                    cached_runbook_steps: &state.cached_runbook_steps,
-                    colors,
-                },
-                &grouped.frontier,
-                controller,
-                cx,
-            ))
-            .child(render_section(
-                SectionDisplay {
                     title: "ACTIVE",
                     accent_color: colors.border_accent,
                     show_repo_badge,
                     kind: SectionKind::Active,
                     scope_session_id: None,
                     cached_runbook_steps: &state.cached_runbook_steps,
+                    now_epoch_secs,
                     colors,
                 },
                 &grouped.active,
+                controller,
+                cx,
+            ))
+            .child(render_section(
+                SectionDisplay {
+                    title: "FRONTIER",
+                    accent_color: colors.status_running,
+                    show_repo_badge,
+                    kind: SectionKind::Frontier,
+                    scope_session_id: None,
+                    cached_runbook_steps: &state.cached_runbook_steps,
+                    now_epoch_secs,
+                    colors,
+                },
+                &grouped.frontier,
                 controller,
                 cx,
             ))
@@ -1558,6 +1676,7 @@ pub(crate) fn render_tickets_tab_content(
                     kind: SectionKind::Blocked,
                     scope_session_id: None,
                     cached_runbook_steps: &state.cached_runbook_steps,
+                    now_epoch_secs,
                     colors,
                 },
                 &grouped.blocked,
@@ -1571,47 +1690,75 @@ pub(crate) fn render_tickets_tab_content(
         .w_full()
         .min_w_0()
         .min_h_0()
+        .bg(rgb(colors.bg_panel))
         .flex()
         .flex_col()
         .child(
             div()
+                .id("tickets-drawer-sub-bar")
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
-                .px_2p5()
-                .py_2()
+                .h(px(theme::ROW2_SUB_BAR_HEIGHT_PX))
+                .px_3()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .border_b_1()
                 .border_color(rgb(colors.border_subtle))
+                .bg(rgb(colors.bg_panel))
                 .child(
                     div()
                         .id("tickets-header-repo-title")
                         .flex_1()
                         .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.text_primary))
-                        .child(header_title),
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(colors.helper_accent))
+                                .child("\u{2611}"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.text_primary))
+                                .child("Tickets"),
+                        )
+                        .when(total_ticket_count > 0, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(colors.text_muted))
+                                    .child(format!("{total_ticket_count}")),
+                            )
+                        }),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             div()
                                 .id("tickets-kanban-expand-button")
                                 .flex_shrink_0()
-                                .whitespace_nowrap()
+                                .h(px(24.0))
                                 .px_2()
-                                .py_1()
-                                .rounded_md()
+                                .rounded(px(6.0))
                                 .cursor_pointer()
                                 .bg(rgb(colors.bg_surface))
                                 .border_1()
@@ -1625,9 +1772,13 @@ pub(crate) fn render_tickets_tab_content(
                                     "Open Tickets Kanban Board (⌘M)",
                                     colors,
                                 ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(colors.text_primary))
+                                .text_color(rgb(colors.text_secondary))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|shell, _, window, cx| {
@@ -1637,16 +1788,38 @@ pub(crate) fn render_tickets_tab_content(
                                 )
                                 .child("Board"),
                         )
-                        .when(state.loading, |el| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_xs()
-                                    .text_color(rgb(colors.text_muted))
-                                    .child("Syncing…"),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .id("tickets-refresh-button")
+                                .flex_shrink_0()
+                                .h(px(24.0))
+                                .px_1p5()
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(rgb(colors.bg_surface))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .tooltip(simple_tooltip_builder("Refresh GitHub Issues", colors))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .text_color(rgb(if state.loading {
+                                    colors.helper_text
+                                } else {
+                                    colors.text_secondary
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        shell.refresh_tickets(cx);
+                                    }),
+                                )
+                                .child(if state.loading { "…" } else { "↻" }),
+                        ),
                 ),
         )
         .when_some(state.dispatch_notice.as_ref(), |panel, notice| {
@@ -1925,6 +2098,8 @@ struct SectionDisplay<'a> {
     scope_session_id: Option<SessionId>,
     /// Pre-parsed `RunbookStepProgress` cache keyed by `TicketId`.
     cached_runbook_steps: &'a HashMap<TicketId, RunbookStepProgress>,
+    /// Current Unix epoch timestamp in seconds for concise relative row timestamps.
+    now_epoch_secs: u64,
     /// Active theme palette for borders, surfaces, and text.
     colors: ThemeColors,
 }
@@ -2263,6 +2438,7 @@ fn render_section(
         kind,
         scope_session_id,
         cached_runbook_steps,
+        now_epoch_secs,
         colors,
     } = display;
     let mut section = div()
@@ -2323,6 +2499,7 @@ fn render_section(
             kind,
             scope_session_id,
             cached_runbook_steps.get(&ticket.record.id),
+            now_epoch_secs,
             colors,
             cx,
         ));
@@ -2331,7 +2508,7 @@ fn render_section(
     section
 }
 
-/// Renders one Ticket row with unboxed inline metadata, title, clickable runbook/deploy/status subtext opening Ticket Detail, and linked-Session `Focus` button.
+/// Renders one Ticket row with status indicator dot, `#number`, concise relative timestamp, title, runbook/status subtext, and linked-Session `Focus` button.
 #[allow(clippy::too_many_arguments)]
 fn render_ticket_row(
     ticket: &GroupedTicket,
@@ -2340,6 +2517,7 @@ fn render_ticket_row(
     kind: SectionKind,
     scope_session_id: Option<SessionId>,
     runbook_step: Option<&RunbookStepProgress>,
+    now_epoch_secs: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -2349,6 +2527,13 @@ fn render_ticket_row(
         .linked_session_id
         .and_then(|session_id| controller.session(session_id));
 
+    let status_dot_color = match kind {
+        SectionKind::Active => colors.border_accent,
+        SectionKind::Frontier => colors.status_running,
+        SectionKind::Blocked => colors.status_attention,
+    };
+    let relative_age =
+        format_ticket_relative_updated_at(record.updated_at.as_deref(), now_epoch_secs);
     let header_segments = build_ticket_header_meta_segments(record, show_repo_badge);
     let subtext_segments = build_ticket_subtext_segments(
         record,
@@ -2376,8 +2561,9 @@ fn render_ticket_row(
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .p_2()
-        .rounded_md()
+        .px_2()
+        .py_1p5()
+        .rounded(px(6.0))
         .cursor_pointer()
         .bg(rgb(colors.bg_surface))
         .border_1()
@@ -2400,8 +2586,42 @@ fn render_ticket_row(
         )
         .flex()
         .flex_col()
-        .gap_1()
-        .child(render_ticket_subtext_row(&header_segments, colors))
+        .gap_0p5()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(TICKET_STATUS_DOT_PX))
+                                .rounded_full()
+                                .bg(rgb(status_dot_color)),
+                        )
+                        .child(render_ticket_subtext_row(&header_segments, colors)),
+                )
+                .when_some(relative_age, |header_row, age| {
+                    header_row.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(10.0))
+                            .text_color(rgb(colors.text_muted))
+                            .child(age),
+                    )
+                }),
+        )
         .child(
             div()
                 .w_full()
@@ -3767,6 +3987,7 @@ prompt_args = ["--work", "{prompt}"]
     #[test]
     fn no_capsule_pills_or_truncate_remain_in_audited_ui_sources() {
         let allowed_dot_or_thumb_tokens = [
+            "ARTIFACT_STATUS_DOT_PX",
             "TICKET_STATUS_DOT_PX",
             "FOLDER_STATUS_DOT_PX",
             "SIDEBAR_STATUS_RING_PX",
@@ -4281,53 +4502,127 @@ prompt_args = ["--work", "{prompt}"]
     }
 
     #[test]
-    fn session_group_style_distinguishes_active_and_assigns_deterministic_session_accents() {
-        use owo_mux_core::{SessionId, ThemeColors, ThemePreset};
+    fn workspace_ticket_groups_group_by_folder_dedupe_repos_and_persist_collapse()
+    -> Result<(), CoreError> {
+        use owo_mux_core::{
+            CockpitController, Host, READY_FOR_AGENT_LABEL, SessionFolder, TicketRecord,
+        };
 
-        let dark = ThemeColors::from_preset(ThemePreset::OwoBrass);
-        let light = ThemeColors::from_preset(ThemePreset::SlateLight);
+        let host_id = HostId::new("local");
+        let mut controller = CockpitController::new(Host::local(host_id.clone(), "Local"));
+        controller.restore_folders(vec![SessionFolder {
+            id: "ws-owo".into(),
+            name: "OwO-Workshop".into(),
+            collapsed: false,
+        }]);
+        let s_mux_1 = controller.create_session(&host_id, "owo-mux-1".into(), None)?;
+        let s_mux_2 = controller.create_session(&host_id, "owo-mux-2".into(), None)?;
+        let s_spec = controller.create_session(&host_id, "owo-spec".into(), None)?;
+        let s_solo = controller.create_session(&host_id, "solo-repo".into(), None)?;
+        controller.set_session_folder(s_mux_1, Some("ws-owo"))?;
+        controller.set_session_folder(s_mux_2, Some("ws-owo"))?;
+        controller.set_session_folder(s_spec, Some("ws-owo"))?;
+        controller.set_session_working_directory(s_mux_1, "/repo/mux".into())?;
+        controller.set_session_working_directory(s_mux_2, "/repo/mux".into())?;
+        controller.set_session_working_directory(s_spec, "/repo/spec".into())?;
+        controller.set_session_working_directory(s_solo, "/repo/solo".into())?;
+        controller.focus_session(s_solo)?;
 
-        let active_expanded =
-            super::resolve_session_group_style(SessionId::new(1), true, true, dark);
-        let active_collapsed =
-            super::resolve_session_group_style(SessionId::new(1), true, false, dark);
-        assert_eq!(active_expanded.accent_rgb, dark.accent_primary);
-        assert_eq!(active_collapsed.accent_rgb, dark.accent_primary);
-        assert_eq!(active_expanded.border_rgba, active_collapsed.border_rgba);
-        assert_ne!(
-            active_expanded.background_rgba,
-            active_collapsed.background_rgba
-        );
-        assert_eq!(
-            active_expanded.border_rgba & 0xFF,
-            u32::from(super::SESSION_GROUP_ACTIVE_BORDER_ALPHA)
-        );
+        let repo_mux = RepoSlug::parse("owo-workshop/owo-mux")?;
+        let repo_spec = RepoSlug::parse("owo-workshop/owo-spec")?;
+        let repo_solo = RepoSlug::parse("acme/solo")?;
 
-        let inactive_1_expanded =
-            super::resolve_session_group_style(SessionId::new(1), false, true, dark);
-        let inactive_1_collapsed =
-            super::resolve_session_group_style(SessionId::new(1), false, false, dark);
-        let inactive_2 = super::resolve_session_group_style(SessionId::new(2), false, true, dark);
-        assert_eq!(
-            inactive_1_expanded.accent_rgb,
-            inactive_1_collapsed.accent_rgb
-        );
-        assert_ne!(inactive_1_expanded.accent_rgb, inactive_2.accent_rgb);
-        assert!(
-            (inactive_1_expanded.border_rgba & 0xFF) < (active_expanded.border_rgba & 0xFF),
-            "active session border alpha should be stronger than inactive session border alpha"
-        );
-        assert_ne!(
-            inactive_1_expanded.background_rgba,
-            inactive_1_collapsed.background_rgba
-        );
+        let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
+        state
+            .dir_repo_cache
+            .insert((HostId::new("local"), "/repo/mux".into()), Some(repo_mux.clone()));
+        state
+            .dir_repo_cache
+            .insert((HostId::new("local"), "/repo/spec".into()), Some(repo_spec.clone()));
+        state
+            .dir_repo_cache
+            .insert((HostId::new("local"), "/repo/solo".into()), Some(repo_solo.clone()));
+        state.records = vec![
+            TicketRecord {
+                id: repo_mux.ticket_id(10),
+                repository: repo_mux.clone(),
+                number: 10,
+                title: "Older mux ticket".into(),
+                url: "https://github.com/owo-workshop/owo-mux/issues/10".into(),
+                body: String::new(),
+                labels: vec![READY_FOR_AGENT_LABEL.into()],
+                assignees: Vec::new(),
+                is_open: true,
+                parent_number: None,
+                sub_issue_total: 0,
+                sub_issue_completed: 0,
+                open_blocker_count: 0,
+                blocked_by_numbers: Vec::new(),
+                updated_at: Some("2026-12-01T10:00:00Z".into()),
+                author: None,
+                comment_count: 0,
+            },
+            TicketRecord {
+                id: repo_spec.ticket_id(20),
+                repository: repo_spec.clone(),
+                number: 20,
+                title: "Newer spec ticket".into(),
+                url: "https://github.com/owo-workshop/owo-spec/issues/20".into(),
+                body: String::new(),
+                labels: vec![READY_FOR_AGENT_LABEL.into()],
+                assignees: Vec::new(),
+                is_open: true,
+                parent_number: None,
+                sub_issue_total: 0,
+                sub_issue_completed: 0,
+                open_blocker_count: 0,
+                blocked_by_numbers: Vec::new(),
+                updated_at: Some("2026-12-05T12:00:00Z".into()),
+                author: None,
+                comment_count: 0,
+            },
+            TicketRecord {
+                id: repo_solo.ticket_id(30),
+                repository: repo_solo.clone(),
+                number: 30,
+                title: "Solo repo ticket".into(),
+                url: "https://github.com/acme/solo/issues/30".into(),
+                body: String::new(),
+                labels: vec![READY_FOR_AGENT_LABEL.into()],
+                assignees: Vec::new(),
+                is_open: true,
+                parent_number: None,
+                sub_issue_total: 0,
+                sub_issue_completed: 0,
+                open_blocker_count: 0,
+                blocked_by_numbers: Vec::new(),
+                updated_at: Some("2026-12-06T08:00:00Z".into()),
+                author: None,
+                comment_count: 0,
+            },
+        ];
 
-        let light_active = super::resolve_session_group_style(SessionId::new(3), true, true, light);
-        assert_eq!(light_active.accent_rgb, light.accent_primary);
-        assert_eq!(
-            super::rgb_with_alpha(0xFF12_3456, 0xAB),
-            0x1234_56AB,
-            "upper 8 bits should be masked when packing 0xRRGGBBAA"
-        );
+        state.rebuild_grouped(&controller);
+        assert_eq!(state.cached_workspace_groups.len(), 2);
+        assert_eq!(state.cached_workspace_groups[0].workspace_key, "repo:acme/solo");
+        assert!(state.cached_workspace_groups[0].is_active);
+        assert_eq!(state.cached_workspace_groups[0].grouped.total_count(), 1);
+
+        let owo_group = &state.cached_workspace_groups[1];
+        assert_eq!(owo_group.workspace_key, "folder:ws-owo");
+        assert_eq!(owo_group.workspace_label, "OwO-Workshop");
+        assert_eq!(owo_group.repos.len(), 2);
+        assert_eq!(owo_group.grouped.frontier.len(), 2);
+        assert_eq!(owo_group.grouped.frontier[0].record.number, 20);
+        assert_eq!(owo_group.grouped.frontier[1].record.number, 10);
+
+        assert!(state.workspace_collapse.is_expanded("repo:acme/solo", true));
+        assert!(!state.workspace_collapse.is_expanded("folder:ws-owo", false));
+        assert!(!state.workspace_collapse.toggle("repo:acme/solo".into(), true));
+        assert!(state.workspace_collapse.toggle("folder:ws-owo".into(), false));
+        state.rebuild_grouped(&controller);
+        assert!(!state.workspace_collapse.is_expanded("repo:acme/solo", true));
+        assert!(state.workspace_collapse.is_expanded("folder:ws-owo", false));
+        Ok(())
     }
 }

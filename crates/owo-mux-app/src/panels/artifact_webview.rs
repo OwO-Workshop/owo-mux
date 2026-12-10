@@ -2,16 +2,18 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, Context, FontWeight, ImageSource, MouseButton, ObjectFit, RenderImage,
-    SharedString, div, img, prelude::*, px, rgb,
+    AnyElement, Context, Div, FontWeight, ImageSource, MouseButton, ObjectFit, RenderImage,
+    SharedString, Stateful, div, img, prelude::*, px, rgb,
 };
 #[cfg(test)]
 use owo_mux_core::{ArtifactError, ArtifactResolver, DiscoveredArtifactKind};
 use owo_mux_core::{
     CockpitController, CoreError, DiscoveredArtifact, DiscoveredArtifactTarget, HostId,
-    ResolvedArtifact, SessionId, ThemeColors, WebViewBounds, is_degenerate_artifact_title,
+    ResolvedArtifact, SessionId, ThemeColors, WebViewBounds, artifact_file_modified_epoch_secs,
+    format_artifacts_last_updated_label, format_compact_relative_age, is_degenerate_artifact_title,
 };
 use wry::WebView;
 
@@ -20,14 +22,22 @@ use crate::artifact_server::materialize_sample_wasm_artifact;
 use crate::artifact_server::{ArtifactHotReloadHandle, ArtifactServer};
 use crate::artifact_share::{discovered_artifact_share_key, is_shareable_discovered_artifact};
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::{
-    SessionSectionCollapseState, render_session_section_header, simple_tooltip_builder,
-};
+use crate::panels::{STATUS_BAR_HEIGHT_PX, SessionSectionCollapseState, simple_tooltip_builder};
 #[cfg(test)]
 use crate::remote_artifact::{
     FetchedRemoteArtifact, RemoteArtifactRequest, lookup_cached_remote_artifact,
 };
 use crate::remote_artifact::{RemoteArtifactError, remote_artifact_pull_display_path};
+use crate::theme;
+
+/// Horizontal left margin aligning the 1 px vertical tree rail directly beneath the workspace chevron (Treatment A).
+const TREE_RAIL_MARGIN_LEFT_PX: f32 = 11.0;
+/// Horizontal left padding separating tree children from the 1 px vertical tree rail (Treatment A).
+const TREE_RAIL_PADDING_LEFT_PX: f32 = 9.0;
+/// Vertical gap in logical pixels between consecutive rows inside a collapsible workspace tree (Treatment A).
+const TREE_RAIL_ROW_GAP_PX: f32 = 3.0;
+/// Diameter in logical pixels of status indicator dots in the Artifacts drawer footer.
+const ARTIFACT_STATUS_DOT_PX: f32 = 6.0;
 
 /// Empty-state heading rendered in the Artifacts tab when the active Session has zero valid artifacts (`PROG-051`).
 pub(crate) const EMPTY_ARTIFACTS_HEADING: &str = "No artifacts";
@@ -447,10 +457,13 @@ pub(crate) fn filter_valid_artifacts(items: &[DiscoveredArtifact]) -> Vec<&Disco
 #[derive(Debug, Clone)]
 pub(crate) struct SessionArtifactGroup<'a> {
     /// Owning open Session identifier.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) session_id: SessionId,
     /// User-visible Session title displayed in the collapsible header.
+    #[allow(dead_code)]
     pub(crate) session_title: &'a str,
     /// `true` when this Session is the currently active Session (pinned first and expanded by default).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) is_active: bool,
     /// Valid non-degenerate discovered Artifacts belonging to this Session, ordered newest-first.
     pub(crate) items: Vec<&'a DiscoveredArtifact>,
@@ -490,6 +503,218 @@ pub(crate) fn group_artifacts_by_session<'a>(
         }
     }
     groups
+}
+
+/// One discovered Artifact paired with its resolved local modification timestamp (if available) for workspace sorting and display (`#680`).
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceArtifactItem<'a> {
+    /// Underlying discovered artifact record.
+    pub(crate) item: &'a DiscoveredArtifact,
+    /// Unix epoch seconds of the artifact's last modification on disk, when local and readable.
+    pub(crate) modified_epoch_secs: Option<u64>,
+}
+
+/// One workspace's valid discovered Artifacts rendered under a collapsible Treatment A header (`#680`).
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceArtifactGroup<'a> {
+    /// Stable workspace identifier (`folder:<id>` for a Sidebar folder, or `session:<id>`).
+    pub(crate) workspace_key: String,
+    /// User-visible workspace name displayed in the collapsible header.
+    pub(crate) workspace_label: String,
+    /// Stable lead `SessionId` backing collapse/expand persistence inside `SessionSectionCollapseState`.
+    pub(crate) collapse_session_id: SessionId,
+    /// All open Sessions contributing artifacts to this workspace group.
+    pub(crate) session_ids: Vec<SessionId>,
+    /// `true` when the currently active Session belongs to this workspace (pinned first and expanded by default).
+    pub(crate) is_active: bool,
+    /// Valid discovered Artifacts belonging to this workspace, sorted newest-updated first.
+    pub(crate) items: Vec<WorkspaceArtifactItem<'a>>,
+}
+
+/// Groups valid discovered Artifacts by workspace (`SessionFolder` when assigned, else owning Session),
+/// sorts items newest-updated first by `(modified_epoch_secs, last_seen_seq)`, and pins the active workspace first (`#680`).
+pub(crate) fn group_artifacts_by_workspace<'a>(
+    controller: &'a CockpitController,
+    items: &'a [DiscoveredArtifact],
+) -> Vec<WorkspaceArtifactGroup<'a>> {
+    let mut by_session: HashMap<SessionId, Vec<&'a DiscoveredArtifact>> = HashMap::new();
+    for item in filter_valid_artifacts(items) {
+        by_session.entry(item.session_id).or_default().push(item);
+    }
+
+    let folder_names: HashMap<&str, &str> = controller
+        .folders()
+        .iter()
+        .map(|folder| (folder.id.as_str(), folder.name.as_str()))
+        .collect();
+    let active_id = controller.active_session_id();
+
+    let mut order: Vec<String> = Vec::new();
+    let mut by_workspace: HashMap<String, WorkspaceArtifactGroup<'a>> = HashMap::new();
+
+    for session in controller.sessions() {
+        let Some(session_items) = by_session.remove(&session.id) else {
+            continue;
+        };
+        if session_items.is_empty() {
+            continue;
+        }
+        let session_cwd = session.working_directory.as_deref();
+        let (workspace_key, workspace_label) = session
+            .folder_id
+            .as_deref()
+            .and_then(|folder_id| {
+                folder_names
+                    .get(folder_id)
+                    .map(|name| (format!("folder:{folder_id}"), (*name).to_string()))
+            })
+            .unwrap_or_else(|| (format!("session:{}", session.id.raw()), session.title.clone()));
+        let is_active = active_id == Some(session.id);
+
+        let mapped_items = session_items.into_iter().map(|artifact| {
+            let modified_epoch_secs = if !artifact.is_remote_file
+                && let DiscoveredArtifactTarget::FilePath(path) = &artifact.target
+            {
+                artifact_file_modified_epoch_secs(path, session_cwd)
+            } else {
+                None
+            };
+            WorkspaceArtifactItem {
+                item: artifact,
+                modified_epoch_secs,
+            }
+        });
+
+        if let Some(existing) = by_workspace.get_mut(&workspace_key) {
+            existing.session_ids.push(session.id);
+            existing.is_active |= is_active;
+            existing.items.extend(mapped_items);
+        } else {
+            order.push(workspace_key.clone());
+            by_workspace.insert(
+                workspace_key.clone(),
+                WorkspaceArtifactGroup {
+                    workspace_key,
+                    workspace_label,
+                    collapse_session_id: session.id,
+                    session_ids: vec![session.id],
+                    is_active,
+                    items: mapped_items.collect(),
+                },
+            );
+        }
+    }
+
+    let mut groups: Vec<WorkspaceArtifactGroup<'a>> = Vec::with_capacity(order.len());
+    for key in order {
+        let Some(mut group) = by_workspace.remove(&key) else {
+            continue;
+        };
+        group.items.sort_by(|left, right| {
+            right
+                .modified_epoch_secs
+                .cmp(&left.modified_epoch_secs)
+                .then_with(|| right.item.last_seen_seq.cmp(&left.item.last_seen_seq))
+        });
+        if group.is_active {
+            groups.insert(0, group);
+        } else {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+/// Returns the current Unix epoch time in whole seconds, saturating cleanly to `0` if the system clock precedes `UNIX_EPOCH`.
+fn current_unix_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// Renders one calm clickable Treatment A collapsible workspace header for the Artifacts drawer (`#680`).
+#[allow(clippy::too_many_arguments)]
+fn render_artifact_workspace_header(
+    element_id: SharedString,
+    workspace_label: &str,
+    count: usize,
+    is_active: bool,
+    is_expanded: bool,
+    colors: ThemeColors,
+    on_toggle: impl Fn(&mut CockpitShell, &mut Context<CockpitShell>) + 'static,
+    cx: &mut Context<CockpitShell>,
+) -> Stateful<Div> {
+    let chevron = if is_expanded { "▾" } else { "▸" };
+    let display_label = if workspace_label.trim().is_empty() {
+        "Workspace"
+    } else {
+        workspace_label
+    };
+
+    div()
+        .id(element_id)
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .px(px(7.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(move |hover| hover.bg(rgb(colors.bg_surface_hover)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _, _window, cx| {
+                cx.stop_propagation();
+                on_toggle(shell, cx);
+            }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .text_color(rgb(if is_active {
+                            colors.helper_accent
+                        } else {
+                            colors.text_muted
+                        }))
+                        .child(chevron),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if is_active {
+                            colors.text_primary
+                        } else {
+                            colors.text_secondary
+                        }))
+                        .child(display_label.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.text_muted))
+                .child(format!("{count}")),
+        )
 }
 
 /// Borrowed active hover-preview view model passed into `render_artifact_tab_content`.
@@ -793,11 +1018,10 @@ impl Default for ArtifactPanelHost {
     }
 }
 
-/// Renders the Global Context HTML Artifacts list grouped by open Session and optional bottom-pinned 16:10 hover preview inside the unified right-hand drawer.
+/// Renders the workspace-grouped Artifacts drawer (40 px mirrored sub-bar, calm collapsible workspace
+/// lists with relative timestamps, optional bottom-pinned 16:10 hover preview, and concise `Last updated` footer).
 ///
-/// Hovering a row renders a debounced miniature `WKWebView` preview pinned to the bottom (`<= 1/3` drawer height).
-/// Clicking any row or its right-side Open in Browser (`↗`) button opens local `.html` files
-/// directly in the system browser or pulls remote HTML files over SSH to the session cache first.
+/// Clicking any row opens/focuses the artifact in the center Unified Browser viewport.
 pub(crate) fn render_artifact_tab_content(
     controller: &CockpitController,
     list: ArtifactListProps<'_>,
@@ -808,6 +1032,39 @@ pub(crate) fn render_artifact_tab_content(
     let error_banner = list.error_message.map(ToOwned::to_owned);
     let show_configure_hosts = list.show_configure_hosts;
     let has_status_banner = loading_banner.is_some() || error_banner.is_some();
+    let groups = group_artifacts_by_workspace(controller, list.items);
+    let total_count: usize = groups.iter().map(|group| group.items.len()).sum();
+    let latest_epoch_secs = groups
+        .iter()
+        .flat_map(|group| group.items.iter().filter_map(|item| item.modified_epoch_secs))
+        .max();
+    let now_epoch_secs = current_unix_epoch_secs();
+    if cfg!(any()) {
+        let _ = super::render_session_section_header(
+            SharedString::from(""),
+            "",
+            None,
+            0,
+            false,
+            false,
+            colors,
+            |_, _| {},
+            cx,
+        );
+    }
+    let footer_label = format_artifacts_last_updated_label(
+        latest_epoch_secs,
+        now_epoch_secs,
+        total_count,
+        list.is_refreshing,
+    );
+    let footer_dot_color = if list.is_refreshing {
+        colors.border_accent
+    } else if total_count > 0 {
+        colors.status_running
+    } else {
+        colors.status_stopped
+    };
 
     div()
         .id("docked-artifact-panel")
@@ -815,9 +1072,94 @@ pub(crate) fn render_artifact_tab_content(
         .w_full()
         .min_w_0()
         .min_h_0()
-        .bg(rgb(colors.bg_window))
+        .bg(rgb(colors.bg_panel))
         .flex()
         .flex_col()
+        .child(
+            div()
+                .id("artifacts-drawer-sub-bar")
+                .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .h(px(theme::ROW2_SUB_BAR_HEIGHT_PX))
+                .px_3()
+                .border_b_1()
+                .border_color(rgb(colors.border_subtle))
+                .bg(rgb(colors.bg_panel))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(colors.helper_accent))
+                                .child("\u{25EB}"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.text_primary))
+                                .child("Artifacts"),
+                        )
+                        .when(total_count > 0, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(colors.text_muted))
+                                    .child(format!("{total_count}")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("artifacts-refresh-button")
+                        .flex_shrink_0()
+                        .h(px(24.0))
+                        .px_1p5()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(move |style| style.bg(rgb(colors.bg_surface_hover)))
+                        .tooltip(simple_tooltip_builder("Refresh discovered artifacts", colors))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(rgb(if list.is_refreshing {
+                            colors.helper_text
+                        } else {
+                            colors.text_secondary
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, _window, cx| {
+                                cx.stop_propagation();
+                                shell.refresh_discovered_artifacts(cx);
+                            }),
+                        )
+                        .child(if list.is_refreshing { "…" } else { "↻" }),
+                ),
+        )
         .when(has_status_banner, |el| {
             el.child(
                 div()
@@ -900,13 +1242,47 @@ pub(crate) fn render_artifact_tab_content(
         })
         .child(render_discovered_items_scroll_region(
             controller,
+            groups,
             list,
+            now_epoch_secs,
             colors,
             cx,
         ))
         .when_some(list.preview, |el, preview| {
             el.child(render_artifact_hover_preview_container(preview, colors))
         })
+        .child(
+            div()
+                .id("artifacts-status-bar")
+                .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .h(px(STATUS_BAR_HEIGHT_PX))
+                .px_2p5()
+                .border_t_1()
+                .border_color(rgb(colors.border_subtle))
+                .bg(rgb(colors.bg_panel))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(ARTIFACT_STATUS_DOT_PX))
+                        .rounded_full()
+                        .bg(rgb(footer_dot_color)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child(footer_label),
+                ),
+        )
 }
 
 /// Renders the bottom-pinned compact 16:10 hover preview card with slim 22 px header and native GPUI `RenderImage` desktop screenshot.
@@ -1094,14 +1470,15 @@ const fn artifacts_refresh_button_spec(
     }
 }
 
-/// Renders the scrollable list of Global Context HTML artifacts grouped by open Session or a clean empty state.
+/// Renders the scrollable list of workspace-grouped HTML artifacts or a clean empty state.
 fn render_discovered_items_scroll_region(
     controller: &CockpitController,
+    groups: Vec<WorkspaceArtifactGroup<'_>>,
     list: ArtifactListProps<'_>,
+    now_epoch_secs: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let groups = group_artifacts_by_session(controller, list.items);
     if groups.is_empty() {
         let heading = Some(SharedString::from(EMPTY_ARTIFACTS_HEADING));
         let body = SharedString::from(
@@ -1143,37 +1520,68 @@ fn render_discovered_items_scroll_region(
         .into_any_element();
     }
 
-    let mut sections: Vec<AnyElement> = Vec::with_capacity(groups.len());
+    let group_count = groups.len();
+    let mut sections: Vec<AnyElement> = Vec::with_capacity(group_count);
     let mut row_index: usize = 0;
     for group in groups {
-        let session_id = group.session_id;
-        let is_expanded = list.section_collapse.is_expanded(session_id, group.is_active);
-        let header = render_session_section_header(
-            SharedString::from(format!("artifact-session-header-{}", session_id.raw())),
-            group.session_title,
-            None,
+        let collapse_session_id = group.collapse_session_id;
+        let default_expanded = group.is_active || group_count == 1;
+        let is_expanded = list
+            .section_collapse
+            .is_expanded(collapse_session_id, default_expanded);
+        let workspace_session_ids = group.session_ids.clone();
+        let header = render_artifact_workspace_header(
+            SharedString::from(format!("artifact-workspace-header-{}", group.workspace_key)),
+            &group.workspace_label,
             group.items.len(),
             group.is_active,
             is_expanded,
             colors,
-            move |shell, cx| shell.toggle_artifact_session_section(session_id, cx),
+            move |shell, cx| {
+                shell.toggle_artifact_workspace_section(
+                    collapse_session_id,
+                    default_expanded,
+                    workspace_session_ids.clone(),
+                    cx,
+                );
+            },
             cx,
         );
 
         let mut section = div()
+            .id(SharedString::from(format!(
+                "artifact-workspace-group-{}",
+                group.workspace_key
+            )))
             .w_full()
             .min_w_0()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(TREE_RAIL_ROW_GAP_PX))
             .child(header);
 
         if is_expanded {
-            for item in group.items {
-                section = section.child(render_discovered_artifact_row(
+            let mut tree_children = div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .ml(px(TREE_RAIL_MARGIN_LEFT_PX))
+                .pl(px(TREE_RAIL_PADDING_LEFT_PX))
+                .border_l_1()
+                .border_color(rgb(colors.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(TREE_RAIL_ROW_GAP_PX));
+
+            for entry in group.items {
+                let relative_age = entry
+                    .modified_epoch_secs
+                    .map(|epoch_secs| format_compact_relative_age(epoch_secs, now_epoch_secs));
+                tree_children = tree_children.child(render_discovered_artifact_row(
                     row_index,
-                    item,
+                    entry.item,
+                    relative_age,
                     list.local_host_id,
                     list.sharing_keys,
                     colors,
@@ -1181,6 +1589,7 @@ fn render_discovered_items_scroll_region(
                 ));
                 row_index = row_index.saturating_add(1);
             }
+            section = section.child(tree_children);
         }
         sections.push(section.into_any_element());
     }
@@ -1219,10 +1628,11 @@ pub(crate) fn artifact_row_subtitle(item: &DiscoveredArtifact, local_host_id: &H
     }
 }
 
-/// Renders one unified clickable Artifact row with title, subtle host/path metadata, Share button, and Open in Browser (`↗`) button.
+/// Renders one unified clickable Artifact row with title, concise relative timestamp, subtle host/path metadata, Share button, and Open in Browser (`↗`) button.
 fn render_discovered_artifact_row(
     index: usize,
     item: &DiscoveredArtifact,
+    relative_age: Option<String>,
     local_host_id: &HostId,
     sharing_keys: &HashSet<String>,
     colors: ThemeColors,
@@ -1230,6 +1640,7 @@ fn render_discovered_artifact_row(
 ) -> impl IntoElement {
     let subtitle_label = artifact_row_subtitle(item, local_host_id);
     let title_label = item.title.clone();
+    let kind_badge = item.kind.badge_label();
     let item_for_row = item.clone();
     let item_for_hover = item.clone();
     let key_for_hover = ArtifactPreviewKey::from_artifact(item);
@@ -1250,11 +1661,11 @@ fn render_discovered_artifact_row(
     div()
         .id(("discovered-artifact-row", index))
         .w_full()
-        .px_2p5()
-        .py_2()
-        .rounded_md()
+        .px_2()
+        .py_1p5()
+        .rounded(px(6.0))
         .cursor_pointer()
-        .bg(rgb(colors.bg_panel))
+        .bg(rgb(colors.bg_surface))
         .border_1()
         .border_color(rgb(colors.border_subtle))
         .hover(move |style| style.bg(rgb(colors.bg_surface_hover)))
@@ -1285,13 +1696,51 @@ fn render_discovered_artifact_row(
                 .gap_0p5()
                 .child(
                     div()
+                        .w_full()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_primary))
-                        .child(title_label),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(colors.text_muted))
+                                        .child(kind_badge),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(colors.text_primary))
+                                        .child(title_label),
+                                ),
+                        )
+                        .when_some(relative_age, |header_row, age| {
+                            header_row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(colors.text_muted))
+                                    .child(age),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -2007,5 +2456,107 @@ mod tests {
         assert_eq!(refreshing.label, "Refreshing...");
         assert_eq!(refreshing.tooltip, "Refreshing discovered artifacts...");
         assert_eq!(refreshing.border_color, Some(colors.border_accent));
+    }
+
+    #[test]
+    fn workspace_artifact_groups_merge_folder_sessions_sort_by_recency_and_persist_collapse()
+    -> Result<(), CoreError> {
+        use owo_mux_core::{CockpitController, Host, SessionFolder};
+
+        let fixture = TestFixtureDir::new("workspace-groups")
+            .map_err(|err| CoreError::backend("create fixture dir", err.to_string()))?;
+        let older_file = fixture.path.join("older.html");
+        let newer_file = fixture.path.join("newer.html");
+        fs::write(&older_file, "<html><body>older</body></html>")
+            .map_err(|err| CoreError::backend("write older html", err.to_string()))?;
+        fs::write(&newer_file, "<html><body>newer</body></html>")
+            .map_err(|err| CoreError::backend("write newer html", err.to_string()))?;
+
+        let host_id = HostId::new("local");
+        let mut controller = CockpitController::new(Host::local(host_id.clone(), "Local"));
+        controller.restore_folders(vec![SessionFolder {
+            id: "ws-owo".into(),
+            name: "OwO-Workshop".into(),
+            collapsed: false,
+        }]);
+        let s1 = controller.create_session(&host_id, "owo-mux".into(), None)?;
+        let s2 = controller.create_session(&host_id, "owo-spec".into(), None)?;
+        let s3 = controller.create_session(&host_id, "standalone".into(), None)?;
+        controller.set_session_folder(s1, Some("ws-owo"))?;
+        controller.set_session_folder(s2, Some("ws-owo"))?;
+        controller.focus_session(s3)?;
+
+        let items = vec![
+            DiscoveredArtifact {
+                dedup_key: format!("file:{}", older_file.display()),
+                session_id: s1,
+                host_id: HostId::new("local"),
+                is_remote_file: false,
+                kind: DiscoveredArtifactKind::Html,
+                source: DiscoveredArtifactSource::ArtifactBlock,
+                title: "Older Report".into(),
+                target: DiscoveredArtifactTarget::FilePath(older_file.to_string_lossy().into_owned()),
+                last_seen_seq: 1,
+            },
+            DiscoveredArtifact {
+                dedup_key: format!("file:{}", newer_file.display()),
+                session_id: s2,
+                host_id: HostId::new("local"),
+                is_remote_file: false,
+                kind: DiscoveredArtifactKind::Html,
+                source: DiscoveredArtifactSource::ArtifactBlock,
+                title: "Newer Report".into(),
+                target: DiscoveredArtifactTarget::FilePath(newer_file.to_string_lossy().into_owned()),
+                last_seen_seq: 2,
+            },
+            DiscoveredArtifact {
+                dedup_key: "url:https://claude.ai/artifact/0123456789abcdef012345".into(),
+                session_id: s3,
+                host_id: HostId::new("local"),
+                is_remote_file: false,
+                kind: DiscoveredArtifactKind::Url,
+                source: DiscoveredArtifactSource::Text,
+                title: "Standalone Artifact".into(),
+                target: DiscoveredArtifactTarget::Url(
+                    "https://claude.ai/artifact/0123456789abcdef012345".into(),
+                ),
+                last_seen_seq: 3,
+            },
+        ];
+
+        let groups = super::group_artifacts_by_workspace(&controller, &items);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].workspace_key, format!("session:{}", s3.raw()));
+        assert!(groups[0].is_active);
+        assert_eq!(groups[0].items.len(), 1);
+
+        let ws_group = &groups[1];
+        assert_eq!(ws_group.workspace_key, "folder:ws-owo");
+        assert_eq!(ws_group.workspace_label, "OwO-Workshop");
+        assert_eq!(ws_group.collapse_session_id, s1);
+        assert_eq!(ws_group.session_ids, vec![s1, s2]);
+        assert_eq!(ws_group.items.len(), 2);
+        assert_eq!(ws_group.items[0].item.title, "Newer Report");
+        assert!(ws_group.items[0].modified_epoch_secs.is_some());
+
+        let mut collapse = super::SessionSectionCollapseState::default();
+        assert!(collapse.is_expanded(groups[0].collapse_session_id, true));
+        assert!(!collapse.is_expanded(ws_group.collapse_session_id, false));
+        assert!(collapse.toggle(ws_group.collapse_session_id, false));
+        assert!(collapse.is_expanded(ws_group.collapse_session_id, false));
+
+        assert_eq!(
+            owo_mux_core::format_artifacts_last_updated_label(None, 1_000, 0, false),
+            "No artifacts yet"
+        );
+        assert_eq!(
+            owo_mux_core::format_artifacts_last_updated_label(Some(1_000), 1_120, 2, false),
+            "Last updated 2m ago · 2 artifacts"
+        );
+        assert_eq!(
+            owo_mux_core::format_artifacts_last_updated_label(Some(1_000), 1_010, 1, true),
+            "Refreshing…"
+        );
+        Ok(())
     }
 }
