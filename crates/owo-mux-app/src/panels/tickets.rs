@@ -3780,7 +3780,7 @@ prompt_args = ["--work", "{prompt}"]
             "DROP_INDICATOR_CAP_SIZE_PX",
             "ECOSYSTEM_STATUS_DOT_PX",
         ];
-        let sources: [(&str, &str); 11] = [
+        let sources: [(&str, &str); 13] = [
             (
                 "panels/ambient_sliver.rs",
                 include_str!("ambient_sliver.rs"),
@@ -3806,7 +3806,18 @@ prompt_args = ["--work", "{prompt}"]
             ),
             ("panels/tickets.rs", include_str!("tickets.rs")),
             ("panels/toast_overlay.rs", include_str!("toast_overlay.rs")),
-            ("cockpit_shell.rs", include_str!("../cockpit_shell.rs")),
+            (
+                "cockpit_shell/mod.rs",
+                include_str!("../cockpit_shell/mod.rs"),
+            ),
+            (
+                "cockpit_shell/sidebar.rs",
+                include_str!("../cockpit_shell/sidebar.rs"),
+            ),
+            (
+                "cockpit_shell/terminal_surface.rs",
+                include_str!("../cockpit_shell/terminal_surface.rs"),
+            ),
         ];
 
         let mut rounded_violations = Vec::new();

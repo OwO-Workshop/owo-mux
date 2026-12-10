@@ -1348,7 +1348,10 @@ mod tests {
         assert!(wasm_body.contains("\"Open Control\""));
         assert!(wasm_body.contains("open_owo_control_webview"));
 
-        let cockpit_prod = prod_section(include_str!("../cockpit_shell.rs"), "cockpit_shell.rs")?;
+        let cockpit_prod = prod_section(
+            include_str!("../cockpit_shell/terminal_surface.rs"),
+            "cockpit_shell/terminal_surface.rs",
+        )?;
         assert!(cockpit_prod.contains("\"terminal-empty-placeholder\""));
         assert!(cockpit_prod.contains("render_empty_state_panel("));
         assert!(cockpit_prod.contains("\"terminal-empty-new-session-button\""));

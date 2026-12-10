@@ -1,0 +1,2352 @@
+use super::*;
+
+/// Decodes a validated custom Buddy PNG frame into tightly packed RGBA8 bytes via `buddy_sprites::decode_rgba_png` (`RULE-027`).
+pub(super) fn decode_custom_buddy_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let buf = decode_rgba_png(bytes).map_err(|err| err.to_string())?;
+    Ok((buf.width, buf.height, buf.rgba))
+}
+
+/// Decodes all visible local Buddy sprite packs in `packs` under `easter_egg_unlocked`, logging corrupt packs without failing startup (`RULE-025`).
+pub(super) fn decode_visible_local_buddy_packs(
+    packs: &BTreeMap<String, LocalBuddyPackAsset>,
+    easter_egg_unlocked: bool,
+) -> Vec<Arc<LocalBuddyPack>> {
+    let mut decoded = Vec::new();
+    for pack_asset in packs
+        .values()
+        .filter(|pack| !pack.hidden || easter_egg_unlocked)
+    {
+        match pack_asset.to_pack(decode_pack_strip_png) {
+            Ok(pack) => decoded.push(pack),
+            Err(err) => {
+                eprintln!(
+                    "owo-mux failed to decode local buddy pack `{}`: {err}",
+                    pack_asset.id
+                );
+            }
+        }
+    }
+    decoded
+}
+
+/// Resolves a Buddy character ID against standalone custom Buddies and unlocked local Buddy packs (`RULE-027`).
+pub(super) fn resolve_buddy_character_by_id(
+    custom_buddies: &BTreeMap<String, Arc<CustomBuddyCharacter>>,
+    local_packs: &[Arc<LocalBuddyPack>],
+    id: &str,
+) -> Option<Arc<CustomBuddyCharacter>> {
+    if let Some(character) = custom_buddies.get(id) {
+        return Some(Arc::clone(character));
+    }
+    for pack in local_packs {
+        if let Some(character) = pack.character_by_id(id) {
+            return Some(Arc::clone(character));
+        }
+    }
+    None
+}
+
+/// Pure outcome of advancing the `"Choose Character"` 8-fast-click Easter egg state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EasterEggHeaderOutcome {
+    /// Click streak progressed without reaching 8 consecutive fast clicks yet.
+    InProgress,
+    /// Click streak hit 8 fast clicks and flipped `app_settings.easter_egg_packs_unlocked` from `false` to `true`.
+    NewlyUnlocked,
+    /// Click streak hit 8 fast clicks while hidden packs were already unlocked (idempotent).
+    AlreadyUnlocked,
+}
+
+/// Purely advances `tracker` at monotonic `now_ms` and flips `app_settings.easter_egg_packs_unlocked` once (`RULE-024`).
+pub(super) fn apply_easter_egg_click_state(
+    tracker: &mut EasterEggClickTracker,
+    app_settings: &mut AppSettings,
+    now_ms: u64,
+) -> EasterEggHeaderOutcome {
+    match tracker.register_click(now_ms) {
+        EasterEggClickOutcome::Progress { .. } => EasterEggHeaderOutcome::InProgress,
+        EasterEggClickOutcome::Unlocked => {
+            if app_settings.easter_egg_packs_unlocked {
+                EasterEggHeaderOutcome::AlreadyUnlocked
+            } else {
+                app_settings.easter_egg_packs_unlocked = true;
+                EasterEggHeaderOutcome::NewlyUnlocked
+            }
+        }
+    }
+}
+
+/// Cycles the Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / collapsed sliver)
+/// through the 4 canonical panel layout states (`Cmd+B`).
+pub(super) const fn cycle_panel_layout(
+    sidebar_mode: SidebarMode,
+    right_drawer_open: bool,
+) -> (SidebarMode, bool) {
+    match (sidebar_mode, right_drawer_open) {
+        (SidebarMode::Expanded, true) => (SidebarMode::Expanded, false),
+        (SidebarMode::Expanded, false) => (SidebarMode::Condensed, true),
+        (SidebarMode::Condensed, true) => (SidebarMode::Condensed, false),
+        (SidebarMode::Condensed, false) => (SidebarMode::Expanded, true),
+    }
+}
+
+/// Monotonic millisecond timestamp pinned in `sim_mode` so `⌘B` breathing outline renders at peak brightness (`1_200 ms`, half of `CMD_B_BREATH_PERIOD_MS`).
+pub(super) const SIM_BREATHING_NOW_MS: u64 = crate::theme::CMD_B_BREATH_PERIOD_MS / 2;
+
+/// Returns the next 20 Hz sidebar breathing deadline strictly while the Context Drawer is hidden or at least one Session needs attention (`0 Hz` otherwise, `RULE-024`).
+pub(super) const fn sidebar_breathing_next_deadline_ms(
+    now_ms: u64,
+    right_drawer_hidden: bool,
+    any_session_needs_attention: bool,
+) -> Option<u64> {
+    if right_drawer_hidden || any_session_needs_attention {
+        Some(now_ms.saturating_add(crate::theme::BREATHING_FRAME_INTERVAL_MS))
+    } else {
+        None
+    }
+}
+
+/// Maps a named `LayoutPreset` to the target 2-state `SidebarMode` (`Focus` condenses to `60 px`; `Default` and `Review` expand to `264 px`).
+pub(super) const fn sidebar_mode_for_layout_preset(preset: LayoutPreset) -> SidebarMode {
+    match preset {
+        LayoutPreset::Focus => SidebarMode::Condensed,
+        LayoutPreset::Default | LayoutPreset::Review => SidebarMode::Expanded,
+    }
+}
+
+/// Applies `next_mode` to `runtime` and updates `sidebar_mode` atomically (`PROG-064`, `RULE-027`).
+///
+/// Ensures `PanelSlot::Sidebar` stays visible before mutating `sidebar_mode`. Returns `Ok(true)` when `sidebar_mode` changed.
+pub(super) fn apply_sidebar_mode_transition<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    sidebar_mode: &mut SidebarMode,
+    next_mode: SidebarMode,
+) -> Result<bool, CoreError> {
+    let previous = *sidebar_mode;
+    if !runtime.controller().is_panel_visible(PanelSlot::Sidebar) {
+        runtime.set_panel_visible(PanelSlot::Sidebar, true)?;
+    }
+    *sidebar_mode = next_mode;
+    Ok(previous != next_mode)
+}
+
+/// Resets runtime panel visibility to `LayoutPreset::Default` and expands `sidebar_mode` (`RULE-027`).
+pub(super) fn apply_default_layout_reset<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    sidebar_mode: &mut SidebarMode,
+) -> Result<JsonValue, ControlError> {
+    let layout =
+        apply_layout_to_runtime(runtime, Some(LayoutPreset::Default), None, None, None, None)?;
+    apply_sidebar_mode_transition(runtime, sidebar_mode, SidebarMode::Expanded)?;
+    Ok(layout)
+}
+
+/// Dismisses incompatible Sidebar overlays after a `SidebarMode` transition (`RULE-027`):
+/// always clears `sidebar_context_menu` (anchored to stale pixel coordinates) and closes `sidebar_rename`
+/// outside `Expanded`.
+pub(super) fn dismiss_sidebar_overlays_for_mode(
+    mode: SidebarMode,
+    sidebar_rename: &mut Option<InlineSidebarRename>,
+    sidebar_context_menu: &mut Option<(SidebarContextMenuTarget, Point<Pixels>)>,
+) {
+    *sidebar_context_menu = None;
+    match mode {
+        SidebarMode::Condensed => {
+            *sidebar_rename = None;
+        }
+        SidebarMode::Expanded => {}
+    }
+}
+
+/// Keyboard routing outcome while the floating Buddy character picker is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BuddyPickerKeyOutcome {
+    /// Unmodified `Escape` dismissed the picker and consumed the keystroke.
+    Dismissed,
+    /// A non-`Cmd` keystroke was swallowed so obscured terminal PTYs never receive stray typing.
+    Consumed,
+    /// No picker was open or a `Cmd` shortcut was pressed; continue normal shell shortcut routing.
+    PassThrough,
+}
+
+/// Routes keyboard input while a floating picker popover (`buddy_picker` or `runbook_popover`) is open:
+/// dismisses on unmodified `Escape`, lets `Cmd` shortcuts pass through, and consumes other keys so they never leak to a PTY (`RULE-027`).
+pub(super) fn route_floating_picker_key(
+    is_open: bool,
+    key: &str,
+    modifiers: KeyModifiers,
+) -> BuddyPickerKeyOutcome {
+    if !is_open || modifiers.platform {
+        return BuddyPickerKeyOutcome::PassThrough;
+    }
+    if !modifiers.control && !modifiers.alt && !modifiers.shift && key == "escape" {
+        BuddyPickerKeyOutcome::Dismissed
+    } else {
+        BuddyPickerKeyOutcome::Consumed
+    }
+}
+
+/// Handles keyboard input while `buddy_picker` is open: dismisses on unmodified `Escape`,
+/// lets `Cmd` shortcuts pass through, and consumes other keystrokes so they never leak to a PTY.
+pub(super) fn handle_buddy_picker_key(
+    buddy_picker: &mut Option<BuddyCharacterPickerState>,
+    key: &str,
+    modifiers: KeyModifiers,
+) -> BuddyPickerKeyOutcome {
+    let outcome = route_floating_picker_key(buddy_picker.is_some(), key, modifiers);
+    if outcome == BuddyPickerKeyOutcome::Dismissed {
+        *buddy_picker = None;
+    }
+    outcome
+}
+
+/// Steady selection-drag autoscroll cadence, matching Ghostty and Alacritty's ~15 ms selection-scroll timer.
+/// Hold duration required on a Sidebar Session `×` button to bypass close confirmation (`#457`).
+pub(super) const CLOSE_BUTTON_HOLD_DURATION: Duration = Duration::from_millis(400);
+
+/// Target of a Sidebar `×` hold-to-close gesture (`#457`, `#529`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CloseHoldTarget {
+    Session(SessionId),
+    Folder(String),
+}
+
+/// Active press-and-hold state on a Sidebar Session or Folder `×` button (`#457`, `#529`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CloseButtonHoldState {
+    pub(super) target: CloseHoldTarget,
+    pub(super) started_at: Instant,
+    pub(super) generation: u64,
+}
+
+impl CloseButtonHoldState {
+    pub(super) fn new(target: CloseHoldTarget, started_at: Instant, generation: u64) -> Self {
+        Self {
+            target,
+            started_at,
+            generation,
+        }
+    }
+
+    pub(super) fn progress_at(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let raw =
+            (elapsed.as_secs_f32() / CLOSE_BUTTON_HOLD_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        CLOSE_BUTTON_HOLD_INITIAL_FILL + (1.0 - CLOSE_BUTTON_HOLD_INITIAL_FILL) * raw
+    }
+
+    pub(super) fn is_complete_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= CLOSE_BUTTON_HOLD_DURATION
+    }
+}
+
+/// Initial visual fill fraction shown immediately on `MouseDown` so users see the hold-to-close affordance.
+pub(super) const CLOSE_BUTTON_HOLD_INITIAL_FILL: f32 = 0.5;
+
+/// Double-click window for short clicks on the Sidebar `×` button to trigger the "Hold to close" toast.
+pub(super) const CLOSE_BUTTON_DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(600);
+
+/// Records a short click on a Sidebar `×` button and returns `true` when it completes
+/// a double-click within `CLOSE_BUTTON_DOUBLE_CLICK_WINDOW` (resetting the tracker so triple-clicks don't spam).
+pub(super) fn record_close_button_short_click(
+    last_short_click: &mut Option<(CloseHoldTarget, Instant)>,
+    target: CloseHoldTarget,
+    now: Instant,
+) -> bool {
+    let is_double_click = last_short_click
+        .as_ref()
+        .is_some_and(|(prev_target, prev_at)| {
+            *prev_target == target
+                && now.saturating_duration_since(*prev_at) <= CLOSE_BUTTON_DOUBLE_CLICK_WINDOW
+        });
+    if is_double_click {
+        *last_short_click = None;
+        true
+    } else {
+        *last_short_click = Some((target, now));
+        false
+    }
+}
+
+/// Frame-tick outcome for an active Sidebar `×` press-and-hold gesture (`#457`, `#529`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CloseButtonHoldTick {
+    Idle,
+    Holding,
+    Complete(CloseHoldTarget),
+    Cancelled,
+}
+
+/// Release outcome for `MouseUp(Left)` on a Sidebar `×` button (`#457`, `#529`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CloseButtonHoldRelease {
+    Ignored,
+    ShortClick(CloseHoldTarget),
+    Completed(CloseHoldTarget),
+}
+
+pub(super) fn tick_close_button_hold(
+    hold: &mut Option<CloseButtonHoldState>,
+    generation: u64,
+    can_continue: bool,
+    target_exists: impl FnOnce(&CloseHoldTarget) -> bool,
+    now: Instant,
+) -> CloseButtonHoldTick {
+    let Some(active) = hold.as_ref() else {
+        return CloseButtonHoldTick::Idle;
+    };
+    if active.generation != generation {
+        return CloseButtonHoldTick::Idle;
+    }
+    if !can_continue || !target_exists(&active.target) {
+        *hold = None;
+        return CloseButtonHoldTick::Cancelled;
+    }
+    if active.is_complete_at(now) {
+        let Some(completed) = hold.take() else {
+            return CloseButtonHoldTick::Idle;
+        };
+        return CloseButtonHoldTick::Complete(completed.target);
+    }
+    CloseButtonHoldTick::Holding
+}
+
+pub(super) fn release_close_button_hold(
+    hold: &mut Option<CloseButtonHoldState>,
+    target: &CloseHoldTarget,
+    now: Instant,
+) -> CloseButtonHoldRelease {
+    let Some(active) = hold.as_ref() else {
+        return CloseButtonHoldRelease::Ignored;
+    };
+    if active.target != *target {
+        return CloseButtonHoldRelease::Ignored;
+    }
+    let Some(released) = hold.take() else {
+        return CloseButtonHoldRelease::Ignored;
+    };
+    if released.is_complete_at(now) {
+        CloseButtonHoldRelease::Completed(released.target)
+    } else {
+        CloseButtonHoldRelease::ShortClick(released.target)
+    }
+}
+
+pub(super) fn cancel_close_button_hold(
+    hold: &mut Option<CloseButtonHoldState>,
+    target: Option<&CloseHoldTarget>,
+) -> bool {
+    match (hold.as_ref(), target) {
+        (Some(active), Some(expected)) if active.target == *expected => {
+            *hold = None;
+            true
+        }
+        (Some(_), None) => {
+            *hold = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Arms one `CVDisplayLink`-aligned frame for an active Sidebar `×` hold, re-arming strictly while held (0 Hz idle).
+pub(super) fn arm_close_button_hold_frame(
+    window: &mut Window,
+    entity: gpui::WeakEntity<CockpitShell>,
+    generation: u64,
+) {
+    window.on_next_frame(move |window, cx| {
+        if matches!(
+            entity.update(cx, |shell, cx| {
+                shell.close_button_hold_frame(generation, window, cx)
+            }),
+            Ok(true)
+        ) {
+            arm_close_button_hold_frame(window, entity, generation);
+        }
+    });
+}
+
+/// Cancels an armed or active Sidebar Session or Folder drag on unmodified `Escape`, returning `true` when consumed.
+pub(super) fn handle_sidebar_drag_escape_key(
+    sidebar_drag: &mut Option<SessionDragReorderState>,
+    key: &str,
+    modifiers: KeyModifiers,
+) -> bool {
+    if sidebar_drag.is_some()
+        && !modifiers.platform
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && key == "escape"
+    {
+        *sidebar_drag = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Maximum number of secondary configured/installed `[agents.*]` profiles listed in the right-click Sessions panel menu (`PROG-051`).
+pub(super) const MAX_CONTEXT_MENU_EXTRA_AGENTS: usize = 6;
+
+/// Action executed when the user clicks an item in the floating Left Sessions Sidebar context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SidebarContextMenuAction {
+    /// Spawns a new interactive login shell Session on the active/default Host.
+    CreateSession,
+    /// Spawns a new coding agent Session from `[agents.<profile_id>]`, optionally placed directly into `folder_id`.
+    CreateAgent {
+        /// Canonical `[agents.<id>]` profile identifier to launch.
+        profile_id: String,
+        /// Optional destination folder identifier (`None` spawns at root).
+        folder_id: Option<String>,
+    },
+    /// Creates a new empty Sidebar folder and opens inline rename on it.
+    CreateFolder,
+    /// Spawns a new Session directly inside the specified folder.
+    CreateSessionInFolder(String),
+    /// Opens inline rename on the specified folder.
+    RenameFolder(String),
+    /// Toggles collapsed state of the specified folder.
+    ToggleFolderCollapsed(String),
+    /// Deletes the folder and moves all its Sessions back to root without closing them.
+    UngroupFolder(String),
+    /// Opens inline rename on the specified Session.
+    RenameSession(SessionId),
+    /// Opens the floating Buddy character picker for the specified Session.
+    ChangeCharacter(SessionId),
+    /// Creates a new folder containing the specified Session and opens inline rename on it.
+    CreateFolderWithSession(SessionId),
+    /// Moves the specified Session into a target folder (`Some`) or back to root (`None`).
+    MoveSessionToFolder(SessionId, Option<String>),
+    /// Closes the specified Session (honoring `confirm_close_session`).
+    CloseSession(SessionId),
+}
+
+/// Pure view-model entry rendered inside the floating Left Sessions Sidebar context menu (`RULE-024`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SidebarContextMenuEntry {
+    /// Horizontal separator between menu action groups.
+    Divider,
+    /// Clickable menu row bound to a typed `SidebarContextMenuAction`.
+    Action {
+        /// Stable GPUI element id prefix for this menu item.
+        id: &'static str,
+        /// Human-readable menu item label.
+        label: String,
+        /// Renders label in `status_error` red for destructive actions like `Close Session`.
+        destructive: bool,
+        /// Action executed on left click.
+        action: SidebarContextMenuAction,
+    },
+}
+
+/// Collects additional configured custom or installed built-in `[agents.*]` profiles (excluding `default_agent_id` and `zsh`)
+/// for the right-click Sessions panel menu, bounded by `MAX_CONTEXT_MENU_EXTRA_AGENTS` (`RULE-024`).
+pub(super) fn collect_secondary_context_menu_agents(
+    agents: &AgentRegistry,
+    default_agent_id: &str,
+    installed_agents: &HashSet<String>,
+) -> Vec<String> {
+    let mut extra = Vec::new();
+    for profile in agents.profiles() {
+        if profile.id.eq_ignore_ascii_case(default_agent_id)
+            || profile.id.eq_ignore_ascii_case(DEFAULT_AGENT_FALLBACK)
+        {
+            continue;
+        }
+        let is_installed = installed_agents
+            .iter()
+            .any(|installed| installed.eq_ignore_ascii_case(&profile.id));
+        if agents.is_custom(&profile.id) || is_installed {
+            extra.push(profile.id.clone());
+            if extra.len() >= MAX_CONTEXT_MENU_EXTRA_AGENTS {
+                break;
+            }
+        }
+    }
+    extra
+}
+
+/// Projects the menu items for a right-click on Sidebar empty space, a Folder header, or a Session row (`RULE-024`).
+pub(super) fn build_sidebar_context_menu_entries(
+    target: &SidebarContextMenuTarget,
+    controller: &CockpitController,
+    agents: &AgentRegistry,
+    default_agent_id: &str,
+    installed_agents: &HashSet<String>,
+) -> Vec<SidebarContextMenuEntry> {
+    let resolved_default_agent = agents
+        .resolve_profile(default_agent_id)
+        .map_or(DEFAULT_AGENT_FALLBACK, |profile| profile.id.as_str());
+    match target {
+        SidebarContextMenuTarget::PanelBackground => {
+            let mut entries = vec![
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-new-folder",
+                    label: "New Folder".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateFolder,
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-new-agent",
+                    label: format!("New Agent ({resolved_default_agent})"),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateAgent {
+                        profile_id: resolved_default_agent.to_string(),
+                        folder_id: None,
+                    },
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-create-session",
+                    label: "New Session (Shell)".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateSession,
+                },
+            ];
+            let extra_agents = collect_secondary_context_menu_agents(
+                agents,
+                resolved_default_agent,
+                installed_agents,
+            );
+            if !extra_agents.is_empty() {
+                entries.push(SidebarContextMenuEntry::Divider);
+                for profile_id in extra_agents {
+                    entries.push(SidebarContextMenuEntry::Action {
+                        id: "sidebar-context-new-agent-profile",
+                        label: format!("New Agent: {profile_id}"),
+                        destructive: false,
+                        action: SidebarContextMenuAction::CreateAgent {
+                            profile_id,
+                            folder_id: None,
+                        },
+                    });
+                }
+            }
+            entries
+        }
+        SidebarContextMenuTarget::Folder(folder_id) => {
+            let Some(folder) = controller.folder(folder_id) else {
+                return Vec::new();
+            };
+            let toggle_label = if folder.collapsed {
+                "Expand Folder"
+            } else {
+                "Collapse Folder"
+            };
+            vec![
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-new-agent-in-folder",
+                    label: format!("New Agent in Folder ({resolved_default_agent})"),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateAgent {
+                        profile_id: resolved_default_agent.to_string(),
+                        folder_id: Some(folder.id.clone()),
+                    },
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-create-session-in-folder",
+                    label: "New Session in Folder".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateSessionInFolder(folder.id.clone()),
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-rename-folder",
+                    label: "Rename Folder".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::RenameFolder(folder.id.clone()),
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-toggle-folder",
+                    label: toggle_label.into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::ToggleFolderCollapsed(folder.id.clone()),
+                },
+                SidebarContextMenuEntry::Divider,
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-ungroup-folder",
+                    label: "Delete Folder (Keep Sessions)".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::UngroupFolder(folder.id.clone()),
+                },
+            ]
+        }
+        SidebarContextMenuTarget::Session(session_id) => {
+            let Some(session) = controller.session(*session_id) else {
+                return Vec::new();
+            };
+            let current_folder_id = session.folder_id.as_deref();
+            let mut entries = vec![
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-rename",
+                    label: "Rename".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::RenameSession(*session_id),
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-change-character",
+                    label: "Change Character…".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::ChangeCharacter(*session_id),
+                },
+                SidebarContextMenuEntry::Divider,
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-new-folder-with-session",
+                    label: "New Folder with Session".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateFolderWithSession(*session_id),
+                },
+            ];
+
+            for folder in controller.folders() {
+                if current_folder_id != Some(folder.id.as_str()) {
+                    entries.push(SidebarContextMenuEntry::Action {
+                        id: "sidebar-context-move-to-folder",
+                        label: format!("Move to {}", folder.name),
+                        destructive: false,
+                        action: SidebarContextMenuAction::MoveSessionToFolder(
+                            *session_id,
+                            Some(folder.id.clone()),
+                        ),
+                    });
+                }
+            }
+            if current_folder_id.is_some() {
+                entries.push(SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-remove-from-folder",
+                    label: "Remove from Folder".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::MoveSessionToFolder(*session_id, None),
+                });
+            }
+            entries.push(SidebarContextMenuEntry::Divider);
+            entries.push(SidebarContextMenuEntry::Action {
+                id: "sidebar-context-new-agent",
+                label: format!("New Agent ({resolved_default_agent})"),
+                destructive: false,
+                action: SidebarContextMenuAction::CreateAgent {
+                    profile_id: resolved_default_agent.to_string(),
+                    folder_id: None,
+                },
+            });
+            entries.push(SidebarContextMenuEntry::Action {
+                id: "sidebar-context-create-session",
+                label: "New Session (Shell)".into(),
+                destructive: false,
+                action: SidebarContextMenuAction::CreateSession,
+            });
+            entries.push(SidebarContextMenuEntry::Divider);
+            entries.push(SidebarContextMenuEntry::Action {
+                id: "sidebar-context-close",
+                label: "Close Session".into(),
+                destructive: true,
+                action: SidebarContextMenuAction::CloseSession(*session_id),
+            });
+            entries
+        }
+    }
+}
+
+/// Estimates the floating Sidebar context menu height in logical pixels for viewport clamping (`RULE-027`).
+pub(super) fn estimate_sidebar_context_menu_height(entries: &[SidebarContextMenuEntry]) -> f32 {
+    let mut item_count = 0usize;
+    let mut divider_count = 0usize;
+    for entry in entries {
+        match entry {
+            SidebarContextMenuEntry::Divider => divider_count = divider_count.saturating_add(1),
+            SidebarContextMenuEntry::Action { .. } => item_count = item_count.saturating_add(1),
+        }
+    }
+    estimate_terminal_context_menu_height(item_count, divider_count)
+}
+
+/// Returns `true` when `drag` still references a live, draggable Session or Folder in `controller` (`RULE-027`).
+pub(super) fn is_sidebar_drag_valid(
+    controller: &CockpitController,
+    drag: &SessionDragReorderState,
+) -> bool {
+    match &drag.source {
+        SidebarDragSource::Session(session_id) => {
+            (count_sidebar_sessions(controller.sessions()) > 1 || !controller.folders().is_empty())
+                && controller
+                    .session(*session_id)
+                    .is_some_and(|session| !session.is_helper)
+        }
+        SidebarDragSource::Folder(folder_id) => {
+            controller.folders().len() > 1 && controller.folder(folder_id).is_some()
+        }
+    }
+}
+
+/// Resolves whether a sub-threshold Sidebar Session mouse-up should perform deferred external-app activation.
+pub(super) fn deferred_external_app_activation_on_mouse_up(
+    controller: &CockpitController,
+    drag: Option<&SessionDragReorderState>,
+) -> Option<SessionId> {
+    let drag = drag?;
+    if drag.is_dragging {
+        return None;
+    }
+    let SidebarDragSource::Session(session_id) = drag.source else {
+        return None;
+    };
+    if controller.active_session_id() != Some(session_id) {
+        return None;
+    }
+    match resolve_focus_activation_action(controller, true) {
+        FocusActivationAction::ActivateExternalApp(active_id) if active_id == session_id => {
+            Some(active_id)
+        }
+        _ => None,
+    }
+}
+
+/// Outcome returned by `commit_sidebar_drag_drop` when finalizing a Left Sessions Sidebar drag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SidebarDragCommitOutcome {
+    /// Drag was sub-threshold (Session), canceled, or landed on a no-op slot with unchanged folder membership.
+    NoOp,
+    /// Reordered a Session or Folder, and/or moved a Session into or out of a folder.
+    Moved,
+    /// Grouped two root Sessions into a newly created folder (`folder_id`) so the shell can open inline rename on it.
+    CreatedFolder(String),
+    /// Folder press released below `SESSION_DRAG_THRESHOLD_PX`, so the shell should toggle `folder_id` collapsed/expanded.
+    ToggleFolder(String),
+}
+
+/// Completes a Sidebar Session or Folder drag on mouse-up: clears `sidebar_drag`, applies `InsertBefore`,
+/// `GroupWithSession`, `IntoFolder`, `InsertFolderBefore`, or sub-threshold `ToggleFolder`, and switches
+/// Session persistence tracking to manual order on Session changes.
+pub(super) fn commit_sidebar_drag_drop<S: SessionBackend, T: TerminalBackend>(
+    sidebar_drag: &mut Option<SessionDragReorderState>,
+    runtime: &mut CockpitRuntime<S, T>,
+    live_saved_session_slots: &mut HashMap<SessionId, usize>,
+    user_reordered_sessions: &mut bool,
+) -> Result<SidebarDragCommitOutcome, CoreError> {
+    let Some(drag) = sidebar_drag.take() else {
+        return Ok(SidebarDragCommitOutcome::NoOp);
+    };
+
+    match drag.source.clone() {
+        SidebarDragSource::Folder(dragged_folder_id) => {
+            let folders = runtime.controller().folders();
+            let folder_count = folders.len();
+            let Some(current_source_index) = folders
+                .iter()
+                .position(|folder| folder.id == dragged_folder_id)
+            else {
+                return Ok(SidebarDragCommitOutcome::NoOp);
+            };
+            if !drag.is_dragging {
+                return Ok(SidebarDragCommitOutcome::ToggleFolder(dragged_folder_id));
+            }
+            let Some(SidebarDropTarget::InsertFolderBefore {
+                folder_slot_index, ..
+            }) = drag.active_drop_target()
+            else {
+                return Ok(SidebarDragCommitOutcome::NoOp);
+            };
+            let Some(target_index) =
+                drop_slot_to_target_index(current_source_index, *folder_slot_index, folder_count)
+            else {
+                return Ok(SidebarDragCommitOutcome::NoOp);
+            };
+            if runtime.reorder_folder(&dragged_folder_id, target_index)? {
+                Ok(SidebarDragCommitOutcome::Moved)
+            } else {
+                Ok(SidebarDragCommitOutcome::NoOp)
+            }
+        }
+        SidebarDragSource::Session(dragged_session_id) => {
+            let Some(drop_target) = drag.active_drop_target().cloned() else {
+                return Ok(SidebarDragCommitOutcome::NoOp);
+            };
+            let sessions = runtime.controller().sessions();
+            let session_count = sessions.len();
+            let Some(current_source_index) = sessions
+                .iter()
+                .position(|session| session.id == dragged_session_id)
+            else {
+                return Ok(SidebarDragCommitOutcome::NoOp);
+            };
+
+            match drop_target {
+                SidebarDropTarget::GroupWithSession(target_session_id) => {
+                    if runtime.controller().session(target_session_id).is_none()
+                        || target_session_id == dragged_session_id
+                    {
+                        return Ok(SidebarDragCommitOutcome::NoOp);
+                    }
+                    let folder = runtime.group_sessions_into_folder(
+                        dragged_session_id,
+                        target_session_id,
+                        DEFAULT_NEW_FOLDER_NAME,
+                    )?;
+                    *user_reordered_sessions = true;
+                    live_saved_session_slots.clear();
+                    Ok(SidebarDragCommitOutcome::CreatedFolder(folder.id))
+                }
+                SidebarDropTarget::IntoFolder(folder_id) => {
+                    if runtime.controller().folder(&folder_id).is_none() {
+                        return Ok(SidebarDragCommitOutcome::NoOp);
+                    }
+                    let folder_changed =
+                        runtime.set_session_folder(dragged_session_id, Some(&folder_id))?;
+                    let expanded_changed = runtime.set_folder_collapsed(&folder_id, false)?;
+                    if folder_changed || expanded_changed {
+                        *user_reordered_sessions = true;
+                        live_saved_session_slots.clear();
+                        Ok(SidebarDragCommitOutcome::Moved)
+                    } else {
+                        Ok(SidebarDragCommitOutcome::NoOp)
+                    }
+                }
+                SidebarDropTarget::InsertBefore {
+                    session_slot_index,
+                    target_folder_id,
+                    ..
+                } => {
+                    let valid_target_folder = target_folder_id
+                        .as_deref()
+                        .filter(|folder_id| runtime.controller().folder(folder_id).is_some());
+                    let folder_changed =
+                        runtime.set_session_folder(dragged_session_id, valid_target_folder)?;
+                    let order_changed = if let Some(target_index) = drop_slot_to_target_index(
+                        current_source_index,
+                        session_slot_index,
+                        session_count,
+                    ) {
+                        runtime.reorder_session(dragged_session_id, target_index)?
+                    } else {
+                        false
+                    };
+                    if folder_changed || order_changed {
+                        *user_reordered_sessions = true;
+                        live_saved_session_slots.clear();
+                        Ok(SidebarDragCommitOutcome::Moved)
+                    } else {
+                        Ok(SidebarDragCommitOutcome::NoOp)
+                    }
+                }
+                SidebarDropTarget::InsertFolderBefore { .. } => Ok(SidebarDragCommitOutcome::NoOp),
+            }
+        }
+    }
+}
+
+/// Switches the active workspace Icon Pack to `pack`, clears all live and pending-remote Buddy sprite
+/// overrides so every Session flips to `pack` immediately, and keeps `app_settings` and `buddy_picker` in sync.
+///
+/// Returns `true` when any pack, settings, or override state changed.
+pub(super) fn apply_icon_pack_to_all_state(
+    buddies: &mut owo_mux_core::BuddyStateController,
+    app_settings: &mut AppSettings,
+    buddy_picker: &mut Option<BuddyCharacterPickerState>,
+    pending_remote_sessions: &mut [(usize, PersistedSession)],
+    pack: IconPackId,
+) -> bool {
+    let has_live_overrides = buddies.has_any_sprite_overrides();
+    let has_pending_overrides = pending_remote_sessions.iter().any(|(_, session)| {
+        session.buddy_icon.is_some()
+            || session.buddy_species.is_some()
+            || session.custom_buddy_id.is_some()
+    });
+    if buddies.active_pack() == pack
+        && app_settings.icon_pack == pack
+        && buddies.active_local_pack().is_none()
+        && !has_live_overrides
+        && !has_pending_overrides
+    {
+        return false;
+    }
+    buddies.set_active_pack(pack);
+    buddies.clear_all_sprite_overrides();
+    app_settings.icon_pack = pack;
+    if let Some(picker) = buddy_picker.as_mut() {
+        picker.selected_pack = pack;
+        picker.custom_tab_selected = false;
+        picker.selected_local_pack_id = None;
+    }
+    for (_, pending) in pending_remote_sessions {
+        pending.buddy_icon = None;
+        pending.buddy_species = None;
+        pending.custom_buddy_id = None;
+    }
+    true
+}
+
+impl CockpitShell {
+    /// Returns `true` when the Right Context Drawer is completely hidden (`0 px`).
+    pub(super) fn is_right_drawer_hidden(&self) -> bool {
+        self.runtime
+            .controller()
+            .active_right_drawer_tab()
+            .is_none()
+    }
+
+    pub(super) fn close_hold_target_exists(&self, target: &CloseHoldTarget) -> bool {
+        match target {
+            CloseHoldTarget::Session(id) => self.runtime.controller().session(*id).is_some(),
+            CloseHoldTarget::Folder(id) => self.runtime.controller().folder(id).is_some(),
+        }
+    }
+
+    pub(super) fn complete_close_hold_target(
+        &mut self,
+        target: CloseHoldTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            CloseHoldTarget::Session(session_id) => {
+                if self.runtime.controller().session(session_id).is_some() {
+                    let _ = self.close_session_inner(session_id, Some(window), true, cx);
+                    cx.notify();
+                } else {
+                    self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                }
+            }
+            CloseHoldTarget::Folder(folder_id) => {
+                if self.runtime.controller().folder(&folder_id).is_some() {
+                    self.close_folder_by_id(&folder_id, window, cx);
+                } else {
+                    self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                }
+            }
+        }
+    }
+
+    /// Handles `MouseDown(Left)` on a Sidebar Session or Folder `×` button (`#457`, `#529`).
+    ///
+    /// Closes immediately when `confirm_close_session` is disabled; otherwise starts a 400 ms hold
+    /// that fills the button and closes immediately upon completion without opening a modal.
+    pub(crate) fn begin_close_button_press(
+        &mut self,
+        target: CloseHoldTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.app_settings.confirm_close_session {
+            self.close_button_hold = None;
+            self.complete_close_hold_target(target, window, cx);
+            return;
+        }
+        if !self.close_hold_target_exists(&target) {
+            return;
+        }
+        self.close_button_hold_generation = self.close_button_hold_generation.wrapping_add(1);
+        let generation = self.close_button_hold_generation;
+        self.close_button_hold = Some(CloseButtonHoldState::new(
+            target,
+            Instant::now(),
+            generation,
+        ));
+        self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+        arm_close_button_hold_frame(window, cx.entity().downgrade(), generation);
+    }
+
+    /// Handles `MouseUp(Left)` on a Sidebar Session or Folder `×` button (`#457`, `#529`).
+    ///
+    /// Returns `true` when an active hold for `target` was consumed so the caller only stops
+    /// propagation for real close-button interactions (leaving unrelated terminal drags intact).
+    pub(crate) fn finish_close_button_release(
+        &mut self,
+        target: &CloseHoldTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match release_close_button_hold(&mut self.close_button_hold, target, Instant::now()) {
+            CloseButtonHoldRelease::Ignored => false,
+            CloseButtonHoldRelease::ShortClick(released_target) => {
+                let now = Instant::now();
+                let toast_message = match &released_target {
+                    CloseHoldTarget::Session(_) => "Hold × to close session",
+                    CloseHoldTarget::Folder(_) => "Hold × to close folder",
+                };
+                if record_close_button_short_click(
+                    &mut self.last_close_button_short_click,
+                    released_target,
+                    now,
+                ) {
+                    self.push_toast(ToastRequest::new(ToastKind::Info, toast_message), cx);
+                }
+                self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                true
+            }
+            CloseButtonHoldRelease::Completed(completed_target) => {
+                self.last_close_button_short_click = None;
+                self.complete_close_hold_target(completed_target, window, cx);
+                true
+            }
+        }
+    }
+
+    /// Cancels an active Sidebar `×` hold without closing or opening a confirmation modal (`#457`, `#529`).
+    pub(crate) fn cancel_close_button_hold(
+        &mut self,
+        target: Option<&CloseHoldTarget>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if cancel_close_button_hold(&mut self.close_button_hold, target) {
+            self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advances an active Sidebar `×` hold by one display frame; returns `true` while another frame is needed.
+    pub(super) fn close_button_hold_frame(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let can_continue =
+            self.window_is_active && window.is_window_active() && !self.has_open_modal_overlay();
+        let controller = self.runtime.controller();
+        match tick_close_button_hold(
+            &mut self.close_button_hold,
+            generation,
+            can_continue,
+            |target| match target {
+                CloseHoldTarget::Session(id) => controller.session(*id).is_some(),
+                CloseHoldTarget::Folder(id) => controller.folder(id).is_some(),
+            },
+            Instant::now(),
+        ) {
+            CloseButtonHoldTick::Idle => false,
+            CloseButtonHoldTick::Holding => {
+                self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                true
+            }
+            CloseButtonHoldTick::Complete(target) => {
+                self.last_close_button_short_click = None;
+                self.complete_close_hold_target(target, window, cx);
+                false
+            }
+            CloseButtonHoldTick::Cancelled => {
+                self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                false
+            }
+        }
+    }
+
+    /// Focuses `session_id` on single left mouse-down in the Left Sessions Sidebar (Expanded or Condensed)
+    /// and arms a threshold-gated drag-reorder/drag-to-folder interaction when reordering or folders are available.
+    ///
+    /// External-app activation is deferred until sub-threshold mouse-up whenever drag is armed so raising
+    /// an external macOS app does not deactivate OwO Mux and cancel the drag before pointer movement starts.
+    pub(crate) fn handle_sidebar_session_mouse_down(
+        &mut self,
+        session_id: SessionId,
+        source_index: usize,
+        press_y_px: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let drag_candidate = {
+            let controller = self.runtime.controller();
+            let sessions = controller.sessions();
+            let can_drag = count_sidebar_sessions(sessions) > 1 || !controller.folders().is_empty();
+            can_drag
+                .then(|| {
+                    sessions
+                        .get(source_index)
+                        .filter(|session| session.id == session_id && !session.is_helper)
+                        .map(|_| source_index)
+                        .or_else(|| {
+                            sessions
+                                .iter()
+                                .position(|session| session.id == session_id && !session.is_helper)
+                        })
+                        .and_then(|resolved_index| {
+                            SessionDragReorderState::begin(session_id, resolved_index, press_y_px)
+                        })
+                })
+                .flatten()
+        };
+        let activate_external_app = drag_candidate.is_none();
+        self.focus_session_by_id_with_activation(session_id, activate_external_app, window, cx);
+        if let Some(drag) = drag_candidate {
+            self.sidebar_drag = Some(drag);
+            // Explicitly notify `SidebarPanelView` so an earlier `pending_scoped_shell_notify`
+            // in the same tick cannot swallow the cached sidebar repaint.
+            self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+        }
+    }
+
+    /// Handles left mouse-down on a Sidebar folder header or Condensed folder tile.
+    ///
+    /// Ignores presses while that folder is currently inline-renaming, arms threshold-gated
+    /// folder drag-reordering when multiple folders exist (deferring collapse/expand toggle to
+    /// sub-threshold mouse-up), or toggles collapse immediately when only one folder exists.
+    pub(crate) fn handle_sidebar_folder_mouse_down(
+        &mut self,
+        folder_id: &str,
+        press_y_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let is_renaming_this_folder = self.sidebar_rename.as_ref().is_some_and(|rename| {
+            matches!(
+                rename.target(),
+                SidebarRenameTarget::Folder(target_id) if target_id == folder_id
+            )
+        });
+        if is_renaming_this_folder {
+            return;
+        }
+        let folders = self.runtime.controller().folders();
+        let Some(source_index) = folders.iter().position(|folder| folder.id == folder_id) else {
+            return;
+        };
+        if folders.len() > 1
+            && let Some(drag) =
+                SessionDragReorderState::begin_folder(folder_id, source_index, press_y_px)
+        {
+            self.dismiss_transient_overlays(cx);
+            self.sidebar_drag = Some(drag);
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
+        } else {
+            self.toggle_folder_collapsed(folder_id, cx);
+        }
+    }
+
+    /// Enters inline rename mode on `session_id`'s Sidebar row, auto-expanding a Condensed Sidebar first
+    /// so the inline editor is visible and focusing the shell so all keystrokes stay out of the PTY.
+    pub(crate) fn start_session_rename(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current_title) = self
+            .runtime
+            .controller()
+            .session(session_id)
+            .map(|session| session.title.clone())
+        else {
+            return;
+        };
+        if self.sidebar_mode != SidebarMode::Expanded
+            && !self.set_sidebar_mode(SidebarMode::Expanded, cx)
+        {
+            cx.notify();
+            return;
+        }
+        self.dismiss_transient_overlays(cx);
+        self.sidebar_rename = Some(InlineSidebarRename::for_session(session_id, &current_title));
+        self.focus_center_terminal(window, cx);
+        cx.notify();
+    }
+
+    /// Enters inline rename mode on `folder_id`'s Sidebar header, auto-expanding a Condensed Sidebar first
+    /// so the inline editor is visible and focusing the shell so all keystrokes stay out of the PTY.
+    pub(crate) fn start_folder_rename(
+        &mut self,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current_name) = self
+            .runtime
+            .controller()
+            .folder(folder_id)
+            .map(|folder| folder.name.clone())
+        else {
+            return;
+        };
+        if self.sidebar_mode != SidebarMode::Expanded
+            && !self.set_sidebar_mode(SidebarMode::Expanded, cx)
+        {
+            cx.notify();
+            return;
+        }
+        self.dismiss_transient_overlays(cx);
+        self.sidebar_rename = Some(InlineSidebarRename::for_folder(folder_id, &current_name));
+        self.focus_center_terminal(window, cx);
+        cx.notify();
+    }
+
+    /// Creates a new Sidebar Session folder with `DEFAULT_NEW_FOLDER_NAME`, persists `sessions.json`, and opens inline rename on it.
+    pub(crate) fn create_folder_and_start_rename(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_transient_overlays(cx);
+        match self.runtime.create_folder(DEFAULT_NEW_FOLDER_NAME) {
+            Ok(folder) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+                self.sync_owod_live_state(self.elapsed_ms());
+                self.start_folder_rename(&folder.id, window, cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Creates a new Sidebar Session folder containing `session_id`, persists `sessions.json`, and opens inline rename on it.
+    pub(crate) fn create_folder_with_session_and_start_rename(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime.controller().session(session_id).is_none() {
+            return;
+        }
+        self.dismiss_transient_overlays(cx);
+        match self.runtime.create_folder(DEFAULT_NEW_FOLDER_NAME) {
+            Ok(folder) => {
+                if let Err(err) = self
+                    .runtime
+                    .set_session_folder(session_id, Some(&folder.id))
+                {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+                self.last_error = None;
+                self.persist_sessions_now();
+                self.sync_owod_live_state(self.elapsed_ms());
+                self.start_folder_rename(&folder.id, window, cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Toggles the collapsed state of `folder_id` and persists `sessions.json`.
+    pub(crate) fn toggle_folder_collapsed(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        self.dismiss_transient_overlays(cx);
+        match self.runtime.toggle_folder_collapsed(folder_id) {
+            Ok(_) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Moves `session_id` into `folder_id` (expanding that folder) or back to root (`None`) and persists `sessions.json`.
+    pub(crate) fn move_session_to_folder(
+        &mut self,
+        session_id: SessionId,
+        folder_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_transient_overlays(cx);
+        match self.runtime.set_session_folder(session_id, folder_id) {
+            Ok(changed) => {
+                let expanded_changed = if let Some(target_folder_id) = folder_id {
+                    match self.runtime.set_folder_collapsed(target_folder_id, false) {
+                        Ok(expanded) => expanded,
+                        Err(err) => {
+                            eprintln!("owo-mux failed to expand folder {target_folder_id}: {err}");
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                self.last_error = None;
+                if changed || expanded_changed {
+                    self.persist_sessions_now();
+                    self.sync_owod_live_state(self.elapsed_ms());
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Deletes `folder_id` and moves all child Sessions back to root without closing any Session, then persists `sessions.json`.
+    pub(crate) fn ungroup_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        self.dismiss_transient_overlays(cx);
+        match self.runtime.delete_folder(folder_id) {
+            Ok(_) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+                self.sync_owod_live_state(self.elapsed_ms());
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Restores keyboard focus and clears full selection inside the active inline rename field when clicked.
+    pub(crate) fn focus_inline_rename_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_center_terminal(window, cx);
+        if let Some(rename) = self.sidebar_rename.as_mut()
+            && rename.is_all_selected()
+        {
+            rename.move_end();
+            cx.notify();
+        }
+    }
+
+    /// Opens the floating right-click context menu anchored to `position` for `target` (`PanelBackground`, `Folder`, or `Session`).
+    pub(crate) fn open_sidebar_context_menu(
+        &mut self,
+        target: SidebarContextMenuTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_valid = match &target {
+            SidebarContextMenuTarget::PanelBackground => true,
+            SidebarContextMenuTarget::Session(session_id) => {
+                self.runtime.controller().session(*session_id).is_some()
+            }
+            SidebarContextMenuTarget::Folder(folder_id) => {
+                self.runtime.controller().folder(folder_id).is_some()
+            }
+        };
+        if !target_valid {
+            return;
+        }
+        self.dismiss_transient_overlays(cx);
+        self.sidebar_context_menu = Some((target, position));
+        self.focus_center_terminal(window, cx);
+        cx.notify();
+    }
+
+    /// Opens or toggles the floating Buddy character picker beside `session_id`'s Sidebar row.
+    ///
+    /// No-ops if `session_id` no longer exists; otherwise dismisses sibling transient overlays
+    /// (inline rename, context menus, ambient picker), focuses the shell
+    /// so `Escape` and keyboard guards intercept input cleanly, and toggles `buddy_picker`.
+    pub(crate) fn toggle_buddy_character_picker(
+        &mut self,
+        session_id: SessionId,
+        anchor_y_px: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime.controller().session(session_id).is_none() {
+            return;
+        }
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
+        self.sidebar_drag = None;
+        self.close_button_hold = None;
+        let _ = self.dismiss_all_terminal_context_menus(cx);
+        self.clear_pane_hovered_link(TerminalPaneRole::Center, false, cx);
+        self.clear_pane_hovered_link(TerminalPaneRole::Helper, false, cx);
+        self.tickets.dismiss_runbook_popover();
+        self.dismiss_artifact_hover_preview_internal();
+        let initial_pack = active_builtin_icon_for_session(
+            self.runtime.controller(),
+            &self.buddies.controller,
+            session_id,
+        )
+        .map_or_else(|| self.buddies.controller.active_pack(), BuddyIconId::pack);
+        let initial_local_pack_id = self
+            .buddies
+            .controller
+            .custom_character_override_id(session_id)
+            .and_then(parse_local_pack_character_id)
+            .map(|(pack_id, _)| pack_id)
+            .or_else(|| {
+                (!self.buddies.controller.has_sprite_override(session_id))
+                    .then(|| self.buddies.controller.active_local_pack_id())
+                    .flatten()
+            })
+            .filter(|pack_id| self.local_buddy_packs.iter().any(|p| p.id() == *pack_id))
+            .map(str::to_string);
+        let _opened = toggle_buddy_character_picker_with_local_pack(
+            &mut self.buddy_picker,
+            session_id,
+            anchor_y_px,
+            initial_pack,
+            initial_local_pack_id,
+        );
+        self.reschedule_deadline_timer_if_sooner(cx);
+        self.focus_center_terminal(window, cx);
+        cx.notify();
+    }
+
+    /// Resolves a standalone custom Buddy or unlocked local-pack character by ID (`RULE-027`).
+    pub(super) fn resolve_custom_or_pack_character(
+        &self,
+        id: &str,
+    ) -> Option<Arc<CustomBuddyCharacter>> {
+        resolve_buddy_character_by_id(&self.custom_buddy_characters, &self.local_buddy_packs, id)
+    }
+
+    /// Rescans `assets/packs/` and decodes the visible packs on a utility queue, then swaps them in and runs `then` on the UI thread.
+    pub(super) fn reload_local_buddy_packs(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let Some(root_dir) = self.assets.root_dir().map(Path::to_path_buf) else {
+            then(self, cx);
+            return;
+        };
+        let unlocked = self.app_settings.easter_egg_packs_unlocked;
+        self.pack_reload_generation += 1;
+        let generation = self.pack_reload_generation;
+        cx.spawn(async move |this, cx| {
+            let scanned = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                AssetRegistry::scan_packs(&root_dir).map(|packs| {
+                    let decoded = decode_visible_local_buddy_packs(&packs, unlocked);
+                    (packs, decoded)
+                })
+            })
+            .await;
+            let _ = this.update(cx, |shell, cx| {
+                if generation != shell.pack_reload_generation {
+                    return;
+                }
+                match scanned {
+                    Ok((packs, decoded)) => {
+                        shell.assets.replace_packs(packs);
+                        shell.local_buddy_packs = decoded;
+                    }
+                    Err(err) => eprintln!("owo-mux failed to reload local buddy packs: {err}"),
+                }
+                then(shell, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Handles a click on the `"Choose Character"` or `"BUDDY ICON PACK"` header for the 8-fast-click Easter egg unlock.
+    pub(crate) fn handle_easter_egg_header_click(&mut self, cx: &mut Context<Self>) {
+        let now_ms = self.elapsed_ms();
+        let previous_packs = self.local_buddy_packs.clone();
+        let outcome = apply_easter_egg_click_state(
+            &mut self.easter_egg_clicks,
+            &mut self.app_settings,
+            now_ms,
+        );
+        match outcome {
+            EasterEggHeaderOutcome::InProgress => {}
+            EasterEggHeaderOutcome::NewlyUnlocked => {
+                self.persist_settings_now();
+                self.reload_local_buddy_packs(cx, |shell, cx| {
+                    if let Some(first_hidden) = shell
+                        .local_buddy_packs
+                        .iter()
+                        .find(|pack| pack.hidden())
+                        .cloned()
+                    {
+                        let _ = select_buddy_picker_local_pack(
+                            &mut shell.buddy_picker,
+                            first_hidden.id(),
+                        );
+                        let _ = shell.push_toast(
+                            ToastRequest::new(ToastKind::Info, "Secret character pack unlocked!")
+                                .with_body(format!(
+                                    "{} is now available in Choose Character and Settings.",
+                                    first_hidden.label()
+                                )),
+                            cx,
+                        );
+                    } else {
+                        let _ = shell.push_toast(
+                            ToastRequest::new(ToastKind::Info, "Secret character packs unlocked!")
+                                .with_body(
+                                    "Install local sprite packs in ~/Library/Application Support/owo-mux/assets/packs/<pack-id>/.",
+                                ),
+                            cx,
+                        );
+                    }
+                    shell.reschedule_deadline_timer_if_sooner(cx);
+                    cx.notify();
+                });
+            }
+            EasterEggHeaderOutcome::AlreadyUnlocked => {
+                self.reload_local_buddy_packs(cx, move |shell, cx| {
+                    if shell.local_buddy_packs != previous_packs {
+                        shell.reschedule_deadline_timer_if_sooner(cx);
+                        cx.notify();
+                    }
+                });
+            }
+        }
+    }
+
+    /// Switches the preview pack tab inside the open Buddy character picker without closing it.
+    pub(crate) fn select_buddy_picker_pack(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        if select_buddy_picker_pack(&mut self.buddy_picker, pack) {
+            self.reschedule_deadline_timer_if_sooner(cx);
+            cx.notify();
+        }
+    }
+
+    /// Switches the open Buddy character picker to an unlocked local Buddy pack tab without closing it.
+    pub(crate) fn select_buddy_picker_local_pack(&mut self, pack_id: &str, cx: &mut Context<Self>) {
+        if select_buddy_picker_local_pack(&mut self.buddy_picker, pack_id) {
+            self.reschedule_deadline_timer_if_sooner(cx);
+            cx.notify();
+        }
+    }
+
+    /// Switches the open Buddy character picker to the saved Custom Buddy tab without closing it.
+    pub(crate) fn select_buddy_picker_custom_tab(&mut self, cx: &mut Context<Self>) {
+        if select_buddy_picker_custom_tab(&mut self.buddy_picker) {
+            self.reschedule_deadline_timer_if_sooner(cx);
+            cx.notify();
+        }
+    }
+
+    /// Applies an unlocked local Buddy pack workspace-wide to non-overridden Sessions without clearing overrides.
+    pub(crate) fn set_active_local_pack(&mut self, pack_id: &str, cx: &mut Context<Self>) {
+        let Some(pack) = self
+            .local_buddy_packs
+            .iter()
+            .find(|pack| pack.id() == pack_id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.buddies.controller.active_local_pack_id() == Some(pack_id)
+            && self.buddies.controller.active_custom_buddy().is_none()
+        {
+            return;
+        }
+        self.buddies.controller.set_active_local_pack(Some(pack));
+        if let Some(picker) = self.buddy_picker.as_mut() {
+            picker.custom_tab_selected = false;
+            picker.selected_local_pack_id = Some(pack_id.to_string());
+        }
+        self.persist_asset_selections_now();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+    }
+
+    /// Applies an unlocked local Buddy pack workspace-wide and clears every per-Session sprite override.
+    pub(crate) fn apply_local_pack_to_all(&mut self, pack_id: &str, cx: &mut Context<Self>) {
+        let Some(pack) = self
+            .local_buddy_packs
+            .iter()
+            .find(|pack| pack.id() == pack_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.buddies.controller.set_active_local_pack(Some(pack));
+        self.buddies.controller.clear_all_sprite_overrides();
+        for (_, pending) in &mut self.pending_remote_sessions {
+            pending.buddy_icon = None;
+            pending.buddy_species = None;
+            pending.custom_buddy_id = None;
+        }
+        if let Some(picker) = self.buddy_picker.as_mut() {
+            picker.custom_tab_selected = false;
+            picker.selected_local_pack_id = Some(pack_id.to_string());
+        }
+        self.persist_asset_selections_now();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+    }
+
+    /// Applies a saved custom Buddy character workspace-wide to all Sessions, closes the picker, and persists selection.
+    pub(crate) fn apply_custom_buddy_to_all(
+        &mut self,
+        buddy_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(character) = self.resolve_custom_or_pack_character(buddy_id) {
+            self.buddies.controller.clear_all_sprite_overrides();
+            self.buddies
+                .controller
+                .set_active_custom_buddy(Some(character));
+            self.buddy_picker = None;
+            self.last_error = None;
+            self.persist_asset_selections_now();
+            self.persist_sessions_now();
+            self.reschedule_deadline_timer_if_sooner(cx);
+        } else {
+            self.last_error = Some(format!("custom buddy `{buddy_id}` not found"));
+        }
+        self.focus_center_terminal(window, cx);
+        cx.notify();
+    }
+
+    /// Switches the workspace-wide active Icon Pack live, immediately re-skinning all non-overridden Sessions.
+    pub(crate) fn set_active_icon_pack(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        if self.buddies.controller.active_pack() == pack
+            && self.app_settings.icon_pack == pack
+            && self.buddies.controller.active_custom_buddy().is_none()
+            && self.buddies.controller.active_local_pack().is_none()
+        {
+            return;
+        }
+        self.buddies.controller.set_active_pack(pack);
+        self.app_settings.icon_pack = pack;
+        if let Some(picker) = self.buddy_picker.as_mut() {
+            picker.selected_pack = pack;
+            picker.custom_tab_selected = false;
+            picker.selected_local_pack_id = None;
+        }
+        self.persist_settings_now();
+        self.persist_asset_selections_now();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+    }
+
+    /// Switches the workspace-wide active Icon Pack and clears every per-Session sprite override
+    /// so all open Sessions immediately display `pack` while preserving custom Buddy notes.
+    pub(crate) fn apply_icon_pack_to_all(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        let had_custom_workspace = self.buddies.controller.active_custom_buddy().is_some()
+            || self.buddies.controller.active_local_pack().is_some();
+        if !apply_icon_pack_to_all_state(
+            &mut self.buddies.controller,
+            &mut self.app_settings,
+            &mut self.buddy_picker,
+            &mut self.pending_remote_sessions,
+            pack,
+        ) && !had_custom_workspace
+        {
+            return;
+        }
+        if had_custom_workspace {
+            self.buddies.controller.set_active_pack(pack);
+            self.buddies.controller.clear_all_sprite_overrides();
+        }
+        self.persist_settings_now();
+        self.persist_asset_selections_now();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+    }
+
+    /// Dismisses the floating Buddy character picker and returns keyboard focus to the terminal.
+    pub(crate) fn dismiss_buddy_character_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.buddy_picker = None;
+        self.focus_center_terminal(window, cx);
+        cx.notify();
+    }
+
+    /// Applies a Buddy character picker sprite selection or `"Pack Default"` reset to `session_id`,
+    /// persists `sessions.json`, closes the picker, and returns keyboard focus to the terminal.
+    pub(crate) fn apply_buddy_picker_sprite(
+        &mut self,
+        session_id: SessionId,
+        sprite: BuddySpriteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = match sprite {
+            BuddySpriteCommand::CustomBuddy { id } => {
+                self.buddy_picker = None;
+                if self.runtime.controller().session(session_id).is_none() {
+                    Err(ControlError::Core(CoreError::UnknownSession(session_id)))
+                } else if let Some(character) = self.resolve_custom_or_pack_character(&id) {
+                    self.buddies
+                        .controller
+                        .set_custom_character_override(session_id, character);
+                    Ok(())
+                } else {
+                    Err(ControlError::Asset(owo_mux_core::AssetError::NotFound {
+                        category: owo_mux_core::AssetCategory::Buddy,
+                        id,
+                    }))
+                }
+            }
+            other => apply_buddy_picker_sprite(
+                self.runtime.controller(),
+                &mut self.buddies.controller,
+                &mut self.buddy_picker,
+                session_id,
+                other,
+            ),
+        };
+        match outcome {
+            Ok(()) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+                self.reschedule_deadline_timer_if_sooner(cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        self.focus_center_terminal(window, cx);
+        cx.notify();
+    }
+
+    /// Commits a manual Session rename (blank clears the user-chosen name) or non-blank Folder rename, persists `sessions.json`, and returns focus to the terminal.
+    pub(super) fn apply_inline_rename_outcome(
+        &mut self,
+        outcome: InlineSidebarRenameOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            InlineSidebarRenameOutcome::Continue => {}
+            InlineSidebarRenameOutcome::Cancel => {
+                self.sidebar_rename = None;
+                self.focus_center_terminal(window, cx);
+            }
+            InlineSidebarRenameOutcome::Commit(SidebarRenameTarget::Session(session_id), title) => {
+                self.sidebar_rename = None;
+                match self.runtime.rename_session(session_id, title) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
+                        self.maybe_offer_agent_rename_sync_toast(session_id, cx);
+                    }
+                    Err(CoreError::EmptySessionTitle) => {}
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                    }
+                }
+                self.focus_center_terminal(window, cx);
+            }
+            InlineSidebarRenameOutcome::Commit(SidebarRenameTarget::Folder(folder_id), name) => {
+                self.sidebar_rename = None;
+                match self.runtime.rename_folder(&folder_id, name) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.persist_sessions_now();
+                        self.sync_owod_live_state(self.elapsed_ms());
+                    }
+                    Err(CoreError::EmptyFolderName) => {}
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                    }
+                }
+                self.focus_center_terminal(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Reconciles `WKWebView` visibility, active resize drag, Dispatch launcher state,
+    /// stale Tickets auto-refresh on reveal, and deadline timer rescheduling after right-drawer changes.
+    pub(super) fn sync_right_drawer_side_effects(&mut self, cx: &mut Context<Self>) {
+        self.right_drawer_resize.end_drag();
+        self.buddy_picker = None;
+        let controller = self.runtime.controller();
+        let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
+        let was_tickets_visible = self.tickets_was_visible;
+        self.tickets_was_visible = tickets_visible;
+        let artifacts_visible = controller.is_panel_visible(PanelSlot::Artifact);
+        let was_artifacts_visible = self.artifacts_was_visible;
+        self.artifacts_was_visible = artifacts_visible;
+        let right_drawer_hidden = controller.active_right_drawer_tab().is_none();
+        self.sync_modal_webview_occlusion();
+        self.sync_terminal_drop_bridge_acceptance(cx);
+        if right_drawer_hidden {
+            self.dismiss_artifact_hover_preview_internal();
+        }
+        if !tickets_visible {
+            self.tickets.cancel_dispatch();
+            self.tickets.dismiss_runbook_popover();
+        }
+        if !was_tickets_visible && tickets_visible {
+            self.maybe_auto_refresh_stale_tickets(cx);
+        }
+        if !was_artifacts_visible && artifacts_visible {
+            self.reconcile_active_session_artifacts(false, cx);
+        }
+        if !right_drawer_hidden && !self.any_session_needs_attention() {
+            self.sidebar_breathing_next_ms = None;
+        }
+        self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+        self.reschedule_deadline_timer(cx);
+    }
+
+    /// Returns the current logical pixel width occupied by the Left Sessions Sidebar (`264.0` or `60.0`).
+    pub(super) fn current_sidebar_width_px(&self) -> f32 {
+        sidebar_width_px(self.sidebar_mode)
+    }
+
+    /// Runs shared side effects after any `SidebarMode` change: dismisses incompatible overlays,
+    /// invalidates the docked Artifact `WKWebView` host, persists `sessions.json`, and reschedules the deadline timer (`RULE-027`).
+    pub(super) fn finish_sidebar_mode_change(&mut self, cx: &mut Context<Self>) {
+        dismiss_sidebar_overlays_for_mode(
+            self.sidebar_mode,
+            &mut self.sidebar_rename,
+            &mut self.sidebar_context_menu,
+        );
+        self.sidebar_drag = None;
+        self.close_button_hold = None;
+        let _ = self.dismiss_all_terminal_context_menus(cx);
+        self.artifact_panel.invalidate_bounds();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer(cx);
+    }
+
+    /// Applies `next_mode` via `apply_sidebar_mode_transition`, running shared side effects when the mode changed
+    /// and recording any backend error in `last_error` (`RULE-027`). Returns `true` on success.
+    pub(super) fn set_sidebar_mode(
+        &mut self,
+        next_mode: SidebarMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match apply_sidebar_mode_transition(&mut self.runtime, &mut self.sidebar_mode, next_mode) {
+            Ok(changed) => {
+                self.last_error = None;
+                if changed {
+                    self.finish_sidebar_mode_change(cx);
+                }
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Toggles the Left Sessions Sidebar between `Expanded` (`264 px`) and `Condensed` (`60 px` icon rail).
+    pub(crate) fn toggle_sidebar_condensed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_mode = self.sidebar_mode.toggle_condensed();
+        if self.set_sidebar_mode(next_mode, cx) {
+            self.focus_center_terminal(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Cycles the Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / hidden `0 px`)
+    /// across all 4 panel layout states (`Cmd+B`), persisting `sidebar_mode` and syncing drawer side effects.
+    pub(crate) fn cycle_panel_layout_panels(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let currently_open = self
+            .runtime
+            .controller()
+            .active_right_drawer_tab()
+            .is_some();
+        let (next_sidebar_mode, next_right_open) =
+            cycle_panel_layout(self.sidebar_mode, currently_open);
+        let sidebar_ok = if next_sidebar_mode != self.sidebar_mode {
+            self.set_sidebar_mode(next_sidebar_mode, cx)
+        } else {
+            true
+        };
+        if !sidebar_ok {
+            cx.notify();
+            return;
+        }
+        if currently_open != next_right_open {
+            self.toggle_right_drawer(window, cx);
+        } else {
+            self.focus_center_terminal(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Begins a right-drawer width drag on single-click or hides the Context Drawer completely (`0 px`) on double-click.
+    pub(crate) fn handle_right_drawer_resize_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_tab) = self.runtime.controller().active_right_drawer_tab() else {
+            return;
+        };
+        self.dismiss_transient_overlays(cx);
+        for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.selection.end_drag());
+        }
+
+        if event.click_count >= 2 {
+            self.right_drawer_resize.end_drag();
+            self.toggle_right_drawer(window, cx);
+            return;
+        }
+
+        let viewport_width_px = f32::from(window.viewport_size().width);
+        let sidebar_width_px = self.current_sidebar_width_px();
+        match self.right_drawer_resize.handle_divider_mouse_down(
+            active_tab,
+            f32::from(event.position.x),
+            event.click_count,
+            viewport_width_px,
+            sidebar_width_px,
+        ) {
+            ResizeDividerMouseDownOutcome::StartedDrag => {}
+            ResizeDividerMouseDownOutcome::ResetToDefault => {
+                self.artifact_panel.invalidate_bounds();
+                self.focus_center_terminal(window, cx);
+            }
+            ResizeDividerMouseDownOutcome::Ignored => {
+                self.artifact_panel.invalidate_bounds();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Hides the unified right drawer completely (`0 px`) or reopens it on its last active tab.
+    pub(crate) fn toggle_right_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.effective_speak_transcripts_enabled() {
+            self.runtime.reset_last_right_drawer_tab_if_transcripts();
+        }
+        match self.runtime.toggle_right_drawer() {
+            Ok(active_tab) => {
+                if active_tab.is_none() {
+                    self.focus_center_terminal(window, cx);
+                }
+                self.last_error = None;
+                self.sync_right_drawer_side_effects(cx);
+                if active_tab == Some(RightDrawerTab::Transcripts)
+                    && self.should_probe_speak_bridge()
+                {
+                    self.refresh_speak_transcripts_inner(false, false, cx);
+                    self.reschedule_deadline_timer_if_sooner(cx);
+                }
+                if active_tab != Some(RightDrawerTab::Artifact) {
+                    self.focus_center_terminal(window, cx);
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the unified right drawer on `tab` (`Tickets`, `Artifacts`, or `Dictation`), hiding sibling tabs cleanly.
+    pub(crate) fn select_right_drawer_tab(
+        &mut self,
+        tab: RightDrawerTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_context_override = None;
+        let effective_tab =
+            if tab == RightDrawerTab::Transcripts && !self.effective_speak_transcripts_enabled() {
+                RightDrawerTab::Tickets
+            } else {
+                tab
+            };
+        match self.runtime.select_right_drawer_tab(effective_tab) {
+            Ok(()) => {
+                self.last_error = None;
+                self.sync_right_drawer_side_effects(cx);
+                if effective_tab == RightDrawerTab::Transcripts && self.should_probe_speak_bridge()
+                {
+                    if self.transcripts_panel.status.is_none()
+                        && self.transcripts_panel.security_error.is_none()
+                        && !self.speak_fetch_in_flight
+                    {
+                        self.launch_owo_speak_and_repoll(cx);
+                    }
+                    self.refresh_speak_transcripts_inner(false, false, cx);
+                    self.reschedule_deadline_timer_if_sooner(cx);
+                }
+                if effective_tab != RightDrawerTab::Artifact
+                    || self.helper_terminal_pane.read(cx).is_focused()
+                {
+                    self.focus_center_terminal(window, cx);
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Activates an item clicked in the Left Sidebar `MENUS` section.
+    pub(crate) fn activate_sidebar_menu_target(
+        &mut self,
+        target: SidebarMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_transient_overlays(cx);
+        match target {
+            SidebarMenuTarget::ActiveArtifact { path, title } => {
+                if let Err(err) = self.center_webview.open_local_artifact(path, title) {
+                    self.last_error = Some(err.to_string());
+                }
+                self.sync_modal_webview_occlusion();
+                self.notify_panels(
+                    PanelDirtyMask::SIDEBAR
+                        .union(PanelDirtyMask::TERMINAL)
+                        .union(PanelDirtyMask::SHELL_CHROME),
+                    cx,
+                );
+            }
+            SidebarMenuTarget::ConfiguredApp { app_id } => {
+                if let Err(err) = self.launch_or_focus_configured_app(&app_id, Some(window), cx) {
+                    self.last_error = Some(err.to_string());
+                }
+                cx.notify();
+                return;
+            }
+        }
+        self.focus_center_terminal(window, cx);
+        cx.notify();
+    }
+
+    /// Closes and removes the ephemeral sidebar artifact tab matching `target`, returning to Terminal if it was active.
+    pub(crate) fn close_sidebar_menu_tab(
+        &mut self,
+        target: SidebarMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.center_webview.close_tab(&target) {
+            self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR
+                    .union(PanelDirtyMask::TERMINAL)
+                    .union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
+        }
+        self.focus_center_terminal(window, cx);
+        cx.notify();
+    }
+
+    /// Updates right-drawer width from a window-level capture pointer move while dragging the resize divider.
+    pub(super) fn handle_resize_drag_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport_width_px = f32::from(window.viewport_size().width);
+        let sidebar_width_px = self.current_sidebar_width_px();
+        let changed = self.right_drawer_resize.handle_mouse_move(
+            f32::from(event.position.x),
+            event.dragging(),
+            viewport_width_px,
+            sidebar_width_px,
+        );
+        if !self.right_drawer_resize.is_dragging() {
+            self.artifact_panel.invalidate_bounds();
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Updates an armed or active Sidebar Session or Folder drag from a capture or root pointer move,
+    /// returning `true` when a drag interaction consumed the event.
+    pub(super) fn handle_sidebar_drag_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut drag) = self.sidebar_drag.clone() else {
+            return false;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.sidebar_drag = None;
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
+            return true;
+        }
+        let controller = self.runtime.controller();
+        let resolved = match &drag.source {
+            SidebarDragSource::Session(session_id) => {
+                let sessions = controller.sessions();
+                let session_count = sessions.len();
+                let can_drag =
+                    count_sidebar_sessions(sessions) > 1 || !controller.folders().is_empty();
+                can_drag
+                    .then(|| {
+                        sessions
+                            .iter()
+                            .position(|session| session.id == *session_id && !session.is_helper)
+                            .map(|index| (index, session_count))
+                    })
+                    .flatten()
+            }
+            SidebarDragSource::Folder(folder_id) => {
+                let folders = controller.folders();
+                let folder_count = folders.len();
+                (folder_count > 1)
+                    .then(|| {
+                        folders
+                            .iter()
+                            .position(|folder| folder.id == *folder_id)
+                            .map(|index| (index, folder_count))
+                    })
+                    .flatten()
+            }
+        };
+        let Some((current_source_index, item_count)) = resolved else {
+            self.sidebar_drag = None;
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
+            return true;
+        };
+        drag.source_index = current_source_index;
+        let spans = self.sidebar_item_spans.borrow();
+        let visual_changed = drag.update_pointer(f32::from(event.position.y), &spans, item_count);
+        drop(spans);
+        self.sidebar_drag = Some(drag);
+        if visual_changed {
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
+        }
+        true
+    }
+
+    /// Finalizes an armed or active Sidebar Session or Folder drag on left mouse-up, committing any reorder,
+    /// folder assignment, new-folder grouping, sub-threshold folder collapse toggle, or deferred external-app
+    /// activation and persisting `sessions.json`; returns `true` when consumed.
+    pub(super) fn handle_sidebar_drag_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.button != MouseButton::Left || self.sidebar_drag.is_none() {
+            return false;
+        }
+        let deferred_external_activation = deferred_external_app_activation_on_mouse_up(
+            self.runtime.controller(),
+            self.sidebar_drag.as_ref(),
+        );
+        match commit_sidebar_drag_drop(
+            &mut self.sidebar_drag,
+            &mut self.runtime,
+            &mut self.live_saved_session_slots,
+            &mut self.user_reordered_sessions,
+        ) {
+            Ok(SidebarDragCommitOutcome::CreatedFolder(folder_id)) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+                if self.sidebar_mode == SidebarMode::Expanded {
+                    self.start_folder_rename(&folder_id, window, cx);
+                }
+            }
+            Ok(SidebarDragCommitOutcome::ToggleFolder(folder_id)) => {
+                self.toggle_folder_collapsed(&folder_id, cx);
+            }
+            Ok(SidebarDragCommitOutcome::Moved) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+            }
+            Ok(SidebarDragCommitOutcome::NoOp) => {
+                if let Some(session_id) = deferred_external_activation {
+                    self.activate_external_app_for_session(session_id);
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        self.notify_panels(
+            PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        true
+    }
+
+    /// Renders the floating right-click context menu for Sidebar background, Folder headers, or Session rows.
+    pub(super) fn render_sidebar_context_menu(
+        &self,
+        target: SidebarContextMenuTarget,
+        click_position: Point<Pixels>,
+        viewport_size: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = self.theme_colors;
+        let default_agent = self.tickets.resolved_default_agent();
+        let entries = build_sidebar_context_menu_entries(
+            &target,
+            self.runtime.controller(),
+            &self.tickets.config.agents,
+            &default_agent,
+            &self.tickets.installed_agents,
+        );
+        let menu_height_px = estimate_sidebar_context_menu_height(&entries);
+        let (menu_x, menu_y) = clamp_menu_origin(
+            f32::from(click_position.x),
+            f32::from(click_position.y),
+            SIDEBAR_CONTEXT_MENU_WIDTH_PX,
+            menu_height_px,
+            f32::from(viewport_size.width),
+            f32::from(viewport_size.height),
+        );
+        let anchor_y_px = f32::from(click_position.y);
+
+        let mut menu = div()
+            .id("sidebar-context-menu")
+            .occlude()
+            .absolute()
+            .left(px(menu_x))
+            .top(px(menu_y))
+            .w(px(SIDEBAR_CONTEXT_MENU_WIDTH_PX))
+            .py_1()
+            .rounded_md()
+            .bg(rgb(colors.bg_panel))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            });
+
+        for (entry_index, entry) in entries.into_iter().enumerate() {
+            match entry {
+                SidebarContextMenuEntry::Divider => {
+                    menu = menu.child(div().h_px().my_1().bg(rgb(colors.border_subtle)));
+                }
+                SidebarContextMenuEntry::Action {
+                    id,
+                    label,
+                    destructive,
+                    action,
+                } => {
+                    let text_color = if destructive {
+                        colors.status_error
+                    } else {
+                        colors.text_primary
+                    };
+                    let element_id = gpui::SharedString::from(format!("{id}-{entry_index}"));
+                    menu = menu.child(
+                        div()
+                            .id(element_id)
+                            .px_3()
+                            .py_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(rgb(text_color))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, window, cx| {
+                                    cx.stop_propagation();
+                                    shell.sidebar_context_menu = None;
+                                    match &action {
+                                        SidebarContextMenuAction::CreateSession => {
+                                            shell.spawn_new_session_on_active_or_default_host(
+                                                window, cx,
+                                            );
+                                        }
+                                        SidebarContextMenuAction::CreateAgent {
+                                            profile_id,
+                                            folder_id,
+                                        } => {
+                                            shell.spawn_new_agent_session(
+                                                profile_id,
+                                                folder_id.as_deref(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        SidebarContextMenuAction::CreateFolder => {
+                                            shell.create_folder_and_start_rename(window, cx);
+                                        }
+                                        SidebarContextMenuAction::CreateSessionInFolder(
+                                            folder_id,
+                                        ) => {
+                                            shell
+                                                .spawn_new_session_in_folder(folder_id, window, cx);
+                                        }
+                                        SidebarContextMenuAction::RenameFolder(folder_id) => {
+                                            shell.start_folder_rename(folder_id, window, cx);
+                                        }
+                                        SidebarContextMenuAction::ToggleFolderCollapsed(
+                                            folder_id,
+                                        ) => {
+                                            shell.toggle_folder_collapsed(folder_id, cx);
+                                        }
+                                        SidebarContextMenuAction::UngroupFolder(folder_id) => {
+                                            shell.ungroup_folder(folder_id, cx);
+                                        }
+                                        SidebarContextMenuAction::RenameSession(session_id) => {
+                                            shell.start_session_rename(*session_id, window, cx);
+                                        }
+                                        SidebarContextMenuAction::ChangeCharacter(session_id) => {
+                                            shell.toggle_buddy_character_picker(
+                                                *session_id,
+                                                anchor_y_px,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        SidebarContextMenuAction::CreateFolderWithSession(
+                                            session_id,
+                                        ) => {
+                                            shell.create_folder_with_session_and_start_rename(
+                                                *session_id,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        SidebarContextMenuAction::MoveSessionToFolder(
+                                            session_id,
+                                            folder_id,
+                                        ) => {
+                                            shell.move_session_to_folder(
+                                                *session_id,
+                                                folder_id.as_deref(),
+                                                cx,
+                                            );
+                                        }
+                                        SidebarContextMenuAction::CloseSession(session_id) => {
+                                            shell.close_session_by_id(*session_id, window, cx);
+                                        }
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(label),
+                            ),
+                    );
+                }
+            }
+        }
+
+        menu
+    }
+}
