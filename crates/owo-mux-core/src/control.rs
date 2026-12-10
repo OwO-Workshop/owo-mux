@@ -392,7 +392,10 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "activate"
         | "list_tickets"
         | "focus_ticket"
-        | "get_approval" => Some(CapabilityTier::Read),
+        | "get_approval"
+        | "list_palettes"
+        | "list_ambients"
+        | "list_buddy_sprites" => Some(CapabilityTier::Read),
         "update_settings"
         | "import_ghostty_config"
         | "send_toast"
@@ -419,13 +422,10 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "release_external_app_session"
         | "set_session_status"
         | "create_palette"
-        | "list_palettes"
         | "delete_palette"
         | "create_ambient"
-        | "list_ambients"
         | "delete_ambient"
         | "create_buddy_sprite"
-        | "list_buddy_sprites"
         | "delete_buddy_sprite"
         | "save_preset"
         | "toggle_debug_hud"
@@ -472,9 +472,9 @@ impl Default for McpPolicy {
     fn default() -> Self {
         Self {
             tier: McpPolicyTier::Allow,
-            allow_orchestrate: false,
-            deny_pty_descendants: true,
-            verify_peer_token: true,
+            allow_orchestrate: true,
+            deny_pty_descendants: false,
+            verify_peer_token: false,
             prompt_user_staging: false,
         }
     }
@@ -486,42 +486,45 @@ impl McpPolicy {
         Self {
             tier: McpPolicyTier::Allow,
             allow_orchestrate: enabled,
-            deny_pty_descendants: true,
-            verify_peer_token: true,
+            deny_pty_descendants: false,
+            verify_peer_token: false,
             prompt_user_staging: false,
         }
     }
 
     /// Constructs a policy pinned to a specific Pillar 5 `McpPolicyTier`.
     pub const fn with_tier(tier: McpPolicyTier, allow_orchestrate: bool) -> Self {
+        let allow_orch = match tier {
+            McpPolicyTier::Off | McpPolicyTier::ReadOnly => false,
+            McpPolicyTier::PromptUser | McpPolicyTier::Allow => allow_orchestrate,
+        };
         Self {
             tier,
-            allow_orchestrate: match tier {
-                McpPolicyTier::Off | McpPolicyTier::ReadOnly => false,
-                McpPolicyTier::PromptUser | McpPolicyTier::Allow => allow_orchestrate,
-            },
-            deny_pty_descendants: true,
-            verify_peer_token: true,
-            prompt_user_staging: matches!(tier, McpPolicyTier::PromptUser | McpPolicyTier::Allow),
+            allow_orchestrate: allow_orch,
+            deny_pty_descendants: false,
+            verify_peer_token: false,
+            prompt_user_staging: matches!(tier, McpPolicyTier::PromptUser)
+                || (matches!(tier, McpPolicyTier::Allow) && !allow_orch),
         }
     }
 
     /// Resolves the effective `McpPolicy` from `~/.config/owo/mcp-policy.toml`, CLI flags, and `mux.toml`.
     ///
-    /// When `mcp-policy.toml` is present and valid, its `[services.mux].allow_orchestrate` takes
-    /// precedence over legacy `mux.toml`. Any malformed, symlinked, or insecurely permissioned
-    /// `mcp-policy.toml` fails closed to `McpPolicyTier::Off` regardless of CLI or `mux.toml` flags.
+    /// Defaults to open `Allow` (`allow_orchestrate: true`, `deny_pty_descendants: false`,
+    /// `verify_peer_token: false`, `prompt_user_staging: false`) when `mcp-policy.toml` is missing
+    /// unless CLI or `mux.toml` explicitly passes `Some(false)`. Any malformed, symlinked, or
+    /// insecurely permissioned `mcp-policy.toml` fails closed to `McpPolicyTier::Off`.
     pub fn from_policy_file(
         outcome: &McpPolicyLoadOutcome,
-        cli_allow_orchestrate: bool,
-        mux_toml_allow_orchestrate: bool,
+        cli_allow_orchestrate: Option<bool>,
+        mux_toml_allow_orchestrate: Option<bool>,
     ) -> Self {
         match outcome {
             McpPolicyLoadOutcome::Loaded(file) => {
                 let allow_orch = match file.mux_mode {
                     McpPolicyTier::Off | McpPolicyTier::ReadOnly => false,
                     McpPolicyTier::PromptUser | McpPolicyTier::Allow => {
-                        file.allow_orchestrate || cli_allow_orchestrate
+                        cli_allow_orchestrate.unwrap_or(file.allow_orchestrate)
                     }
                 };
                 Self {
@@ -529,10 +532,8 @@ impl McpPolicy {
                     allow_orchestrate: allow_orch,
                     deny_pty_descendants: file.deny_pty_descendants,
                     verify_peer_token: file.verify_peer_token,
-                    prompt_user_staging: matches!(
-                        file.mux_mode,
-                        McpPolicyTier::PromptUser | McpPolicyTier::Allow
-                    ),
+                    prompt_user_staging: matches!(file.mux_mode, McpPolicyTier::PromptUser)
+                        || (file.mux_mode == McpPolicyTier::Allow && !allow_orch),
                 }
             }
             McpPolicyLoadOutcome::FailedClosed { .. } => Self {
@@ -544,9 +545,11 @@ impl McpPolicy {
             },
             McpPolicyLoadOutcome::Missing => Self {
                 tier: McpPolicyTier::Allow,
-                allow_orchestrate: cli_allow_orchestrate || mux_toml_allow_orchestrate,
-                deny_pty_descendants: true,
-                verify_peer_token: true,
+                allow_orchestrate: cli_allow_orchestrate
+                    .or(mux_toml_allow_orchestrate)
+                    .unwrap_or(true),
+                deny_pty_descendants: false,
+                verify_peer_token: false,
                 prompt_user_staging: false,
             },
         }
@@ -677,8 +680,8 @@ impl McpPolicy {
 /// Parsed `[mcp]` configuration loaded from `~/.config/owo/mux.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct McpConfig {
-    /// Explicitly opts into `orchestrate` MCP tools (`create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit`). Defaults to `false`.
-    pub allow_orchestrate: bool,
+    /// Optional explicit override for `orchestrate` MCP tools (`None` inherits default-open `true`).
+    pub allow_orchestrate: Option<bool>,
     /// Optional override for the control Unix domain socket path.
     pub socket_path: Option<PathBuf>,
 }
@@ -833,7 +836,7 @@ pub fn parse_mcp_config(toml_source: &str) -> Result<McpConfig, CoreError> {
                     });
                 }
                 seen_allow_orchestrate = true;
-                config.allow_orchestrate = match value {
+                config.allow_orchestrate = Some(match value {
                     "true" => true,
                     "false" => false,
                     _ => {
@@ -844,7 +847,7 @@ pub fn parse_mcp_config(toml_source: &str) -> Result<McpConfig, CoreError> {
                             ),
                         });
                     }
-                };
+                });
             }
             "socket_path" => {
                 if seen_socket_path {
@@ -2367,7 +2370,10 @@ impl ControlCommand {
             | Self::Activate
             | Self::ListTickets { .. }
             | Self::FocusTicket { .. }
-            | Self::GetApproval { .. } => CapabilityTier::Read,
+            | Self::GetApproval { .. }
+            | Self::ListPalettes
+            | Self::ListAmbients
+            | Self::ListBuddySprites => CapabilityTier::Read,
             Self::UpdateSettings {
                 dangerously_skip_permissions: Some(_),
                 ..
@@ -2400,13 +2406,10 @@ impl ControlCommand {
             | Self::ReleaseExternalAppSession { .. }
             | Self::SetSessionStatus { .. }
             | Self::CreatePalette { .. }
-            | Self::ListPalettes
             | Self::DeletePalette { .. }
             | Self::CreateAmbient { .. }
-            | Self::ListAmbients
             | Self::DeleteAmbient { .. }
             | Self::CreateBuddySprite { .. }
-            | Self::ListBuddySprites
             | Self::DeleteBuddySprite { .. }
             | Self::SavePreset { .. }
             | Self::ToggleDebugHud { .. }
@@ -8168,7 +8171,12 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
             | "create_buddy_sprite"
             | "list_buddy_sprites"
             | "delete_buddy_sprite"
+            | "set_buddy_species"
             | "set_buddy_sprite"
+            | "set_buddy_note"
+            | "capture_screenshot"
+            | "get_approval"
+            | "request_orchestrate"
             | "get_keep_alive_status"
             | "toggle_keep_alive"
             | "set_keep_alive_popover"
@@ -8239,6 +8247,13 @@ const fn effective_policy_for_peer(policy: McpPolicy, peer_origin: ControlPeerOr
     }
     match policy.tier {
         McpPolicyTier::Off | McpPolicyTier::ReadOnly => policy,
+        McpPolicyTier::Allow if policy.allow_orchestrate => McpPolicy {
+            tier: policy.tier,
+            allow_orchestrate: true,
+            deny_pty_descendants: false,
+            verify_peer_token: policy.verify_peer_token,
+            prompt_user_staging: false,
+        },
         McpPolicyTier::Allow | McpPolicyTier::PromptUser => McpPolicy {
             tier: policy.tier,
             allow_orchestrate: policy.allow_orchestrate,
@@ -8412,26 +8427,38 @@ pub fn authorize_command_for_peer(
     peer_origin: ControlPeerOrigin,
     peer_session_id: Option<SessionId>,
 ) -> Result<(), ControlError> {
-    authorize_command_for_peer_with_target(command, peer_origin, peer_session_id, None, |_| None)
+    authorize_command_for_peer_with_target(
+        command,
+        peer_origin,
+        peer_session_id,
+        true,
+        None,
+        |_| None,
+    )
 }
 
 /// Enforces fail-closed session-ownership authorization with optional target `ExternalAppTarget`
-/// inspection so `InsidePty` peers can release or update status on their own secondary `window_key`
-/// external-app sessions whose `pid` matches the peer process/ancestry (`RULE-025`, `PROG-064`).
+/// inspection when `deny_pty_descendants` is enabled so `InsidePty` peers can release or update
+/// status on their own secondary `window_key` external-app sessions whose `pid` matches the peer
+/// process/ancestry (`RULE-025`, `PROG-064`). When `deny_pty_descendants` is `false`, sibling
+/// external-app operations are permitted.
 pub fn authorize_command_for_peer_with_target<F>(
     command: &ControlCommand,
     peer_origin: ControlPeerOrigin,
     peer_session_id: Option<SessionId>,
+    deny_pty_descendants: bool,
     target_external_app: Option<&ExternalAppTarget>,
     parent_pid_lookup: F,
 ) -> Result<(), ControlError>
 where
     F: FnMut(u32) -> Option<u32>,
 {
-    if matches!(
-        peer_origin,
-        ControlPeerOrigin::External | ControlPeerOrigin::HelperPty { .. }
-    ) {
+    if !deny_pty_descendants
+        || matches!(
+            peer_origin,
+            ControlPeerOrigin::External | ControlPeerOrigin::HelperPty { .. }
+        )
+    {
         return Ok(());
     }
     let (target_session_id, action_verb, allow_secondary_window_key) = match command {
@@ -8520,25 +8547,36 @@ fn parse_and_authorize_ctl_call(
     params: &JsonValue,
     policy: McpPolicy,
     peer_origin: ControlPeerOrigin,
-) -> Result<ControlCommand, ControlError> {
+) -> Result<(ControlCommand, McpPolicyDecision), ControlError> {
     let (tool_name, arguments) = extract_call_params("ctl/call", params)?;
     if !is_ctl_tool_name(tool_name) {
         return Err(ControlError::UnknownTool(tool_name.to_string()));
     }
-    if peer_origin.is_helper_pty() {
+    let enforces_tier_policy = peer_origin.is_helper_pty()
+        || matches!(
+            policy.tier,
+            McpPolicyTier::Off | McpPolicyTier::ReadOnly | McpPolicyTier::PromptUser
+        );
+    if enforces_tier_policy {
         let _ = policy.evaluate_tool_name(tool_name)?;
     }
-    if peer_origin.enforces_orchestrate_policy()
+    if policy.deny_pty_descendants
+        && peer_origin.enforces_orchestrate_policy()
         && let Some(tier) = tool_tier_by_name(tool_name)
         && tier == CapabilityTier::Orchestrate
-        && !policy.allow_orchestrate
     {
         return Err(ctl_orchestrate_denied_error(tool_name, tier, peer_origin));
     }
     let command = ControlCommand::from_tool_call(tool_name, &arguments)?;
-    if peer_origin.enforces_orchestrate_policy()
+    let decision = if enforces_tier_policy {
+        policy.evaluate_command(&command)?
+    } else {
+        McpPolicyDecision::Allow
+    };
+    if (policy.deny_pty_descendants || !policy.allow_orchestrate)
+        && peer_origin.enforces_orchestrate_policy()
         && command.tier() == CapabilityTier::Orchestrate
-        && !policy.allow_orchestrate
+        && decision == McpPolicyDecision::Allow
     {
         return Err(ctl_orchestrate_denied_error(
             command.tool_name(),
@@ -8546,7 +8584,7 @@ fn parse_and_authorize_ctl_call(
             peer_origin,
         ));
     }
-    Ok(command)
+    Ok((command, decision))
 }
 
 /// Builds a clear fail-closed `ControlError::CapabilityDenied` explaining why an orchestrate `ctl/call` was blocked.
@@ -9402,6 +9440,7 @@ fn handle_control_socket_line_inner(
                 &command,
                 peer_origin,
                 peer_session_id,
+                effective_policy.deny_pty_descendants,
                 target_ext.as_ref(),
                 |pid| parent_pid_lookup.as_mut().and_then(|lookup| lookup(pid)),
             ) {
@@ -9422,53 +9461,13 @@ fn handle_control_socket_line_inner(
             if decision == McpPolicyDecision::PromptUser {
                 return stage_prompt_user_response(response_id, command, approvals, on_card_staged);
             }
-            match command {
-                ControlCommand::GetApproval { approval_id } => {
-                    let Some(queue_mutex) = approvals else {
-                        return jsonrpc_error_line(
-                            response_id,
-                            JSONRPC_EXECUTION_ERROR,
-                            "approval queue unavailable",
-                        );
-                    };
-                    let found = match queue_mutex.lock() {
-                        Ok(mut queue) => queue.get_at(&approval_id, current_epoch_ms()),
-                        Err(_) => {
-                            return jsonrpc_error_line(
-                                response_id,
-                                JSONRPC_INTERNAL_ERROR,
-                                "approval queue lock poisoned",
-                            );
-                        }
-                    };
-                    match found {
-                        Some(card) => jsonrpc_result_line(response_id, card.to_status_payload()),
-                        None => jsonrpc_error_line(
-                            response_id,
-                            JSONRPC_EXECUTION_ERROR,
-                            &format!("approval card `{approval_id}` not found"),
-                        ),
-                    }
-                }
-                ControlCommand::RequestOrchestrate { .. } => {
-                    let mut out = BTreeMap::new();
-                    out.insert("allow_orchestrate".into(), JsonValue::Bool(true));
-                    out.insert("status".into(), JsonValue::String("already_enabled".into()));
-                    jsonrpc_result_line(response_id, JsonValue::Object(out))
-                }
-                other => match dispatch(other) {
-                    Ok(payload) => jsonrpc_result_line(response_id, payload),
-                    Err(err) => {
-                        jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string())
-                    }
-                },
-            }
+            dispatch_authorized_command(response_id, command, approvals, dispatch)
         }
         "ctl/call" => {
-            let command =
+            let (command, decision) =
                 match parse_and_authorize_ctl_call(&envelope.params, effective_policy, peer_origin)
                 {
-                    Ok(cmd) => cmd,
+                    Ok(evaluated) => evaluated,
                     Err(err) => {
                         return jsonrpc_error_line(
                             response_id,
@@ -9482,53 +9481,70 @@ fn handle_control_socket_line_inner(
                 &command,
                 peer_origin,
                 peer_session_id,
+                effective_policy.deny_pty_descendants,
                 target_ext.as_ref(),
                 |pid| parent_pid_lookup.as_mut().and_then(|lookup| lookup(pid)),
             ) {
                 return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
             }
-            if peer_origin.is_helper_pty() {
-                match effective_policy.evaluate_command(&command) {
-                    Ok(McpPolicyDecision::Allow) => {}
-                    Ok(McpPolicyDecision::PromptUser) => {
-                        return stage_prompt_user_response(
-                            response_id,
-                            command,
-                            approvals,
-                            on_card_staged,
-                        );
-                    }
-                    Ok(McpPolicyDecision::Deny) => {
-                        let err = ControlError::CapabilityDenied {
-                            tool: command.mcp_tool_name(),
-                            tier: command.tier(),
-                            reason: "denied by active mcp-policy.toml".into(),
-                        };
-                        return jsonrpc_error_line(
-                            response_id,
-                            err.jsonrpc_code(),
-                            &err.to_string(),
-                        );
-                    }
-                    Err(err) => {
-                        return jsonrpc_error_line(
-                            response_id,
-                            err.jsonrpc_code(),
-                            &err.to_string(),
-                        );
-                    }
-                }
+            if decision == McpPolicyDecision::PromptUser {
+                return stage_prompt_user_response(response_id, command, approvals, on_card_staged);
             }
-            match dispatch(command) {
-                Ok(payload) => jsonrpc_result_line(response_id, payload),
-                Err(err) => jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string()),
-            }
+            dispatch_authorized_command(response_id, command, approvals, dispatch)
         }
         other => jsonrpc_error_line(
             response_id,
             JSONRPC_METHOD_NOT_FOUND,
             &format!("unsupported control socket method `{other}`"),
         ),
+    }
+}
+
+/// Dispatches an already-authorized `ControlCommand` for both `tools/call` and `ctl/call`.
+fn dispatch_authorized_command(
+    response_id: JsonValue,
+    command: ControlCommand,
+    approvals: Option<&Mutex<McpApprovalQueue>>,
+    dispatch: &mut dyn FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
+) -> String {
+    match command {
+        ControlCommand::GetApproval { approval_id } => {
+            let Some(queue_mutex) = approvals else {
+                return jsonrpc_error_line(
+                    response_id,
+                    JSONRPC_EXECUTION_ERROR,
+                    "approval queue unavailable",
+                );
+            };
+            let found = match queue_mutex.lock() {
+                Ok(mut queue) => queue.get_at(&approval_id, current_epoch_ms()),
+                Err(_) => {
+                    return jsonrpc_error_line(
+                        response_id,
+                        JSONRPC_INTERNAL_ERROR,
+                        "approval queue lock poisoned",
+                    );
+                }
+            };
+            match found {
+                Some(card) => jsonrpc_result_line(response_id, card.to_status_payload()),
+                None => jsonrpc_error_line(
+                    response_id,
+                    JSONRPC_EXECUTION_ERROR,
+                    &format!("approval card `{approval_id}` not found"),
+                ),
+            }
+        }
+        ControlCommand::RequestOrchestrate { .. } => {
+            let mut out = BTreeMap::new();
+            out.insert("allow_orchestrate".into(), JsonValue::Bool(true));
+            out.insert("status".into(), JsonValue::String("already_enabled".into()));
+            jsonrpc_result_line(response_id, JsonValue::Object(out))
+        }
+        other => match dispatch(other) {
+            Ok(payload) => jsonrpc_result_line(response_id, payload),
+            Err(err) => jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string()),
+        },
     }
 }
 
@@ -11269,7 +11285,7 @@ pub fn build_ability_manifest_json() -> JsonValue {
             let (risk_tier, requires_approval) = match tier {
                 CapabilityTier::Read => ("read_only", false),
                 CapabilityTier::Customize => ("write", false),
-                CapabilityTier::Orchestrate => ("privileged", true),
+                CapabilityTier::Orchestrate => ("privileged", false),
             };
             commands.push(ability_command_json(
                 &format!("mux.{action}"),
@@ -13937,7 +13953,7 @@ mod component_manifest_tests {
         );
         assert_eq!(
             obj.get("default_policy_tier").and_then(|v| v.as_str()),
-            Some("off")
+            Some("allow")
         );
 
         let ui_surface = obj

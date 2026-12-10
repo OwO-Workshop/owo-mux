@@ -358,7 +358,10 @@ pub use peer_auth::{
 #[cfg(target_os = "macos")]
 pub use peer_auth::{inspect_peer_code_signing_by_audit_token, query_peer_audit_token_raw_fd};
 #[cfg(unix)]
-pub use peer_auth::{verify_peer_credentials, verify_peer_credentials_raw_fd};
+pub use peer_auth::{
+    verify_peer_code_signing_raw_fd, verify_peer_credentials, verify_peer_credentials_raw_fd,
+    verify_peer_uid, verify_peer_uid_raw_fd,
+};
 #[cfg(any(test, feature = "sim"))]
 pub use power::SimPowerAssertion;
 pub use power::{

@@ -12,14 +12,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::TryRecvError;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use owo_mux_core::{
     ActivePtyPidSnapshot, ControlCommand, ControlError, ControlPeerOrigin, ControlServer,
     CoreError, HealthReport, HealthStatus, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue,
-    MAX_CONTROL_MESSAGE_BYTES, McpApprovalQueue, McpPolicy, ScreenshotWindow, SessionId,
+    MAX_CONTROL_MESSAGE_BYTES, McpApprovalQueue, McpPolicy, McpPolicyTier, ScreenshotWindow,
+    SessionId,
     StagedApprovalCard, UiHeartbeat, UiNavigationTarget, classify_peer_origin_with_session,
     current_epoch_ms, decode_control_health_response, decode_control_socket_response,
     encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
@@ -111,7 +112,7 @@ pub const HEADLESS_ENV: &str = "OWO_MUX_HEADLESS";
 pub enum CliCommand {
     /// Launch the native macOS GPUI 4-panel desktop application.
     LaunchApp {
-        allow_orchestrate: bool,
+        allow_orchestrate: Option<bool>,
         headless: bool,
         socket_path: Option<PathBuf>,
     },
@@ -122,10 +123,11 @@ pub enum CliCommand {
 /// Returns concise CLI usage text for launching the `owo-mux` desktop application.
 pub fn cli_usage_text() -> &'static str {
     "Usage:
-  owo-mux [--allow-orchestrate] [--headless] [--socket <path>]
+  owo-mux [--allow-orchestrate | --no-orchestrate] [--headless] [--socket <path>]
 
 Options:
-  --allow-orchestrate   Opt into cross-session orchestrate MCP tools.
+  --allow-orchestrate   Explicitly allow cross-session orchestrate MCP tools (default-open).
+  --no-orchestrate      Explicitly disable cross-session orchestrate MCP tools.
   --headless            Run hidden with NSApplicationActivationPolicyProhibited (no Dock icon or focus steal).
   --socket <path>       Override the 0o600 Unix control socket path (or set OWO_MUX_SOCKET_PATH).
   -h, --help            Print this help message.
@@ -170,13 +172,13 @@ where
 
     if remaining.is_empty() {
         return Ok(CliCommand::LaunchApp {
-            allow_orchestrate: false,
+            allow_orchestrate: None,
             headless: false,
             socket_path: None,
         });
     }
 
-    let mut allow_orchestrate = false;
+    let mut allow_orchestrate = None;
     let mut headless = false;
     let mut socket_path = None;
     let mut cursor = remaining.into_iter();
@@ -190,7 +192,11 @@ where
             return Ok(CliCommand::Help);
         }
         if arg == "--allow-orchestrate" {
-            allow_orchestrate = true;
+            allow_orchestrate = Some(true);
+            continue;
+        }
+        if arg == "--no-orchestrate" {
+            allow_orchestrate = Some(false);
             continue;
         }
         if arg == "--headless" {
@@ -271,6 +277,8 @@ pub struct UnixControlListener {
     stage_hub: Option<Arc<StageRectHub>>,
     /// Shared queue of staged Pillar 5 `prompt-user` Micro-Approval Cards.
     approvals: Arc<Mutex<McpApprovalQueue>>,
+    /// Live hot-reloadable `McpPolicy` shared across `control.sock` and `owod_client`.
+    policy: Arc<RwLock<McpPolicy>>,
     /// Optional background `QOS_CLASS_UTILITY` `owod.sock` client (Pillar 1 standalone-first).
     owod_client: Option<OwodClientHandle>,
     /// Background thread running the blocking `UnixListener::accept` loop until `Drop`.
@@ -445,6 +453,38 @@ impl UnixControlListener {
     where
         F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
     {
+        Self::bind_with_shared_policy(
+            socket_path,
+            Arc::new(RwLock::new(policy)),
+            heartbeat,
+            pty_sessions,
+            stage_hub,
+            on_card_staged,
+            echo_suppressor,
+            on_config_changed,
+            on_ecosystem_state,
+            dispatcher,
+        )
+    }
+
+    /// Binds a user-only `0o600` Unix domain socket sharing a live hot-reloadable
+    /// `Arc<RwLock<McpPolicy>>` across both `control.sock` and the background `owod.sock` client.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_with_shared_policy<F>(
+        socket_path: PathBuf,
+        policy: Arc<RwLock<McpPolicy>>,
+        heartbeat: Arc<UiHeartbeat>,
+        pty_sessions: PtySessionPidProvider,
+        stage_hub: Option<Arc<StageRectHub>>,
+        on_card_staged: Option<ApprovalStagedCallback>,
+        echo_suppressor: Arc<Mutex<EchoSuppressor>>,
+        on_config_changed: Option<ConfigChangedCallback>,
+        on_ecosystem_state: Option<EcosystemStateCallback>,
+        dispatcher: F,
+    ) -> Result<Self, ControlError>
+    where
+        F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
+    {
         validate_unix_socket_path(&socket_path)?;
         ensure_existing_path_not_unsafe(&socket_path)?;
         prepare_socket_directory(&socket_path)?;
@@ -494,7 +534,8 @@ impl UnixControlListener {
         let thread_approvals = Arc::clone(&approvals);
 
         let owod_client = if should_auto_connect_owod(&socket_path) {
-            let owod_policy_provider = Arc::new(move || policy);
+            let owod_policy = Arc::clone(&policy);
+            let owod_policy_provider = Arc::new(move || read_policy_or_fail_closed(&owod_policy));
             let mut owod_config = OwodClientConfig::with_defaults(
                 owod_policy_provider,
                 Arc::clone(&heartbeat),
@@ -517,12 +558,13 @@ impl UnixControlListener {
             None
         };
 
+        let accept_policy = Arc::clone(&policy);
         let accept_thread = thread::Builder::new()
             .name("owo-mux-control-sock".into())
             .spawn(move || {
                 accept_loop(
                     listener,
-                    policy,
+                    accept_policy,
                     thread_socket_path,
                     heartbeat,
                     pty_sessions,
@@ -549,9 +591,15 @@ impl UnixControlListener {
             shutdown,
             stage_hub,
             approvals,
+            policy,
             owod_client,
             accept_thread: Some(accept_thread),
         })
+    }
+
+    /// Returns a shared handle to the listener's live `McpPolicy`.
+    pub fn policy(&self) -> Arc<RwLock<McpPolicy>> {
+        Arc::clone(&self.policy)
     }
 
     /// Returns a shared handle to the listener's Pillar 5 `McpApprovalQueue`.
@@ -732,12 +780,23 @@ fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<ActiveCl
     None
 }
 
+/// Reads the live `McpPolicy` from `policy`, failing closed to `McpPolicyTier::Off` if poisoned.
+fn read_policy_or_fail_closed(policy: &RwLock<McpPolicy>) -> McpPolicy {
+    policy.read().map(|guard| *guard).unwrap_or(McpPolicy {
+        tier: McpPolicyTier::Off,
+        allow_orchestrate: false,
+        deny_pty_descendants: true,
+        verify_peer_token: true,
+        prompt_user_staging: false,
+    })
+}
+
 /// Accepts incoming Unix socket clients until `shutdown` is signaled, verifying peer UID and
 /// process ancestry before routing requests across general and health-overflow pools.
 #[allow(clippy::too_many_arguments)]
 fn accept_loop(
     listener: UnixListener,
-    policy: McpPolicy,
+    policy: Arc<RwLock<McpPolicy>>,
     socket_path: Arc<PathBuf>,
     heartbeat: Arc<UiHeartbeat>,
     pty_sessions: PtySessionPidProvider,
@@ -756,7 +815,9 @@ fn accept_loop(
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                if let Err(err) = verify_peer_euid(&stream) {
+                let current_policy = read_policy_or_fail_closed(&policy);
+                if let Err(err) = verify_peer_for_policy(&stream, current_policy.verify_peer_token)
+                {
                     eprintln!("owo-mux control socket rejected peer: {err}");
                     continue;
                 }
@@ -765,6 +826,7 @@ fn accept_loop(
                 if let Some(slot_guard) =
                     try_acquire_slot(&active_clients, MAX_CONCURRENT_CONTROL_CLIENTS)
                 {
+                    let client_policy = Arc::clone(&policy);
                     let client_dispatch = Arc::clone(&dispatcher);
                     let client_socket_path = Arc::clone(&socket_path);
                     let client_heartbeat = Arc::clone(&heartbeat);
@@ -779,7 +841,7 @@ fn accept_loop(
                             let _guard = slot_guard;
                             handle_client_stream(
                                 stream,
-                                policy,
+                                client_policy,
                                 peer_origin,
                                 peer_session_id,
                                 client_socket_path,
@@ -803,6 +865,7 @@ fn accept_loop(
                 if let Some(overflow_guard) =
                     try_acquire_slot(&health_overflow_clients, MAX_HEALTH_OVERFLOW_CLIENTS)
                 {
+                    let client_policy = Arc::clone(&policy);
                     let client_socket_path = Arc::clone(&socket_path);
                     let client_heartbeat = Arc::clone(&heartbeat);
                     let spawn_result = thread::Builder::new()
@@ -812,7 +875,7 @@ fn accept_loop(
                             let _guard = overflow_guard;
                             handle_health_overflow_stream(
                                 stream,
-                                policy,
+                                client_policy,
                                 peer_origin,
                                 client_socket_path,
                                 client_heartbeat,
@@ -852,15 +915,31 @@ pub fn check_peer_euid_match(peer_uid: u32, self_uid: u32) -> Result<(), String>
     Ok(())
 }
 
-/// Verifies that the raw Unix domain socket descriptor's peer effective UID (`getpeereid(3)`),
-/// `LOCAL_PEERTOKEN` `audit_token_t`, and `Security.framework` code-signing identity are valid.
+/// Verifies `getpeereid(3)` effective UID equality on `fd` (unconditionally enforced).
 #[cfg(target_os = "macos")]
 fn verify_peer_euid_raw_fd(fd: c_int) -> Result<(), String> {
-    owo_mux_core::verify_peer_credentials_raw_fd(fd).map(|_| ())
+    owo_mux_core::verify_peer_uid_raw_fd(fd).map(|_| ())
 }
 
-/// Verifies that the Unix domain socket peer's effective UID, `LOCAL_PEERTOKEN` `audit_token_t`,
-/// and `Security.framework` code-signing identity match this process (`CHARTER.md` Pillar 2).
+/// Verifies peer UID unconditionally and enforces `LOCAL_PEERTOKEN` + `Security.framework`
+/// code-signing verification only when `verify_peer_token` is `true`.
+#[cfg(target_os = "macos")]
+fn verify_peer_for_policy(stream: &UnixStream, verify_peer_token: bool) -> Result<(), String> {
+    let fd = stream.as_raw_fd();
+    owo_mux_core::verify_peer_uid_raw_fd(fd)?;
+    if verify_peer_token {
+        owo_mux_core::verify_peer_code_signing_raw_fd(fd)?;
+    }
+    Ok(())
+}
+
+/// Non-macOS fail-closed stub for peer policy verification.
+#[cfg(not(target_os = "macos"))]
+fn verify_peer_for_policy(_stream: &UnixStream, _verify_peer_token: bool) -> Result<(), String> {
+    Err("peer UID verification requires macOS".into())
+}
+
+/// Verifies that the Unix domain socket peer's effective UID matches this process (`CHARTER.md` Pillar 2).
 #[cfg(target_os = "macos")]
 pub fn verify_peer_euid(stream: &UnixStream) -> Result<(), String> {
     verify_peer_euid_raw_fd(stream.as_raw_fd())
@@ -1071,7 +1150,7 @@ fn classify_stream_peer_origin(
 /// Serves a single bounded `"health"` or `"ping"` request on the overflow pool while rejecting tool dispatches as busy.
 fn handle_health_overflow_stream(
     stream: UnixStream,
-    policy: McpPolicy,
+    policy: Arc<RwLock<McpPolicy>>,
     peer_origin: ControlPeerOrigin,
     socket_path: Arc<PathBuf>,
     heartbeat: Arc<UiHeartbeat>,
@@ -1089,14 +1168,19 @@ fn handle_health_overflow_stream(
     let mut reader = BufReader::new(stream);
     match read_bounded_line_raw(&mut reader, MAX_CONTROL_MESSAGE_BYTES, false) {
         Ok(Some(line)) if !line.trim().is_empty() => {
+            let current_policy = read_policy_or_fail_closed(&policy);
             let response = handle_control_socket_line_with_health_origin_and_session(
                 &line,
-                policy,
+                current_policy,
                 peer_origin,
                 None,
                 || {
                     heartbeat
-                        .snapshot_now(std::process::id(), &socket_path, policy.allow_orchestrate)
+                        .snapshot_now(
+                            std::process::id(),
+                            &socket_path,
+                            current_policy.allow_orchestrate,
+                        )
                         .to_json()
                 },
                 |_cmd| {
@@ -1371,7 +1455,7 @@ fn lookup_parent_pid(_pid: u32) -> Option<u32> {
 #[allow(clippy::too_many_arguments)]
 fn handle_client_stream(
     stream: UnixStream,
-    policy: McpPolicy,
+    policy: Arc<RwLock<McpPolicy>>,
     peer_origin: ControlPeerOrigin,
     peer_session_id: Option<SessionId>,
     socket_path: Arc<PathBuf>,
@@ -1425,9 +1509,10 @@ fn handle_client_stream(
                     }
                     break;
                 }
+                let current_policy = read_policy_or_fail_closed(&policy);
                 let response = handle_control_socket_line_with_approvals_and_targets(
                     &line,
-                    policy,
+                    current_policy,
                     peer_origin,
                     peer_session_id,
                     |session_id| {
@@ -1447,7 +1532,7 @@ fn handle_client_stream(
                             .snapshot_now(
                                 std::process::id(),
                                 &socket_path,
-                                policy.allow_orchestrate,
+                                current_policy.allow_orchestrate,
                             )
                             .to_json()
                     },
@@ -1582,21 +1667,6 @@ impl UnixControlClient {
                 Ok(payload) => return Ok(payload),
                 Err(err) if !should_fallback_to_screencapture(&err) => return Err(err),
                 Err(_) => {}
-            }
-        }
-
-        if !use_ctl_channel {
-            let health = probe_control_socket_health(&self.socket_path);
-            match health.status {
-                HealthStatus::Ok | HealthStatus::UiStalled
-                    if health.allow_orchestrate == Some(true) => {}
-                HealthStatus::Ok | HealthStatus::UiStalled | HealthStatus::Disabled => {
-                    McpPolicy::default().authorize_tool_name("capture_screenshot")?;
-                }
-                HealthStatus::NotRunning | HealthStatus::Error => {
-                    let _ = self.send_command_with(ControlCommand::GetState, encode)?;
-                    McpPolicy::default().authorize_tool_name("capture_screenshot")?;
-                }
             }
         }
 

@@ -575,9 +575,36 @@ pub(super) fn restore_startup_sessions(
 
 /// Loads `[mcp]` config, resolves `control.sock`, and binds `UnixControlListener` forwarding requests into an `mpsc` channel.
 /// Returns `(receiver, listener, startup_error)`; if another live instance already owns the socket, returns `(None, None, None)`.
+/// Reloads `~/.config/owo/mcp-policy.toml` (and `mux.toml` fallback) into the shared live policy.
+fn reload_shared_mcp_policy(
+    shared_policy: &std::sync::RwLock<McpPolicy>,
+    cli_allow_orchestrate: Option<bool>,
+) {
+    let policy_outcome = load_default_mcp_policy();
+    if let McpPolicyLoadOutcome::FailedClosed { reason } = &policy_outcome {
+        eprintln!("owo-mux mcp policy failed closed to off: {reason}");
+    }
+    let mux_allow_orchestrate = match McpConfig::load_default() {
+        Ok(cfg) => cfg.allow_orchestrate,
+        Err(err) => {
+            eprintln!("owo-mux mcp policy reload failed reading mux.toml: {err}");
+            None
+        }
+    };
+    let next = McpPolicy::from_policy_file(
+        &policy_outcome,
+        cli_allow_orchestrate,
+        mux_allow_orchestrate,
+    );
+    if let Ok(mut guard) = shared_policy.write() {
+        *guard = next;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_control_socket_listener(
     options: &LaunchOptions,
+    shared_policy: Arc<std::sync::RwLock<McpPolicy>>,
     ui_heartbeat: Arc<UiHeartbeat>,
     pty_sessions: PtySessionPidProvider,
     stage_hub: Option<Arc<macos_window::StageRectHub>>,
@@ -608,6 +635,9 @@ pub(super) fn start_control_socket_listener(
         options.allow_orchestrate,
         config.allow_orchestrate,
     );
+    if let Ok(mut guard) = shared_policy.write() {
+        *guard = policy;
+    }
     let (tx, rx) = mpsc::channel::<PendingControlRequest>();
     let approve_tx = tx.clone();
     let approve_wakeup = control_wakeup.clone();
@@ -626,9 +656,9 @@ pub(super) fn start_control_socket_listener(
         }
     });
 
-    match UnixControlListener::bind_with_approvals_and_config(
+    match UnixControlListener::bind_with_shared_policy(
         socket_path,
-        policy,
+        shared_policy,
         ui_heartbeat,
         pty_sessions,
         stage_hub,
@@ -1231,10 +1261,18 @@ impl CockpitShell {
             Some(snapshot)
         });
         let echo_suppressor = Arc::new(Mutex::new(EchoSuppressor::new()));
+        let shared_policy = Arc::new(std::sync::RwLock::new(McpPolicy::default()));
+        let cli_allow_orchestrate = options.allow_orchestrate;
         let (config_reload_tx, config_reload_rx) = mpsc::channel::<ConfigReloadEvent>();
         let owod_reload_tx = config_reload_tx.clone();
         let owod_reload_wakeup = control_wakeup_signal.clone();
+        let owod_policy = Arc::clone(&shared_policy);
         let on_config_changed: ConfigChangedCallback = Arc::new(move |params| {
+            if params.file == owo_mux_core::MCP_POLICY_FILENAME
+                || params.file == MUX_CONFIG_FILE_NAME
+            {
+                reload_shared_mcp_policy(&owod_policy, cli_allow_orchestrate);
+            }
             let _ = owod_reload_tx.send(ConfigReloadEvent {
                 file: params.file.clone(),
                 blake3: params.blake3.clone(),
@@ -1249,6 +1287,7 @@ impl CockpitShell {
         });
         let (control_rx, control_listener, control_error) = start_control_socket_listener(
             &options,
+            Arc::clone(&shared_policy),
             Arc::clone(&ui_heartbeat),
             pty_sessions,
             Some(Arc::clone(&stage_rect_hub)),
@@ -1260,10 +1299,16 @@ impl CockpitShell {
         let config_watcher = default_owo_config_dir().and_then(|config_dir| {
             let kq_reload_tx = config_reload_tx.clone();
             let kq_reload_wakeup = control_wakeup_signal.clone();
+            let kq_policy = Arc::clone(&shared_policy);
             match ConfigDirWatcher::spawn(
                 config_dir,
                 Arc::clone(&echo_suppressor),
                 Arc::new(move |event| {
+                    if event.file == owo_mux_core::MCP_POLICY_FILENAME
+                        || event.file == MUX_CONFIG_FILE_NAME
+                    {
+                        reload_shared_mcp_policy(&kq_policy, cli_allow_orchestrate);
+                    }
                     let _ = kq_reload_tx.send(event);
                     kq_reload_wakeup.signal();
                 }),

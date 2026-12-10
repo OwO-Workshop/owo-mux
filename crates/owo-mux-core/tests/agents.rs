@@ -260,7 +260,7 @@ scrub_env = ["CLAUDECODE", "CLAUDE_CUSTOM_NESTED"]
     assert_eq!(host_cfg.hosts[0].id, HostId::new("devbox"));
 
     let mcp_cfg = parse_mcp_config(toml_source)?;
-    assert!(!mcp_cfg.allow_orchestrate);
+    assert_eq!(mcp_cfg.allow_orchestrate, Some(false));
     Ok(())
 }
 

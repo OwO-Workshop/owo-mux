@@ -551,7 +551,10 @@ fn command_invoke_enforces_pty_ancestry_denied() -> TestResult {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let cfg = make_test_config(
         owod_sock,
-        McpPolicy::with_orchestrate(true),
+        McpPolicy {
+            deny_pty_descendants: true,
+            ..McpPolicy::with_orchestrate(true)
+        },
         approvals_dir,
         Arc::clone(&recorded),
         pty_roots,

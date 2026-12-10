@@ -109,7 +109,7 @@ command = "mybot"
     let agent_registry = AgentRegistry::parse_toml(toml_source)?;
     assert!(agent_registry.get("mybot").is_some());
     let mcp_cfg = parse_mcp_config(toml_source)?;
-    assert!(!mcp_cfg.allow_orchestrate);
+    assert_eq!(mcp_cfg.allow_orchestrate, Some(false));
     Ok(())
 }
 

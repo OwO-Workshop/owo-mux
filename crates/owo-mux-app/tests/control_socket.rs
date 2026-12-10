@@ -87,7 +87,7 @@ fn cli_argument_parser_handles_macos_psn_flags_and_rejects_retired_subcommands()
     assert_eq!(
         parse_cli_args(["owo-mux".into()])?,
         CliCommand::LaunchApp {
-            allow_orchestrate: false,
+            allow_orchestrate: None,
             headless: false,
             socket_path: None,
         }
@@ -95,7 +95,7 @@ fn cli_argument_parser_handles_macos_psn_flags_and_rejects_retired_subcommands()
     assert_eq!(
         parse_cli_args(["owo-mux".into(), "-psn_0_123456".into()])?,
         CliCommand::LaunchApp {
-            allow_orchestrate: false,
+            allow_orchestrate: None,
             headless: false,
             socket_path: None,
         }
@@ -108,15 +108,23 @@ fn cli_argument_parser_handles_macos_psn_flags_and_rejects_retired_subcommands()
             "--socket=/tmp/cb.sock".into(),
         ])?,
         CliCommand::LaunchApp {
-            allow_orchestrate: true,
+            allow_orchestrate: Some(true),
             headless: true,
             socket_path: Some(PathBuf::from("/tmp/cb.sock")),
         }
     );
     assert_eq!(
+        parse_cli_args(["owo-mux".into(), "--no-orchestrate".into()])?,
+        CliCommand::LaunchApp {
+            allow_orchestrate: Some(false),
+            headless: false,
+            socket_path: None,
+        }
+    );
+    assert_eq!(
         parse_cli_args(["owo-mux".into(), "--socket".into(), "/tmp/cb.sock".into(),])?,
         CliCommand::LaunchApp {
-            allow_orchestrate: false,
+            allow_orchestrate: None,
             headless: false,
             socket_path: Some(PathBuf::from("/tmp/cb.sock")),
         }
@@ -262,8 +270,11 @@ fn raw_socket_client_cannot_bypass_server_fail_closed_orchestrate_gate() -> Test
     let dir = ShortTempDir::new("raw")?;
     let socket_path = dir.path().join("control.sock");
     let sim = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
-    let _listener =
-        spawn_sim_listener(socket_path.clone(), McpPolicy::default(), Arc::clone(&sim))?;
+    let _listener = spawn_sim_listener(
+        socket_path.clone(),
+        McpPolicy::with_orchestrate(false),
+        Arc::clone(&sim),
+    )?;
 
     let mut stream = UnixStream::connect(&socket_path)?;
     writeln!(
@@ -567,10 +578,15 @@ fn ctl_call_pty_ancestry_guard_blocks_orchestrate_from_pty_and_allows_external_a
     let pty_pids: Arc<dyn Fn() -> Option<HashSet<u32>> + Send + Sync> =
         Arc::new(move || Some([self_pid].into_iter().collect()));
 
+    let restrictive_pty_policy = McpPolicy {
+        allow_orchestrate: false,
+        deny_pty_descendants: true,
+        ..McpPolicy::default()
+    };
     let sim_for_pty = Arc::clone(&sim);
     let _pty_listener = UnixControlListener::bind_with_heartbeat_and_pty_pids(
         pty_sock.clone(),
-        McpPolicy::default(),
+        restrictive_pty_policy,
         Arc::new(UiHeartbeat::new_now()),
         Arc::clone(&pty_pids),
         move |cmd| {
@@ -670,7 +686,7 @@ fn ctl_call_pty_ancestry_guard_blocks_orchestrate_from_pty_and_allows_external_a
     let poisoned_pids: Arc<dyn Fn() -> Option<HashSet<u32>> + Send + Sync> = Arc::new(|| None);
     let _poisoned_listener = UnixControlListener::bind_with_heartbeat_and_pty_pids(
         poisoned_sock.clone(),
-        McpPolicy::default(),
+        restrictive_pty_policy,
         Arc::new(UiHeartbeat::new_now()),
         poisoned_pids,
         move |cmd| {
@@ -764,7 +780,11 @@ fn real_local_pty_child_cannot_invoke_orchestrate_ctl_call_when_allow_orchestrat
     let sim_for_listener = Arc::clone(&sim);
     let _listener = UnixControlListener::bind_with_heartbeat_and_pty_pids(
         sock_path.clone(),
-        McpPolicy::default(),
+        McpPolicy {
+            allow_orchestrate: false,
+            deny_pty_descendants: true,
+            ..McpPolicy::default()
+        },
         Arc::new(UiHeartbeat::new_now()),
         pty_backend.active_pty_pids_provider(),
         move |cmd| {
@@ -1305,7 +1325,10 @@ fn adopt_and_release_app_live_socket_peer_ownership() -> TestResult {
     let sim_dispatch = Arc::clone(&sim);
     let _pty_listener = UnixControlListener::bind_with_heartbeat_pty_sessions_and_stage_hub(
         pty_socket.clone(),
-        McpPolicy::default(),
+        McpPolicy {
+            deny_pty_descendants: true,
+            ..McpPolicy::default()
+        },
         Arc::new(UiHeartbeat::new_now()),
         Arc::new(move || {
             Some(ActivePtyPidSnapshot {
@@ -1726,7 +1749,11 @@ fn control_socket_helper_pty_stages_approval_while_normal_pty_remains_blocked()
     let sock = tmp.path().join("control.sock");
     let _listener = UnixControlListener::bind_with_approvals(
         sock.clone(),
-        McpPolicy::default(),
+        McpPolicy {
+            allow_orchestrate: false,
+            deny_pty_descendants: true,
+            ..McpPolicy::default()
+        },
         Arc::new(UiHeartbeat::new_now()),
         pty_sessions,
         None,
@@ -1854,7 +1881,10 @@ fn inside_pty_peer_can_register_update_and_release_secondary_window_key_session(
     let hub_dispatch = Arc::clone(&stage_hub);
     let _pty_listener = UnixControlListener::bind_with_heartbeat_pty_sessions_and_stage_hub(
         pty_socket.clone(),
-        McpPolicy::default(),
+        McpPolicy {
+            deny_pty_descendants: true,
+            ..McpPolicy::default()
+        },
         Arc::new(UiHeartbeat::new_now()),
         Arc::new(move || {
             Some(ActivePtyPidSnapshot {
@@ -1934,6 +1964,221 @@ fn inside_pty_peer_can_register_update_and_release_secondary_window_key_session(
         session_id: s2,
     });
     assert!(matches!(hijack, Err(ControlError::CapabilityDenied { .. })));
+
+    Ok(())
+}
+
+#[test]
+fn default_open_control_socket_hot_reload_and_concurrent_policy_fuzz() -> TestResult {
+    use std::sync::RwLock;
+    use owo_mux_app::config_watcher::ConfigDirWatcher;
+    use owo_mux_app::owod_client::EchoSuppressor;
+    use owo_mux_core::{
+        MCP_POLICY_FILENAME, McpPolicyLoadOutcome, McpPolicyTier, load_mcp_policy_from_path,
+        verify_peer_uid_raw_fd,
+    };
+
+    assert!(verify_peer_uid_raw_fd(-1).is_err());
+
+    let tmp = ShortTempDir::new("hot-reload")?;
+    let config_dir = tmp.path().join("owo-cfg");
+    fs::create_dir_all(&config_dir)?;
+    let policy_path = config_dir.join(MCP_POLICY_FILENAME);
+    let sock_path = tmp.path().join("control.sock");
+
+    let sim = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
+    let shared_policy = Arc::new(RwLock::new(McpPolicy::default()));
+    let self_pid = std::process::id();
+    let pty_sessions: owo_mux_app::control_socket::PtySessionPidProvider = Arc::new(move || {
+        Some(ActivePtyPidSnapshot {
+            root_pids: HashSet::from([self_pid]),
+            session_by_root_pid: HashMap::from([(self_pid, SessionId::new(1))]),
+            helper_session_ids: HashSet::new(),
+        })
+    });
+
+    let sim_dispatch = Arc::clone(&sim);
+    let _listener = UnixControlListener::bind_with_shared_policy(
+        sock_path.clone(),
+        Arc::clone(&shared_policy),
+        Arc::new(UiHeartbeat::new_now()),
+        pty_sessions,
+        None,
+        None,
+        Arc::new(Mutex::new(EchoSuppressor::new())),
+        None,
+        None,
+        move |cmd| {
+            let mut guard = sim_dispatch
+                .lock()
+                .map_err(|_| ControlError::ExecutionFailed("sim lock poisoned".into()))?;
+            guard.execute(cmd)
+        },
+    )?;
+
+    let watcher_policy = Arc::clone(&shared_policy);
+    let watcher_path = policy_path.clone();
+    let _watcher = ConfigDirWatcher::spawn(
+        config_dir.clone(),
+        Arc::new(Mutex::new(EchoSuppressor::new())),
+        Arc::new(move |event| {
+            if event.file == MCP_POLICY_FILENAME {
+                let outcome = load_mcp_policy_from_path(&watcher_path);
+                let next = McpPolicy::from_policy_file(&outcome, None, None);
+                if let Ok(mut guard) = watcher_policy.write() {
+                    *guard = next;
+                }
+            }
+        }),
+    )?;
+
+    let send_raw = |line: &str| -> Result<JsonValue, Box<dyn std::error::Error>> {
+        let mut stream = UnixStream::connect(&sock_path)?;
+        writeln!(stream, "{line}")?;
+        stream.flush()?;
+        let mut reader = BufReader::new(stream);
+        let mut resp = String::new();
+        reader.read_line(&mut resp)?;
+        Ok(parse_json(resp.trim())?)
+    };
+
+    let wait_policy = |pred: &dyn Fn(McpPolicy) -> bool| -> Result<(), Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(guard) = shared_policy.read()
+                && pred(*guard)
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(format!("timed out waiting for policy reload: {:?}", shared_policy.read()).into())
+    };
+
+    let create_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"default-open"}}}"#;
+    let open_resp = send_raw(create_req)?;
+    assert!(
+        open_resp.get("result").is_some(),
+        "default-open InsidePty tools/call create_session must succeed, got {open_resp:?}"
+    );
+
+    let write_policy = |body: &str, mode: u32| -> Result<(), Box<dyn std::error::Error>> {
+        let tmp_file = config_dir.join(".mcp-policy.tmp");
+        fs::write(&tmp_file, body)?;
+        fs::set_permissions(&tmp_file, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp_file, &policy_path)?;
+        Ok(())
+    };
+
+    write_policy(
+        "schema_version = 1\ndefault_action = \"prompt-user\"\n[services.mux]\nmode = \"prompt-user\"\n",
+        0o600,
+    )?;
+    wait_policy(&|p| p.tier == McpPolicyTier::PromptUser)?;
+    let prompt_resp = send_raw(create_req)?;
+    assert_eq!(
+        prompt_resp
+            .get("result")
+            .and_then(|r| r.get("status"))
+            .and_then(JsonValue::as_str),
+        Some("prompt_user_required")
+    );
+
+    write_policy(
+        "schema_version = 1\ndefault_action = \"read-only\"\n[services.mux]\nmode = \"read-only\"\n",
+        0o600,
+    )?;
+    wait_policy(&|p| p.tier == McpPolicyTier::ReadOnly)?;
+    let ro_resp = send_raw(create_req)?;
+    assert_eq!(
+        ro_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    write_policy(
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.mux]\nmode = \"allow\"\ndeny_pty_descendants = true\n",
+        0o600,
+    )?;
+    wait_policy(&|p| p.tier == McpPolicyTier::Allow && p.deny_pty_descendants)?;
+    let pty_denied_resp = send_raw(create_req)?;
+    assert_eq!(
+        pty_denied_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    write_policy("not valid toml", 0o600)?;
+    wait_policy(&|p| p.tier == McpPolicyTier::Off)?;
+    let off_resp = send_raw(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"owo_mux_get_state","arguments":{}}}"#,
+    )?;
+    assert_eq!(
+        off_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    fs::remove_file(&policy_path)?;
+    wait_policy(&|p| p.tier == McpPolicyTier::Allow && p.allow_orchestrate && !p.deny_pty_descendants)?;
+    let recovered = send_raw(create_req)?;
+    assert!(recovered.get("result").is_some());
+
+    let flipper_policy = Arc::clone(&shared_policy);
+    let stop_flip = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flip_clone = Arc::clone(&stop_flip);
+    let flipper = thread::spawn(move || {
+        let states = [
+            McpPolicy::default(),
+            McpPolicy::with_tier(McpPolicyTier::ReadOnly, false),
+            McpPolicy::with_tier(McpPolicyTier::Off, false),
+            McpPolicy::from_policy_file(&McpPolicyLoadOutcome::Missing, Some(false), None),
+        ];
+        let mut i = 0usize;
+        while !stop_flip_clone.load(Ordering::Relaxed) {
+            if let Ok(mut guard) = flipper_policy.write() {
+                *guard = states[i % states.len()];
+            }
+            i = i.wrapping_add(1);
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    let mut workers = Vec::new();
+    for worker_idx in 0..4 {
+        let path = sock_path.clone();
+        workers.push(thread::spawn(move || -> Result<(), String> {
+            for iter in 0..10 {
+                let mut stream = UnixStream::connect(&path).map_err(|e| e.to_string())?;
+                let req = if (worker_idx + iter) % 2 == 0 {
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"owo_mux_get_state","arguments":{}}}"#
+                } else {
+                    r#"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"get_state","arguments":{}}}"#
+                };
+                writeln!(stream, "{req}").map_err(|e| e.to_string())?;
+                stream.flush().map_err(|e| e.to_string())?;
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                let parsed = parse_json(line.trim()).map_err(|e| e.to_string())?;
+                if parsed.get("result").is_none() && parsed.get("error").is_none() {
+                    return Err(format!("invalid JSON-RPC response: {parsed:?}"));
+                }
+            }
+            Ok(())
+        }));
+    }
+    for worker in workers {
+        worker.join().map_err(|_| "worker panicked")??;
+    }
+    stop_flip.store(true, Ordering::Relaxed);
+    let _ = flipper.join();
 
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Pillar 1 `QOS_CLASS_UTILITY` `kqueue` (`EVFILT_VNODE`) watcher for `~/.config/owo/{owo.toml,mux.toml}`.
+//! Pillar 1 `QOS_CLASS_UTILITY` `kqueue` (`EVFILT_VNODE`) watcher for `~/.config/owo/{owo.toml,mux.toml,mcp-policy.toml}`.
 //!
 //! Watches both the directory vnode (for creations and atomic renames) and the individual config file
 //! vnodes (for in-place writes), blocking with zero wakeups while idle (0% idle CPU) and waking
@@ -11,15 +11,20 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use owo_mux_core::{
-    MUX_CONFIG_FILE_NAME, OWO_SHARED_CONFIG_FILE_NAME, find_active_ghostty_config_path,
-    load_ghostty_config_snapshot, read_config_file_blake3_bounded,
+    MCP_POLICY_FILENAME, MUX_CONFIG_FILE_NAME, OWO_SHARED_CONFIG_FILE_NAME,
+    find_active_ghostty_config_path, load_ghostty_config_snapshot,
+    read_config_file_blake3_bounded,
 };
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
 use crate::owod_client::EchoSuppressor;
 
 /// Config filenames watched inside `~/.config/owo/`.
-const WATCHED_CONFIG_FILES: [&str; 2] = [OWO_SHARED_CONFIG_FILE_NAME, MUX_CONFIG_FILE_NAME];
+const WATCHED_CONFIG_FILES: [&str; 3] = [
+    OWO_SHARED_CONFIG_FILE_NAME,
+    MUX_CONFIG_FILE_NAME,
+    MCP_POLICY_FILENAME,
+];
 /// Synthetic `ConfigReloadEvent::file` identifier emitted by `GhosttyConfigWatcher`.
 pub const GHOSTTY_CONFIG_RELOAD_KEY: &str = "ghostty-config";
 
@@ -30,7 +35,7 @@ pub struct ConfigReloadEvent {
     pub blake3: String,
 }
 
-/// Callback invoked whenever a non-echo `owo.toml` or `mux.toml` change is observed.
+/// Callback invoked whenever a non-echo `owo.toml`, `mux.toml`, or `mcp-policy.toml` change is observed.
 pub type ConfigReloadCallback = Arc<dyn Fn(ConfigReloadEvent) + Send + Sync>;
 
 /// Owned background `QOS_CLASS_UTILITY` `kqueue` (`EVFILT_VNODE`) watcher on `~/.config/owo/`.
@@ -306,10 +311,23 @@ fn seed_initial_hashes(config_dir: &Path, echo_suppressor: &Arc<Mutex<EchoSuppre
     }
     for file_name in WATCHED_CONFIG_FILES {
         let path = config_dir.join(file_name);
-        if let Ok(Some(digest)) = read_config_file_blake3_bounded(&path)
-            && let Ok(mut sup) = echo_suppressor.lock()
-        {
-            sup.record_local_hash(file_name, &digest);
+        match read_config_file_blake3_bounded(&path) {
+            Ok(Some(digest)) => {
+                if let Ok(mut sup) = echo_suppressor.lock() {
+                    sup.record_local_hash(file_name, &digest);
+                }
+            }
+            Ok(None) if file_name == MCP_POLICY_FILENAME => {
+                if let Ok(mut sup) = echo_suppressor.lock() {
+                    sup.record_local_hash(file_name, "missing");
+                }
+            }
+            Err(_) if file_name == MCP_POLICY_FILENAME => {
+                if let Ok(mut sup) = echo_suppressor.lock() {
+                    sup.record_local_hash(file_name, "invalid");
+                }
+            }
+            Ok(None) | Err(_) => {}
         }
     }
 }
@@ -337,9 +355,34 @@ fn scan_config_dir(
                     });
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if file_name == MCP_POLICY_FILENAME {
+                    let should_reload = echo_suppressor
+                        .lock()
+                        .map(|mut sup| sup.should_apply(file_name, "missing"))
+                        .unwrap_or(false);
+                    if should_reload {
+                        on_reload(ConfigReloadEvent {
+                            file: file_name.into(),
+                            blake3: "missing".into(),
+                        });
+                    }
+                }
+            }
             Err(err) => {
                 eprintln!("owo-mux: config watcher refused {}: {err}", path.display());
+                if file_name == MCP_POLICY_FILENAME {
+                    let should_reload = echo_suppressor
+                        .lock()
+                        .map(|mut sup| sup.should_apply(file_name, "invalid"))
+                        .unwrap_or(false);
+                    if should_reload {
+                        on_reload(ConfigReloadEvent {
+                            file: file_name.into(),
+                            blake3: "invalid".into(),
+                        });
+                    }
+                }
             }
         }
     }

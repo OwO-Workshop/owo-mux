@@ -529,13 +529,11 @@ mod macos {
         Ok(token)
     }
 
-    /// Verifies `getpeereid(3)`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, and `Security.framework`
-    /// code-signing identity on `fd`.
+    /// Verifies `getpeereid(3)` effective UID equality against `geteuid()` on `fd`.
     ///
-    /// SAFETY: `peer_uid`, `peer_gid`, `peer_pid_raw`, and `pid_len` are aligned stack outputs;
-    /// `getpeereid` and `getsockopt` validate `fd` and fail closed on invalid descriptors;
-    /// `geteuid()` is thread-safe and infallible on macOS.
-    pub fn verify_peer_credentials_raw_fd(fd: RawFd) -> Result<VerifiedPeerCredentials, String> {
+    /// SAFETY: `peer_uid` and `peer_gid` are aligned stack outputs; `getpeereid` validates `fd`
+    /// and fails closed on invalid descriptors; `geteuid()` is thread-safe and infallible on macOS.
+    pub fn verify_peer_uid_raw_fd(fd: RawFd) -> Result<u32, String> {
         if fd < 0 {
             return Err("invalid Unix socket file descriptor".into());
         }
@@ -551,6 +549,16 @@ mod macos {
                 "rejected peer uid {peer_uid} (expected {self_uid})"
             ));
         }
+        Ok(peer_uid)
+    }
+
+    /// Verifies `getpeereid(3)`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, and `Security.framework`
+    /// code-signing identity on `fd` (enforced when `verify_peer_token == true`).
+    ///
+    /// SAFETY: `peer_pid_raw` and `pid_len` are aligned stack outputs; `getsockopt` validates `fd`
+    /// and fails closed on invalid descriptors.
+    pub fn verify_peer_code_signing_raw_fd(fd: RawFd) -> Result<VerifiedPeerCredentials, String> {
+        let peer_uid = verify_peer_uid_raw_fd(fd)?;
 
         let mut peer_pid_raw: c_int = 0;
         let mut pid_len = u32::try_from(std::mem::size_of::<c_int>())
@@ -574,7 +582,7 @@ mod macos {
         };
 
         let audit_token = query_peer_audit_token_raw_fd(fd)?;
-        validate_audit_token_fields(&audit_token, self_uid, pid)?;
+        validate_audit_token_fields(&audit_token, peer_uid, pid)?;
 
         let self_identity = self_code_signing_identity()?;
         let peer_identity = inspect_peer_code_signing_by_audit_token(&audit_token)?;
@@ -587,13 +595,30 @@ mod macos {
             code_signing: peer_identity,
         })
     }
+
+    /// Verifies full `getpeereid(3)` + `LOCAL_PEERTOKEN` + `Security.framework` credentials on `fd`.
+    pub fn verify_peer_credentials_raw_fd(fd: RawFd) -> Result<VerifiedPeerCredentials, String> {
+        verify_peer_code_signing_raw_fd(fd)
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use macos::{
     inspect_peer_code_signing_by_audit_token, query_peer_audit_token_raw_fd,
-    verify_peer_credentials_raw_fd,
+    verify_peer_code_signing_raw_fd, verify_peer_credentials_raw_fd, verify_peer_uid_raw_fd,
 };
+
+/// Non-macOS fail-closed stub for raw-FD peer UID verification.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn verify_peer_uid_raw_fd(_fd: RawFd) -> Result<u32, String> {
+    Err("peer UID verification requires macOS".into())
+}
+
+/// Non-macOS fail-closed stub for raw-FD peer code-signing verification.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn verify_peer_code_signing_raw_fd(_fd: RawFd) -> Result<VerifiedPeerCredentials, String> {
+    Err("peer UID and LOCAL_PEERTOKEN verification requires macOS".into())
+}
 
 /// Non-macOS fail-closed stub for raw-FD peer credential verification.
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -601,11 +626,17 @@ pub fn verify_peer_credentials_raw_fd(_fd: RawFd) -> Result<VerifiedPeerCredenti
     Err("peer UID and LOCAL_PEERTOKEN verification requires macOS".into())
 }
 
+/// Verifies `getpeereid()` effective UID equality on a connected `UnixStream`.
+#[cfg(unix)]
+pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32, String> {
+    verify_peer_uid_raw_fd(stream.as_raw_fd())
+}
+
 /// Verifies `getpeereid()` effective UID, `LOCAL_PEERTOKEN` `audit_token_t` consistency, and
 /// `Security.framework` code-signing identity on a connected `UnixStream`.
 #[cfg(unix)]
 pub fn verify_peer_credentials(stream: &UnixStream) -> Result<VerifiedPeerCredentials, String> {
-    verify_peer_credentials_raw_fd(stream.as_raw_fd())
+    verify_peer_code_signing_raw_fd(stream.as_raw_fd())
 }
 
 #[cfg(test)]
