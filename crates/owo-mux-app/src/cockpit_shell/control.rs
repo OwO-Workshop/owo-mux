@@ -1,9 +1,27 @@
 use super::*;
 
-/// Queued `control.sock` request sent from the socket listener thread to the GPUI main thread.
-pub(super) struct PendingControlRequest {
+/// Queued work item forwarded from `control.sock` or `PtyStreamHub` onto the GPUI thread.
+pub(super) enum PendingControlAction {
     /// Validated, capability-authorized control command to execute on `CockpitShell`.
-    pub(super) command: ControlCommand,
+    Command(ControlCommand),
+    /// Raw `stdin` bytes from an approved `Drive`-mode `ctl/pty_stream_attach` peer.
+    PtyStreamStdin {
+        /// Target Session identifier.
+        session_id: SessionId,
+        /// Raw terminal input bytes.
+        bytes: Vec<u8>,
+    },
+    /// Notification that `PtyStreamHub`'s effective share mode changed for `session_id`.
+    PtyStreamShareMode {
+        /// Target Session identifier whose share mode should be synced from `PtyStreamHub`.
+        session_id: SessionId,
+    },
+}
+
+/// Request sent from the background `control.sock` listener onto the GPUI UI thread for execution.
+pub(super) struct PendingControlRequest {
+    /// Validated control command or internal PTY stream host action to execute on `CockpitShell`.
+    pub(super) action: PendingControlAction,
     /// One-shot synchronous channel carrying the JSON result or error back to the socket handler.
     pub(super) reply: mpsc::SyncSender<Result<JsonValue, ControlError>>,
     /// Shared cancellation flag set by the socket thread if `CONTROL_COMMAND_REPLY_TIMEOUT` expires before execution.
@@ -75,8 +93,37 @@ impl CockpitShell {
             if request.timed_out.load(Ordering::SeqCst) {
                 continue;
             }
-            ui_changed |=
-                self.execute_control_command(request.command, request.reply, request.timed_out, cx);
+            match request.action {
+                PendingControlAction::Command(command) => {
+                    ui_changed |=
+                        self.execute_control_command(command, request.reply, request.timed_out, cx);
+                }
+                PendingControlAction::PtyStreamStdin { session_id, bytes } => {
+                    self.runtime.set_timestamp_ms(self.elapsed_ms());
+                    let result = self
+                        .runtime
+                        .write_stream_stdin(session_id, &bytes)
+                        .map(|()| JsonValue::Null)
+                        .map_err(ControlError::Core);
+                    if result.is_ok() {
+                        ui_changed = true;
+                    }
+                    let _ = request.reply.send(result);
+                }
+                PendingControlAction::PtyStreamShareMode { session_id } => {
+                    let current_share_mode = self
+                        .runtime
+                        .pty_stream_hub()
+                        .effective_share_mode(session_id);
+                    if let Ok(changed) = self
+                        .runtime
+                        .set_session_share_mode(session_id, current_share_mode)
+                    {
+                        ui_changed |= changed;
+                    }
+                    let _ = request.reply.send(Ok(JsonValue::Null));
+                }
+            }
         }
         if ui_changed {
             self.reschedule_deadline_timer_if_sooner(cx);

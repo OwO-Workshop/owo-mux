@@ -608,6 +608,7 @@ pub(super) fn start_control_socket_listener(
     ui_heartbeat: Arc<UiHeartbeat>,
     pty_sessions: PtySessionPidProvider,
     stage_hub: Option<Arc<macos_window::StageRectHub>>,
+    pty_stream_hub: Arc<owo_mux_core::PtyStreamHub>,
     control_wakeup: WakeupSignal,
     echo_suppressor: Arc<Mutex<EchoSuppressor>>,
     on_config_changed: Option<ConfigChangedCallback>,
@@ -646,7 +647,9 @@ pub(super) fn start_control_socket_listener(
             let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
             let timed_out = Arc::new(AtomicBool::new(false));
             if let Err(err) = approve_tx.send(PendingControlRequest {
-                command: ControlCommand::OpenUiSurface { target },
+                action: super::control::PendingControlAction::Command(
+                    ControlCommand::OpenUiSurface { target },
+                ),
                 reply: reply_tx,
                 timed_out,
             }) {
@@ -656,12 +659,60 @@ pub(super) fn start_control_socket_listener(
         }
     });
 
-    match UnixControlListener::bind_with_shared_policy(
+    let share_mode_tx = tx.clone();
+    let share_mode_wakeup = control_wakeup.clone();
+    pty_stream_hub.set_share_mode_listener(Arc::new(move |session_id, _share_mode| {
+        let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let _ = share_mode_tx.send(PendingControlRequest {
+            action: super::control::PendingControlAction::PtyStreamShareMode { session_id },
+            reply: reply_tx,
+            timed_out,
+        });
+        share_mode_wakeup.signal();
+    }));
+
+    let stdin_tx = tx.clone();
+    let stdin_wakeup = control_wakeup.clone();
+    let pty_stream_bridge = crate::control_socket::PtyStreamBridge {
+        hub: pty_stream_hub,
+        write_stdin: Arc::new(move |session_id, bytes| {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            let timed_out = Arc::new(AtomicBool::new(false));
+            stdin_tx
+                .send(PendingControlRequest {
+                    action: super::control::PendingControlAction::PtyStreamStdin {
+                        session_id,
+                        bytes,
+                    },
+                    reply: reply_tx,
+                    timed_out: Arc::clone(&timed_out),
+                })
+                .map_err(|_| CoreError::backend("pty_stream_attach", "UI loop is no longer running"))?;
+            stdin_wakeup.signal();
+            match reply_rx.recv_timeout(CONTROL_COMMAND_REPLY_TIMEOUT) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(ControlError::Core(err))) => Err(err),
+                Ok(Err(err)) => Err(CoreError::backend("pty_stream_attach", err.to_string())),
+                Err(_) => {
+                    timed_out.store(true, Ordering::SeqCst);
+                    Err(CoreError::backend(
+                        "pty_stream_attach",
+                        "timed out forwarding stdin to host session",
+                    ))
+                }
+            }
+        }),
+        approvals_dir: crate::owod_client::default_approvals_dir(),
+    };
+
+    match UnixControlListener::bind_with_shared_policy_and_pty_stream(
         socket_path,
         shared_policy,
         ui_heartbeat,
         pty_sessions,
         stage_hub,
+        Some(pty_stream_bridge),
         Some(on_card_staged),
         echo_suppressor,
         on_config_changed,
@@ -670,7 +721,7 @@ pub(super) fn start_control_socket_listener(
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let timed_out = Arc::new(AtomicBool::new(false));
             tx.send(PendingControlRequest {
-                command,
+                action: super::control::PendingControlAction::Command(command),
                 reply: reply_tx,
                 timed_out: Arc::clone(&timed_out),
             })
@@ -1291,6 +1342,7 @@ impl CockpitShell {
             Arc::clone(&ui_heartbeat),
             pty_sessions,
             Some(Arc::clone(&stage_rect_hub)),
+            runtime.pty_stream_hub(),
             control_wakeup_signal.clone(),
             Arc::clone(&echo_suppressor),
             Some(on_config_changed),

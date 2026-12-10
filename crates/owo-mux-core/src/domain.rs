@@ -144,6 +144,95 @@ impl SessionIndicator {
     }
 }
 
+/// Maximum character count accepted for a sanitized remote share peer label (`PROG-051`).
+pub const MAX_SHARE_PEER_LABEL_CHARS: usize = 32;
+
+/// Active external PTY streaming share state for a Session (`ctl/pty_stream_attach`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SessionShareMode {
+    /// No external daemon is attached to this Session's PTY stream.
+    #[default]
+    None,
+    /// Read-only external PTY stream observer (`stdin` is hard-rejected).
+    Watch {
+        /// Optional bounded, sanitized peer display label (for example `"alice"`).
+        peer_label: Option<String>,
+    },
+    /// Interactive external PTY stream co-driver (`stdin` is forwarded to `write_input`).
+    Drive {
+        /// Optional bounded, sanitized peer display label (for example `"alice"`).
+        peer_label: Option<String>,
+    },
+}
+
+impl SessionShareMode {
+    /// Sanitizes and bounds a raw peer display label for UI chrome by stripping control characters,
+    /// collapsing whitespace runs into single ASCII spaces, trimming, and capping at `MAX_SHARE_PEER_LABEL_CHARS`.
+    pub fn sanitize_peer_label(raw: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut pending_space = false;
+        let mut count = 0usize;
+        for ch in raw.chars() {
+            if ch.is_whitespace() {
+                if !out.is_empty() {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if ch.is_control() {
+                continue;
+            }
+            if pending_space {
+                if count >= MAX_SHARE_PEER_LABEL_CHARS {
+                    break;
+                }
+                out.push(' ');
+                count += 1;
+                pending_space = false;
+            }
+            if count >= MAX_SHARE_PEER_LABEL_CHARS {
+                break;
+            }
+            out.push(ch);
+            count += 1;
+        }
+        let trimmed = out.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    /// Lowercase wire identifier used in JSON-RPC and MCP responses.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Watch { .. } => "watch",
+            Self::Drive { .. } => "drive",
+        }
+    }
+
+    /// Returns the sanitized optional peer display label when shared.
+    pub fn peer_label(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Watch { peer_label } | Self::Drive { peer_label } => peer_label.as_deref(),
+        }
+    }
+
+    /// Formats the canonical Sidebar and Terminal header badge (`SHARED: WATCH [· <peer>]` or `SHARED: DRIVE [· <peer>]`).
+    pub fn badge_text(&self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Watch {
+                peer_label: Some(peer),
+            } => Some(format!("SHARED: WATCH · {peer}")),
+            Self::Watch { peer_label: None } => Some("SHARED: WATCH".into()),
+            Self::Drive {
+                peer_label: Some(peer),
+            } => Some(format!("SHARED: DRIVE · {peer}")),
+            Self::Drive { peer_label: None } => Some("SHARED: DRIVE".into()),
+        }
+    }
+}
+
 /// Context usage percentage threshold at or above which utilization is classified as `Moderate` (orange; matches the `< 30%` green / `30–59%` orange split).
 pub const CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT: u8 = 30;
 /// Context usage percentage threshold at or above which utilization is classified as `High` (red; flags sessions approaching auto-compact at `>= 60%`).
@@ -619,6 +708,8 @@ pub struct Session {
     pub status: SessionStatus,
     /// Generic Sidebar corner indicator badge (`None` or `Recording`).
     pub indicator: SessionIndicator,
+    /// Active external PTY streaming share state (`None`, `Watch`, or `Drive`).
+    pub share_mode: SessionShareMode,
     /// Latest backend or spawn error message retained while `status == SessionStatus::Error` (`None` otherwise).
     pub error_message: Option<String>,
     /// Identifier of the animated Buddy paired 1-to-1 with this Session.

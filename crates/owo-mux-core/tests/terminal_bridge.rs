@@ -27,6 +27,7 @@ fn make_session(id: u64, title: &str, status: SessionStatus) -> Session {
         working_directory: Some("/secret/private-repo/src/passwords.rs".to_string()),
         status,
         indicator: owo_mux_core::SessionIndicator::None,
+        share_mode: owo_mux_core::SessionShareMode::None,
         error_message: None,
         buddy_id: BuddyId::new(id),
         linked_ticket_id: None,

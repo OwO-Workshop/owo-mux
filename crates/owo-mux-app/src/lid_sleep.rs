@@ -502,6 +502,7 @@ mod tests {
             working_directory: None,
             status,
             indicator: owo_mux_core::SessionIndicator::None,
+            share_mode: owo_mux_core::SessionShareMode::None,
             error_message: None,
             buddy_id: BuddyId::new(id),
             linked_ticket_id: None,

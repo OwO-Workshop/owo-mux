@@ -308,6 +308,19 @@ pub(crate) struct TerminalPaneRenderProps {
     pub(crate) ambient_top_inset: bool,
     pub(crate) native_drag_hover: bool,
     pub(crate) has_open_overlay: bool,
+    pub(crate) share_mode: owo_mux_core::SessionShareMode,
+}
+
+/// Returns the active pane border and badge accent color for `share_mode` (amber for `Watch`, red for `Drive`).
+pub(crate) const fn terminal_share_accent_color(
+    share_mode: &owo_mux_core::SessionShareMode,
+    colors: ThemeColors,
+) -> Option<u32> {
+    match share_mode {
+        owo_mux_core::SessionShareMode::None => None,
+        owo_mux_core::SessionShareMode::Watch { .. } => Some(colors.context_warn),
+        owo_mux_core::SessionShareMode::Drive { .. } => Some(colors.status_error),
+    }
 }
 
 /// Output produced by `CockpitShell::prepaint_terminal_pane` and consumed by `TerminalPane`'s canvas paint closure.
@@ -736,6 +749,9 @@ impl Render for TerminalPane {
         let shell_right = self.shell.clone();
         let shell_scroll = self.shell.clone();
 
+        let share_accent = terminal_share_accent_color(&props.share_mode, colors);
+        let share_badge_label = props.share_mode.badge_text();
+
         div()
             .id(role.surface_element_id())
             .relative()
@@ -748,16 +764,25 @@ impl Render for TerminalPane {
             .when(role == TerminalPaneRole::Center && props.ambient_top_inset, |el| {
                 el.pt(px(AMBIENT_TERMINAL_TOP_INSET_PX))
             })
+            .when(role == TerminalPaneRole::Center, |el| {
+                el.when_some(share_accent, |el, accent| {
+                    el.border_2().border_color(rgb(accent))
+                })
+            })
             .when(role == TerminalPaneRole::Helper, |el| {
                 el.bg(rgb(props.effective_terminal_bg))
-                    .border_1()
-                    .border_color(rgb(if props.native_drag_hover {
-                        colors.border_accent
-                    } else if is_focused {
-                        HELPER_ACCENT_PURPLE
-                    } else {
-                        props.effective_terminal_bg
-                    }))
+                    .when_some(share_accent, |el, accent| {
+                        el.border_2().border_color(rgb(accent))
+                    })
+                    .when(share_accent.is_none(), |el| {
+                        el.border_1().border_color(rgb(if props.native_drag_hover {
+                            colors.border_accent
+                        } else if is_focused {
+                            HELPER_ACCENT_PURPLE
+                        } else {
+                            props.effective_terminal_bg
+                        }))
+                    })
             })
             .cursor(if props.mouse_hidden_while_typing {
                 CursorStyle::None
@@ -811,6 +836,27 @@ impl Render for TerminalPane {
                 }
             })
             .child(terminal_surface)
+            .when_some(share_accent.zip(share_badge_label), |el, (accent, label)| {
+                let fg = crate::theme::contrasting_foreground_for_bg(accent);
+                el.child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(accent))
+                        .border_1()
+                        .border_color(rgb(accent))
+                        .shadow_md()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(fg))
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+            })
             .when_some(hovered_link, |el, link| {
                 el.child(
                     div()
@@ -1669,6 +1715,31 @@ mod tests {
         assert_eq!(
             drag_autoscroll_tick(TerminalPaneRole::Helper, 0, None),
             DragAutoscrollTick::Stop
+        );
+    }
+
+    #[test]
+    fn terminal_share_accent_color_maps_watch_amber_and_drive_red() {
+        let colors = ThemeColors::default();
+        assert_eq!(
+            terminal_share_accent_color(&owo_mux_core::SessionShareMode::None, colors),
+            None
+        );
+        assert_eq!(
+            terminal_share_accent_color(
+                &owo_mux_core::SessionShareMode::Watch {
+                    peer_label: Some("alice".into()),
+                },
+                colors,
+            ),
+            Some(colors.context_warn)
+        );
+        assert_eq!(
+            terminal_share_accent_color(
+                &owo_mux_core::SessionShareMode::Drive { peer_label: None },
+                colors,
+            ),
+            Some(colors.status_error)
         );
     }
 }

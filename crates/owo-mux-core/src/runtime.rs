@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::agent_detect::{DetectedAgentKind, SessionAgentDetector};
@@ -7,11 +9,11 @@ use crate::artifact_discovery::{
     ArtifactStreamScanner, DiscoveredArtifact, DiscoveryContext, RawArtifactCandidate,
     SessionArtifacts, parse_osc8_artifact_candidate, scan_snapshot_wrapped_artifacts,
 };
+use crate::control::PtyStreamMode;
 use crate::controller::{CockpitController, ExternalAppReleaseOutcome};
 use crate::domain::{
     ExternalAppTarget, Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionIndicator,
-    SessionStatus,
-    SessionTelemetry, Ticket, TicketId,
+    SessionShareMode, SessionStatus, SessionTelemetry, Ticket, TicketId,
 };
 use crate::error::CoreError;
 use crate::input::{
@@ -75,6 +77,453 @@ const GENERIC_SHELL_TITLES: [&str; 12] = [
     "zsh", "bash", "sh", "fish", "tcsh", "dash", "ksh", "csh", "tmux", "login", "shell",
     "terminal",
 ];
+
+/// Default bounded per-subscriber queue capacity for `PtyStreamHub` (`PROG-051`).
+pub const PTY_STREAM_SUBSCRIBER_QUEUE_CAPACITY: usize = 256;
+
+/// Non-blocking fan-out event pushed from `CockpitRuntime` to attached `ctl/pty_stream_attach` subscribers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyStreamEvent {
+    /// Raw PTY output bytes tapped from `SessionOutputEvent::Output`.
+    Output(Vec<u8>),
+    /// Host-owned terminal grid resize `(cols, rows)` from `resize_session`.
+    Resize {
+        /// New terminal width in columns.
+        cols: u16,
+        /// New terminal height in rows.
+        rows: u16,
+    },
+    /// Target Session was closed or removed by the host.
+    Closed,
+}
+
+/// Optional wakeup callback invoked after enqueuing a `PtyStreamEvent` or dropping a slow subscriber.
+pub type PtyStreamWakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Optional callback invoked whenever a Session's effective `SessionShareMode` changes.
+pub type ShareModeChangedCallback = Arc<dyn Fn(SessionId, SessionShareMode) + Send + Sync>;
+
+/// Single registered `ctl/pty_stream_attach` subscriber inside `PtyStreamHub`.
+struct PtyStreamSubscriberEntry {
+    id: u64,
+    mode: PtyStreamMode,
+    peer_label: Option<String>,
+    tx: SyncSender<PtyStreamEvent>,
+    wake: Option<PtyStreamWakeCallback>,
+}
+
+/// Synchronized state owned by `PtyStreamHub`.
+#[derive(Default)]
+struct PtyStreamHubState {
+    session_sizes: HashMap<SessionId, TerminalSize>,
+    subscribers: HashMap<SessionId, Vec<PtyStreamSubscriberEntry>>,
+    dropped_slow_ids: HashSet<u64>,
+    effective_share_modes: HashMap<SessionId, SessionShareMode>,
+    on_share_mode_changed: Option<ShareModeChangedCallback>,
+}
+
+impl PtyStreamHubState {
+    /// Computes the highest-privilege active `SessionShareMode` for `session_id` (`Drive` > `Watch` > `None`).
+    fn compute_share_mode(&self, session_id: SessionId) -> SessionShareMode {
+        let Some(entries) = self.subscribers.get(&session_id) else {
+            return SessionShareMode::None;
+        };
+        if let Some(driver) = entries.iter().rev().find(|e| e.mode == PtyStreamMode::Drive) {
+            return SessionShareMode::Drive {
+                peer_label: driver.peer_label.clone(),
+            };
+        }
+        if let Some(watcher) = entries.iter().rev().find(|e| e.mode == PtyStreamMode::Watch) {
+            return SessionShareMode::Watch {
+                peer_label: watcher.peer_label.clone(),
+            };
+        }
+        SessionShareMode::None
+    }
+
+    /// Reconciles `effective_share_modes[session_id]` and returns an optional `(callback, new_mode)` to invoke outside the lock.
+    fn reconcile_share_mode(
+        &mut self,
+        session_id: SessionId,
+    ) -> Option<(ShareModeChangedCallback, SessionShareMode)> {
+        let next = self.compute_share_mode(session_id);
+        let prev = self
+            .effective_share_modes
+            .get(&session_id)
+            .cloned()
+            .unwrap_or(SessionShareMode::None);
+        if prev == next {
+            return None;
+        }
+        if next == SessionShareMode::None {
+            self.effective_share_modes.remove(&session_id);
+        } else {
+            self.effective_share_modes.insert(session_id, next.clone());
+        }
+        self.on_share_mode_changed
+            .as_ref()
+            .map(|cb| (Arc::clone(cb), next))
+    }
+}
+
+/// Bounded, non-blocking PTY output and host-resize fan-out hub backing `ctl/pty_stream_attach`.
+pub struct PtyStreamHub {
+    queue_capacity: usize,
+    next_subscriber_id: AtomicU64,
+    total_subscribers: AtomicUsize,
+    state: Mutex<PtyStreamHubState>,
+}
+
+impl PtyStreamHub {
+    /// Creates an empty `PtyStreamHub` using `PTY_STREAM_SUBSCRIBER_QUEUE_CAPACITY`.
+    pub fn new() -> Self {
+        Self::with_capacity(PTY_STREAM_SUBSCRIBER_QUEUE_CAPACITY)
+    }
+
+    /// Creates an empty `PtyStreamHub` with an explicit bounded per-subscriber channel capacity (`>= 1`).
+    pub fn with_capacity(queue_capacity: usize) -> Self {
+        Self {
+            queue_capacity: queue_capacity.max(1),
+            next_subscriber_id: AtomicU64::new(1),
+            total_subscribers: AtomicUsize::new(0),
+            state: Mutex::new(PtyStreamHubState::default()),
+        }
+    }
+
+    /// Registers a callback invoked outside the hub lock whenever a Session's effective `SessionShareMode` changes.
+    pub fn set_share_mode_listener(&self, callback: ShareModeChangedCallback) {
+        let mut state = self.lock_state();
+        state.on_share_mode_changed = Some(callback);
+    }
+
+    /// Records a newly created or adopted PTY Session's initial `(cols, rows)` dimensions.
+    pub fn register_session(&self, session_id: SessionId, initial_size: TerminalSize) {
+        let mut state = self.lock_state();
+        state.session_sizes.insert(session_id, initial_size);
+    }
+
+    /// Removes a closed Session, notifies attached subscribers with `PtyStreamEvent::Closed`, and clears its share mode.
+    pub fn remove_session(&self, session_id: SessionId) {
+        let (wakes, mode_update) = {
+            let mut state = self.lock_state();
+            state.session_sizes.remove(&session_id);
+            let mut wakes = Vec::new();
+            if let Some(entries) = state.subscribers.remove(&session_id) {
+                self.total_subscribers
+                    .fetch_sub(entries.len(), Ordering::Relaxed);
+                for entry in entries {
+                    let _ = entry.tx.try_send(PtyStreamEvent::Closed);
+                    if let Some(wake) = entry.wake {
+                        wakes.push(wake);
+                    }
+                }
+            }
+            let mode_update = state.reconcile_share_mode(session_id);
+            (wakes, mode_update)
+        };
+        for wake in wakes {
+            wake();
+        }
+        if let Some((cb, mode)) = mode_update {
+            cb(session_id, mode);
+        }
+    }
+
+    /// Returns the current effective `SessionShareMode` for `session_id`.
+    pub fn effective_share_mode(&self, session_id: SessionId) -> SessionShareMode {
+        let state = self.lock_state();
+        state.compute_share_mode(session_id)
+    }
+
+    /// Attaches a new bounded subscriber for `session_id`, returning `(subscription, initial_size)` or `None` if unknown.
+    pub fn subscribe(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        mode: PtyStreamMode,
+        peer_label: Option<String>,
+        wake: Option<PtyStreamWakeCallback>,
+    ) -> Option<(PtyStreamSubscription, TerminalSize)> {
+        let (subscription, initial_size, mode_update) = {
+            let mut state = self.lock_state();
+            let initial_size = *state.session_sizes.get(&session_id)?;
+            let id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = mpsc::sync_channel(self.queue_capacity);
+            state
+                .subscribers
+                .entry(session_id)
+                .or_default()
+                .push(PtyStreamSubscriberEntry {
+                    id,
+                    mode,
+                    peer_label,
+                    tx,
+                    wake,
+                });
+            self.total_subscribers.fetch_add(1, Ordering::Relaxed);
+            let mode_update = state.reconcile_share_mode(session_id);
+            let subscription = PtyStreamSubscription {
+                hub: Arc::clone(self),
+                session_id,
+                subscriber_id: id,
+                rx,
+            };
+            (subscription, initial_size, mode_update)
+        };
+        if let Some((cb, next_mode)) = mode_update {
+            cb(session_id, next_mode);
+        }
+        Some((subscription, initial_size))
+    }
+
+    /// Elevates or updates an existing subscriber's mode and optional peer label (for example `Watch -> Drive`).
+    pub fn update_subscriber_mode(
+        &self,
+        session_id: SessionId,
+        subscriber_id: u64,
+        mode: PtyStreamMode,
+        peer_label: Option<String>,
+    ) -> bool {
+        let (updated, mode_update) = {
+            let mut state = self.lock_state();
+            let mut updated = false;
+            if let Some(entries) = state.subscribers.get_mut(&session_id)
+                && let Some(entry) = entries.iter_mut().find(|e| e.id == subscriber_id)
+            {
+                entry.mode = mode;
+                if peer_label.is_some() {
+                    entry.peer_label = peer_label;
+                }
+                updated = true;
+            }
+            let mode_update = if updated {
+                state.reconcile_share_mode(session_id)
+            } else {
+                None
+            };
+            (updated, mode_update)
+        };
+        if let Some((cb, next_mode)) = mode_update {
+            cb(session_id, next_mode);
+        }
+        updated
+    }
+
+    /// Publishes a host-owned `(cols, rows)` resize event, dropping any slow subscriber without blocking.
+    pub fn publish_resize(&self, session_id: SessionId, new_size: TerminalSize) {
+        let (wakes, mode_update) = {
+            let mut state = self.lock_state();
+            state.session_sizes.insert(session_id, new_size);
+            if self.total_subscribers.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+            self.broadcast_locked(
+                &mut state,
+                session_id,
+                PtyStreamEvent::Resize {
+                    cols: new_size.cols(),
+                    rows: new_size.rows(),
+                },
+            )
+        };
+        for wake in wakes {
+            wake();
+        }
+        if let Some((cb, next_mode)) = mode_update {
+            cb(session_id, next_mode);
+        }
+    }
+
+    /// Publishes raw PTY output bytes from `SessionOutputEvent::Output`, dropping slow subscribers without stalling VT processing.
+    pub fn publish_output(&self, session_id: SessionId, bytes: &[u8]) {
+        if bytes.is_empty() || self.total_subscribers.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let (wakes, mode_update) = {
+            let mut state = self.lock_state();
+            if !state.subscribers.contains_key(&session_id) {
+                return;
+            }
+            self.broadcast_locked(&mut state, session_id, PtyStreamEvent::Output(bytes.to_vec()))
+        };
+        for wake in wakes {
+            wake();
+        }
+        if let Some((cb, next_mode)) = mode_update {
+            cb(session_id, next_mode);
+        }
+    }
+
+    /// Returns `true` and consumes the flag when `subscriber_id` was evicted for backpressure.
+    pub fn take_dropped_for_backpressure(&self, subscriber_id: u64) -> bool {
+        let mut state = self.lock_state();
+        state.dropped_slow_ids.remove(&subscriber_id)
+    }
+
+    /// Closes and wakes every active PTY stream subscriber during control-socket shutdown.
+    pub fn shutdown(&self) {
+        let (wakes, mode_updates) = {
+            let mut state = self.lock_state();
+            let drained: Vec<(SessionId, Vec<PtyStreamSubscriberEntry>)> =
+                state.subscribers.drain().collect();
+            let mut wakes = Vec::new();
+            let mut mode_updates = Vec::new();
+            let mut removed = 0usize;
+            for (session_id, entries) in drained {
+                removed += entries.len();
+                for entry in entries {
+                    let _ = entry.tx.try_send(PtyStreamEvent::Closed);
+                    if let Some(wake) = entry.wake {
+                        wakes.push(wake);
+                    }
+                }
+                if let Some((cb, next_mode)) = state.reconcile_share_mode(session_id) {
+                    mode_updates.push((cb, session_id, next_mode));
+                }
+            }
+            if removed > 0 {
+                self.total_subscribers.fetch_sub(removed, Ordering::Relaxed);
+            }
+            (wakes, mode_updates)
+        };
+        for wake in wakes {
+            wake();
+        }
+        for (cb, session_id, next_mode) in mode_updates {
+            cb(session_id, next_mode);
+        }
+    }
+
+    /// Non-blockingly fans out `event` to all subscribers of `session_id`, pruning disconnected and slow subscribers.
+    fn broadcast_locked(
+        &self,
+        state: &mut PtyStreamHubState,
+        session_id: SessionId,
+        event: PtyStreamEvent,
+    ) -> (
+        Vec<PtyStreamWakeCallback>,
+        Option<(ShareModeChangedCallback, SessionShareMode)>,
+    ) {
+        let mut wakes = Vec::new();
+        let mut removed_count = 0usize;
+        let mut dropped_slow = Vec::new();
+        if let Some(entries) = state.subscribers.get_mut(&session_id) {
+            entries.retain(|entry| match entry.tx.try_send(event.clone()) {
+                Ok(()) => {
+                    if let Some(wake) = &entry.wake {
+                        wakes.push(Arc::clone(wake));
+                    }
+                    true
+                }
+                Err(TrySendError::Full(_)) => {
+                    removed_count += 1;
+                    dropped_slow.push(entry.id);
+                    if let Some(wake) = &entry.wake {
+                        wakes.push(Arc::clone(wake));
+                    }
+                    false
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    removed_count += 1;
+                    false
+                }
+            });
+            if entries.is_empty() {
+                state.subscribers.remove(&session_id);
+            }
+        }
+        for id in dropped_slow {
+            state.dropped_slow_ids.insert(id);
+        }
+        if removed_count > 0 {
+            self.total_subscribers
+                .fetch_sub(removed_count, Ordering::Relaxed);
+        }
+        let mode_update = if removed_count > 0 {
+            state.reconcile_share_mode(session_id)
+        } else {
+            None
+        };
+        (wakes, mode_update)
+    }
+
+    /// Removes `subscriber_id` on drop and reconciles `SessionShareMode` back to `None` when empty.
+    fn unsubscribe(&self, session_id: SessionId, subscriber_id: u64) {
+        let mode_update = {
+            let mut state = self.lock_state();
+            state.dropped_slow_ids.remove(&subscriber_id);
+            let mut removed = false;
+            if let Some(entries) = state.subscribers.get_mut(&session_id) {
+                let before = entries.len();
+                entries.retain(|entry| entry.id != subscriber_id);
+                if entries.len() < before {
+                    removed = true;
+                    self.total_subscribers
+                        .fetch_sub(before - entries.len(), Ordering::Relaxed);
+                }
+                if entries.is_empty() {
+                    state.subscribers.remove(&session_id);
+                }
+            }
+            if removed {
+                state.reconcile_share_mode(session_id)
+            } else {
+                None
+            }
+        };
+        if let Some((cb, next_mode)) = mode_update {
+            cb(session_id, next_mode);
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PtyStreamHubState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Default for PtyStreamHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII subscription handle for `ctl/pty_stream_attach` that auto-clears share state on drop.
+pub struct PtyStreamSubscription {
+    hub: Arc<PtyStreamHub>,
+    session_id: SessionId,
+    subscriber_id: u64,
+    rx: Receiver<PtyStreamEvent>,
+}
+
+impl PtyStreamSubscription {
+    /// Non-blocking poll for the next `PtyStreamEvent`.
+    pub fn try_recv(&self) -> Result<PtyStreamEvent, TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Blocking receive for the next `PtyStreamEvent` (returns `None` when closed or evicted).
+    pub fn recv(&self) -> Option<PtyStreamEvent> {
+        self.rx.recv().ok()
+    }
+
+    /// Returns `true` if this subscription was evicted by the hub due to backpressure.
+    pub fn was_dropped_for_backpressure(&self) -> bool {
+        self.hub.take_dropped_for_backpressure(self.subscriber_id)
+    }
+
+    /// Elevates or updates this subscription's share mode in place (for example `Watch -> Drive`).
+    pub fn update_mode(&self, mode: PtyStreamMode, peer_label: Option<String>) -> bool {
+        self.hub
+            .update_subscriber_mode(self.session_id, self.subscriber_id, mode, peer_label)
+    }
+}
+
+impl Drop for PtyStreamSubscription {
+    fn drop(&mut self) {
+        self.hub.unsubscribe(self.session_id, self.subscriber_id);
+    }
+}
 
 /// Factory function creating a `TerminalBackend` sized to the current viewport.
 pub type TerminalFactory<T> = fn(TerminalSize) -> Result<T, CoreError>;
@@ -159,6 +608,7 @@ where
     last_working_directory_poll_ms: Option<u64>,
     last_telemetry_poll_ms: Option<u64>,
     last_artifact_scan_ms: Option<u64>,
+    pty_stream_hub: Arc<PtyStreamHub>,
 }
 
 impl<S, T> CockpitRuntime<S, T>
@@ -213,7 +663,32 @@ where
             last_working_directory_poll_ms: None,
             last_telemetry_poll_ms: None,
             last_artifact_scan_ms: None,
+            pty_stream_hub: Arc::new(PtyStreamHub::new()),
         }
+    }
+
+    /// Returns the shared non-blocking PTY output/resize fan-out hub backing `ctl/pty_stream_attach`.
+    pub fn pty_stream_hub(&self) -> Arc<PtyStreamHub> {
+        Arc::clone(&self.pty_stream_hub)
+    }
+
+    /// Updates a Session's active external PTY share mode (`None`, `Watch`, or `Drive`), returning `true` when it changed.
+    pub fn set_session_share_mode(
+        &mut self,
+        session_id: SessionId,
+        share_mode: SessionShareMode,
+    ) -> Result<bool, CoreError> {
+        self.controller
+            .set_session_share_mode(session_id, share_mode)
+    }
+
+    /// Forwards raw `stdin` bytes from an approved `Drive`-mode `ctl/pty_stream_attach` peer to `write_input`.
+    pub fn write_stream_stdin(
+        &mut self,
+        session_id: SessionId,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        self.write_user_input(session_id, bytes)
     }
 
     /// Returns the configured identifier of the local Host running this runtime.
@@ -375,6 +850,8 @@ where
         }
         let effectively_focused = self.is_session_effectively_focused(session_id);
         self.terminals.insert(session_id, terminal);
+        self.pty_stream_hub
+            .register_session(session_id, self.viewport_size);
         self.detectors
             .insert(session_id, SessionStateDetector::new(effectively_focused));
         self.agent_detectors
@@ -428,6 +905,8 @@ where
         }
 
         self.terminals.insert(session_id, terminal);
+        self.pty_stream_hub
+            .register_session(session_id, self.viewport_size);
         self.detectors
             .insert(session_id, SessionStateDetector::new(self.window_focused));
         self.agent_detectors
@@ -618,6 +1097,7 @@ where
         self.artifact_dirty_sessions.remove(&session_id);
         self.idle_shell_sessions.remove(&session_id);
         self.last_foreground_job_active.remove(&session_id);
+        self.pty_stream_hub.remove_session(session_id);
     }
 
     /// Closes a Session cleanly across controller, PTY backend, detector, and terminal engine.
@@ -1297,6 +1777,7 @@ where
                 first_error = Some(err);
             }
         }
+        self.pty_stream_hub.publish_resize(session_id, new_size);
         match first_error {
             Some(err) => Err(err),
             None => Ok(()),
@@ -1386,6 +1867,7 @@ where
             match event {
                 SessionOutputEvent::Output { session_id, bytes } => {
                     if !bytes.is_empty() {
+                        self.pty_stream_hub.publish_output(session_id, &bytes);
                         if active_session_id == Some(session_id) {
                             outcome.active_terminal_dirty = true;
                         } else {

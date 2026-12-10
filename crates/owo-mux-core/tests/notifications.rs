@@ -17,6 +17,7 @@ fn make_session(id: u64, title: &str, status: SessionStatus, unread_attention: b
         working_directory: Some("/workspace/demo".into()),
         status,
         indicator: owo_mux_core::SessionIndicator::None,
+        share_mode: owo_mux_core::SessionShareMode::None,
         error_message: None,
         buddy_id: BuddyId::new(id),
         linked_ticket_id: None,

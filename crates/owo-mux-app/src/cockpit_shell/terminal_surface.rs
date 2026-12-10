@@ -352,6 +352,22 @@ impl CockpitShell {
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
             || self.tickets.has_open_runbook_popover();
+        let share_mode = match role {
+            TerminalPaneRole::Center => self
+                .runtime
+                .controller()
+                .active_session_id()
+                .and_then(|id| self.runtime.controller().session(id))
+                .map(|session| session.share_mode.clone())
+                .unwrap_or_default(),
+            TerminalPaneRole::Helper => self
+                .runtime
+                .controller()
+                .helper_session_id()
+                .and_then(|id| self.runtime.controller().session(id))
+                .map(|session| session.share_mode.clone())
+                .unwrap_or_default(),
+        };
         TerminalPaneRenderProps {
             colors,
             render_config,
@@ -360,6 +376,7 @@ impl CockpitShell {
             ambient_top_inset: self.ambient_sliver.is_visible() && !active_error_banner,
             native_drag_hover: self.native_drag_hover_target == Some(role.drop_target()),
             has_open_overlay,
+            share_mode,
         }
     }
 
