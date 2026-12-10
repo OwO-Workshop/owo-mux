@@ -6276,10 +6276,9 @@ fn reconcile_adopted_tmux_windows_preserves_persisted_titles_and_ignores_pane_ti
         .recv_timeout(Duration::from_secs(2))
         .map_err(|err| CoreError::backend("recv list", err.to_string()))?;
 
-    // %1: clobbered persisted + custom window_name "api" -> recovers to "owo-mux:api" and pins user_named=true.
-    // %2: clobbered persisted + generic window_name "zsh" -> recovers to CWD basename "wsd", user_named=false.
-    // %3: unpersisted + custom window_name "worker" + pane_title "Claude Code" -> pins user_named=true + seeds pane_title.
-    // %4: unpersisted + generic window_name "zsh" + CWD "/Users/tester/blog" + pane_title "Claude Code" -> "blog", user_named=false, seeds pane_title.
+    // %1/%2: persisted titles are preserved verbatim regardless of pane_title.
+    // %3: unpersisted + custom window_name "worker" -> pins user_named=true.
+    // %4: unpersisted + generic window_name "zsh" + CWD "/Users/tester/blog" -> "blog", user_named=false.
     send_test_wire(
         &wire_tx,
         concat!(

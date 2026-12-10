@@ -46,7 +46,7 @@ pub(super) fn resolve_adopted_pane_title(
     local_host_id: &HostId,
     matched_persisted: Option<&PersistedSession>,
 ) -> String {
-    resolve_adopted_pane_title_and_pin(pane, local_host_id, None, matched_persisted).0
+    resolve_adopted_pane_title_and_pin(pane, local_host_id, matched_persisted).0
 }
 
 /// Resolves `(title, should_pin_user_named)` for an adopted `tmux` pane, preserving persisted
@@ -55,7 +55,6 @@ pub(super) fn resolve_adopted_pane_title(
 pub(super) fn resolve_adopted_pane_title_and_pin(
     pane: &DiscoveredRemotePane,
     local_host_id: &HostId,
-    _host: Option<&Host>,
     matched_persisted: Option<&PersistedSession>,
 ) -> (String, bool) {
     if let Some(saved) = matched_persisted {

@@ -138,16 +138,9 @@ pub(super) fn reconcile_discovered_panes_into_runtime(
             continue;
         }
 
-        let host = runtime
-            .controller()
-            .hosts()
-            .iter()
-            .find(|candidate| candidate.id == pane.host_id)
-            .cloned();
         let (title, should_pin) = resolve_adopted_pane_title_and_pin(
             &pane,
             &local_host_id,
-            host.as_ref(),
             matched_persisted.as_ref().map(|(_, entry)| entry),
         );
         match runtime.adopt_session(&pane.host_id, title, pane.pane.working_directory.clone()) {
@@ -335,14 +328,8 @@ pub(super) fn attach_unadopted_remote_pane_in_runtime(
             )
         })?;
     let pane = unadopted_remote_panes.remove(position);
-    let host = runtime
-        .controller()
-        .hosts()
-        .iter()
-        .find(|candidate| candidate.id == pane.host_id)
-        .cloned();
     let (title, should_pin) =
-        resolve_adopted_pane_title_and_pin(&pane, runtime.local_host_id(), host.as_ref(), None);
+        resolve_adopted_pane_title_and_pin(&pane, runtime.local_host_id(), None);
     let session_id =
         match runtime.adopt_session(&pane.host_id, title, pane.pane.working_directory.clone()) {
             Ok(id) => id,

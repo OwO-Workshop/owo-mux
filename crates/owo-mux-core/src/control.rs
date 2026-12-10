@@ -12218,7 +12218,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "species",
                         SchemaType::Scalar("string"),
-                        BUILTIN_SPECIES_SCHEMA_HELP,
+                        "Built-in OwO Standard species slug/alias, cross-pack icon (\"<pack>:<slug>\"), custom Buddy (\"custom:<slug>\"), or local pack character (\"pack:<pack-id>:<char-id>\")",
                     ),
                 ],
                 &["session_id", "species"],
@@ -15243,6 +15243,7 @@ impl ControlServer for SimControlServer {
                         asset.to_character(sim_decode_png_placeholder)?
                     } else if let Some((pack_id, _)) = parse_local_pack_character_id(&id)
                         && let Some(pack_asset) = self.assets.pack(pack_id)
+                        && (!pack_asset.hidden || self.app_settings.easter_egg_packs_unlocked)
                     {
                         let pack = pack_asset.to_pack(sim_decode_png_placeholder)?;
                         pack.character_by_id(&id).cloned().ok_or_else(|| {
