@@ -124,6 +124,26 @@ impl SessionStatus {
     }
 }
 
+/// Optional generic status indicator badge rendered alongside a Session in the Sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionIndicator {
+    /// No active indicator badge.
+    #[default]
+    None,
+    /// Active recording indicator rendered as a pulsing red corner dot.
+    Recording,
+}
+
+impl SessionIndicator {
+    /// Lowercase wire identifier used in JSON-RPC and MCP responses.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Recording => "recording",
+        }
+    }
+}
+
 /// Context usage percentage threshold at or above which utilization is classified as `Moderate` (orange; matches the `< 30%` green / `30–59%` orange split).
 pub const CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT: u8 = 30;
 /// Context usage percentage threshold at or above which utilization is classified as `High` (red; flags sessions approaching auto-compact at `>= 60%`).
@@ -597,6 +617,8 @@ pub struct Session {
     pub working_directory: Option<String>,
     /// Current detected lifecycle status driving status dots and Buddy pose animations.
     pub status: SessionStatus,
+    /// Generic Sidebar corner indicator badge (`None` or `Recording`).
+    pub indicator: SessionIndicator,
     /// Latest backend or spawn error message retained while `status == SessionStatus::Error` (`None` otherwise).
     pub error_message: Option<String>,
     /// Identifier of the animated Buddy paired 1-to-1 with this Session.

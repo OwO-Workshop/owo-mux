@@ -758,6 +758,20 @@ impl CockpitShell {
         })
     }
 
+    /// Returns `true` when at least one live Session has `SessionIndicator::Recording` active (`0 Hz` idle when `false`).
+    pub(super) fn any_session_recording(&self) -> bool {
+        self.runtime
+            .controller()
+            .sessions()
+            .iter()
+            .any(|session| matches!(session.indicator, owo_mux_core::SessionIndicator::Recording))
+    }
+
+    /// Returns `true` when at least one live Session requires the 20 Hz sidebar breathing timer (attention outline or recording indicator).
+    pub(super) fn any_session_breathing(&self) -> bool {
+        self.any_session_needs_attention() || self.any_session_recording()
+    }
+
     /// Returns `true` when at least one adopted PTY Session tracks an external app OS `pid` (0 Hz check when `false`).
     pub(super) fn has_pid_tracked_adopted_session(&self) -> bool {
         !self.sim_mode
@@ -2889,5 +2903,66 @@ impl CockpitShell {
             self.restore_history_entry_metadata(session_id, &entry);
         }
         self.finish_session_spawn_with_optional_window(result, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod recording_indicator_tests {
+    use super::*;
+    use owo_mux_core::{SessionIndicator, SessionStatus};
+
+    #[test]
+    fn recording_indicator_gates_sidebar_breathing_timer_to_20hz_and_returns_to_0hz_idle()
+    -> Result<(), CoreError> {
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let s1 = controller.create_session(&HostId::new("local"), "main".into(), None)?;
+
+        let any_recording = |c: &CockpitController| {
+            c.sessions()
+                .iter()
+                .any(|s| matches!(s.indicator, SessionIndicator::Recording))
+        };
+        let any_attention = |c: &CockpitController| {
+            let active_id = c.active_session_id();
+            c.sessions().iter().any(|s| {
+                let is_active = active_id == Some(s.id);
+                matches!(s.status, SessionStatus::Error)
+                    || s.unread_attention
+                    || (!is_active && matches!(s.status, SessionStatus::NeedsAttention))
+            })
+        };
+
+        assert!(!any_recording(&controller));
+        assert_eq!(
+            sidebar_breathing_next_deadline_ms(
+                1_000,
+                false,
+                any_attention(&controller) || any_recording(&controller)
+            ),
+            None
+        );
+
+        controller.set_session_indicator(s1, SessionIndicator::Recording)?;
+        assert!(any_recording(&controller));
+        assert_eq!(
+            sidebar_breathing_next_deadline_ms(
+                1_000,
+                false,
+                any_attention(&controller) || any_recording(&controller)
+            ),
+            Some(1_000 + crate::theme::BREATHING_FRAME_INTERVAL_MS)
+        );
+
+        controller.set_session_indicator(s1, SessionIndicator::None)?;
+        assert!(!any_recording(&controller));
+        assert_eq!(
+            sidebar_breathing_next_deadline_ms(
+                1_050,
+                false,
+                any_attention(&controller) || any_recording(&controller)
+            ),
+            None
+        );
+        Ok(())
     }
 }

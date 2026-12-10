@@ -1343,6 +1343,7 @@ fn adopt_and_release_app_live_socket_peer_ownership() -> TestResult {
         session_id: s2,
         status: SessionStatus::Error,
         subtitle: None,
+        indicator: None,
     });
     assert!(matches!(
         hijack_status,
@@ -1379,6 +1380,7 @@ fn adopt_and_release_app_live_socket_peer_ownership() -> TestResult {
         session_id: s1,
         status: SessionStatus::NeedsAttention,
         subtitle: Some("Needs check".into()),
+        indicator: None,
     })?;
     assert_eq!(
         own_status.get("status").and_then(JsonValue::as_str),
@@ -1914,6 +1916,7 @@ fn inside_pty_peer_can_register_update_and_release_secondary_window_key_session(
         session_id: secondary_id,
         status: SessionStatus::NeedsAttention,
         subtitle: Some("3D viewer".into()),
+        indicator: None,
     })?;
     assert_eq!(
         status.get("status").and_then(JsonValue::as_str),

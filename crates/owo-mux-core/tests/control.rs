@@ -7304,6 +7304,7 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
             session_id: s2,
             status: SessionStatus::Error,
             subtitle: None,
+            indicator: None,
         },
     );
     let cross_status_resp = handle_control_socket_line_with_health_origin_and_session(
@@ -7384,6 +7385,7 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
             session_id: s1,
             status: SessionStatus::NeedsAttention,
             subtitle: Some("Ready".into()),
+            indicator: None,
         },
     );
     let own_status_resp = handle_control_socket_line_with_health_origin_and_session(
@@ -9106,6 +9108,7 @@ fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid
         session_id: s_models,
         status: SessionStatus::NeedsAttention,
         subtitle: Some("3D ready".into()),
+        indicator: None,
     };
 
     // 1. Same-PID RuneLite peer inside PTY s1 can release and update status on its own secondary window_key session.
@@ -9388,5 +9391,187 @@ fn create_session_launch_preset_and_dispatch_ticket_pin_explicit_titles_against_
             .map(|s| s.title.as_str()),
         Some("After Unpin")
     );
+    Ok(())
+}
+
+#[test]
+fn set_session_status_indicator_round_trips_preserves_omitted_and_rejects_unknown() -> TestResult {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let session_id = SessionId::new(1);
+
+    let initial_status = sim.execute(ControlCommand::GetSessionStatus { session_id })?;
+    assert_eq!(
+        initial_status.get("indicator").and_then(JsonValue::as_str),
+        Some("none")
+    );
+
+    let initial_list = sim.execute(ControlCommand::ListSessions {
+        host_id: None,
+        status: None,
+    })?;
+    assert_eq!(
+        initial_list
+            .get("sessions")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|s| s.get("indicator"))
+            .and_then(JsonValue::as_str),
+        Some("none")
+    );
+
+    let initial_state = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        initial_state
+            .get("sessions")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|s| s.get("indicator"))
+            .and_then(JsonValue::as_str),
+        Some("none")
+    );
+
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+    let tools_json = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+    )?;
+    let set_status_tool = tools_json
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|t| {
+                t.get("name").and_then(JsonValue::as_str) == Some("owo_mux_set_session_status")
+            })
+        })
+        .ok_or("missing owo_mux_set_session_status tool descriptor")?;
+    let input_schema = set_status_tool
+        .get("inputSchema")
+        .ok_or("missing inputSchema")?;
+    assert!(
+        input_schema
+            .get("properties")
+            .and_then(|p| p.get("indicator"))
+            .is_some(),
+        "set_session_status schema must include indicator property"
+    );
+    let required: Vec<&str> = input_schema
+        .get("required")
+        .and_then(JsonValue::as_array)
+        .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
+        .unwrap_or_default();
+    assert!(!required.contains(&"indicator"));
+
+    let set_rec_payload = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_session_status","arguments":{"session_id":1,"status":"running","indicator":"recording"}}}"#,
+    )?)?;
+    assert_eq!(
+        set_rec_payload.get("indicator").and_then(JsonValue::as_str),
+        Some("recording")
+    );
+    assert_eq!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .session(session_id)
+            .map(|s| s.indicator),
+        Some(owo_mux_core::SessionIndicator::Recording)
+    );
+
+    let omit_payload = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"set_session_status","arguments":{"session_id":1,"status":"needs_attention"}}}"#,
+    )?)?;
+    assert_eq!(
+        omit_payload.get("indicator").and_then(JsonValue::as_str),
+        Some("recording")
+    );
+    assert_eq!(
+        omit_payload.get("status").and_then(JsonValue::as_str),
+        Some("needs_attention")
+    );
+
+    for (id, args) in [
+        (4, r#"{"session_id":1,"status":"running","indicator":"blinking"}"#),
+        (5, r#"{"session_id":1,"status":"running","indicator":123}"#),
+    ] {
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"set_session_status","arguments":{args}}}}}"#
+        );
+        let resp = call_mcp(&mut server, &line)?;
+        assert!(
+            resp.get("error").is_some(),
+            "expected error for invalid indicator args {args}, got {resp:?}"
+        );
+    }
+    assert_eq!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .session(session_id)
+            .map(|s| s.indicator),
+        Some(owo_mux_core::SessionIndicator::Recording)
+    );
+
+    let mut sim_ctl = SimControlServer::new_with_local_session()?;
+    let rec_cmd = ControlCommand::SetSessionStatus {
+        session_id,
+        status: SessionStatus::Running,
+        subtitle: None,
+        indicator: Some(owo_mux_core::SessionIndicator::Recording),
+    };
+    let rec_encoded = encode_control_ctl_request(6, &rec_cmd);
+    let rec_resp = owo_mux_core::handle_control_socket_line(
+        &rec_encoded,
+        McpPolicy::default(),
+        |cmd| sim_ctl.execute(cmd),
+    );
+    let rec_payload = decode_control_socket_response(
+        6,
+        "set_session_status",
+        CapabilityTier::Customize,
+        &rec_resp,
+    )?;
+    assert_eq!(
+        rec_payload.get("indicator").and_then(JsonValue::as_str),
+        Some("recording")
+    );
+
+    let clear_cmd = ControlCommand::SetSessionStatus {
+        session_id,
+        status: SessionStatus::Running,
+        subtitle: None,
+        indicator: Some(owo_mux_core::SessionIndicator::None),
+    };
+    let clear_encoded = encode_control_ctl_request(7, &clear_cmd);
+    let clear_resp = owo_mux_core::handle_control_socket_line(
+        &clear_encoded,
+        McpPolicy::default(),
+        |cmd| sim_ctl.execute(cmd),
+    );
+    let clear_payload = decode_control_socket_response(
+        7,
+        "set_session_status",
+        CapabilityTier::Customize,
+        &clear_resp,
+    )?;
+    assert_eq!(
+        clear_payload.get("indicator").and_then(JsonValue::as_str),
+        Some("none")
+    );
+    assert_eq!(
+        sim_ctl
+            .execute(ControlCommand::GetState)?
+            .get("sessions")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|s| s.get("indicator"))
+            .and_then(JsonValue::as_str),
+        Some("none")
+    );
+
     Ok(())
 }
