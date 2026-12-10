@@ -6598,7 +6598,10 @@ fn forward_room_join_ipc_routes_via_owod_falls_back_to_room_sock_and_fails_close
                 };
                 let hello_res = owo_ctl::HelloResult {
                     protocol: owo_ctl::PROTOCOL_NAME.to_string(),
-                    negotiated_version: owo_ctl::PROTOCOL_VERSION,
+                    negotiated_protocol_version: owo_ctl::PROTOCOL_VERSION,
+                    server_protocol_version: owo_ctl::PROTOCOL_VERSION,
+                    server_min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
+                    protocol_compat: Some(owo_ctl::ProtocolCompat::Current),
                     daemon_version: "0.1.0".to_string(),
                     session_id: "ses_0123456789abcdef".to_string(),
                     max_frame_bytes: owo_ctl::MAX_FRAME_BYTES as u32,

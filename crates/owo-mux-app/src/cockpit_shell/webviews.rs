@@ -1171,7 +1171,8 @@ fn invoke_room_join_on_socket(
     let hello = owo_ctl::HelloParams {
         protocol: owo_ctl::PROTOCOL_NAME.to_string(),
         protocol_version: owo_ctl::PROTOCOL_VERSION,
-        min_version: owo_ctl::PROTOCOL_VERSION,
+        min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
+        spec_version: None,
         max_frame_bytes: owo_ctl::MAX_FRAME_BYTES as u32,
         role: owo_ctl::PeerRole::Client,
         client: owo_ctl::ClientIdentity {

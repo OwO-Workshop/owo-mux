@@ -256,6 +256,8 @@ assert required_top.issubset(actual_top), f"missing required keys: {required_top
 assert actual_top.issubset(allowed_top), f"unexpected keys: {actual_top - allowed_top}"
 
 assert m["schema_version"] == 1
+assert m["protocol_version"] == "2.0.0"
+assert m["min_protocol_version"] == "2.0.0"
 assert m["service_id"] == "mux"
 assert m["display_name"] == "OwO Mux"
 assert m["binary_path"] == "Contents/MacOS/owo-mux"

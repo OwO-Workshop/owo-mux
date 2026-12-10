@@ -18,8 +18,9 @@ use owo_ctl::{
     CommandInvokeResult, ConfigChangedParams, CtlClient, CtlError, DirWatcher, Envelope, ErrorCode,
     ErrorObject, EventEmitParams, EventLaggedParams, EventSubscribeParams, EventSubscribeResult,
     HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams, MAX_FRAME_BYTES,
-    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, PollInterest,
-    ProductAbilitiesRecord, ReadinessState, ReconnectMachine, RegisterParams, ServiceHealthStatus,
+    MIN_PROTOCOL_VERSION, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    PeerRole, PollInterest, ProductAbilitiesRecord, ProtocolCompat, ProtocolTransport,
+    ProtocolVersion, ReadinessState, ReconnectMachine, RegisterParams, ServiceHealthStatus,
     StateDeltaParams, StateEntry, StatePublishParams, StateWatchParams, StateWatchResult,
     SubsystemHealth, SummaryState, ThemePreset as CtlThemePreset, ThemeSetParams,
     UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
@@ -504,6 +505,14 @@ pub fn mux_ability_manifest() -> Result<AbilityManifest, Box<CtlError>> {
     Ok(manifest)
 }
 
+/// Returns `true` when `raw` is a strict SemVer 2.0.0 string compatible with OwO Mux's
+/// `owo-ctl` major version (`2.x.y`, `>= MIN_PROTOCOL_VERSION`).
+#[must_use]
+pub fn is_compatible_protocol_semver(raw: &str) -> bool {
+    ProtocolVersion::parse(raw)
+        .is_ok_and(|ver| ver.major == PROTOCOL_VERSION.major && ver >= MIN_PROTOCOL_VERSION)
+}
+
 /// Returns `true` for fail-closed security errors that must halt reconnection immediately (`SecurityHalted`).
 #[must_use]
 pub const fn is_security_halt_error(err: &CtlError) -> bool {
@@ -817,7 +826,8 @@ fn run_connected_session(
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.into(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: 1,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
         max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).unwrap_or(262_144),
         role: PeerRole::Product,
         client: ClientIdentity {
@@ -835,13 +845,26 @@ fn run_connected_session(
     let hello_res = match client.handshake(&hello) {
         Ok(res) => res,
         Err(err) => {
-            return if is_security_halt_error(&err) {
-                SessionExit::SecurityHalt(err.to_string())
-            } else {
-                SessionExit::Disconnected
-            };
+            if is_security_halt_error(&err) {
+                return SessionExit::SecurityHalt(err.to_string());
+            }
+            if matches!(err, CtlError::UnsupportedVersion(_))
+                || matches!(err, CtlError::Remote(ref error) if error.code == ErrorCode::UnsupportedVersion)
+            {
+                eprintln!(
+                    "owo-mux: owod protocol mismatch (client {PROTOCOL_VERSION_STR}, min {MIN_PROTOCOL_VERSION}): {err}; degrading to standalone"
+                );
+            }
+            return SessionExit::Disconnected;
         }
     };
+    let negotiated_semver = hello_res.negotiated_protocol_version.to_string();
+    if !is_compatible_protocol_semver(&negotiated_semver) {
+        eprintln!(
+            "owo-mux: owod protocol mismatch (negotiated {negotiated_semver}, expected {PROTOCOL_VERSION_STR}); degrading to standalone"
+        );
+        return SessionExit::Disconnected;
+    }
 
     let abilities = match mux_ability_manifest() {
         Ok(manifest) => manifest,
@@ -1069,6 +1092,8 @@ fn run_connected_session(
             config,
             &abilities,
             &version,
+            &negotiated_semver,
+            hello_res.protocol_compat,
             pid,
             peer_pid,
             max_frame_bytes,
@@ -1097,6 +1122,8 @@ fn handle_inbound_envelope(
     config: &OwodClientConfig,
     abilities: &AbilityManifest,
     version: &str,
+    negotiated_protocol_version: &str,
+    protocol_compat: Option<ProtocolCompat>,
     pid: u32,
     peer_pid: i32,
     max_frame_bytes: usize,
@@ -1125,6 +1152,8 @@ fn handle_inbound_envelope(
             config,
             abilities,
             version,
+            negotiated_protocol_version,
+            protocol_compat,
             pid,
             peer_pid,
             max_frame_bytes,
@@ -1266,6 +1295,8 @@ fn handle_inbound_request(
     config: &OwodClientConfig,
     abilities: &AbilityManifest,
     version: &str,
+    negotiated_protocol_version: &str,
+    protocol_compat: Option<ProtocolCompat>,
     pid: u32,
     peer_pid: i32,
     max_frame_bytes: usize,
@@ -1283,6 +1314,10 @@ fn handle_inbound_request(
                     version: version.to_owned(),
                     online: true,
                     pid: Some(pid),
+                    protocol_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+                    negotiated_protocol_version: Some(negotiated_protocol_version.to_owned()),
+                    transport: Some(ProtocolTransport::Owod),
+                    protocol_compat,
                     capabilities: MUX_ABILITY_CAPABILITIES
                         .iter()
                         .map(|s| (*s).to_owned())
@@ -1506,6 +1541,7 @@ fn handle_command_invoke(
             heartbeat_age_ms,
             allow_orchestrate: Some(policy.allow_orchestrate),
             version: version.to_owned(),
+            ctl_protocol_version: Some(PROTOCOL_VERSION_STR.to_owned()),
             detail: None,
             ui_hang_count: None,
         };
@@ -1518,7 +1554,11 @@ fn handle_command_invoke(
         output.insert("version".into(), Value::String(version.to_owned()));
         output.insert(
             "protocol_version".into(),
-            Value::Number(PROTOCOL_VERSION.into()),
+            Value::String(PROTOCOL_VERSION_STR.to_owned()),
+        );
+        output.insert(
+            "ctl_protocol_version".into(),
+            Value::String(PROTOCOL_VERSION_STR.to_owned()),
         );
         output.insert("pid".into(), Value::Number(pid.into()));
         return serialize_command_result(id, &parsed.command, started, output);
@@ -2055,7 +2095,7 @@ fn send_health_report(
         last_error: None,
     };
     params.validate().map_err(Box::new)?;
-    let Value::Object(map) = serde_json::to_value(&params).map_err(|err| {
+    let Value::Object(mut map) = serde_json::to_value(&params).map_err(|err| {
         Box::new(CtlError::InvalidFrame(format!(
             "serialize health.report: {err}"
         )))
@@ -2065,6 +2105,10 @@ fn send_health_report(
             "health.report did not serialize to object".into(),
         )));
     };
+    map.insert(
+        "ctl_protocol_version".into(),
+        Value::String(PROTOCOL_VERSION_STR.to_owned()),
+    );
     write_frame(
         stream,
         &Envelope::Notify {
