@@ -9,6 +9,7 @@ mod helper;
 mod sidebar;
 mod status_bar;
 mod system_monitor;
+mod terminal_pane;
 mod tickets;
 mod toast_overlay;
 mod transcripts;
@@ -63,6 +64,14 @@ pub(crate) use sidebar::{
 };
 pub(crate) use status_bar::{STATUS_BAR_HEIGHT_PX, render_status_bar};
 pub(crate) use system_monitor::SystemMonitorState;
+#[cfg(test)]
+pub(crate) use terminal_pane::{
+    DRAG_AUTOSCROLL_INTERVAL, TerminalScrollController, viewport_moved_without_wheel,
+};
+pub(crate) use terminal_pane::{
+    DragAutoscroll, DragAutoscrollTick, TerminalPane, TerminalPaneRenderProps, TerminalPaneRole,
+    drag_autoscroll_tick,
+};
 pub(crate) use tickets::{
     RunbookPopoverViewport, TicketsPanelState, detect_installed_agents,
     project_panel_tickets_status_bar, render_runbook_step_popover, render_tickets_tab_content,

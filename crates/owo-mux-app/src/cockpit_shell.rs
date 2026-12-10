@@ -10,12 +10,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use gpui::{ScrollDelta, ScrollWheelEvent};
 use gpui::{
     AnyElement, AnyView, AnyWindowHandle, App, Bounds, Context, CursorStyle, DispatchPhase, Entity,
     FocusHandle, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptLevel, ScrollDelta,
-    ScrollWheelEvent, Size, StyleRefinement, Subscription, Task, WeakEntity, Window, canvas, div,
-    prelude::*, px, rgb,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptLevel, Size,
+    StyleRefinement, Subscription, Task, WeakEntity, Window, canvas, div, prelude::*, px, rgb,
 };
 use owo_mux_core::{
     AMBIENT_TARGET_FPS, ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction,
@@ -50,8 +51,8 @@ use owo_mux_core::{
     StatusBarInput, StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
     TerminalKeyInput, TerminalLinkSpan, TerminalMouseAction, TerminalMouseButton,
-    TerminalMouseEvent, TerminalMouseSurface, TerminalScroll, TerminalScrollback, TerminalSettings,
-    TerminalSettingsUpdate, TerminalSize, TerminalSnapshot, ThemeColors, ThemeOverrides,
+    TerminalMouseEvent, TerminalMouseSurface, TerminalScroll, TerminalSettings,
+    TerminalSettingsUpdate, TerminalSize, ThemeColors, ThemeOverrides,
     ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase, TicketsConfig,
     TicketsStateSnapshot, TmuxPaneInfo, ToastAction, ToastActionButton, ToastCenter,
     ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
@@ -64,8 +65,8 @@ use owo_mux_core::{
     build_reopen_session_palette_item, build_sidebar_app_menu_items, build_sidebar_menu_items,
     build_terminal_text_palette_items, build_ticket_dispatch_prompt,
     capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
-    center_view_for_session, clamp_mouse_scroll_multiplier, clamp_terminal_font_size_px,
-    clamp_terminal_padding_px, clear_dismissed_remote_pane, current_epoch_ms,
+    center_view_for_session, clamp_terminal_font_size_px, clear_dismissed_remote_pane,
+    current_epoch_ms,
     debug_hud_next_deadline_ms, decode_working_directory_path, default_ambient_state_path,
     default_assets_dir, default_owo_config_dir, default_session_history_path,
     default_sessions_state_path, default_settings_path, detect_owo_speak_installed,
@@ -155,7 +156,7 @@ use crate::macos_capture;
 use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_environment};
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
-use crate::mouse_coalesce::{MouseReport, MouseReportCoalescer};
+use crate::mouse_coalesce::MouseReport;
 use crate::owod_client::{ConfigChangedCallback, EchoSuppressor, EcosystemStateCallback};
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::panels::ArtifactPreviewStatus;
@@ -167,17 +168,22 @@ use crate::panels::{
     PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
     RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
     SessionSectionCollapseState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
-    SidebarItemSpan, SpeakFilterTab, SystemMonitorState, TicketsPanelState, TranscriptsPanelState,
+    SidebarItemSpan, SpeakFilterTab, SystemMonitorState, TerminalPane, TerminalPaneRenderProps,
+    TerminalPaneRole, TicketsPanelState, TranscriptsPanelState,
     active_builtin_icon_for_session, apply_buddy_picker_sprite, artifact_row_subtitle,
     compute_artifact_preview_layout, count_sidebar_sessions, detect_completed_tickets,
-    detect_installed_agents, drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
-    project_panel_tickets_status_bar, render_ambient_sliver, render_buddy_character_picker,
-    render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
-    render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
-    render_sidebar_panel, render_status_bar, render_toast_overlay, sanitize_lifecycle_error_output,
-    select_buddy_picker_custom_tab, select_buddy_picker_local_pack, select_buddy_picker_pack,
+    detect_installed_agents, drag_autoscroll_tick, drop_slot_to_target_index,
+    error_should_offer_configure_hosts, filter_valid_artifacts, project_panel_tickets_status_bar,
+    render_ambient_sliver, render_buddy_character_picker, render_center_stage_webview_panel,
+    render_command_palette, render_debug_hud_left_overlay, render_debug_hud_right_overlay,
+    render_right_drawer, render_runbook_step_popover, render_sidebar_panel, render_status_bar,
+    render_toast_overlay, sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
+    select_buddy_picker_local_pack, select_buddy_picker_pack,
     toggle_buddy_character_picker_with_local_pack, uses_link_card_preview,
 };
+#[cfg(test)]
+use crate::panels::{DRAG_AUTOSCROLL_INTERVAL, DragAutoscrollTick, viewport_moved_without_wheel};
+use crate::panels::{DragAutoscroll, DragAutoscrollTick as PaneDragAutoscrollTick};
 use crate::persistence_worker::PersistenceWorker;
 use crate::predictive_echo::{PredictionGate, PredictiveEcho};
 use crate::remote_artifact::{
@@ -204,14 +210,15 @@ use crate::system_metrics::{
 };
 use crate::terminal_bridge::TerminalBridgeController;
 use crate::terminal_canvas::{
-    ShapedRowCache, SmoothScrollFrame, TerminalContextMenuState, TerminalRenderConfig,
-    TerminalSelectionState, clamp_menu_origin, compute_terminal_size_from_pixels_with_padding,
-    estimate_terminal_context_menu_height, measure_cell_width_with_config, paint_terminal_snapshot,
-    resolve_anchored_copy_text, resolve_cmd_shift_c_copy_text, wheel_scroll_lines,
+    ShapedRowCache, TerminalContextMenuState, TerminalRenderConfig, clamp_menu_origin,
+    estimate_terminal_context_menu_height, measure_cell_width_with_config,
+    resolve_anchored_copy_text, resolve_cmd_shift_c_copy_text,
 };
+#[cfg(test)]
+use crate::terminal_canvas::{TerminalSelectionState, wheel_scroll_lines};
 use crate::theme::{
     ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_WIDTH_PX,
-    TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX, sidebar_width_px,
+    sidebar_width_px,
 };
 use crate::wakeup::{WakeupSignal, wakeup_channel};
 use crate::worktree_dispatch::{
@@ -250,16 +257,16 @@ const INITIAL_TERMINAL_COLS: u16 = 100;
 /// Initial terminal grid rows before the first GPUI layout measurement arrives.
 const INITIAL_TERMINAL_ROWS: u16 = 32;
 /// Initial fallback cell width in pixels before CoreText measures the font.
-const INITIAL_CELL_WIDTH_PX: u32 = 8;
+pub(crate) const INITIAL_CELL_WIDTH_PX: u32 = 8;
 /// Initial fallback cell height in pixels before CoreText measures the font.
 const INITIAL_CELL_HEIGHT_PX: u32 = 19;
 /// Half-period in milliseconds for optional terminal cursor blinking (~530 ms standard macOS caret cadence).
-const CURSOR_BLINK_HALF_PERIOD_MS: u64 = 530;
+pub(crate) const CURSOR_BLINK_HALF_PERIOD_MS: u64 = 530;
 /// Maximum logical width in pixels for the floating bottom-left `Cmd`-hovered URL preview chip.
-const TERMINAL_LINK_PREVIEW_MAX_WIDTH_PX: f32 = 520.0;
+pub(crate) const TERMINAL_LINK_PREVIEW_MAX_WIDTH_PX: f32 = 520.0;
 /// Maximum mouse wheel button reports (`64`/`65`) taken from one wheel event to prevent PTY flooding during fast
 /// trackpad flicks; `mouse_reports` may sum several events' notches into one write.
-const MAX_MOUSE_WHEEL_STEPS_PER_EVENT: usize = 20;
+pub(crate) const MAX_MOUSE_WHEEL_STEPS_PER_EVENT: usize = 20;
 /// Starting counter for numbered Session labels spawned after the initial Session.
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
 /// Starting monotonic sequence counter used to generate collision-free remote file-drop directory IDs.
@@ -279,7 +286,7 @@ const COORDINATED_DISPATCH_SUBMIT_DELAY: Duration = Duration::from_millis(50);
 /// Delay before re-probing `$OWO_HOME/audits/` after clicking the Daily Audit nudge button (`PROG-051`).
 const DAILY_AUDIT_POST_NUDGE_REPROBE_DELAY: Duration = Duration::from_secs(30);
 /// Extra top inset in logical pixels above the terminal surface while the 56 px ambient bar is visible so row 0 stays crisp beneath the downward drop shadow.
-const AMBIENT_TERMINAL_TOP_INSET_PX: f32 = 4.0;
+pub(crate) const AMBIENT_TERMINAL_TOP_INSET_PX: f32 = 4.0;
 /// Default logical X coordinate used to anchor the runbook step-progress popover when opened programmatically via `ctl ui runbook-popover` (`PROG-051`).
 const DEFAULT_RUNBOOK_POPOVER_ANCHOR_X_PX: f32 = 960.0;
 /// Default logical Y coordinate used to anchor the runbook step-progress popover when opened programmatically via `ctl ui runbook-popover` (`PROG-051`).
@@ -583,36 +590,36 @@ fn resolve_status_bar_quota(
 
 /// Bitmask targeting independent `AnyView::cached` panel entities for isolated GPUI repaints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct PanelDirtyMask(u8);
+pub(crate) struct PanelDirtyMask(u8);
 
 impl PanelDirtyMask {
     /// No panel or shell chrome repaint required.
-    const NONE: Self = Self(0);
+    pub(crate) const NONE: Self = Self(0);
     /// Invalidates the cached Left Sidebar Panel (`SidebarPanelView`).
-    const SIDEBAR: Self = Self(1 << 0);
+    pub(crate) const SIDEBAR: Self = Self(1 << 0);
     /// Invalidates the cached Center Terminal Panel (`TerminalPanelView`).
-    const TERMINAL: Self = Self(1 << 1);
+    pub(crate) const TERMINAL: Self = Self(1 << 1);
     /// Invalidates the cached top Ambient Sliver (`AmbientPanelView`).
-    const AMBIENT: Self = Self(1 << 2);
+    pub(crate) const AMBIENT: Self = Self(1 << 2);
     /// Invalidates the cached Unified Right Drawer (`RightDrawerPanelView`).
-    const RIGHT_DRAWER: Self = Self(1 << 3);
+    pub(crate) const RIGHT_DRAWER: Self = Self(1 << 3);
     /// Invalidates the cached Bottom Status Bar (`StatusBarPanelView`).
-    const STATUS_BAR: Self = Self(1 << 4);
+    pub(crate) const STATUS_BAR: Self = Self(1 << 4);
     /// Invalidates top-level `CockpitShell` overlays (toasts, modals, popovers) without fanning out to clean sibling panels.
-    const SHELL_CHROME: Self = Self(1 << 5);
+    pub(crate) const SHELL_CHROME: Self = Self(1 << 5);
 
     /// Returns `true` when no bits are set.
-    const fn is_empty(self) -> bool {
+    pub(crate) const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
     /// Returns `true` when every bit in `other` is set in `self`.
-    const fn contains(self, other: Self) -> bool {
+    pub(crate) const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
 
     /// Returns the bitwise union of `self` and `other`.
-    const fn union(self, other: Self) -> Self {
+    pub(crate) const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 }
@@ -751,17 +758,13 @@ struct TerminalPanelView {
 }
 
 impl Render for TerminalPanelView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(shell) = self.shell.upgrade() else {
             return div().into_any_element();
         };
         shell.update(cx, |shell, shell_cx| {
-            shell.sync_terminal_drop_bridge_acceptance();
-            let is_focused =
-                shell.focus_handle.is_focused(window) && !shell.is_docked_helper_focused();
-            shell
-                .render_terminal_panel(is_focused, shell_cx)
-                .into_any_element()
+            shell.sync_terminal_drop_bridge_acceptance(shell_cx);
+            shell.render_terminal_panel(shell_cx).into_any_element()
         })
     }
 }
@@ -793,7 +796,7 @@ impl Render for RightDrawerPanelView {
             return div().into_any_element();
         };
         shell.update(cx, |shell, shell_cx| {
-            shell.sync_terminal_drop_bridge_acceptance();
+            shell.sync_terminal_drop_bridge_acceptance(shell_cx);
             shell.render_right_drawer_panel_view(window, shell_cx)
         })
     }
@@ -871,11 +874,11 @@ const LID_SLEEP_BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(60);
 /// 3. Collapsible Unified Right Drawer with `Tickets | Artifacts` tab switcher
 pub struct CockpitShell {
     /// Core multi-host session and terminal runtime behind compile-time adapter enums (`PROG-045`).
-    runtime: AppRuntime,
+    pub(crate) runtime: AppRuntime,
     /// Inline Sidebar Buddy animation controller, sprite atlas, and frame-signature polling cache.
     buddies: BuddiesSliverState,
     /// Tracks macOS window activation so background Buddy polling pauses when unfocused.
-    window_is_active: bool,
+    pub(crate) window_is_active: bool,
     /// Power assertion controller behind the compile-time `AppPowerAssertion` seam (`PROG-045`).
     keep_alive: KeepAliveController<AppPowerAssertion>,
     /// Monotonic timestamp when the active Keep Alive assertion was acquired, driving `☕ awake <dur>`.
@@ -901,6 +904,10 @@ pub struct CockpitShell {
     sidebar_view: Entity<SidebarPanelView>,
     /// Cached Center Terminal child view entity (`AnyView::cached`).
     terminal_view: Entity<TerminalPanelView>,
+    /// Unified Center Stage interactive terminal pane entity (`#618`).
+    center_terminal_pane: Entity<TerminalPane>,
+    /// Unified Docked `OwO Helper` interactive terminal pane entity (`#618`).
+    helper_terminal_pane: Entity<TerminalPane>,
     /// Cached top Ambient Sliver child view entity (`AnyView::cached`).
     ambient_view: Entity<AmbientPanelView>,
     /// Cached Unified Right Drawer child view entity (`AnyView::cached`).
@@ -911,24 +918,10 @@ pub struct CockpitShell {
     pending_scoped_shell_notify: bool,
     /// Fans out cold-path `CockpitShell::cx.notify()` calls to all cached child panels so focus/theme/settings/modal updates never go stale.
     _self_notify_subscription: Subscription,
-    /// Invalidates `terminal_view` immediately when `focus_handle` gains keyboard focus.
-    _terminal_focus_subscription: Subscription,
-    /// Invalidates `terminal_view` immediately when `focus_handle` loses keyboard focus.
-    _terminal_blur_subscription: Subscription,
-    /// GPUI focus handle kept on the shell root so terminal keystrokes and shortcuts route reliably.
+    /// GPUI focus handle kept on the shell root so global shortcuts route reliably when no terminal pane is focused.
     focus_handle: FocusHandle,
-    /// Cached shared `Arc<TerminalSnapshot>` for the active Session, refreshed only when `snapshot_dirty` or resized.
-    cached_snapshot: Option<Arc<TerminalSnapshot>>,
-    /// Marks `cached_snapshot` stale after active-Session PTY output, resize, input, scroll, or Session switches.
-    snapshot_dirty: bool,
     /// Cached `(scale_factor_bits, font_size_bits, font_family_hash, measured_cell_width)` avoiding per-frame CoreText `"M"` shaping.
     cached_cell_width: Option<(u32, u32, u64, Pixels)>,
-    /// Tracks whether `focus_handle` currently holds keyboard focus for 0 Hz idle cursor-blink gating.
-    terminal_is_focused: bool,
-    /// Active cursor blink visibility phase (`true` = drawn, `false` = hidden during blink-off half-period).
-    cursor_blink_visible: bool,
-    /// Monotonic millisecond deadline of the next cursor blink toggle, or `None` when steady/idle.
-    cursor_blink_next_toggle_ms: Option<u64>,
     /// Monotonic millisecond deadline of the next 20 Hz Sidebar breathing tick, or `None` when idle (`0 Hz`).
     sidebar_breathing_next_ms: Option<u64>,
     /// Monotonic millisecond deadline of the next 20 Hz Bottom Status Bar Daily Audit breathing tick, or `None` when idle (`0 Hz`).
@@ -938,21 +931,7 @@ pub struct CockpitShell {
     /// `true` while the previous frame preserved a native `WKWebView` OS cursor via `set_window_cursor_style`, so the first GPUI `MouseMoveEvent` after leaving the WebView triggers a refresh.
     webview_cursor_preserved: bool,
     /// Dimmed typed characters awaiting a slow remote echo (`terminal.predictive_echo`).
-    predictive_echo: PredictiveEcho,
-    /// Bounded per-`RowId` GPUI `ShapedLine` cache shared with the terminal canvas paint closure.
-    pub(crate) shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
-    /// Cached terminal geometry, drag/click selection state, and right-click context menu anchor.
-    terminal_selection: TerminalSelectionState,
-    /// Latest window-coordinate pointer position recorded while hovering inside the terminal surface.
-    last_terminal_pointer_position: Option<Point<Pixels>>,
-    /// Display-link selection-drag autoscroll, `Some` while its `on_next_frame` loop is armed.
-    drag_autoscroll: Option<DragAutoscroll>,
-    /// Motion and wheel reports to mouse-capturing apps held back to one write of each per frame (`#404`).
-    mouse_reports: MouseReportCoalescer,
-    /// Frame-boundary timer flushing `mouse_reports`, `Some` while a report waits.
-    mouse_flush_task: Option<Task<()>>,
-    /// Currently `Cmd`-hovered safe terminal URL and its viewport cell underline spans, if any.
-    hovered_terminal_link: Option<TerminalLinkSpan>,
+    pub(crate) predictive_echo: PredictiveEcho,
     /// Active inline rename editor state for a Sidebar Session row or Folder header, if any.
     sidebar_rename: Option<InlineSidebarRename>,
     /// Current 2-state display mode of the Left Sessions Sidebar (`Expanded` or `Condensed`).
@@ -1005,15 +984,6 @@ pub struct CockpitShell {
     last_sessions_cwd_hash: u64,
     /// Monotonic timestamp when a title or working-directory change first dirtied persisted session state.
     sessions_cwd_dirty_since_ms: Option<u64>,
-    /// Sub-line vertical scroll remainder carried across high-resolution macOS trackpad wheel events.
-    scroll_pixel_remainder: f32,
-    /// `true` while the remainder may paint as a pixel offset: trackpad (pixel) deltas outside mouse reporting.
-    scroll_remainder_is_precise: bool,
-    /// Row past the viewport edge revealed by the painted offset, keyed by edge (`true`: above) and viewport position.
-    /// A row below can sit in the active area, so a snapshot refetch drops it; rows above are settled scrollback.
-    smooth_scroll_edge: Option<CachedEdgeRow>,
-    /// Viewport top and live-bottom state the remainder was last painted against; `None` after a wheel event.
-    smooth_scroll_anchor: Option<(u64, bool)>,
     /// Monotonic counter appended to default labels of newly spawned Sessions (`#2`, `#3`, ...).
     next_session_label_number: u64,
     /// Docked WKWebView Artifact Panel host managing local HTML/WASM serving and hot-reload.
@@ -1047,7 +1017,7 @@ pub struct CockpitShell {
     /// Resolved path to `~/.config/owo/mux.toml` used for persisting Host additions/removals.
     host_config_path: Option<PathBuf>,
     /// User-configured application preferences persisted atomically to `settings.json`.
-    app_settings: AppSettings,
+    pub(crate) app_settings: AppSettings,
     /// Modular local custom asset registry (`~/Library/Application Support/owo-mux/assets/`).
     assets: AssetRegistry,
     /// Active saved custom palette slug overriding `theme_preset`, persisted in `assets/selections.json`.
@@ -1069,7 +1039,7 @@ pub struct CockpitShell {
     /// Unified user-resized width override and active drag session for the right drawer.
     right_drawer_resize: RightPanelResizeState,
     /// Latest top-level runtime or startup error mirrored in `get_state` and surfaced via Error toasts.
-    last_error: Option<String>,
+    pub(crate) last_error: Option<String>,
     /// Last `last_error` value already surfaced as a bottom-right Error toast so repeated renders never spam duplicates.
     last_toasted_error: Option<String>,
     /// Pure-Rust bottom-right toast queue, deduplication, auto-dismiss deadlines, and Session attention transition tracker.
@@ -1099,25 +1069,13 @@ pub struct CockpitShell {
     /// Currently active named `ThemePreset` (`Midnight`, `Dusk`, etc.) exposed to MCP customization.
     theme_preset: ThemePreset,
     /// Resolved RGB hex palette derived from `theme_preset` plus any MCP color overrides.
-    theme_colors: ThemeColors,
+    pub(crate) theme_colors: ThemeColors,
     /// Custom Rust -> WASM visualization Panels registered via MCP `register_wasm_panel`, keyed by id.
     registered_wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
     /// Identifier of the registered WASM Panel currently loaded in the Artifact Panel, if any.
     active_wasm_panel_id: Option<String>,
     /// Selected non-tab Context Drawer tile (`Helper` or `Wasm`), or `None` when a `RightDrawerTab` is active.
     active_context_override: Option<ContextPluginId>,
-    /// True while keyboard input is routed to the docked Right Panel `OwO Helper` PTY instead of center stage.
-    helper_pane_focused: bool,
-    /// Cached shared `Arc<TerminalSnapshot>` for the docked `OwO Helper` PTY.
-    helper_cached_snapshot: Option<Arc<TerminalSnapshot>>,
-    /// True when the docked `OwO Helper` PTY snapshot must be refreshed on the next paint.
-    helper_snapshot_dirty: bool,
-    /// Last applied terminal grid size for the docked `OwO Helper` PTY so resizing only runs when dimensions change.
-    helper_viewport_size: Option<TerminalSize>,
-    /// Accumulated fractional vertical scroll pixels for smooth trackpad scrolling in the docked `OwO Helper` PTY.
-    helper_scroll_pixel_remainder: f32,
-    /// Cached canvas geometry and cell metrics for the docked `OwO Helper` PTY (used for mouse-tracking wheel reports).
-    helper_terminal_selection: TerminalSelectionState,
     /// Tickets currently undergoing background worktree creation to block duplicate concurrent dispatches.
     in_flight_dispatches: HashSet<TicketId>,
     /// Active Sessions with a coordinated Ticket dispatch paste awaiting its delayed `\r` submit.
@@ -1141,11 +1099,13 @@ pub struct CockpitShell {
     /// `true` while a non-Finder AppKit drag (screenshot, `public.file-url`, promised file) hovers the terminal panel.
     native_drag_hover_target: Option<macos_window::TerminalDropTarget>,
     /// Shared zero-polling bridge receiving modern macOS `NSDraggingDestination` events from `macos_window`.
-    terminal_drop_bridge: Arc<macos_window::TerminalDropBridge>,
+    pub(crate) terminal_drop_bridge: Arc<macos_window::TerminalDropBridge>,
     /// Live macOS `NSWindow` drag-and-drop bridge registration removed cleanly on drop.
     _terminal_drop_observer: Option<macos_window::TerminalDropObserver>,
-    /// Defers `focus_handle.focus(window)` to the next `render` pass when an MCP command focuses a Session without a `Window` handle.
+    /// Defers `focus_center_terminal(window, cx)` to the next `render` pass when an MCP command focuses a Session without a `Window` handle.
     pending_terminal_focus: bool,
+    /// Defers `focus_docked_helper_pane(window, cx)` to the next `render` pass when a native file drop targets the docked Helper without a `Window` handle.
+    pending_helper_focus: bool,
     /// Handle to the shell's GPUI window used to bring OwO Mux to the macOS foreground on demand.
     window_handle: AnyWindowHandle,
     /// CoreGraphics `CGWindowID` (`NSWindow.windowNumber`) for this main cockpit window on macOS.
@@ -1671,11 +1631,16 @@ impl CockpitShell {
             shell.ambient_sliver.set_window_active(is_active);
             if !is_active {
                 shell.mouse_hidden_while_typing = false;
-                shell.cursor_blink_next_toggle_ms = None;
-                shell.cursor_blink_visible = true;
+                shell.center_terminal_pane.update(cx, |pane, _| {
+                    pane.clear_cursor_blink();
+                    pane.selection.end_interaction();
+                });
+                shell.helper_terminal_pane.update(cx, |pane, _| {
+                    pane.clear_cursor_blink();
+                    pane.selection.end_interaction();
+                });
                 shell.status_bar_breathing_next_ms = None;
                 shell.close_command_palette_on_blur();
-                shell.terminal_selection.end_interaction();
                 shell.sidebar_drag = None;
                 shell.close_button_hold = None;
                 shell.sidebar_context_menu = None;
@@ -1694,7 +1659,7 @@ impl CockpitShell {
             }
             let now_ms = shell.elapsed_ms();
             if is_active {
-                shell.reset_cursor_blink_solid(now_ms);
+                shell.reset_focused_pane_cursor_blink_solid(now_ms, cx);
             }
             shell.runtime.set_timestamp_ms(now_ms);
             if let Err(err) = shell.runtime.set_window_focused(is_active) {
@@ -1918,6 +1883,12 @@ impl CockpitShell {
         let terminal_view = cx.new(|_| TerminalPanelView {
             shell: weak_shell.clone(),
         });
+        let center_terminal_pane = cx.new(|cx| {
+            TerminalPane::new(TerminalPaneRole::Center, weak_shell.clone(), window, cx)
+        });
+        let helper_terminal_pane = cx.new(|cx| {
+            TerminalPane::new(TerminalPaneRole::Helper, weak_shell.clone(), window, cx)
+        });
         let ambient_view = cx.new(|_| AmbientPanelView {
             shell: weak_shell.clone(),
         });
@@ -1932,23 +1903,9 @@ impl CockpitShell {
             }
             shell.notify_all_cached_panels(cx);
         });
-        let terminal_focus_subscription = cx.on_focus(&focus_handle, window, |shell, _, cx| {
-            shell.terminal_is_focused = true;
-            let now_ms = shell.elapsed_ms();
-            shell.reset_cursor_blink_solid(now_ms);
-            shell.reschedule_deadline_timer(cx);
-            shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
-        });
-        let terminal_blur_subscription = cx.on_blur(&focus_handle, window, |shell, _, cx| {
-            shell.terminal_is_focused = false;
-            shell.cursor_blink_next_toggle_ms = None;
-            shell.cursor_blink_visible = true;
-            shell.mouse_hidden_while_typing = false;
-            shell.hovered_terminal_link = None;
-            shell.last_terminal_pointer_position = None;
-            shell.reschedule_deadline_timer(cx);
-            shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
-        });
+        if runtime.controller().active_session_id().is_some() {
+            center_terminal_pane.read(cx).focus_handle().focus(window);
+        }
 
         let mut shell = Self {
             runtime,
@@ -1967,32 +1924,20 @@ impl CockpitShell {
             status_line_offer: StatusLineOffer::default(),
             sidebar_view,
             terminal_view,
+            center_terminal_pane,
+            helper_terminal_pane,
             ambient_view,
             right_drawer_view,
             status_bar_view,
             pending_scoped_shell_notify: false,
             _self_notify_subscription: self_notify_subscription,
-            _terminal_focus_subscription: terminal_focus_subscription,
-            _terminal_blur_subscription: terminal_blur_subscription,
             focus_handle,
-            cached_snapshot: None,
-            snapshot_dirty: true,
             predictive_echo: PredictiveEcho::default(),
             cached_cell_width: None,
-            terminal_is_focused: true,
-            cursor_blink_visible: true,
-            cursor_blink_next_toggle_ms: None,
             sidebar_breathing_next_ms: None,
             status_bar_breathing_next_ms: None,
             mouse_hidden_while_typing: false,
             webview_cursor_preserved: false,
-            shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
-            terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
-            last_terminal_pointer_position: None,
-            drag_autoscroll: None,
-            mouse_reports: MouseReportCoalescer::default(),
-            mouse_flush_task: None,
-            hovered_terminal_link: None,
             sidebar_rename: None,
             sidebar_mode,
             sidebar_context_menu: None,
@@ -2019,10 +1964,6 @@ impl CockpitShell {
             terminal_bridge,
             last_sessions_cwd_hash,
             sessions_cwd_dirty_since_ms: None,
-            scroll_pixel_remainder: 0.0,
-            scroll_remainder_is_precise: false,
-            smooth_scroll_edge: None,
-            smooth_scroll_anchor: None,
             next_session_label_number,
             artifact_panel,
             center_webview,
@@ -2069,12 +2010,6 @@ impl CockpitShell {
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             active_context_override: None,
-            helper_pane_focused: false,
-            helper_cached_snapshot: None,
-            helper_snapshot_dirty: true,
-            helper_viewport_size: None,
-            helper_scroll_pixel_remainder: 0.0,
-            helper_terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
             in_flight_audit_nudges: HashSet::new(),
@@ -2087,6 +2022,7 @@ impl CockpitShell {
             terminal_drop_bridge,
             _terminal_drop_observer: terminal_drop_observer,
             pending_terminal_focus: false,
+            pending_helper_focus: false,
             window_handle,
             main_window_id,
             ui_heartbeat,
@@ -2214,7 +2150,7 @@ impl CockpitShell {
         shell.sync_last_error_toast(startup_ms);
         shell.sync_terminal_bridge(startup_ms);
         shell.sync_status_bar_usage_poll_task(cx);
-        shell.sync_center_stage_to_active_session();
+        shell.sync_center_stage_to_active_session(cx);
         shell.sync_system_monitor_poll_lifecycle(cx);
         if shell.should_probe_speak_bridge() {
             shell.refresh_speak_transcripts_inner(false, false, cx);
@@ -2424,6 +2360,12 @@ impl CockpitShell {
         let terminal_view = cx.new(|_| TerminalPanelView {
             shell: weak_shell.clone(),
         });
+        let center_terminal_pane = cx.new(|cx| {
+            TerminalPane::new(TerminalPaneRole::Center, weak_shell.clone(), window, cx)
+        });
+        let helper_terminal_pane = cx.new(|cx| {
+            TerminalPane::new(TerminalPaneRole::Helper, weak_shell.clone(), window, cx)
+        });
         let ambient_view = cx.new(|_| AmbientPanelView {
             shell: weak_shell.clone(),
         });
@@ -2438,23 +2380,9 @@ impl CockpitShell {
             }
             shell.notify_all_cached_panels(cx);
         });
-        let terminal_focus_subscription = cx.on_focus(&focus_handle, window, |shell, _, cx| {
-            shell.terminal_is_focused = true;
-            let now_ms = shell.elapsed_ms();
-            shell.reset_cursor_blink_solid(now_ms);
-            shell.reschedule_deadline_timer(cx);
-            shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
-        });
-        let terminal_blur_subscription = cx.on_blur(&focus_handle, window, |shell, _, cx| {
-            shell.terminal_is_focused = false;
-            shell.cursor_blink_next_toggle_ms = None;
-            shell.cursor_blink_visible = true;
-            shell.mouse_hidden_while_typing = false;
-            shell.hovered_terminal_link = None;
-            shell.last_terminal_pointer_position = None;
-            shell.reschedule_deadline_timer(cx);
-            shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
-        });
+        if runtime.controller().active_session_id().is_some() {
+            center_terminal_pane.read(cx).focus_handle().focus(window);
+        }
 
         let sim_stage_rect_hub = Arc::new(macos_window::StageRectHub::new(std::process::id()));
         sim_stage_rect_hub.update_sessions(
@@ -2483,32 +2411,20 @@ impl CockpitShell {
             status_line_offer: StatusLineOffer::default(),
             sidebar_view,
             terminal_view,
+            center_terminal_pane,
+            helper_terminal_pane,
             ambient_view,
             right_drawer_view,
             status_bar_view,
             pending_scoped_shell_notify: false,
             _self_notify_subscription: self_notify_subscription,
-            _terminal_focus_subscription: terminal_focus_subscription,
-            _terminal_blur_subscription: terminal_blur_subscription,
             focus_handle,
-            cached_snapshot: None,
-            snapshot_dirty: true,
             predictive_echo: PredictiveEcho::default(),
             cached_cell_width: None,
-            terminal_is_focused: true,
-            cursor_blink_visible: true,
-            cursor_blink_next_toggle_ms: None,
             sidebar_breathing_next_ms: None,
             status_bar_breathing_next_ms: None,
             mouse_hidden_while_typing: false,
             webview_cursor_preserved: false,
-            shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
-            terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
-            last_terminal_pointer_position: None,
-            drag_autoscroll: None,
-            mouse_reports: MouseReportCoalescer::default(),
-            mouse_flush_task: None,
-            hovered_terminal_link: None,
             sidebar_rename: None,
             sidebar_mode,
             sidebar_context_menu: None,
@@ -2535,10 +2451,6 @@ impl CockpitShell {
             terminal_bridge: None,
             last_sessions_cwd_hash,
             sessions_cwd_dirty_since_ms: None,
-            scroll_pixel_remainder: 0.0,
-            scroll_remainder_is_precise: false,
-            smooth_scroll_edge: None,
-            smooth_scroll_anchor: None,
             next_session_label_number,
             artifact_panel,
             center_webview: CenterStageWebViewHost::new(theme_colors, true),
@@ -2585,12 +2497,6 @@ impl CockpitShell {
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             active_context_override: None,
-            helper_pane_focused: false,
-            helper_cached_snapshot: None,
-            helper_snapshot_dirty: true,
-            helper_viewport_size: None,
-            helper_scroll_pixel_remainder: 0.0,
-            helper_terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
             in_flight_audit_nudges: HashSet::new(),
@@ -2605,6 +2511,7 @@ impl CockpitShell {
             )),
             _terminal_drop_observer: None,
             pending_terminal_focus: false,
+            pending_helper_focus: false,
             window_handle,
             main_window_id,
             ui_heartbeat,
@@ -2911,8 +2818,7 @@ impl CockpitShell {
                 cx,
             );
         }
-        self.cached_snapshot = None;
-        self.snapshot_dirty = true;
+        self.invalidate_pane_snapshot(TerminalPaneRole::Center, cx);
         cx.notify();
         Ok(())
     }
@@ -3062,17 +2968,19 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Notifies all 5 cached child panel entities without re-notifying `CockpitShell`.
+    /// Notifies all 5 cached child panel entities and both unified terminal panes without re-notifying `CockpitShell`.
     fn notify_all_cached_panels(&self, cx: &mut Context<Self>) {
         self.sidebar_view.update(cx, |_, cx| cx.notify());
         self.terminal_view.update(cx, |_, cx| cx.notify());
+        self.center_terminal_pane.update(cx, |_, cx| cx.notify());
+        self.helper_terminal_pane.update(cx, |_, cx| cx.notify());
         self.ambient_view.update(cx, |_, cx| cx.notify());
         self.right_drawer_view.update(cx, |_, cx| cx.notify());
         self.status_bar_view.update(cx, |_, cx| cx.notify());
     }
 
     /// Notifies strictly the cached child panel entities (and optionally `CockpitShell` overlays) named in `mask`.
-    fn notify_panels(&mut self, mask: PanelDirtyMask, cx: &mut Context<Self>) {
+    pub(crate) fn notify_panels(&mut self, mask: PanelDirtyMask, cx: &mut Context<Self>) {
         if mask.is_empty() {
             return;
         }
@@ -3081,12 +2989,14 @@ impl CockpitShell {
         }
         if mask.contains(PanelDirtyMask::TERMINAL) {
             self.terminal_view.update(cx, |_, cx| cx.notify());
+            self.center_terminal_pane.update(cx, |_, cx| cx.notify());
         }
         if mask.contains(PanelDirtyMask::AMBIENT) {
             self.ambient_view.update(cx, |_, cx| cx.notify());
         }
         if mask.contains(PanelDirtyMask::RIGHT_DRAWER) {
             self.right_drawer_view.update(cx, |_, cx| cx.notify());
+            self.helper_terminal_pane.update(cx, |_, cx| cx.notify());
         }
         if mask.contains(PanelDirtyMask::STATUS_BAR) {
             self.status_bar_view.update(cx, |_, cx| cx.notify());
@@ -3147,8 +3057,7 @@ impl CockpitShell {
             ..Default::default()
         };
         if self.runtime.is_active_artifact_viewport_scan_due(now_ms) {
-            self.cached_snapshot = None;
-            self.snapshot_dirty = true;
+            self.invalidate_pane_snapshot(TerminalPaneRole::Center, cx);
         }
         match self.poll_and_adopt_remote_events(now_ms) {
             Ok(outcome) => {
@@ -3163,11 +3072,11 @@ impl CockpitShell {
                     );
                 }
                 if outcome.active_terminal_dirty {
-                    self.snapshot_dirty = true;
+                    self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
                     inputs.active_terminal_dirty = true;
                 }
                 if outcome.helper_terminal_dirty {
-                    self.helper_snapshot_dirty = true;
+                    self.mark_pane_snapshot_dirty(TerminalPaneRole::Helper, cx);
                     if self.is_docked_helper_visible() {
                         inputs.helper_terminal_dirty = true;
                     }
@@ -3191,7 +3100,7 @@ impl CockpitShell {
                     active_host_id.as_deref(),
                     &err_message,
                 );
-                self.snapshot_dirty = true;
+                self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
                 self.last_error = Some(err_message);
                 inputs.error_changed = true;
                 self.check_sessions_cwd_dirty(now_ms);
@@ -3249,26 +3158,226 @@ impl CockpitShell {
             || is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban)
     }
 
-    /// Returns `true` only when cursor blinking should actively arm `deadline_timer_task` (0 Hz idle when off, unfocused, or hidden).
-    fn should_blink_cursor(&self) -> bool {
-        should_blink_terminal_cursor(
-            self.window_is_active,
-            self.terminal_is_focused,
-            self.cached_snapshot.as_ref().map(|snap| snap.cursor),
-            self.app_settings.terminal.cursor_blink,
-        )
+    /// Returns the unified `Entity<TerminalPane>` for `role`.
+    pub(crate) fn pane_entity(&self, role: TerminalPaneRole) -> &Entity<TerminalPane> {
+        match role {
+            TerminalPaneRole::Center => &self.center_terminal_pane,
+            TerminalPaneRole::Helper => &self.helper_terminal_pane,
+        }
     }
 
-    /// Resets the cursor to solid-visible and re-arms the next half-period blink deadline only when blinking is active.
-    fn reset_cursor_blink_solid(&mut self, now_ms: u64) -> bool {
-        let became_visible = !self.cursor_blink_visible;
-        self.cursor_blink_visible = true;
-        self.cursor_blink_next_toggle_ms = if self.should_blink_cursor() {
-            Some(now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS))
+    /// Returns `true` when the center stage currently hosts a live interactive terminal canvas.
+    fn has_active_center_terminal_surface(&self) -> bool {
+        self.center_webview.is_terminal()
+            && self
+                .runtime
+                .controller()
+                .active_session_id()
+                .and_then(|id| self.runtime.controller().session(id))
+                .is_some_and(|session| !session.is_external_app() && !session.is_webview())
+    }
+
+    /// Returns `true` when keyboard input should route to the docked Right Panel Helper PTY
+    /// based on GPUI's native `FocusHandle` state on `helper_terminal_pane`.
+    pub(crate) fn is_docked_helper_focused(&self, cx: &App) -> bool {
+        self.helper_terminal_pane.read(cx).is_focused()
+            && self.is_docked_helper_visible()
+            && self.runtime.controller().helper_session_id().is_some()
+    }
+
+    /// Returns which `TerminalPaneRole` currently owns keyboard input (`Helper` when docked Helper is focused, else `Center`).
+    fn focused_terminal_role(&self, cx: &App) -> TerminalPaneRole {
+        if self.is_docked_helper_focused(cx) {
+            TerminalPaneRole::Helper
         } else {
-            None
-        };
-        became_visible
+            TerminalPaneRole::Center
+        }
+    }
+
+    /// Resolves the active `SessionId` for `role` (`active_session_id` for `Center`, `helper_session_id` for `Helper`).
+    pub(crate) fn pane_session_id(&self, role: TerminalPaneRole) -> Option<SessionId> {
+        role.session_id(self.runtime.controller())
+    }
+
+    /// Focuses the Center Terminal pane's native GPUI `FocusHandle` when a center terminal surface is active,
+    /// otherwise focuses the shell root handle so global shortcuts remain reachable (natively blurring Helper).
+    fn focus_center_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_active_center_terminal_surface() {
+            self.center_terminal_pane
+                .read(cx)
+                .focus_handle()
+                .focus(window);
+        } else {
+            self.focus_handle.focus(window);
+        }
+    }
+
+    /// Called via deferred notification when a `TerminalPane`'s native GPUI `FocusHandle` gains or loses focus.
+    pub(crate) fn on_terminal_pane_focus_changed(
+        &mut self,
+        role: TerminalPaneRole,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if focused {
+            let now_ms = self.elapsed_ms();
+            self.reset_pane_cursor_blink_solid(role, now_ms, cx);
+        } else if !self.center_terminal_pane.read(cx).is_focused()
+            && !self.helper_terminal_pane.read(cx).is_focused()
+        {
+            self.mouse_hidden_while_typing = false;
+        }
+        self.reschedule_deadline_timer(cx);
+        self.notify_panels(role.dirty_mask(), cx);
+    }
+
+    /// Marks `role`'s cached snapshot dirty without dropping the last painted frame.
+    pub(crate) fn mark_pane_snapshot_dirty(&self, role: TerminalPaneRole, cx: &mut Context<Self>) {
+        self.pane_entity(role)
+            .update(cx, |pane, _| pane.snapshot_dirty = true);
+    }
+
+    /// Drops and dirties `role`'s cached snapshot so the next prepaint/read fetches a fresh snapshot.
+    fn invalidate_pane_snapshot(&self, role: TerminalPaneRole, cx: &mut Context<Self>) {
+        self.pane_entity(role)
+            .update(cx, |pane, _| pane.invalidate_snapshot());
+    }
+
+    /// Drops and dirties cached snapshots on both Center and Helper terminal panes.
+    fn invalidate_all_pane_snapshots(&self, cx: &mut Context<Self>) {
+        self.invalidate_pane_snapshot(TerminalPaneRole::Center, cx);
+        self.invalidate_pane_snapshot(TerminalPaneRole::Helper, cx);
+    }
+
+    /// Resets the shaped-row glyph caches on both Center and Helper terminal panes (e.g. on theme or font change).
+    fn clear_all_shaped_row_caches(&self, cx: &mut Context<Self>) {
+        for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+            self.pane_entity(role).update(cx, |pane, _| {
+                *pane.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+            });
+        }
+    }
+
+    /// Ends any active drag, reported mouse button, or context menu interaction on both terminal panes.
+    fn end_all_pane_interactions(&self, cx: &mut Context<Self>) {
+        for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.selection.end_interaction());
+        }
+    }
+
+    /// Dismisses any open terminal context menu across both Center and Helper panes, returning `true` if one was open.
+    pub(crate) fn dismiss_all_terminal_context_menus(&self, cx: &mut Context<Self>) -> bool {
+        let center_closed = self
+            .center_terminal_pane
+            .update(cx, |pane, _| pane.selection.dismiss_context_menu());
+        let helper_closed = self
+            .helper_terminal_pane
+            .update(cx, |pane, _| pane.selection.dismiss_context_menu());
+        center_closed || helper_closed
+    }
+
+    /// Returns the `(role, menu_state)` of whichever terminal pane currently has an open context menu, if any.
+    fn open_terminal_context_menu(&self, cx: &App) -> Option<(TerminalPaneRole, TerminalContextMenuState)> {
+        let center_id = self.pane_session_id(TerminalPaneRole::Center);
+        if let Some(menu) = self
+            .center_terminal_pane
+            .read(cx)
+            .selection
+            .context_menu_for(center_id)
+        {
+            return Some((TerminalPaneRole::Center, menu.clone()));
+        }
+        let helper_id = self.pane_session_id(TerminalPaneRole::Helper);
+        if self.is_docked_helper_visible()
+            && let Some(menu) = self
+                .helper_terminal_pane
+                .read(cx)
+                .selection
+                .context_menu_for(helper_id)
+        {
+            return Some((TerminalPaneRole::Helper, menu.clone()));
+        }
+        None
+    }
+
+    /// Resets `role`'s cursor to solid-visible and re-arms its next half-period blink deadline when active.
+    fn reset_pane_cursor_blink_solid(
+        &self,
+        role: TerminalPaneRole,
+        now_ms: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let window_is_active = self.window_is_active;
+        let cursor_blink = self.app_settings.terminal.cursor_blink;
+        self.pane_entity(role).update(cx, |pane, _| {
+            pane.reset_cursor_blink_solid(now_ms, window_is_active, cursor_blink)
+        })
+    }
+
+    /// Resets cursor blink to solid-visible on whichever terminal pane currently holds focus.
+    fn reset_focused_pane_cursor_blink_solid(&self, now_ms: u64, cx: &mut Context<Self>) -> bool {
+        let role = self.focused_terminal_role(cx);
+        self.reset_pane_cursor_blink_solid(role, now_ms, cx)
+    }
+
+    /// Returns the earliest cursor-blink deadline across Center and Helper panes, or `None` when strictly 0 Hz idle.
+    fn next_cursor_blink_deadline_ms(&self, now_ms: u64, cx: &App) -> Option<u64> {
+        let window_is_active = self.window_is_active;
+        let cursor_blink = self.app_settings.terminal.cursor_blink;
+        [TerminalPaneRole::Center, TerminalPaneRole::Helper]
+            .into_iter()
+            .filter_map(|role| {
+                let pane = self.pane_entity(role).read(cx);
+                pane.should_blink_cursor(window_is_active, cursor_blink)
+                    .then(|| {
+                        pane.cursor_blink_next_toggle_ms
+                            .unwrap_or_else(|| now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS))
+                    })
+            })
+            .min()
+    }
+
+    /// Advances cursor blink phase for `role` during a deadline tick, returning the dirty mask to repaint if toggled.
+    fn tick_pane_cursor_blink(
+        &self,
+        role: TerminalPaneRole,
+        now_ms: u64,
+        cx: &mut Context<Self>,
+    ) -> PanelDirtyMask {
+        let window_is_active = self.window_is_active;
+        let cursor_blink = self.app_settings.terminal.cursor_blink;
+        let dirty = self.pane_entity(role).update(cx, |pane, _| {
+            if pane.should_blink_cursor(window_is_active, cursor_blink) {
+                match pane.cursor_blink_next_toggle_ms {
+                    Some(deadline) if now_ms >= deadline => {
+                        pane.cursor_blink_visible = !pane.cursor_blink_visible;
+                        pane.cursor_blink_next_toggle_ms =
+                            Some(now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
+                        true
+                    }
+                    None => {
+                        pane.cursor_blink_next_toggle_ms =
+                            Some(now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
+                        false
+                    }
+                    Some(_) => false,
+                }
+            } else {
+                pane.cursor_blink_next_toggle_ms = None;
+                if !pane.cursor_blink_visible {
+                    pane.cursor_blink_visible = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        });
+        if dirty {
+            role.dirty_mask()
+        } else {
+            PanelDirtyMask::NONE
+        }
     }
 
     /// Returns `true` when the Right Context Drawer is completely hidden (`0 px`).
@@ -3292,7 +3401,7 @@ impl CockpitShell {
     }
 
     /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, ambient bar frames, sidebar breathing, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, cursor blink, or idle heartbeat.
-    fn compute_next_deadline_ms(&self, now_ms: u64) -> u64 {
+    fn compute_next_deadline_ms(&self, now_ms: u64, cx: &App) -> u64 {
         let buddy_deadline = self.buddies.next_frame_deadline_ms_with_kanban(
             self.runtime.controller(),
             self.window_is_active,
@@ -3394,14 +3503,11 @@ impl CockpitShell {
         } else {
             with_speak
         };
-        let with_cursor_blink = if self.should_blink_cursor() {
-            let blink_deadline = self
-                .cursor_blink_next_toggle_ms
-                .unwrap_or_else(|| now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
-            with_breathing.min(blink_deadline)
-        } else {
-            with_breathing
-        };
+        let with_cursor_blink = self
+            .next_cursor_blink_deadline_ms(now_ms, cx)
+            .map_or(with_breathing, |blink_deadline| {
+                with_breathing.min(blink_deadline)
+            });
         let with_adopted_pid = if self.has_pid_tracked_adopted_session() {
             let pid_deadline = self
                 .adopted_pid_check_next_ms
@@ -3509,9 +3615,9 @@ impl CockpitShell {
     }
 
     /// Re-arms `deadline_timer_task` only when a newly active timer deadline precedes the currently scheduled wakeup.
-    fn reschedule_deadline_timer_if_sooner(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reschedule_deadline_timer_if_sooner(&mut self, cx: &mut Context<Self>) {
         let now_ms = self.elapsed_ms();
-        let desired_deadline = self.compute_next_deadline_ms(now_ms);
+        let desired_deadline = self.compute_next_deadline_ms(now_ms, cx);
         if self
             .scheduled_deadline_ms
             .is_none_or(|scheduled| desired_deadline < scheduled)
@@ -3523,7 +3629,7 @@ impl CockpitShell {
     /// Recomputes and arms `deadline_timer_task` for the exact next due deadline.
     fn reschedule_deadline_timer(&mut self, cx: &mut Context<Self>) {
         let now_ms = self.elapsed_ms();
-        let desired_deadline = self.compute_next_deadline_ms(now_ms);
+        let desired_deadline = self.compute_next_deadline_ms(now_ms, cx);
         self.arm_deadline_timer(now_ms, desired_deadline, cx);
     }
 
@@ -3654,27 +3760,16 @@ impl CockpitShell {
             tick_inputs.tickets_status_tick_changed = true;
         }
 
-        if self.should_blink_cursor() {
-            match self.cursor_blink_next_toggle_ms {
-                Some(deadline) if now_ms >= deadline => {
-                    self.cursor_blink_visible = !self.cursor_blink_visible;
-                    self.cursor_blink_next_toggle_ms =
-                        Some(now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
-                    dirty_mask = dirty_mask.union(PanelDirtyMask::TERMINAL);
-                }
-                None => {
-                    self.cursor_blink_next_toggle_ms =
-                        Some(now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
-                }
-                Some(_) => {}
-            }
-        } else {
-            self.cursor_blink_next_toggle_ms = None;
-            if !self.cursor_blink_visible {
-                self.cursor_blink_visible = true;
-                dirty_mask = dirty_mask.union(PanelDirtyMask::TERMINAL);
-            }
-        }
+        dirty_mask = dirty_mask.union(self.tick_pane_cursor_blink(
+            TerminalPaneRole::Center,
+            now_ms,
+            cx,
+        ));
+        dirty_mask = dirty_mask.union(self.tick_pane_cursor_blink(
+            TerminalPaneRole::Helper,
+            now_ms,
+            cx,
+        ));
 
         if self.predictive_echo.expire_due(now_ms) {
             dirty_mask = dirty_mask.union(PanelDirtyMask::TERMINAL);
@@ -3924,13 +4019,17 @@ impl CockpitShell {
         if let Err(err) = self.runtime.focus_session(session_id) {
             eprintln!("owo-mux failed to focus reattached remote session {session_id}: {err}");
         }
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         if !is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient)
             && self.ambient_sliver.clear_preview()
         {
             self.notify_panels(PanelDirtyMask::AMBIENT, cx);
         }
-        self.last_terminal_pointer_position = None;
+        self.center_terminal_pane.update(cx, |pane, _| {
+            pane.last_pointer_position = None;
+            pane.snapshot_dirty = true;
+            pane.scroll.reset();
+        });
         self.last_error = None;
         self.last_toasted_error = None;
         if let Some(active_id) = self.runtime.controller().active_session_id()
@@ -3938,8 +4037,6 @@ impl CockpitShell {
         {
             self.reschedule_deadline_timer(cx);
         }
-        self.snapshot_dirty = true;
-        self.scroll_pixel_remainder = 0.0;
         self.persist_sessions_now();
         self.sync_active_session_repo(cx);
         self.sync_tickets_to_controller();
@@ -4036,7 +4133,7 @@ impl CockpitShell {
     }
 
     /// Returns monotonic milliseconds elapsed since shell creation, saturating at `u64::MAX`.
-    fn elapsed_ms(&self) -> u64 {
+    pub(crate) fn elapsed_ms(&self) -> u64 {
         // Clamp monotonic uptime to u64::MAX (~584 million years) so elapsed timestamps never fail.
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -4463,7 +4560,7 @@ impl CockpitShell {
         self.right_drawer_resize.reset_all();
         self.artifact_panel.invalidate_bounds();
         self.sync_right_drawer_side_effects(cx);
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         self.persist_sessions_now();
         self.reschedule_deadline_timer(cx);
         self.last_error = None;
@@ -5359,7 +5456,7 @@ impl CockpitShell {
                         .colors
                         .with_attention_color(self.app_settings.attention_color)
                         .with_overrides(&overrides);
-                    *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+                    self.clear_all_shaped_row_caches(cx);
                     self.persist_asset_selections_now();
                     cx.notify();
                     let mut out = BTreeMap::new();
@@ -5422,7 +5519,7 @@ impl CockpitShell {
                             self.theme_preset,
                             self.app_settings.attention_color,
                         );
-                        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+                        self.clear_all_shaped_row_caches(cx);
                         self.persist_asset_selections_now();
                         reset_to_builtin = true;
                     }
@@ -5956,7 +6053,8 @@ impl CockpitShell {
                 }
                 if let Some(surface_target) = surface_target {
                     self.pending_terminal_focus = true;
-                    self.terminal_selection.clear();
+                    self.center_terminal_pane
+                        .update(cx, |pane, _| pane.selection.clear());
                     let active_id = match self.open_external_app_surface_target(
                         resolved_id,
                         surface_target,
@@ -6079,7 +6177,8 @@ impl CockpitShell {
                         .and_then(|ext| ext.surface.clone())
                     {
                         self.pending_terminal_focus = true;
-                        self.terminal_selection.clear();
+                        self.center_terminal_pane
+                            .update(cx, |pane, _| pane.selection.clear());
                         match self.open_external_app_surface_target(id, surface_target, None, cx) {
                             Ok(active_id) => {
                                 focused_id = Some(active_id);
@@ -6418,7 +6517,7 @@ impl CockpitShell {
                 match self.runtime.rename_session(session_id, title.clone()) {
                     Ok(()) => {
                         self.last_error = None;
-                        self.snapshot_dirty = true;
+                        self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
                         self.persist_sessions_now();
                         self.sync_owod_live_state(self.elapsed_ms());
                         let mut out = BTreeMap::new();
@@ -6469,10 +6568,12 @@ impl CockpitShell {
                 ) {
                     Ok(payload) => {
                         self.last_error = None;
-                        self.snapshot_dirty = true;
-                        if target_was_active {
-                            self.terminal_selection.clear();
-                        }
+                        self.center_terminal_pane.update(cx, |pane, _| {
+                            pane.snapshot_dirty = true;
+                            if target_was_active {
+                                pane.selection.clear();
+                            }
+                        });
                         (Ok(payload), true)
                     }
                     Err(err) => (Err(err), false),
@@ -6861,8 +6962,10 @@ impl CockpitShell {
         self.sync_active_session_repo(cx);
         self.sync_tickets_to_controller();
         self.last_error = None;
-        self.snapshot_dirty = true;
-        self.scroll_pixel_remainder = 0.0;
+        self.center_terminal_pane.update(cx, |pane, _| {
+            pane.snapshot_dirty = true;
+            pane.scroll.reset();
+        });
         self.pending_terminal_focus = true;
         self.user_switched_session = true;
         self.persist_sessions_now();
@@ -7131,10 +7234,6 @@ impl CockpitShell {
         )?;
         finalize_docked_helper_spawn(&mut self.runtime, session_id, profile_id, previous_active);
         self.sync_helper_session_ids();
-        self.helper_cached_snapshot = None;
-        self.helper_snapshot_dirty = true;
-        self.helper_viewport_size = None;
-        self.helper_scroll_pixel_remainder = 0.0;
         self.persist_sessions_now();
         Ok(session_id)
     }
@@ -7151,20 +7250,21 @@ impl CockpitShell {
         } else {
             match self.spawn_docked_helper_session_inner() {
                 Ok(session_id) => {
+                    self.helper_terminal_pane
+                        .update(cx, |pane, _| pane.reset_for_session_change());
                     self.last_error = None;
                     session_id
                 }
                 Err(err) => {
-                    let _ = blur_docked_helper_pane(&mut self.helper_pane_focused);
+                    self.focus_center_terminal(window, cx);
                     self.last_error = Some(err.to_string());
                     cx.notify();
                     return None;
                 }
             }
         };
-        self.helper_pane_focused = true;
-        self.focus_handle.focus(window);
-        self.sync_terminal_drop_bridge_acceptance();
+        self.focus_docked_helper_pane(window, cx);
+        self.sync_terminal_drop_bridge_acceptance(cx);
         self.notify_panels(
             PanelDirtyMask::RIGHT_DRAWER
                 .union(PanelDirtyMask::TERMINAL)
@@ -7189,29 +7289,30 @@ impl CockpitShell {
                 eprintln!("owo-mux failed to close previous OwO Helper session: {err}");
             }
         }
-        self.helper_cached_snapshot = None;
-        self.helper_snapshot_dirty = true;
-        self.helper_viewport_size = None;
-        self.helper_scroll_pixel_remainder = 0.0;
+        self.helper_terminal_pane.update(cx, |pane, _| {
+            pane.reset_for_session_change();
+            pane.selection.clear();
+        });
         let _ = self.ensure_docked_helper_session(window, cx);
     }
 
-    /// Routes keyboard focus into the docked Right Panel OwO Helper PTY without stealing center-stage selection.
+    /// Routes keyboard focus into the docked Right Panel OwO Helper PTY via its native GPUI `FocusHandle`
+    /// without stealing center-stage selection.
     pub(crate) fn focus_docked_helper_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.runtime.controller().helper_session_id().is_none() {
-            let dirty_mask = blur_docked_helper_pane(&mut self.helper_pane_focused);
-            self.notify_panels(dirty_mask, cx);
+        if !self.is_docked_helper_visible()
+            || self.runtime.controller().helper_session_id().is_none()
+        {
+            self.focus_center_terminal(window, cx);
             return;
         }
-        let changed = !self.helper_pane_focused;
-        self.helper_pane_focused = true;
-        self.focus_handle.focus(window);
-        if changed {
-            self.notify_panels(
-                PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::TERMINAL),
-                cx,
-            );
-        }
+        self.helper_terminal_pane
+            .read(cx)
+            .focus_handle()
+            .focus(window);
+        self.notify_panels(
+            PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::TERMINAL),
+            cx,
+        );
     }
 
     /// Returns `true` when the Right Drawer is open and showing the docked `Helper` tile.
@@ -7221,121 +7322,6 @@ impl CockpitShell {
             .active_right_drawer_tab()
             .is_some()
             && self.active_context_override == Some(ContextPluginId::Helper)
-    }
-
-    /// Returns `true` when keyboard input should route to the docked Right Panel Helper PTY.
-    pub(crate) fn is_docked_helper_focused(&self) -> bool {
-        self.helper_pane_focused
-            && self.is_docked_helper_visible()
-            && self.runtime.controller().helper_session_id().is_some()
-    }
-
-    /// Resizes the docked Helper PTY to `bounds` when dimensions changed and returns its cached snapshot.
-    pub(crate) fn resize_and_snapshot_helper(
-        &mut self,
-        bounds: Bounds<gpui::Pixels>,
-        cell_width_px: f32,
-        _cx: &mut Context<Self>,
-    ) -> (Option<SessionId>, Option<Arc<TerminalSnapshot>>) {
-        self.terminal_drop_bridge
-            .set_helper_bounds(macos_window::StageLocalBounds {
-                x: f32::from(bounds.origin.x),
-                y: f32::from(bounds.origin.y),
-                width: f32::from(bounds.size.width),
-                height: f32::from(bounds.size.height),
-            });
-        self.sync_terminal_drop_bridge_acceptance();
-        let Some(helper_id) = self.runtime.controller().helper_session_id() else {
-            self.helper_cached_snapshot = None;
-            self.helper_snapshot_dirty = false;
-            self.helper_scroll_pixel_remainder = 0.0;
-            return (None, None);
-        };
-        let line_height_px = self.active_terminal_line_height_px();
-        let padding_x_px = f32::from(clamp_terminal_padding_px(
-            self.app_settings.terminal.padding_x_px,
-        ));
-        let padding_y_px = f32::from(clamp_terminal_padding_px(
-            self.app_settings.terminal.padding_y_px,
-        ));
-        self.helper_terminal_selection.update_geometry_with_padding(
-            bounds,
-            cell_width_px,
-            line_height_px,
-            padding_x_px,
-            padding_y_px,
-        );
-        let width_px = f32::from(bounds.size.width);
-        let height_px = f32::from(bounds.size.height);
-        let min_usable_width = padding_x_px * 2.0 + 1.0;
-        let min_usable_height = padding_y_px * 2.0 + 1.0;
-        if width_px >= min_usable_width && height_px >= min_usable_height {
-            let target_size = compute_terminal_size_from_pixels_with_padding(
-                width_px,
-                height_px,
-                cell_width_px,
-                line_height_px,
-                padding_x_px,
-                padding_y_px,
-            );
-            if self.helper_viewport_size != Some(target_size) {
-                self.runtime.set_timestamp_ms(self.elapsed_ms());
-                match self.runtime.resize_session(helper_id, target_size) {
-                    Ok(()) => {
-                        self.helper_viewport_size = Some(target_size);
-                        self.helper_snapshot_dirty = true;
-                    }
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                    }
-                }
-            }
-        }
-        if self.helper_snapshot_dirty || self.helper_cached_snapshot.is_none() {
-            match self.runtime.snapshot_session_shared(helper_id) {
-                Ok(snapshot) => {
-                    self.helper_cached_snapshot = snapshot;
-                    self.helper_snapshot_dirty = false;
-                }
-                Err(err) => {
-                    self.last_error = Some(err.to_string());
-                    self.helper_cached_snapshot = None;
-                }
-            }
-        }
-        (Some(helper_id), self.helper_cached_snapshot.clone())
-    }
-
-    /// Handles trackpad/mouse wheel scrolling inside the docked Right Panel Helper PTY.
-    pub(crate) fn handle_helper_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        cx: &mut Context<Self>,
-    ) {
-        let line_height_px = self.active_terminal_line_height_px();
-        let scroll_multiplier = f32::from(clamp_mouse_scroll_multiplier(
-            self.app_settings.terminal.mouse_scroll_multiplier,
-        ));
-        match dispatch_helper_scroll_wheel(
-            &mut self.runtime,
-            event,
-            &mut self.helper_scroll_pixel_remainder,
-            &self.helper_terminal_selection,
-            self.helper_cached_snapshot.as_deref(),
-            scroll_multiplier,
-            line_height_px,
-        ) {
-            Ok(true) => {
-                self.last_error = None;
-                self.helper_snapshot_dirty = true;
-                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
-            }
-            Ok(false) => {}
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                cx.notify();
-            }
-        }
     }
 
     /// Synchronizes the shared `helper_session_ids` set read by `control.sock` `LOCAL_PEERPID` peer classification.
@@ -7384,17 +7370,19 @@ impl CockpitShell {
                     self.next_session_label_number = next_number;
                 }
                 self.last_error = None;
-                self.snapshot_dirty = true;
-                self.scroll_pixel_remainder = 0.0;
+                self.center_terminal_pane.update(cx, |pane, _| {
+                    pane.snapshot_dirty = true;
+                    pane.scroll.reset();
+                });
                 self.user_switched_session = true;
                 self.persist_sessions_now();
                 self.sync_stage_rect_sessions();
                 self.sync_active_session_repo(cx);
                 self.sync_system_monitor_poll_lifecycle(cx);
                 self.sync_terminal_bridge(self.elapsed_ms());
-                self.sync_center_stage_to_active_session();
+                self.sync_center_stage_to_active_session(cx);
                 if let Some(window) = window {
-                    self.focus_handle.focus(window);
+                    self.focus_center_terminal(window, cx);
                 } else {
                     self.pending_terminal_focus = true;
                     self.notify_panels(
@@ -7421,7 +7409,8 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> Result<(), ControlError> {
         self.pending_terminal_focus = true;
-        self.terminal_selection.clear();
+        self.center_terminal_pane
+            .update(cx, |pane, _| pane.selection.clear());
         let action = resolve_focus_activation_action(self.runtime.controller(), activate);
         self.finish_session_focus_change(
             active_changed,
@@ -7524,13 +7513,15 @@ impl CockpitShell {
             if self.toasts.dismiss_for_session(session_id) {
                 self.reschedule_deadline_timer(cx);
             }
-            self.snapshot_dirty = true;
-            self.scroll_pixel_remainder = 0.0;
-            if was_active {
-                self.terminal_selection.clear();
-            }
+            self.center_terminal_pane.update(cx, |pane, _| {
+                pane.snapshot_dirty = true;
+                pane.scroll.reset();
+                if was_active {
+                    pane.selection.clear();
+                }
+            });
             self.user_switched_session = true;
-            self.sync_center_stage_to_active_session();
+            self.sync_center_stage_to_active_session(cx);
             self.persist_sessions_now();
             self.sync_stage_rect_sessions();
             self.sync_active_session_repo(cx);
@@ -7574,14 +7565,15 @@ impl CockpitShell {
     }
 
     /// Dismisses transient popovers, context menus, active Sidebar drags, and inline rename state across the cockpit (`RULE-027`).
-    fn dismiss_transient_overlays(&mut self) {
+    fn dismiss_transient_overlays(&mut self, cx: &mut Context<Self>) {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
         self.sidebar_drag = None;
         self.close_button_hold = None;
-        self.terminal_selection.dismiss_context_menu();
-        self.hovered_terminal_link = None;
+        let _ = self.dismiss_all_terminal_context_menus(cx);
+        self.clear_pane_hovered_link(TerminalPaneRole::Center, false, cx);
+        self.clear_pane_hovered_link(TerminalPaneRole::Helper, false, cx);
         self.tickets.dismiss_runbook_popover();
         self.dismiss_artifact_hover_preview_internal();
     }
@@ -7788,13 +7780,12 @@ impl CockpitShell {
         activate_external_app: bool,
         cx: &mut Context<Self>,
     ) {
-        self.helper_pane_focused = false;
         self.last_error = None;
         self.last_toasted_error = None;
         let was_terminal = self.center_webview.is_terminal();
         let artifact_closed = self.center_webview.active_view().artifact_path().is_some()
             && self.center_webview.show_terminal();
-        self.sync_center_stage_to_active_session();
+        self.sync_center_stage_to_active_session(cx);
         if artifact_closed || !was_terminal || !self.center_webview.is_terminal() {
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
@@ -7803,22 +7794,24 @@ impl CockpitShell {
                 cx,
             );
         }
-        self.dismiss_transient_overlays();
-        self.sync_terminal_drop_bridge_acceptance();
+        self.dismiss_transient_overlays(cx);
+        self.sync_terminal_drop_bridge_acceptance(cx);
         if active_changed
             && !is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient)
             && self.ambient_sliver.clear_preview()
         {
             self.notify_panels(PanelDirtyMask::AMBIENT, cx);
         }
-        self.last_terminal_pointer_position = None;
+        self.center_terminal_pane.update(cx, |pane, _| {
+            pane.last_pointer_position = None;
+            pane.snapshot_dirty = true;
+            pane.scroll.reset();
+        });
         if let Some(active_id) = self.runtime.controller().active_session_id()
             && self.toasts.dismiss_for_session(active_id)
         {
             self.reschedule_deadline_timer(cx);
         }
-        self.snapshot_dirty = true;
-        self.scroll_pixel_remainder = 0.0;
         self.user_switched_session = true;
         if active_changed {
             self.persist_sessions_now();
@@ -7928,20 +7921,19 @@ impl CockpitShell {
     }
 
     /// Synchronizes `TerminalDropBridge` acceptance flags for center terminal and docked helper drops.
-    fn sync_terminal_drop_bridge_acceptance(&self) {
+    pub(crate) fn sync_terminal_drop_bridge_acceptance(&self, cx: &App) {
         let controller = self.runtime.controller();
-        let active_session_id = controller.active_session_id();
         sync_drop_bridge_acceptance(
             &self.terminal_drop_bridge,
             controller,
             self.center_webview.is_terminal(),
             self.is_docked_helper_visible(),
-            self.has_open_overlay(active_session_id),
+            self.has_open_overlay(cx),
         );
     }
 
     /// Records the center stage's GPUI window-local bounds into `stage_rect_hub` and `terminal_drop_bridge`.
-    fn record_stage_local_bounds(&self, bounds: Bounds<Pixels>) {
+    pub(crate) fn record_stage_local_bounds(&self, bounds: Bounds<Pixels>, cx: &App) {
         let local_bounds = macos_window::StageLocalBounds {
             x: f32::from(bounds.origin.x),
             y: f32::from(bounds.origin.y),
@@ -7950,7 +7942,7 @@ impl CockpitShell {
         };
         self.stage_rect_hub.update_stage_local_bounds(local_bounds);
         self.terminal_drop_bridge.set_terminal_bounds(local_bounds);
-        self.sync_terminal_drop_bridge_acceptance();
+        self.sync_terminal_drop_bridge_acceptance(cx);
     }
 
     /// Safely activates/raises the external macOS application paired with `session_id` (no-op in `sim_mode`).
@@ -8194,7 +8186,7 @@ impl CockpitShell {
             && let Some(drag) =
                 SessionDragReorderState::begin_folder(folder_id, source_index, press_y_px)
         {
-            self.dismiss_transient_overlays();
+            self.dismiss_transient_overlays(cx);
             self.sidebar_drag = Some(drag);
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
@@ -8227,7 +8219,7 @@ impl CockpitShell {
             cx.notify();
             return;
         }
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         self.sidebar_rename = Some(InlineSidebarRename::for_session(session_id, &current_title));
         self.focus_handle.focus(window);
         cx.notify();
@@ -8255,7 +8247,7 @@ impl CockpitShell {
             cx.notify();
             return;
         }
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         self.sidebar_rename = Some(InlineSidebarRename::for_folder(folder_id, &current_name));
         self.focus_handle.focus(window);
         cx.notify();
@@ -8267,7 +8259,7 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         match self.runtime.create_folder(DEFAULT_NEW_FOLDER_NAME) {
             Ok(folder) => {
                 self.last_error = None;
@@ -8292,7 +8284,7 @@ impl CockpitShell {
         if self.runtime.controller().session(session_id).is_none() {
             return;
         }
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         match self.runtime.create_folder(DEFAULT_NEW_FOLDER_NAME) {
             Ok(folder) => {
                 if let Err(err) = self
@@ -8317,7 +8309,7 @@ impl CockpitShell {
 
     /// Toggles the collapsed state of `folder_id` and persists `sessions.json`.
     pub(crate) fn toggle_folder_collapsed(&mut self, folder_id: &str, cx: &mut Context<Self>) {
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         match self.runtime.toggle_folder_collapsed(folder_id) {
             Ok(_) => {
                 self.last_error = None;
@@ -8337,7 +8329,7 @@ impl CockpitShell {
         folder_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         match self.runtime.set_session_folder(session_id, folder_id) {
             Ok(changed) => {
                 let expanded_changed = if let Some(target_folder_id) = folder_id {
@@ -8366,7 +8358,7 @@ impl CockpitShell {
 
     /// Deletes `folder_id` and moves all child Sessions back to root without closing any Session, then persists `sessions.json`.
     pub(crate) fn ungroup_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) {
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         match self.runtime.delete_folder(folder_id) {
             Ok(_) => {
                 self.last_error = None;
@@ -8415,7 +8407,7 @@ impl CockpitShell {
         if !target_valid {
             return;
         }
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         self.sidebar_context_menu = Some((target, position));
         self.focus_handle.focus(window);
         cx.notify();
@@ -8440,8 +8432,9 @@ impl CockpitShell {
         self.sidebar_context_menu = None;
         self.sidebar_drag = None;
         self.close_button_hold = None;
-        self.terminal_selection.dismiss_context_menu();
-        self.hovered_terminal_link = None;
+        let _ = self.dismiss_all_terminal_context_menus(cx);
+        self.clear_pane_hovered_link(TerminalPaneRole::Center, false, cx);
+        self.clear_pane_hovered_link(TerminalPaneRole::Helper, false, cx);
         self.tickets.dismiss_runbook_popover();
         self.dismiss_artifact_hover_preview_internal();
         let initial_pack = active_builtin_icon_for_session(
@@ -9065,7 +9058,7 @@ impl CockpitShell {
                         Err(err) => return (Err(err), false),
                     };
                     self.close_full_window_modals_immediately(cx);
-                    self.dismiss_transient_overlays();
+                    self.dismiss_transient_overlays(cx);
                     let row_index = self
                         .runtime
                         .controller()
@@ -9223,7 +9216,7 @@ impl CockpitShell {
                     self.close_button_hold = None;
                     self.sidebar_context_menu = None;
                     self.buddy_picker = None;
-                    self.terminal_selection.dismiss_context_menu();
+                    let _ = self.dismiss_all_terminal_context_menus(cx);
                     self.dismiss_artifact_hover_preview_internal();
                     if !self.tickets.open_runbook_popover(
                         &record,
@@ -9291,7 +9284,7 @@ impl CockpitShell {
                     return (Err(ControlError::Core(err)), false);
                 }
                 self.active_context_override = None;
-                let _ = blur_docked_helper_pane(&mut self.helper_pane_focused);
+                self.pending_terminal_focus = true;
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
                 if tab == RightDrawerTab::Transcripts && self.should_probe_speak_bridge() {
@@ -9333,16 +9326,50 @@ impl CockpitShell {
     }
 
     /// Returns the active terminal row line height in logical pixels derived from `font_size_px` and `line_height_percent`.
-    fn active_terminal_line_height_px(&self) -> f32 {
+    pub(crate) fn active_terminal_line_height_px(&self) -> f32 {
         self.app_settings.terminal.effective_line_height_px()
     }
 
-    /// Builds the live per-frame `TerminalRenderConfig` reflecting `app_settings.terminal` and blink phase.
-    pub(crate) fn active_terminal_render_config(&self) -> TerminalRenderConfig {
+    /// Builds the live per-frame `TerminalRenderConfig` reflecting `app_settings.terminal` and `cursor_blink_visible`.
+    pub(crate) fn terminal_render_config(&self, cursor_blink_visible: bool) -> TerminalRenderConfig {
         TerminalRenderConfig::from_terminal_settings(
             &self.app_settings.terminal,
-            self.cursor_blink_visible,
+            cursor_blink_visible,
         )
+    }
+
+    /// Builds lightweight read-only rendering props for `role` during `TerminalPane::render`.
+    pub(crate) fn terminal_pane_render_props(
+        &self,
+        role: TerminalPaneRole,
+        cursor_blink_visible: bool,
+    ) -> TerminalPaneRenderProps {
+        let colors = self.theme_colors;
+        let render_config = self.terminal_render_config(cursor_blink_visible);
+        let effective_terminal_bg = self.app_settings.terminal.to_vt_config(&colors).default_bg;
+        let active_error_banner = (role == TerminalPaneRole::Center)
+            .then(|| {
+                self.runtime
+                    .controller()
+                    .active_session_id()
+                    .and_then(|id| self.runtime.controller().session(id))
+                    .and_then(build_terminal_error_banner_spec)
+            })
+            .flatten()
+            .is_some();
+        let has_open_overlay = self.has_open_modal_overlay()
+            || self.sidebar_context_menu.is_some()
+            || self.buddy_picker.is_some()
+            || self.tickets.has_open_runbook_popover();
+        TerminalPaneRenderProps {
+            colors,
+            render_config,
+            effective_terminal_bg,
+            mouse_hidden_while_typing: self.mouse_hidden_while_typing,
+            ambient_top_inset: self.ambient_sliver.is_visible() && !active_error_banner,
+            native_drag_hover: self.native_drag_hover_target == Some(role.drop_target()),
+            has_open_overlay,
+        }
     }
 
     /// Pushes the resolved `TerminalVtConfig` and `macos_option_as_alt` live into every active terminal backend.
@@ -9369,28 +9396,26 @@ impl CockpitShell {
             before.font_family != after.font_family || before.font_size_px != after.font_size_px;
 
         self.sync_terminal_vt_config();
-        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
-        self.cached_snapshot = None;
-        self.snapshot_dirty = true;
+        self.clear_all_shaped_row_caches(cx);
+        self.invalidate_all_pane_snapshots(cx);
 
         if font_metrics_changed {
             self.cached_cell_width = None;
         }
         if layout_changed {
-            self.terminal_selection.clear();
-            self.terminal_selection.dismiss_context_menu();
-            self.scroll_pixel_remainder = 0.0;
-            if let Some(bounds) = self.terminal_selection.canvas_bounds()
-                && let Some((_, _, _, cached_width)) = self.cached_cell_width
-            {
-                let _ = self.resize_and_snapshot(bounds, f32::from(cached_width), cx);
+            for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+                self.pane_entity(role).update(cx, |pane, _| {
+                    pane.selection.clear();
+                    pane.selection.dismiss_context_menu();
+                    pane.scroll.reset();
+                });
             }
         }
         if !self.app_settings.terminal.mouse_hide_while_typing {
             self.mouse_hidden_while_typing = false;
         }
         let now_ms = self.elapsed_ms();
-        self.reset_cursor_blink_solid(now_ms);
+        self.reset_focused_pane_cursor_blink_solid(now_ms, cx);
         self.reschedule_deadline_timer(cx);
         self.persist_settings_now();
         cx.notify();
@@ -9441,18 +9466,22 @@ impl CockpitShell {
         self.app_settings.terminal_font_size_px = clamped;
         self.app_settings.terminal.font_size_px = clamped;
         self.cached_cell_width = None;
-        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
-        self.terminal_selection.clear();
-        self.terminal_selection.dismiss_context_menu();
-        self.scroll_pixel_remainder = 0.0;
-        self.cached_snapshot = None;
-        self.snapshot_dirty = true;
+        self.clear_all_shaped_row_caches(cx);
+        for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+            self.pane_entity(role).update(cx, |pane, _| {
+                pane.selection.clear();
+                pane.selection.dismiss_context_menu();
+                pane.scroll.reset();
+                pane.invalidate_snapshot();
+            });
+        }
 
-        if let Some(window) = window
-            && let Some(bounds) = self.terminal_selection.canvas_bounds()
-        {
-            let cell_width = self.cached_or_measure_cell_width(window);
-            let _ = self.resize_and_snapshot(bounds, f32::from(cell_width), cx);
+        if let Some(window) = window {
+            for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+                if let Some(bounds) = self.pane_entity(role).read(cx).selection.canvas_bounds() {
+                    let _ = self.prepaint_terminal_pane(role, bounds, window, cx);
+                }
+            }
         }
 
         self.persist_settings_now();
@@ -9499,11 +9528,14 @@ impl CockpitShell {
     /// (`SIGWINCH` bounce + tmux resync with redraw suppression), bypasses `agy` usage cooldown to probe fresh
     /// plan usage, `agy` `transcript.jsonl` context %, and System Monitor metrics, and syncs Tickets.
     pub(crate) fn refresh_all_and_redraw_terminal(&mut self, cx: &mut Context<Self>) {
-        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
-        self.terminal_selection.clear();
-        self.terminal_selection.dismiss_context_menu();
-        self.cached_snapshot = None;
-        self.snapshot_dirty = true;
+        self.clear_all_shaped_row_caches(cx);
+        for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+            self.pane_entity(role).update(cx, |pane, _| {
+                pane.selection.clear();
+                pane.selection.dismiss_context_menu();
+                pane.invalidate_snapshot();
+            });
+        }
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         let mut tracking_changed = false;
         match self.runtime.force_refresh_all_session_tracking() {
@@ -9932,9 +9964,8 @@ impl CockpitShell {
             self.center_webview.set_theme(next_colors);
             self.push_built_in_webview_snapshot_if_active(true);
             self.sync_terminal_vt_config();
-            self.cached_snapshot = None;
-            self.snapshot_dirty = true;
-            *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+            self.invalidate_all_pane_snapshots(cx);
+            self.clear_all_shaped_row_caches(cx);
             if attention_changed {
                 self.persist_settings_now();
             }
@@ -9962,9 +9993,8 @@ impl CockpitShell {
                 self.theme_colors = next_colors;
                 self.center_webview.set_theme(next_colors);
                 self.sync_terminal_vt_config();
-                self.cached_snapshot = None;
-                self.snapshot_dirty = true;
-                *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+                self.invalidate_all_pane_snapshots(cx);
+                self.clear_all_shaped_row_caches(cx);
                 self.persist_asset_selections_now();
                 cx.notify();
                 return true;
@@ -9978,9 +10008,8 @@ impl CockpitShell {
         self.app_settings.theme_preset = transition.preset;
         self.app_settings.attention_color = transition.attention_color;
         self.sync_terminal_vt_config();
-        self.cached_snapshot = None;
-        self.snapshot_dirty = true;
-        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+        self.invalidate_all_pane_snapshots(cx);
+        self.clear_all_shaped_row_caches(cx);
         if transition.settings_changed {
             self.persist_settings_now();
         }
@@ -10006,9 +10035,8 @@ impl CockpitShell {
         self.custom_palette_id = Some(palette_id.to_string());
         self.theme_colors = next_colors;
         self.sync_terminal_vt_config();
-        self.cached_snapshot = None;
-        self.snapshot_dirty = true;
-        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+        self.invalidate_all_pane_snapshots(cx);
+        self.clear_all_shaped_row_caches(cx);
         self.persist_asset_selections_now();
         cx.notify();
     }
@@ -10095,7 +10123,7 @@ impl CockpitShell {
         }
         if self.set_sidebar_mode(target_sidebar_mode, cx) {
             self.app_settings.default_sidebar_mode = mode;
-            self.terminal_selection.dismiss_context_menu();
+            let _ = self.dismiss_all_terminal_context_menus(cx);
             self.persist_settings_now();
         }
         cx.notify();
@@ -11127,7 +11155,7 @@ impl CockpitShell {
                 match self.runtime.send_raw_input(session_id, command.as_bytes()) {
                     Ok(()) => {
                         self.last_error = None;
-                        self.snapshot_dirty = true;
+                        self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
                         self.focus_session_by_id(session_id, window, cx);
                     }
                     Err(err) => {
@@ -11315,9 +11343,11 @@ impl CockpitShell {
             .controller
             .prune_closed_sessions(self.runtime.controller().sessions());
         if !detached_session_ids.is_empty() {
-            self.dismiss_transient_overlays();
-            self.terminal_selection.clear();
-            self.scroll_pixel_remainder = 0.0;
+            self.dismiss_transient_overlays(cx);
+            self.center_terminal_pane.update(cx, |pane, _| {
+                pane.selection.clear();
+                pane.scroll.reset();
+            });
         }
 
         let fallback_target = self
@@ -11359,8 +11389,7 @@ impl CockpitShell {
             }
         }
 
-        self.cached_snapshot = None;
-        self.snapshot_dirty = true;
+        self.invalidate_pane_snapshot(TerminalPaneRole::Center, cx);
     }
 
     /// Synchronizes live preferences and enqueues `self.app_settings` for atomic persistence to `settings.json` (`0o600`) on the coalescing E-core writer.
@@ -11580,7 +11609,7 @@ impl CockpitShell {
         self.artifacts_was_visible = artifacts_visible;
         let right_drawer_hidden = controller.active_right_drawer_tab().is_none();
         self.sync_modal_webview_occlusion();
-        self.sync_terminal_drop_bridge_acceptance();
+        self.sync_terminal_drop_bridge_acceptance(cx);
         if right_drawer_hidden {
             self.dismiss_artifact_hover_preview_internal();
         }
@@ -11616,7 +11645,7 @@ impl CockpitShell {
         );
         self.sidebar_drag = None;
         self.close_button_hold = None;
-        self.terminal_selection.dismiss_context_menu();
+        let _ = self.dismiss_all_terminal_context_menus(cx);
         self.artifact_panel.invalidate_bounds();
         self.persist_sessions_now();
         self.reschedule_deadline_timer(cx);
@@ -11690,8 +11719,11 @@ impl CockpitShell {
         let Some(active_tab) = self.runtime.controller().active_right_drawer_tab() else {
             return;
         };
-        self.dismiss_transient_overlays();
-        self.terminal_selection.end_drag();
+        self.dismiss_transient_overlays(cx);
+        for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.selection.end_drag());
+        }
 
         if event.click_count >= 2 {
             self.right_drawer_resize.end_drag();
@@ -11728,7 +11760,7 @@ impl CockpitShell {
         match self.runtime.toggle_right_drawer() {
             Ok(active_tab) => {
                 if active_tab.is_none() {
-                    self.helper_pane_focused = false;
+                    self.focus_center_terminal(window, cx);
                 }
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
@@ -11948,7 +11980,7 @@ impl CockpitShell {
             }
         } else if mode == SpeakTabMode::Always {
             self.active_context_override = None;
-            let _ = blur_docked_helper_pane(&mut self.helper_pane_focused);
+            self.pending_terminal_focus = true;
             match self
                 .runtime
                 .select_right_drawer_tab(RightDrawerTab::Transcripts)
@@ -12456,7 +12488,7 @@ impl CockpitShell {
         }
         match execute_send_keys(&mut self.runtime, None, sanitized, &[], false, true) {
             Ok(_) => {
-                self.snapshot_dirty = true;
+                self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
                 self.push_toast(ToastRequest::new(ToastKind::Success, toast_title), cx);
             }
             Err(err) => {
@@ -12514,7 +12546,6 @@ impl CockpitShell {
                 if !self.registered_wasm_panels.contains_key(&panel_id) {
                     return;
                 }
-                self.helper_pane_focused = false;
                 self.active_context_override = Some(ContextPluginId::Wasm(panel_id));
                 if self
                     .runtime
@@ -12532,7 +12563,7 @@ impl CockpitShell {
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
                 self.sync_modal_webview_occlusion();
-                self.focus_handle.focus(window);
+                self.focus_center_terminal(window, cx);
                 cx.notify();
             }
         }
@@ -12546,7 +12577,6 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.active_context_override = None;
-        self.helper_pane_focused = false;
         let effective_tab =
             if tab == RightDrawerTab::Transcripts && !self.effective_speak_transcripts_enabled() {
                 RightDrawerTab::Tickets
@@ -12569,7 +12599,7 @@ impl CockpitShell {
                     self.reschedule_deadline_timer_if_sooner(cx);
                 }
                 if effective_tab != RightDrawerTab::Artifact {
-                    self.focus_handle.focus(window);
+                    self.focus_center_terminal(window, cx);
                 }
             }
             Err(err) => {
@@ -12582,12 +12612,11 @@ impl CockpitShell {
     /// Toggles the `Tickets` tab inside the unified right drawer (`Cmd+Shift+T`).
     pub(crate) fn toggle_tickets_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_context_override = None;
-        let _ = blur_docked_helper_pane(&mut self.helper_pane_focused);
         match self.runtime.toggle_panel(PanelSlot::Tickets) {
             Ok(_) => {
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
-                self.focus_handle.focus(window);
+                self.focus_center_terminal(window, cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -12671,11 +12700,13 @@ impl CockpitShell {
         }
 
         self.tickets.dispatch_notice = None;
-        self.snapshot_dirty = true;
-        self.terminal_selection.clear();
+        self.center_terminal_pane.update(cx, |pane, _| {
+            pane.snapshot_dirty = true;
+            pane.selection.clear();
+        });
         self.close_ticket_detail(window, cx);
         self.close_tickets_kanban(window, cx);
-        self.focus_handle.focus(window);
+        self.focus_center_terminal(window, cx);
         self.reschedule_deadline_timer_if_sooner(cx);
 
         cx.spawn(async move |this, cx| {
@@ -12697,7 +12728,7 @@ impl CockpitShell {
                 shell.runtime.set_timestamp_ms(shell.elapsed_ms());
                 match shell.runtime.send_raw_input(active_session_id, b"\r") {
                     Ok(()) => {
-                        shell.snapshot_dirty = true;
+                        shell.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
                         shell.reschedule_deadline_timer_if_sooner(cx);
                         cx.notify();
                     }
@@ -12765,7 +12796,7 @@ impl CockpitShell {
             self.focus_ticket_by_id(&ticket.id, window, cx);
             return;
         }
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         self.tickets
             .open_dispatch_launcher(ticket, self.runtime.controller());
         self.focus_handle.focus(window);
@@ -13678,7 +13709,7 @@ impl CockpitShell {
     /// Toggles the `Artifacts` tab inside the unified right drawer (`Cmd+Shift+A`).
     pub(crate) fn toggle_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_context_override = None;
-        let _ = blur_docked_helper_pane(&mut self.helper_pane_focused);
+        self.focus_center_terminal(window, cx);
         match self.runtime.toggle_panel(PanelSlot::Artifact) {
             Ok(visible) => {
                 self.sync_right_drawer_side_effects(cx);
@@ -15089,7 +15120,7 @@ impl CockpitShell {
     }
 
     /// Points Center Stage at the active Session's webview (or the Terminal), leaving an open artifact tab alone.
-    fn sync_center_stage_to_active_session(&mut self) {
+    fn sync_center_stage_to_active_session(&mut self, cx: &mut Context<Self>) {
         if self.center_webview.active_view().artifact_path().is_some() {
             return;
         }
@@ -15127,7 +15158,7 @@ impl CockpitShell {
                 self.center_webview.show_terminal();
             }
         }
-        self.snapshot_dirty = true;
+        self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
         self.sync_modal_webview_occlusion();
     }
 
@@ -15138,7 +15169,7 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         match target {
             SidebarMenuTarget::ActiveArtifact { path, title } => {
                 if let Err(err) = self.center_webview.open_local_artifact(path, title) {
@@ -15403,7 +15434,7 @@ impl CockpitShell {
                     }
                 });
             if reusable {
-                self.dismiss_transient_overlays();
+                self.dismiss_transient_overlays(cx);
                 self.center_webview.show_terminal();
                 let previous_active = self.runtime.controller().active_session_id();
                 self.runtime.set_timestamp_ms(self.elapsed_ms());
@@ -15466,7 +15497,7 @@ impl CockpitShell {
             self.runtime
                 .set_session_status_with_subtitle(session_id, SessionStatus::Running, None);
 
-        self.dismiss_transient_overlays();
+        self.dismiss_transient_overlays(cx);
         self.center_webview.show_terminal();
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
@@ -15595,7 +15626,7 @@ impl CockpitShell {
 
         if !created_folders.is_empty() || !created_sessions.is_empty() {
             self.last_error = None;
-            self.snapshot_dirty = true;
+            self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
             self.persist_sessions_now();
             self.sync_terminal_bridge(self.elapsed_ms());
             self.notify_panels(
@@ -15743,7 +15774,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if self.center_webview.show_terminal() {
-            self.snapshot_dirty = true;
+            self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
                     .union(PanelDirtyMask::TERMINAL)
@@ -15764,7 +15795,7 @@ impl CockpitShell {
         if let Some(session_id) = self.center_webview.active_view().webview_session_id() {
             self.close_session_by_id(session_id, window, cx);
         } else if self.center_webview.close_active_tab() {
-            self.snapshot_dirty = true;
+            self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
                     .union(PanelDirtyMask::TERMINAL)
@@ -15784,7 +15815,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if self.center_webview.close_tab(&target) {
-            self.snapshot_dirty = true;
+            self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
                     .union(PanelDirtyMask::TERMINAL)
@@ -16625,7 +16656,7 @@ impl CockpitShell {
         let next_visible = !self.ambient_sliver.is_visible();
         match self.set_ambient_visible(next_visible, cx) {
             Ok(()) => {
-                self.dismiss_transient_overlays();
+                self.dismiss_transient_overlays(cx);
                 self.focus_handle.focus(window);
             }
             Err(err) => {
@@ -16644,8 +16675,8 @@ impl CockpitShell {
         self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
         self.command_palette = None;
-        self.dismiss_transient_overlays();
-        self.terminal_selection.end_interaction();
+        self.dismiss_transient_overlays(cx);
+        self.end_all_pane_interactions(cx);
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
         }
@@ -16734,7 +16765,7 @@ impl CockpitShell {
     /// Returns the cached monospace cell advance width, re-measuring via CoreText only on scale-factor, font-size, or font-family changes.
     pub(crate) fn cached_or_measure_cell_width(&mut self, window: &mut Window) -> Pixels {
         let scale_bits = window.scale_factor().to_bits();
-        let render_config = self.active_terminal_render_config();
+        let render_config = self.terminal_render_config(true);
         let font_bits = render_config.sanitized_font_size_px().to_bits();
         let family_hash = render_config.font_family_hash();
         if let Some((cached_scale, cached_font, cached_family, width)) = self.cached_cell_width
@@ -16749,147 +16780,37 @@ impl CockpitShell {
         measured
     }
 
-    /// Resizes the active PTY viewport to `bounds` when non-degenerate and returns the latest shared `Arc<TerminalSnapshot>`.
-    fn resize_and_snapshot(
+    /// Extracts `role`'s active selection text, reading scrollback for rows no longer on screen, or `None` if nothing is selected.
+    fn selected_pane_text(
         &mut self,
-        bounds: Bounds<gpui::Pixels>,
-        cell_width_px: f32,
+        role: TerminalPaneRole,
         cx: &mut Context<Self>,
-    ) -> (
-        Option<SessionId>,
-        Option<Arc<TerminalSnapshot>>,
-        Option<owo_mux_core::TerminalSelection>,
-    ) {
-        self.record_stage_local_bounds(bounds);
-        let previous_error = self.last_error.clone();
-        let line_height_px = self.active_terminal_line_height_px();
-        let padding_x_px = f32::from(clamp_terminal_padding_px(
-            self.app_settings.terminal.padding_x_px,
-        ));
-        let padding_y_px = f32::from(clamp_terminal_padding_px(
-            self.app_settings.terminal.padding_y_px,
-        ));
-        self.terminal_selection.update_geometry_with_padding(
-            bounds,
-            cell_width_px,
-            line_height_px,
-            padding_x_px,
-            padding_y_px,
-        );
-        let width_px = f32::from(bounds.size.width);
-        let height_px = f32::from(bounds.size.height);
-        let mut needs_notify = false;
-
-        // Guard against transient 0x0 or minimized bounds so live PTYs are never crushed to 1x1.
-        let min_usable_width = padding_x_px * 2.0 + 1.0;
-        let min_usable_height = padding_y_px * 2.0 + 1.0;
-        if width_px >= min_usable_width && height_px >= min_usable_height {
-            let target_size = compute_terminal_size_from_pixels_with_padding(
-                width_px,
-                height_px,
-                cell_width_px,
-                line_height_px,
-                padding_x_px,
-                padding_y_px,
-            );
-            if self.runtime.controller().sessions().is_empty() {
-                self.cached_snapshot = None;
-                self.snapshot_dirty = false;
-                if self.terminal_selection.clear() {
-                    cx.notify();
-                }
-                return (None, None, None);
-            }
-            let previous_size = self.runtime.viewport_size();
-            self.runtime.set_timestamp_ms(self.elapsed_ms());
-            match self.runtime.resize_viewport(target_size) {
-                Ok(()) => {
-                    if target_size != previous_size {
-                        self.predictive_echo.rollback();
-                        let had_menu = self.terminal_selection.dismiss_context_menu();
-                        self.terminal_selection.clear();
-                        if had_menu {
-                            needs_notify = true;
-                        }
-                    }
-                    if self.cached_snapshot.as_ref().is_none_or(|snap| {
-                        snap.cols != target_size.cols() || snap.rows != target_size.rows()
-                    }) {
-                        self.snapshot_dirty = true;
-                    }
-                }
-                Err(err) => {
-                    self.last_error = Some(err.to_string());
-                }
-            }
-        }
-
-        if self.snapshot_dirty || self.cached_snapshot.is_none() {
-            self.cached_snapshot = None;
-            self.smooth_scroll_edge = self
-                .smooth_scroll_edge
-                .take()
-                .filter(|((above, _), _)| *above);
-            match self.runtime.active_snapshot_shared() {
-                Ok(snapshot) => {
-                    self.cached_snapshot = snapshot;
-                    self.snapshot_dirty = false;
-                }
-                Err(err) => {
-                    self.last_error = Some(err.to_string());
-                    self.cached_snapshot = None;
-                }
-            }
-            if self.should_blink_cursor() {
-                if self.cursor_blink_next_toggle_ms.is_none() {
-                    self.cursor_blink_next_toggle_ms = Some(
-                        self.elapsed_ms()
-                            .saturating_add(CURSOR_BLINK_HALF_PERIOD_MS),
-                    );
-                    self.reschedule_deadline_timer_if_sooner(cx);
-                }
-            } else {
-                self.cursor_blink_next_toggle_ms = None;
-                self.cursor_blink_visible = true;
-            }
-        }
-
-        if needs_notify || self.last_error != previous_error {
-            cx.notify();
-        }
-        let active_session_id = self.runtime.controller().active_session_id();
-        let active_selection = self.cached_snapshot.as_deref().and_then(|snapshot| {
-            self.terminal_selection
-                .clear_if_evicted(active_session_id, snapshot.scrollback);
-            self.terminal_selection
-                .selection_for(active_session_id, snapshot)
-        });
-        (
-            active_session_id,
-            self.cached_snapshot.clone(),
-            active_selection,
-        )
-    }
-
-    /// Extracts the active selection's text, reading scrollback for rows no longer on screen, or `None` if nothing is selected.
-    fn selected_terminal_text(&mut self) -> Result<Option<String>, CoreError> {
-        if !self.ensure_fresh_snapshot() {
+    ) -> Result<Option<String>, CoreError> {
+        if !self.ensure_fresh_pane_snapshot(role, cx) {
             return Err(CoreError::backend(
                 "terminal copy",
                 self.last_error.clone().unwrap_or_default(),
             ));
         }
-        let active_selection = self
-            .terminal_selection
-            .anchored_selection_for(self.runtime.controller().active_session_id());
-        let snapshot = self.cached_snapshot.clone();
+        let session_id = self.pane_session_id(role);
+        let (active_selection, snapshot) = {
+            let pane = self.pane_entity(role).read(cx);
+            (
+                pane.selection.anchored_selection_for(session_id),
+                pane.cached_snapshot.clone(),
+            )
+        };
         resolve_anchored_copy_text(snapshot.as_deref(), active_selection, |start, end| {
-            self.runtime.active_scrollback_text(start, end)
+            match role {
+                TerminalPaneRole::Center => self.runtime.active_scrollback_text(start, end),
+                // shortcut: CockpitRuntime only exposes active_scrollback_text; add session_scrollback_text when helper scroll-off copy is needed.
+                TerminalPaneRole::Helper => Ok(None),
+            }
         })
     }
 
     /// Writes `text` to the system clipboard when non-empty and clears any visible error banner.
-    fn copy_text_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn copy_text_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
         if !text.is_empty() {
             self.clipboard_writer.write(text);
             if self.last_error.take().is_some() {
@@ -16898,9 +16819,9 @@ impl CockpitShell {
         }
     }
 
-    /// Writes the active terminal selection (if any) to the system clipboard and clears `last_error`.
-    fn copy_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
-        match self.selected_terminal_text() {
+    /// Writes `role`'s active terminal selection (if any) to the system clipboard and clears `last_error`.
+    pub(crate) fn copy_selected_pane_text(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) {
+        match self.selected_pane_text(role, cx) {
             Ok(Some(text)) => self.copy_text_to_clipboard(text, cx),
             Ok(None) => {}
             Err(err) => {
@@ -16910,11 +16831,15 @@ impl CockpitShell {
         }
     }
 
-    /// Copies the active selection as markdown (#375): its source blocks from a bound local Claude pane's
+    /// Copies `role`'s active selection as markdown (#375): its source blocks from a bound local Claude pane's
     /// transcript, else the converted render. The transcript read runs `ps` and file I/O on a Utility queue.
     /// Copies nothing when the window closed mid-copy.
-    fn copy_selected_terminal_text_as_markdown(&mut self, cx: &mut Context<Self>) {
-        let selected = match self.selected_terminal_text() {
+    pub(crate) fn copy_selected_pane_text_as_markdown(
+        &mut self,
+        role: TerminalPaneRole,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = match self.selected_pane_text(role, cx) {
             Ok(Some(text)) => text,
             Ok(None) => return,
             Err(err) => {
@@ -16923,7 +16848,7 @@ impl CockpitShell {
                 return;
             }
         };
-        let probe = self.active_local_claude_probe_target();
+        let probe = self.local_claude_probe_target_for_session(self.pane_session_id(role));
         cx.spawn(async move |this, cx| {
             let markdown = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
                 let transcript = probe.as_ref().and_then(read_local_claude_transcript_tail);
@@ -16935,17 +16860,20 @@ impl CockpitShell {
         .detach();
     }
 
-    /// Probe target of the active Session when it is a local Claude Code pane, whose `--session-id` binds a
+    /// Probe target of `session_id` when it is a local Claude Code pane, whose `--session-id` binds a
     /// transcript Copy as Markdown can read.
-    fn active_local_claude_probe_target(&self) -> Option<AgentProbeTarget> {
-        let active_id = self.runtime.controller().active_session_id()?;
-        let session = self.runtime.controller().session(active_id)?;
+    fn local_claude_probe_target_for_session(
+        &self,
+        session_id: Option<SessionId>,
+    ) -> Option<AgentProbeTarget> {
+        let session_id = session_id?;
+        let session = self.runtime.controller().session(session_id)?;
         if session.detected_agent != DetectedAgentKind::ClaudeCode
             || &session.host_id != self.runtime.local_host_id()
         {
             return None;
         }
-        self.agent_probe_target_for_session(active_id)
+        self.agent_probe_target_for_session(session_id)
             .map(|(_, target)| target)
     }
 
@@ -16954,12 +16882,13 @@ impl CockpitShell {
     /// Returns `true` when the keystroke was handled (either deleted/cut or surfaced an error) and `false` when
     /// deletion was refused so `Backspace`/`Delete` can fall through to normal single-key PTY input.
     /// Only a selection wholly on screen is cut; a clamped projection would cut part of it.
-    fn execute_selected_terminal_delete(
+    fn execute_selected_pane_delete(
         &mut self,
+        role: TerminalPaneRole,
         copy_to_clipboard: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let closed_menu = self.terminal_selection.dismiss_context_menu();
+        let closed_menu = self.dismiss_all_terminal_context_menus(cx);
         if self.has_open_modal_overlay()
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
@@ -16970,24 +16899,32 @@ impl CockpitShell {
             }
             return false;
         }
-        let active_id = self.runtime.controller().active_session_id();
-        if !self.terminal_selection.has_selection_for(active_id) {
+        let session_id = self.pane_session_id(role);
+        let has_selection = self
+            .pane_entity(role)
+            .read(cx)
+            .selection
+            .has_selection_for(session_id);
+        if !has_selection || role != TerminalPaneRole::Center {
             if closed_menu {
                 cx.notify();
             }
             return false;
         }
-        if !self.ensure_fresh_snapshot() {
+        if !self.ensure_fresh_pane_snapshot(role, cx) {
             cx.stop_propagation();
             cx.notify();
             return true;
         }
-        let Some((snapshot, selection)) = self.cached_snapshot.clone().and_then(|snapshot| {
-            let anchored = self.terminal_selection.anchored_selection_for(active_id)?;
-            let selection = anchored
-                .is_fully_visible(&snapshot)
-                .then(|| anchored.to_viewport(&snapshot))??;
-            Some((snapshot, selection))
+        let Some((snapshot, selection)) = ({
+            let pane = self.pane_entity(role).read(cx);
+            pane.cached_snapshot.clone().and_then(|snapshot| {
+                let anchored = pane.selection.anchored_selection_for(session_id)?;
+                let selection = anchored
+                    .is_fully_visible(&snapshot)
+                    .then(|| anchored.to_viewport(&snapshot))??;
+                Some((snapshot, selection))
+            })
         }) else {
             if closed_menu {
                 cx.notify();
@@ -17001,8 +16938,10 @@ impl CockpitShell {
                     self.copy_text_to_clipboard(cut_text, cx);
                 }
                 self.last_error = None;
-                self.snapshot_dirty = true;
-                self.terminal_selection.clear();
+                self.pane_entity(role).update(cx, |pane, _| {
+                    pane.snapshot_dirty = true;
+                    pane.selection.clear();
+                });
                 if self.runtime.has_pending_selection_delete() {
                     self.reschedule_deadline_timer_if_sooner(cx);
                 }
@@ -17025,21 +16964,27 @@ impl CockpitShell {
         }
     }
 
-    /// Attempts to delete the active editable terminal selection (`Backspace` / `Delete`), returning `true` if handled
+    /// Attempts to delete the focused pane's editable terminal selection (`Backspace` / `Delete`), returning `true` if handled
     /// or `false` to fall through to normal single-key PTY input when refused (read-only output, collapsed chips, etc.).
     fn try_delete_selected_terminal_text(&mut self, cx: &mut Context<Self>) -> bool {
-        self.execute_selected_terminal_delete(false, cx)
+        let role = self.focused_terminal_role(cx);
+        self.execute_selected_pane_delete(role, false, cx)
     }
 
-    /// Cuts the active editable terminal selection (`Cmd+X`): copies the exact clamped editable text to the clipboard
+    /// Cuts the focused pane's editable terminal selection (`Cmd+X`): copies the exact clamped editable text to the clipboard
     /// and deletes the range, remaining a strict no-op on read-only output, collapsed chips, or refused modes.
     fn cut_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
-        let _ = self.execute_selected_terminal_delete(true, cx);
+        let role = self.focused_terminal_role(cx);
+        let _ = self.execute_selected_pane_delete(role, true, cx);
     }
 
-    /// Copies the active selection when non-empty, otherwise copies the trimmed visible terminal screen (`Cmd+Shift+C`).
-    fn copy_visible_or_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
-        let selected = match self.selected_terminal_text() {
+    /// Copies `role`'s active selection when non-empty, otherwise copies its trimmed visible terminal screen (`Cmd+Shift+C`).
+    fn copy_visible_or_selected_pane_text(
+        &mut self,
+        role: TerminalPaneRole,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = match self.selected_pane_text(role, cx) {
             Ok(selected) => selected,
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -17047,7 +16992,11 @@ impl CockpitShell {
                 return;
             }
         };
-        match resolve_cmd_shift_c_copy_text(selected, || self.runtime.active_visible_text()) {
+        let session_id = self.pane_session_id(role);
+        match resolve_cmd_shift_c_copy_text(selected, || match session_id {
+            Some(sid) => self.runtime.session_visible_text(sid).map(Some),
+            None => Ok(None),
+        }) {
             Ok(Some(text)) => self.copy_text_to_clipboard(text, cx),
             Ok(None) => {}
             Err(err) => {
@@ -17057,11 +17006,14 @@ impl CockpitShell {
         }
     }
 
-    /// Copies the active Session's full trimmed visible screen text via `CockpitRuntime::active_visible_text`.
-    fn copy_visible_terminal_text(&mut self, cx: &mut Context<Self>) {
-        match self.runtime.active_visible_text() {
-            Ok(Some(text)) => self.copy_text_to_clipboard(text, cx),
-            Ok(None) => {}
+    /// Copies `role`'s full trimmed visible screen text via `CockpitRuntime::session_visible_text`.
+    pub(crate) fn copy_visible_pane_text(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) {
+        let Some(session_id) = self.pane_session_id(role) else {
+            return;
+        };
+        match self.runtime.session_visible_text(session_id) {
+            Ok(text) if !text.is_empty() => self.copy_text_to_clipboard(text, cx),
+            Ok(_) => {}
             Err(err) => {
                 self.last_error = Some(err.to_string());
                 cx.notify();
@@ -17070,30 +17022,23 @@ impl CockpitShell {
     }
 
     /// Dismisses any terminal context menu and pastes clipboard text (or clipboard files/images when
-    /// text is absent) into the focused terminal target (docked Helper PTY or active center Session),
-    /// asking first when multi-line text would run line by line without bracketed paste and
-    /// `clipboard_paste_protection` is on. Pastes nothing when the window closes while the confirm is open.
-    fn paste_clipboard_to_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let closed_menu = self.terminal_selection.dismiss_context_menu();
+    /// text is absent) into `role` (`Center` or `Helper`), asking first when multi-line text would run
+    /// line by line without bracketed paste and `clipboard_paste_protection` is on.
+    pub(crate) fn paste_clipboard_to_pane(
+        &mut self,
+        role: TerminalPaneRole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let closed_menu = self.dismiss_all_terminal_context_menus(cx);
         self.clipboard_writer.flush();
-        let active_id = self.runtime.controller().active_session_id();
-        let helper_id = self.runtime.controller().helper_session_id();
-        let Some(target_id) = resolve_terminal_input_target(
-            active_id,
-            helper_id,
-            self.is_docked_helper_visible(),
-            self.helper_pane_focused,
-        ) else {
+        let Some(target_id) = self.pane_session_id(role) else {
             if closed_menu {
                 cx.notify();
             }
             return;
         };
-        let drop_target = if helper_id == Some(target_id) && active_id != Some(target_id) {
-            macos_window::TerminalDropTarget::HelperTerminal
-        } else {
-            macos_window::TerminalDropTarget::CenterTerminal
-        };
+        let drop_target = role.drop_target();
         let file_url_paths = macos_window::extract_general_pasteboard_file_url_paths();
         let plain_text = if file_url_paths.is_empty() {
             cx.read_from_clipboard().and_then(|item| item.text())
@@ -17143,7 +17088,7 @@ impl CockpitShell {
         if !self.app_settings.terminal.clipboard_paste_protection
             || !is_unsafe_paste(&text, bracketed)
         {
-            self.paste_text_to_active(&text, cx);
+            self.paste_text_to_pane(role, &text, cx);
             return;
         }
         if self.paste_confirm_pending {
@@ -17164,14 +17109,9 @@ impl CockpitShell {
                 if !confirmed {
                     return;
                 }
-                let current_target = resolve_terminal_input_target(
-                    shell.runtime.controller().active_session_id(),
-                    shell.runtime.controller().helper_session_id(),
-                    shell.is_docked_helper_visible(),
-                    shell.helper_pane_focused,
-                );
+                let current_target = shell.pane_session_id(shell.focused_terminal_role(cx));
                 if current_target == Some(target_id) {
-                    shell.paste_text_to_active(&text, cx);
+                    shell.paste_text_to_pane(role, &text, cx);
                 } else {
                     shell.last_error = Some("Paste cancelled: the active Session changed".into());
                     cx.notify();
@@ -17181,25 +17121,65 @@ impl CockpitShell {
         .detach();
     }
 
-    /// Refreshes the cached snapshot if stale and selects the entire visible viewport of the active Session.
-    fn select_all_terminal_text(&mut self, cx: &mut Context<Self>) {
-        let Some(active_id) = self.runtime.controller().active_session_id() else {
+    /// Pastes clipboard into whichever terminal pane (`Center` or `Helper`) currently holds focus.
+    fn paste_clipboard_to_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let role = self.focused_terminal_role(cx);
+        self.paste_clipboard_to_pane(role, window, cx);
+    }
+
+    /// Sends `text` into `role`'s bound terminal PTY, clearing selection and refreshing snapshot/cursor blink.
+    fn paste_text_to_pane(&mut self, role: TerminalPaneRole, text: &str, cx: &mut Context<Self>) {
+        let Some(target_id) = self.pane_session_id(role) else {
             return;
         };
-        if !self.ensure_fresh_snapshot() {
-            cx.notify();
-            return;
-        }
-        if let Some(snapshot) = self.cached_snapshot.as_deref() {
-            self.terminal_selection.select_all(active_id, snapshot);
-            cx.notify();
+        let now_ms = self.elapsed_ms();
+        self.runtime.set_timestamp_ms(now_ms);
+        match self.runtime.send_paste_to_session(target_id, text) {
+            Ok(written) if written > 0 => {
+                self.last_error = None;
+                self.pane_entity(role).update(cx, |pane, _| {
+                    pane.snapshot_dirty = true;
+                    pane.selection.clear();
+                });
+                let _ = self.reset_pane_cursor_blink_solid(role, now_ms, cx);
+                self.sync_terminal_bridge(now_ms);
+                self.reschedule_deadline_timer_if_sooner(cx);
+                self.notify_panels(role.dirty_mask(), cx);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
         }
     }
 
-    /// Focuses the terminal, dismisses overlays/inline editors, and routes left mouse-down to `Cmd+Click`
+    /// Refreshes `role`'s cached snapshot if stale and selects its entire visible viewport.
+    fn select_all_pane_text(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) {
+        let Some(session_id) = self.pane_session_id(role) else {
+            return;
+        };
+        if !self.ensure_fresh_pane_snapshot(role, cx) {
+            cx.notify();
+            return;
+        }
+        let selected = self.pane_entity(role).update(cx, |pane, _| {
+            let Some(snapshot) = pane.cached_snapshot.clone() else {
+                return false;
+            };
+            pane.selection.select_all(session_id, &snapshot);
+            true
+        });
+        if selected {
+            self.notify_panels(role.dirty_mask(), cx);
+        }
+    }
+
+    /// Focuses `role`'s terminal pane, dismisses overlays/inline editors, and routes left mouse-down to `Cmd+Click`
     /// safe URL opening, TUI mouse reporting, Option+Click cursor positioning, or local text selection with Shift bypass.
-    fn handle_terminal_mouse_down(
+    pub(crate) fn handle_pane_mouse_down(
         &mut self,
+        role: TerminalPaneRole,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -17208,83 +17188,102 @@ impl CockpitShell {
             return;
         }
         self.runtime.cancel_pending_prompt_edits();
-        let active_id = self.runtime.controller().active_session_id();
-        let had_open_overlay = self.has_open_overlay(active_id);
+        let session_id = self.pane_session_id(role);
+        let had_open_overlay = self.has_open_overlay(cx);
         let had_dismissible_state = had_open_overlay
             || self.sidebar_rename.is_some()
-            || self.terminal_selection.has_selection_for(active_id);
-        self.focus_terminal_from_pointer(window, cx);
-        self.terminal_selection.dismiss_context_menu();
+            || self
+                .pane_entity(role)
+                .read(cx)
+                .selection
+                .has_selection_for(session_id);
+        self.focus_pane_from_pointer(role, window, cx);
+        let _ = self.dismiss_all_terminal_context_menus(cx);
 
-        let Some(active_id) = active_id else {
-            self.terminal_selection.clear();
+        let Some(session_id) = session_id else {
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.selection.clear());
             cx.notify();
             return;
         };
         if is_cmd_click_open_url_gesture(event.click_count, to_key_modifiers(event.modifiers)) {
-            self.terminal_selection.clear();
-            if !had_open_overlay && let Some(link) = self.resolve_terminal_link_at(event.position) {
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.selection.clear());
+            if !had_open_overlay
+                && let Some(link) = self.resolve_pane_link_at(role, event.position, cx)
+            {
                 self.last_error = None;
                 cx.open_url(&link.url);
             }
-            self.hovered_terminal_link = None;
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.hovered_link = None);
             cx.notify();
             return;
         }
-        let mouse_tracking = self.query_active_mouse_tracking(cx);
+        let mouse_tracking = self.query_pane_mouse_tracking(role, cx);
         if mouse_tracking && !event.modifiers.shift {
             if had_open_overlay {
                 cx.notify();
                 return;
             }
-            self.forward_terminal_mouse_press(active_id, TerminalMouseButton::Left, event, cx);
+            self.forward_pane_mouse_press(role, session_id, TerminalMouseButton::Left, event, cx);
             return;
         }
-        let Some((cell, scrollback)) = self.cached_snapshot.as_deref().and_then(|snapshot| {
-            let cell = self.terminal_selection.hit_test(event.position, snapshot)?;
-            Some((cell, snapshot.scrollback))
+        let Some((cell, scrollback)) = ({
+            let pane = self.pane_entity(role).read(cx);
+            pane.cached_snapshot.as_deref().and_then(|snapshot| {
+                let cell = pane.selection.hit_test(event.position, snapshot)?;
+                Some((cell, snapshot.scrollback))
+            })
         }) else {
-            self.terminal_selection.clear();
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.selection.clear());
             cx.notify();
             return;
         };
 
         let is_option_click = !mouse_tracking
+            && role == TerminalPaneRole::Center
             && event.click_count == 1
             && event.modifiers.alt
             && !event.modifiers.shift
             && !event.modifiers.control
             && !event.modifiers.platform;
         if is_option_click {
-            self.terminal_selection.clear();
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.selection.clear());
             self.dispatch_click_to_cursor(cell, ClickCursorTrigger::OptionClick, cx);
             cx.notify();
             return;
         }
 
-        self.terminal_selection.handle_left_mouse_down(
-            active_id,
-            cell,
-            event.click_count,
-            should_extend_selection_on_shift_click(event.modifiers.shift, mouse_tracking),
-            scrollback,
-        );
-        let is_plain_single_click = !mouse_tracking
-            && !had_dismissible_state
-            && event.click_count == 1
-            && !event.modifiers.shift
-            && !event.modifiers.alt
-            && !event.modifiers.control
-            && !event.modifiers.platform;
-        if is_plain_single_click {
-            self.terminal_selection.arm_click_to_cursor(active_id, cell);
-        }
+        self.pane_entity(role).update(cx, |pane, _| {
+            pane.selection.handle_left_mouse_down(
+                session_id,
+                cell,
+                event.click_count,
+                should_extend_selection_on_shift_click(event.modifiers.shift, mouse_tracking),
+                scrollback,
+            );
+            let is_plain_single_click = !mouse_tracking
+                && role == TerminalPaneRole::Center
+                && !had_dismissible_state
+                && event.click_count == 1
+                && !event.modifiers.shift
+                && !event.modifiers.alt
+                && !event.modifiers.control
+                && !event.modifiers.platform;
+            if is_plain_single_click {
+                pane.selection.arm_click_to_cursor(session_id, cell);
+            }
+        });
         cx.notify();
     }
 
-    /// Focuses the terminal and forwards middle mouse-down to TUI mouse reporting unless bypassed with Shift.
-    fn handle_terminal_middle_click(
+    /// Focuses `role`'s terminal pane and forwards middle mouse-down to TUI mouse reporting unless bypassed with Shift.
+    pub(crate) fn handle_pane_middle_click(
         &mut self,
+        role: TerminalPaneRole,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -17293,23 +17292,27 @@ impl CockpitShell {
             return;
         }
         self.runtime.cancel_pending_prompt_edits();
-        let active_id = self.runtime.controller().active_session_id();
-        let had_open_overlay = self.has_open_overlay(active_id);
-        self.focus_terminal_from_pointer(window, cx);
-        self.terminal_selection.dismiss_context_menu();
-        let Some(active_id) = active_id else {
+        let session_id = self.pane_session_id(role);
+        let had_open_overlay = self.has_open_overlay(cx);
+        self.focus_pane_from_pointer(role, window, cx);
+        let _ = self.dismiss_all_terminal_context_menus(cx);
+        let Some(session_id) = session_id else {
             return;
         };
-        if !had_open_overlay && self.query_active_mouse_tracking(cx) && !event.modifiers.shift {
-            self.forward_terminal_mouse_press(active_id, TerminalMouseButton::Middle, event, cx);
+        if !had_open_overlay
+            && self.query_pane_mouse_tracking(role, cx)
+            && !event.modifiers.shift
+        {
+            self.forward_pane_mouse_press(role, session_id, TerminalMouseButton::Middle, event, cx);
         } else {
             cx.notify();
         }
     }
 
-    /// Focuses the terminal and either forwards right mouse-down to TUI mouse reporting or opens the contextual smart-copy menu at the clicked cell.
-    fn handle_terminal_right_click(
+    /// Focuses `role`'s terminal pane and either forwards right mouse-down to TUI mouse reporting or opens the contextual smart-copy menu at the clicked cell.
+    pub(crate) fn handle_pane_right_click(
         &mut self,
+        role: TerminalPaneRole,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -17318,80 +17321,107 @@ impl CockpitShell {
             return;
         }
         self.runtime.cancel_pending_prompt_edits();
-        let active_id = self.runtime.controller().active_session_id();
-        let had_open_overlay = self.has_open_overlay(active_id);
-        self.focus_terminal_from_pointer(window, cx);
-        self.terminal_selection.dismiss_context_menu();
-        self.hovered_terminal_link = None;
-        if let Some(active_id) = active_id {
-            if !had_open_overlay && self.query_active_mouse_tracking(cx) && !event.modifiers.shift {
-                self.forward_terminal_mouse_press(active_id, TerminalMouseButton::Right, event, cx);
+        let session_id = self.pane_session_id(role);
+        let had_open_overlay = self.has_open_overlay(cx);
+        self.focus_pane_from_pointer(role, window, cx);
+        let _ = self.dismiss_all_terminal_context_menus(cx);
+        self.pane_entity(role)
+            .update(cx, |pane, _| pane.hovered_link = None);
+        if let Some(session_id) = session_id {
+            if !had_open_overlay
+                && self.query_pane_mouse_tracking(role, cx)
+                && !event.modifiers.shift
+            {
+                self.forward_pane_mouse_press(
+                    role,
+                    session_id,
+                    TerminalMouseButton::Right,
+                    event,
+                    cx,
+                );
                 return;
             }
-            let cell = if self.ensure_fresh_snapshot() {
-                self.cached_snapshot
-                    .as_ref()
-                    .and_then(|snapshot| self.terminal_selection.hit_test(event.position, snapshot))
+            let (snapshot, cell) = if self.ensure_fresh_pane_snapshot(role, cx) {
+                let pane = self.pane_entity(role).read(cx);
+                let snapshot = pane.cached_snapshot.clone();
+                let cell = snapshot
+                    .as_deref()
+                    .and_then(|snap| pane.selection.hit_test(event.position, snap));
+                (snapshot, cell)
             } else {
-                None
+                (None, None)
             };
-            let (target, word, line, output_block) = if let (Some(snapshot), Some(clicked_cell)) =
-                (self.cached_snapshot.as_ref(), cell)
-            {
-                let osc8_hyperlink = match self
-                    .runtime
-                    .active_hyperlink_at(clicked_cell.col, clicked_cell.row)
-                {
-                    Ok(uri) => uri,
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                        None
-                    }
+            let (target, word, line, output_block) =
+                if let (Some(snapshot), Some(clicked_cell)) = (snapshot.as_deref(), cell) {
+                    let osc8_hyperlink = self.runtime.terminal(session_id).and_then(|term| {
+                        match term.hyperlink_at(clicked_cell.col, clicked_cell.row) {
+                            Ok(uri) => uri,
+                            Err(err) => {
+                                self.last_error = Some(err.to_string());
+                                None
+                            }
+                        }
+                    });
+                    let output_block = self.runtime.terminal(session_id).and_then(|term| {
+                        match term.output_block_at(Some(clicked_cell.row)) {
+                            Ok(output) => output,
+                            Err(err) => {
+                                self.last_error = Some(err.to_string());
+                                None
+                            }
+                        }
+                    });
+                    (
+                        resolve_smart_copy_target(
+                            snapshot,
+                            clicked_cell,
+                            osc8_hyperlink.as_deref(),
+                        ),
+                        extract_word_at(snapshot, clicked_cell),
+                        extract_logical_line_at(snapshot, clicked_cell),
+                        output_block,
+                    )
+                } else {
+                    let output_block = self.runtime.terminal(session_id).and_then(|term| {
+                        match term.output_block_at(None) {
+                            Ok(output) => output,
+                            Err(err) => {
+                                self.last_error = Some(err.to_string());
+                                None
+                            }
+                        }
+                    });
+                    (None, None, None, output_block)
                 };
-                let output_block = match self.runtime.active_output_block_at(Some(clicked_cell.row))
-                {
-                    Ok(output) => output,
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                        None
-                    }
-                };
-                (
-                    resolve_smart_copy_target(snapshot, clicked_cell, osc8_hyperlink.as_deref()),
-                    extract_word_at(snapshot, clicked_cell),
-                    extract_logical_line_at(snapshot, clicked_cell),
-                    output_block,
-                )
-            } else {
-                let output_block = match self.runtime.active_output_block_at(None) {
-                    Ok(output) => output,
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                        None
-                    }
-                };
-                (None, None, None, output_block)
-            };
-            let markdown_copy = self.terminal_selection.has_selection_for(Some(active_id))
-                && (self.active_local_claude_probe_target().is_some()
-                    || match self.selected_terminal_text() {
+            let has_selection = self
+                .pane_entity(role)
+                .read(cx)
+                .selection
+                .has_selection_for(Some(session_id));
+            let markdown_copy = has_selection
+                && (self
+                    .local_claude_probe_target_for_session(Some(session_id))
+                    .is_some()
+                    || match self.selected_pane_text(role, cx) {
                         Ok(text) => text.is_some_and(|text| has_markdown_structure(&text)),
                         Err(err) => {
                             self.last_error = Some(err.to_string());
                             false
                         }
                     });
-            self.terminal_selection.open_context_menu(
-                active_id,
-                TerminalContextMenuState {
-                    position: event.position,
-                    target,
-                    word,
-                    line,
-                    output_block,
-                    markdown_copy,
-                },
-            );
+            self.pane_entity(role).update(cx, |pane, _| {
+                pane.selection.open_context_menu(
+                    session_id,
+                    TerminalContextMenuState {
+                        position: event.position,
+                        target,
+                        word,
+                        line,
+                        output_block,
+                        markdown_copy,
+                    },
+                );
+            });
         }
         cx.notify();
     }
@@ -17540,25 +17570,36 @@ impl CockpitShell {
         true
     }
 
-    /// Resolves a safe browser-openable terminal link and its viewport cell underline spans at `position`.
-    fn resolve_terminal_link_at(&mut self, position: Point<Pixels>) -> Option<TerminalLinkSpan> {
-        let active_id = self.runtime.controller().active_session_id()?;
-        if self.has_open_overlay(Some(active_id))
-            || !self.terminal_selection.contains_point(position)
-            || !self.ensure_fresh_snapshot()
+    /// Resolves a safe browser-openable terminal link and its viewport cell underline spans at `position` inside `role`.
+    fn resolve_pane_link_at(
+        &mut self,
+        role: TerminalPaneRole,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<TerminalLinkSpan> {
+        let session_id = self.pane_session_id(role)?;
+        if self.has_open_overlay(cx)
+            || !self
+                .pane_entity(role)
+                .read(cx)
+                .selection
+                .contains_point(position)
+            || !self.ensure_fresh_pane_snapshot(role, cx)
         {
             return None;
         }
-        let snapshot = Arc::clone(self.cached_snapshot.as_ref()?);
-        if !self
-            .terminal_selection
-            .is_on_grid_row(position, snapshot.rows)
-        {
-            return None;
-        }
-        let cell = self.terminal_selection.hit_test(position, &snapshot)?;
+        let (snapshot, cell) = {
+            let pane = self.pane_entity(role).read(cx);
+            let snapshot = Arc::clone(pane.cached_snapshot.as_ref()?);
+            if !pane.selection.is_on_grid_row(position, snapshot.rows) {
+                return None;
+            }
+            let cell = pane.selection.hit_test(position, &snapshot)?;
+            (snapshot, cell)
+        };
         resolve_cmd_hover_link(&snapshot, cell, |col, row| {
-            match self.runtime.active_hyperlink_at(col, row) {
+            let term = self.runtime.terminal(session_id)?;
+            match term.hyperlink_at(col, row) {
                 Ok(uri) => uri,
                 Err(err) => {
                     self.last_error = Some(err.to_string());
@@ -17568,48 +17609,68 @@ impl CockpitShell {
         })
     }
 
-    /// Recomputes `hovered_terminal_link` for `(position, modifiers)`, notifying only the terminal panel when it changes.
-    fn update_hovered_terminal_link(
+    /// Recomputes `hovered_link` for `role` at `(position, modifiers)`, notifying only that pane when it changes.
+    fn update_pane_hovered_link(
         &mut self,
+        role: TerminalPaneRole,
         position: Option<Point<Pixels>>,
         modifiers: KeyModifiers,
         cx: &mut Context<Self>,
     ) {
+        let is_dragging = self.pane_entity(role).read(cx).selection.is_dragging();
         let next_link = if is_cmd_link_modifier_active(modifiers)
-            && !self.terminal_selection.is_dragging()
+            && !is_dragging
             && !self.right_drawer_resize.is_dragging()
             && self.sidebar_drag.is_none()
             && !cx.has_active_drag()
         {
-            position.and_then(|pos| self.resolve_terminal_link_at(pos))
+            position.and_then(|pos| self.resolve_pane_link_at(role, pos, cx))
         } else {
             None
         };
-        if self.hovered_terminal_link != next_link {
-            self.hovered_terminal_link = next_link;
-            self.notify_panels(PanelDirtyMask::TERMINAL, cx);
+        let changed = self.pane_entity(role).update(cx, |pane, _| {
+            if pane.hovered_link != next_link {
+                pane.hovered_link = next_link;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            self.notify_panels(role.dirty_mask(), cx);
         }
     }
 
-    /// Clears `hovered_terminal_link` (and optionally `last_terminal_pointer_position`), notifying only on state change.
-    fn clear_hovered_terminal_link(&mut self, clear_pointer_pos: bool, cx: &mut Context<Self>) {
-        if clear_pointer_pos {
-            self.last_terminal_pointer_position = None;
-        }
-        if self.hovered_terminal_link.take().is_some() {
-            self.notify_panels(PanelDirtyMask::TERMINAL, cx);
-        }
-    }
-
-    /// Tracks the latest pointer coordinate over the terminal canvas and refreshes `Cmd`-hovered link state.
-    fn handle_terminal_mouse_move(
+    /// Clears `hovered_link` (and optionally `last_pointer_position`) on `role`, notifying only on state change.
+    pub(crate) fn clear_pane_hovered_link(
         &mut self,
+        role: TerminalPaneRole,
+        clear_pointer_pos: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.pane_entity(role).update(cx, |pane, _| {
+            if clear_pointer_pos {
+                pane.last_pointer_position = None;
+            }
+            pane.hovered_link.take().is_some()
+        });
+        if changed {
+            self.notify_panels(role.dirty_mask(), cx);
+        }
+    }
+
+    /// Tracks the latest pointer coordinate over `role`'s terminal canvas and refreshes `Cmd`-hovered link state.
+    pub(crate) fn handle_pane_mouse_move(
+        &mut self,
+        role: TerminalPaneRole,
         event: &MouseMoveEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.last_terminal_pointer_position = Some(event.position);
-        self.update_hovered_terminal_link(
+        self.pane_entity(role)
+            .update(cx, |pane, _| pane.last_pointer_position = Some(event.position));
+        self.update_pane_hovered_link(
+            role,
             Some(event.position),
             to_key_modifiers(event.modifiers),
             cx,
@@ -17624,15 +17685,17 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let modifiers = to_key_modifiers(event.modifiers);
-        if !is_cmd_link_modifier_active(modifiers) {
-            self.clear_hovered_terminal_link(false, cx);
-            return;
+        for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+            if !is_cmd_link_modifier_active(modifiers) {
+                self.clear_pane_hovered_link(role, false, cx);
+            } else {
+                let pointer_pos = self.pane_entity(role).read(cx).last_pointer_position;
+                self.update_pane_hovered_link(role, pointer_pos, modifiers, cx);
+            }
         }
-        let pointer_pos = self.last_terminal_pointer_position;
-        self.update_hovered_terminal_link(pointer_pos, modifiers, cx);
     }
 
-    /// Routes root pointer movement to active right-drawer resize drags and Sidebar Session/Folder drags first, falling back to terminal text selection drags.
+    /// Routes root pointer movement to active right-drawer resize drags and Sidebar Session/Folder drags first, falling back to terminal text selection drags across both panes.
     fn handle_root_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -17645,170 +17708,224 @@ impl CockpitShell {
         }
         if self.mouse_hidden_while_typing {
             self.mouse_hidden_while_typing = false;
-            self.notify_panels(PanelDirtyMask::TERMINAL, cx);
+            self.notify_panels(
+                PanelDirtyMask::TERMINAL.union(PanelDirtyMask::RIGHT_DRAWER),
+                cx,
+            );
         }
         if self.right_drawer_resize.is_dragging() {
-            self.clear_hovered_terminal_link(true, cx);
+            self.clear_pane_hovered_link(TerminalPaneRole::Center, true, cx);
+            self.clear_pane_hovered_link(TerminalPaneRole::Helper, true, cx);
             self.handle_resize_drag_mouse_move(event, window, cx);
             return;
         }
         if self.handle_sidebar_drag_mouse_move(event, cx) {
-            self.clear_hovered_terminal_link(true, cx);
+            self.clear_pane_hovered_link(TerminalPaneRole::Center, true, cx);
+            self.clear_pane_hovered_link(TerminalPaneRole::Helper, true, cx);
             return;
         }
         if cx.has_active_drag() {
-            self.clear_hovered_terminal_link(true, cx);
-            self.terminal_selection.end_drag();
-            return;
-        }
-        let active_id = self.runtime.controller().active_session_id();
-        if self.terminal_selection.is_dragging() {
-            self.clear_hovered_terminal_link(false, cx);
-            if self.terminal_selection.handle_mouse_drag(
-                active_id,
-                event.position,
-                event.dragging(),
-                self.cached_snapshot.as_deref(),
-            ) {
-                self.notify_panels(scroll_dirty_mask(false), cx);
+            for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+                self.clear_pane_hovered_link(role, true, cx);
+                self.pane_entity(role)
+                    .update(cx, |pane, _| pane.selection.end_drag());
             }
-            self.arm_drag_autoscroll(event.position, window, cx);
             return;
         }
-        if !self.terminal_selection.contains_point(event.position) {
-            self.clear_hovered_terminal_link(true, cx);
-        }
-
-        if let Some(button) = self.terminal_selection.reported_button_for(active_id) {
-            let still_held =
-                event.pressed_button.and_then(to_terminal_mouse_button) == Some(button);
-            if !still_held {
-                let _ = self
-                    .terminal_selection
-                    .take_reported_button_if_matches(active_id, button);
-                self.dispatch_terminal_mouse_event(
-                    TerminalMouseAction::Release,
+        for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+            if role == TerminalPaneRole::Helper && !self.is_docked_helper_visible() {
+                continue;
+            }
+            let session_id = self.pane_session_id(role);
+            let is_dragging = self.pane_entity(role).read(cx).selection.is_dragging();
+            if is_dragging {
+                self.clear_pane_hovered_link(role, false, cx);
+                let changed = self.pane_entity(role).update(cx, |pane, _| {
+                    let snapshot = pane.cached_snapshot.clone();
+                    pane.selection.handle_mouse_drag(
+                        session_id,
+                        event.position,
+                        event.dragging(),
+                        snapshot.as_deref(),
+                    )
+                });
+                if changed {
+                    self.notify_panels(role.scroll_dirty_mask(false), cx);
+                }
+                self.arm_pane_drag_autoscroll(role, event.position, window, cx);
+                return;
+            }
+            if !self
+                .pane_entity(role)
+                .read(cx)
+                .selection
+                .contains_point(event.position)
+            {
+                self.clear_pane_hovered_link(role, true, cx);
+            }
+            if let Some(button) = self
+                .pane_entity(role)
+                .read(cx)
+                .selection
+                .reported_button_for(session_id)
+            {
+                let still_held =
+                    event.pressed_button.and_then(to_terminal_mouse_button) == Some(button);
+                if !still_held {
+                    let _ = self.pane_entity(role).update(cx, |pane, _| {
+                        pane.selection
+                            .take_reported_button_if_matches(session_id, button)
+                    });
+                    self.dispatch_pane_mouse_event(
+                        role,
+                        TerminalMouseAction::Release,
+                        Some(button),
+                        event.modifiers,
+                        event.position,
+                        false,
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                self.dispatch_pane_mouse_event(
+                    role,
+                    TerminalMouseAction::Motion,
                     Some(button),
                     event.modifiers,
                     event.position,
-                    false,
                     true,
+                    false,
                     cx,
                 );
                 return;
             }
-            self.dispatch_terminal_mouse_event(
-                TerminalMouseAction::Motion,
-                Some(button),
-                event.modifiers,
-                event.position,
-                true,
-                false,
-                cx,
-            );
-            return;
-        }
-
-        if !event.modifiers.shift
-            && !self.has_open_overlay(active_id)
-            && self.terminal_selection.contains_point(event.position)
-            && self.query_active_mouse_tracking(cx)
-        {
-            self.dispatch_terminal_mouse_event(
-                TerminalMouseAction::Motion,
-                None,
-                event.modifiers,
-                event.position,
-                false,
-                false,
-                cx,
-            );
+            if !event.modifiers.shift
+                && !self.has_open_overlay(cx)
+                && self
+                    .pane_entity(role)
+                    .read(cx)
+                    .selection
+                    .contains_point(event.position)
+                && self.query_pane_mouse_tracking(role, cx)
+            {
+                self.dispatch_pane_mouse_event(
+                    role,
+                    TerminalMouseAction::Motion,
+                    None,
+                    event.modifiers,
+                    event.position,
+                    false,
+                    false,
+                    cx,
+                );
+            }
         }
     }
 
-    /// Points drag autoscroll at `position`, arming its display-link loop once the drag enters an edge zone.
-    fn arm_drag_autoscroll(
+    /// Points drag autoscroll for `role` at `position`, arming its display-link loop once the drag enters an edge zone.
+    fn arm_pane_drag_autoscroll(
         &mut self,
+        role: TerminalPaneRole,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(autoscroll) = self.drag_autoscroll.as_mut() {
-            autoscroll.pointer = position;
-            return;
-        }
-        if !self.terminal_selection.is_dragging()
-            || self.terminal_selection.drag_autoscroll_lines(position) == 0
-        {
-            return;
-        }
-        self.drag_autoscroll = Some(DragAutoscroll {
-            pointer: position,
-            last_scroll: None,
+        let should_arm = self.pane_entity(role).update(cx, |pane, _| {
+            if let Some(autoscroll) = pane.drag_autoscroll.as_mut() {
+                autoscroll.pointer = position;
+                return false;
+            }
+            if !pane.selection.is_dragging() || pane.selection.drag_autoscroll_lines(position) == 0
+            {
+                return false;
+            }
+            pane.drag_autoscroll = Some(DragAutoscroll {
+                pointer: position,
+                last_scroll: None,
+            });
+            true
         });
-        arm_drag_autoscroll_frame(window, cx.entity().downgrade());
+        if should_arm {
+            arm_drag_autoscroll_frame(window, cx.entity().downgrade(), role);
+        }
     }
 
-    /// Runs one display-link autoscroll frame at the held pointer, returning `true` to keep the loop armed.
-    fn drag_autoscroll_frame(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(autoscroll) = self.drag_autoscroll else {
+    /// Runs one display-link autoscroll frame for `role` at the held pointer, returning `true` to keep the loop armed.
+    fn drag_autoscroll_frame(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) -> bool {
+        let session_id = self.pane_session_id(role);
+        let Some((autoscroll, lines, before)) = ({
+            let pane = self.pane_entity(role).read(cx);
+            pane.drag_autoscroll.map(|autoscroll| {
+                let lines = if pane.selection.is_dragging_session(session_id) {
+                    pane.selection.drag_autoscroll_lines(autoscroll.pointer)
+                } else {
+                    0
+                };
+                let before = pane.cached_snapshot.as_deref().map(|snap| snap.scrollback);
+                (autoscroll, lines, before)
+            })
+        }) else {
             return false;
-        };
-        let active_id = self.runtime.controller().active_session_id();
-        let lines = if self.terminal_selection.is_dragging_session(active_id) {
-            self.terminal_selection
-                .drag_autoscroll_lines(autoscroll.pointer)
-        } else {
-            0
         };
         let now = Instant::now();
         let since_last = autoscroll.last_scroll.map(|last| now.duration_since(last));
-        let (lines, dirty) = match drag_autoscroll_tick(lines, since_last) {
-            DragAutoscrollTick::Stop => {
-                self.drag_autoscroll = None;
+        let (lines, dirty) = match drag_autoscroll_tick(role, lines, since_last) {
+            PaneDragAutoscrollTick::Stop => {
+                self.pane_entity(role)
+                    .update(cx, |pane, _| pane.drag_autoscroll = None);
                 return false;
             }
-            DragAutoscrollTick::Wait => return true,
-            DragAutoscrollTick::Scroll { lines, dirty } => (lines, dirty),
+            PaneDragAutoscrollTick::Wait => return true,
+            PaneDragAutoscrollTick::Scroll { lines, dirty } => (lines, dirty),
         };
-        let before = self
-            .cached_snapshot
-            .as_deref()
-            .map(|snapshot| snapshot.scrollback);
+        let Some(sid) = session_id else {
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.drag_autoscroll = None);
+            return false;
+        };
         if let Err(err) = self
             .runtime
-            .scroll_active_viewport(TerminalScroll::Delta(lines))
+            .scroll_session_viewport(sid, TerminalScroll::Delta(lines))
         {
             self.last_error = Some(err.to_string());
-            self.drag_autoscroll = None;
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.drag_autoscroll = None);
             cx.notify();
             return false;
         }
-        self.snapshot_dirty = true;
-        if !self.ensure_fresh_snapshot() {
-            self.drag_autoscroll = None;
+        self.mark_pane_snapshot_dirty(role, cx);
+        if !self.ensure_fresh_pane_snapshot(role, cx) {
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.drag_autoscroll = None);
             cx.notify();
             return false;
         }
         // Disarm at the scrollback top or live bottom instead of rebuilding a snapshot every 15 ms; the next move re-arms.
-        if self
+        let at_edge = self
+            .pane_entity(role)
+            .read(cx)
             .cached_snapshot
             .as_deref()
             .map(|snapshot| snapshot.scrollback)
-            == before
-        {
-            self.drag_autoscroll = None;
+            == before;
+        if at_edge {
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.drag_autoscroll = None);
             return false;
         }
-        self.terminal_selection.handle_mouse_drag(
-            active_id,
-            autoscroll.pointer,
-            true,
-            self.cached_snapshot.as_deref(),
-        );
-        self.drag_autoscroll = Some(DragAutoscroll {
-            last_scroll: Some(now),
-            ..autoscroll
+        self.pane_entity(role).update(cx, |pane, _| {
+            let snapshot = pane.cached_snapshot.clone();
+            pane.selection.handle_mouse_drag(
+                session_id,
+                autoscroll.pointer,
+                true,
+                snapshot.as_deref(),
+            );
+            pane.drag_autoscroll = Some(DragAutoscroll {
+                last_scroll: Some(now),
+                ..autoscroll
+            });
         });
         self.notify_panels(dirty, cx);
         true
@@ -17832,43 +17949,62 @@ impl CockpitShell {
         if self.handle_sidebar_drag_mouse_up(event, window, cx) {
             return;
         }
-        let active_id = self.runtime.controller().active_session_id();
-        if let Some(button) = to_terminal_mouse_button(event.button)
-            && self
-                .terminal_selection
-                .take_reported_button_if_matches(active_id, button)
-        {
-            self.dispatch_terminal_mouse_event(
-                TerminalMouseAction::Release,
-                Some(button),
-                event.modifiers,
-                event.position,
-                false,
-                true,
-                cx,
-            );
-            return;
+        if let Some(button) = to_terminal_mouse_button(event.button) {
+            for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+                let session_id = self.pane_session_id(role);
+                let matched = self.pane_entity(role).update(cx, |pane, _| {
+                    pane.selection
+                        .take_reported_button_if_matches(session_id, button)
+                });
+                if matched {
+                    self.dispatch_pane_mouse_event(
+                        role,
+                        TerminalMouseAction::Release,
+                        Some(button),
+                        event.modifiers,
+                        event.position,
+                        false,
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+            }
         }
 
         if event.button != MouseButton::Left {
             return;
         }
 
-        let was_dragging_selection = self.terminal_selection.is_dragging();
-        if let Some(target_cell) = self.terminal_selection.take_click_to_cursor_target(
-            active_id,
-            event.position,
-            self.cached_snapshot.as_deref(),
-        ) {
-            self.dispatch_click_to_cursor(target_cell, ClickCursorTrigger::PlainClick, cx);
-        } else if was_dragging_selection && self.app_settings.terminal.copy_on_select {
-            self.copy_active_terminal_selection_to_clipboard(cx);
+        for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+            let session_id = self.pane_session_id(role);
+            let (was_dragging, click_target) = self.pane_entity(role).update(cx, |pane, _| {
+                let was_dragging = pane.selection.is_dragging();
+                let snapshot = pane.cached_snapshot.clone();
+                let target = pane.selection.take_click_to_cursor_target(
+                    session_id,
+                    event.position,
+                    snapshot.as_deref(),
+                );
+                (was_dragging, target)
+            });
+            if let Some(target_cell) = click_target
+                && role == TerminalPaneRole::Center
+            {
+                self.dispatch_click_to_cursor(target_cell, ClickCursorTrigger::PlainClick, cx);
+            } else if was_dragging && self.app_settings.terminal.copy_on_select {
+                self.copy_pane_selection_to_clipboard(role, cx);
+            }
         }
     }
 
-    /// Copies the active terminal text selection to the macOS clipboard when non-empty.
-    fn copy_active_terminal_selection_to_clipboard(&mut self, cx: &mut Context<Self>) {
-        match self.selected_terminal_text() {
+    /// Copies `role`'s active terminal text selection to the macOS clipboard when non-empty.
+    fn copy_pane_selection_to_clipboard(
+        &mut self,
+        role: TerminalPaneRole,
+        cx: &mut Context<Self>,
+    ) {
+        match self.selected_pane_text(role, cx) {
             Ok(Some(text)) => self.clipboard_writer.write(text),
             Ok(None) => {}
             Err(err) => {
@@ -17878,32 +18014,41 @@ impl CockpitShell {
         }
     }
 
-    /// Returns `true` when any modal, floating menu, or popover overlay is open above the terminal surface.
-    fn has_open_overlay(&self, active_id: Option<SessionId>) -> bool {
+    /// Returns `true` when any modal, floating menu, or popover overlay is open above the terminal surfaces.
+    fn has_open_overlay(&self, cx: &App) -> bool {
         self.has_open_modal_overlay()
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
             || self.tickets.has_open_runbook_popover()
-            || self
-                .terminal_selection
-                .context_menu_for(active_id)
-                .is_some()
+            || self.open_terminal_context_menu(cx).is_some()
     }
 
-    /// Refreshes `cached_snapshot` from the active terminal engine when marked dirty or uninitialized, returning `false` on error.
-    fn ensure_fresh_snapshot(&mut self) -> bool {
-        if !self.snapshot_dirty && self.cached_snapshot.is_some() {
+    /// Refreshes `role`'s `cached_snapshot` from its terminal engine when marked dirty or uninitialized, returning `false` on error.
+    fn ensure_fresh_pane_snapshot(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) -> bool {
+        let needs_refresh = {
+            let pane = self.pane_entity(role).read(cx);
+            pane.snapshot_dirty || pane.cached_snapshot.is_none()
+        };
+        if !needs_refresh {
             return true;
         }
-        self.cached_snapshot = None;
-        self.smooth_scroll_edge = self
-            .smooth_scroll_edge
-            .take()
-            .filter(|((above, _), _)| *above);
-        match self.runtime.active_snapshot_shared() {
+        self.pane_entity(role).update(cx, |pane, _| {
+            pane.cached_snapshot = None;
+            pane.scroll.prune_below_edge_cache();
+        });
+        let fetch_result = match role {
+            TerminalPaneRole::Center => self.runtime.active_snapshot_shared(),
+            TerminalPaneRole::Helper => match self.pane_session_id(TerminalPaneRole::Helper) {
+                Some(helper_id) => self.runtime.snapshot_session_shared(helper_id),
+                None => Ok(None),
+            },
+        };
+        match fetch_result {
             Ok(snapshot) => {
-                self.cached_snapshot = snapshot;
-                self.snapshot_dirty = false;
+                self.pane_entity(role).update(cx, |pane, _| {
+                    pane.cached_snapshot = snapshot;
+                    pane.snapshot_dirty = false;
+                });
                 true
             }
             Err(err) => {
@@ -17913,21 +18058,30 @@ impl CockpitShell {
         }
     }
 
-    /// Focuses the terminal surface, blurs docked Helper focus, dismisses non-terminal overlays, and stops event propagation.
-    fn focus_terminal_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dirty_mask = blur_docked_helper_pane(&mut self.helper_pane_focused);
-        self.focus_handle.focus(window);
+    /// Focuses `role`'s terminal pane via its native GPUI `FocusHandle`, dismisses non-terminal overlays, and stops event propagation.
+    fn focus_pane_from_pointer(
+        &mut self,
+        role: TerminalPaneRole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match role {
+            TerminalPaneRole::Center => self.focus_center_terminal(window, cx),
+            TerminalPaneRole::Helper => self.focus_docked_helper_pane(window, cx),
+        }
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
         self.tickets.dismiss_runbook_popover();
-        self.notify_panels(dirty_mask, cx);
         cx.stop_propagation();
     }
 
-    /// Queries whether the active Session's terminal currently has mouse tracking enabled, recording any backend error.
-    fn query_active_mouse_tracking(&mut self, cx: &mut Context<Self>) -> bool {
-        match self.runtime.active_mouse_tracking_enabled() {
+    /// Queries whether `role`'s bound Session terminal currently has mouse tracking enabled, recording any backend error.
+    pub(crate) fn query_pane_mouse_tracking(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) -> bool {
+        let Some(session_id) = self.pane_session_id(role) else {
+            return false;
+        };
+        match self.runtime.session_mouse_tracking_enabled(session_id) {
             Ok(enabled) => enabled,
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -17937,16 +18091,19 @@ impl CockpitShell {
         }
     }
 
-    /// Forwards a mouse button press to the active TUI terminal and records the button only when reporting succeeds.
-    fn forward_terminal_mouse_press(
+    /// Forwards a mouse button press to `role`'s TUI terminal and records the button only when reporting succeeds.
+    fn forward_pane_mouse_press(
         &mut self,
-        active_id: SessionId,
+        role: TerminalPaneRole,
+        session_id: SessionId,
         button: TerminalMouseButton,
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        self.terminal_selection.clear();
-        if self.dispatch_terminal_mouse_event(
+        self.pane_entity(role)
+            .update(cx, |pane, _| pane.selection.clear());
+        if self.dispatch_pane_mouse_event(
+            role,
             TerminalMouseAction::Press,
             Some(button),
             event.modifiers,
@@ -17955,16 +18112,18 @@ impl CockpitShell {
             false,
             cx,
         ) {
-            self.terminal_selection
-                .begin_reported_button(active_id, button);
+            self.pane_entity(role).update(cx, |pane, _| {
+                pane.selection.begin_reported_button(session_id, button);
+            });
         }
         cx.notify();
     }
 
-    /// Hit-tests `position`, builds a `TerminalMouseEvent`, and sends it to the active Session's PTY.
+    /// Hit-tests `position` in `role`, builds a `TerminalMouseEvent`, and sends it to `role`'s bound PTY.
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_terminal_mouse_event(
+    fn dispatch_pane_mouse_event(
         &mut self,
+        role: TerminalPaneRole,
         action: TerminalMouseAction,
         button: Option<TerminalMouseButton>,
         modifiers: gpui::Modifiers,
@@ -17973,12 +18132,13 @@ impl CockpitShell {
         notify_on_send: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((surface, surface_x_px, surface_y_px, cell)) =
-            self.cached_snapshot.as_deref().and_then(|snapshot| {
-                self.terminal_selection
+        let Some((surface, surface_x_px, surface_y_px, cell)) = ({
+            let pane = self.pane_entity(role).read(cx);
+            pane.cached_snapshot.as_deref().and_then(|snapshot| {
+                pane.selection
                     .mouse_surface_and_position(position, snapshot)
             })
-        else {
+        }) else {
             return false;
         };
         let mouse_event = TerminalMouseEvent {
@@ -17991,27 +18151,31 @@ impl CockpitShell {
             any_button_pressed,
         };
         if action == TerminalMouseAction::Motion {
-            return self.forward_coalesced_mouse_report(mouse_event, surface, 1, cx);
+            return self.forward_coalesced_mouse_report(role, mouse_event, surface, 1, cx);
         }
         // Held-back drag motion and wheel notches go out first so the app sees them before the button.
-        self.flush_mouse_reports(false, cx);
-        let sent = self.send_mouse_report_bytes(&mouse_event, surface, 1, cx);
+        self.flush_mouse_reports(role, false, cx);
+        let Some(session_id) = self.pane_session_id(role) else {
+            return false;
+        };
+        let sent = self.send_mouse_report_bytes(session_id, &mouse_event, surface, 1, cx);
         if sent && notify_on_send {
             cx.notify();
         }
         sent
     }
 
-    /// Hands a motion or wheel report (by `event.action`) to `mouse_reports`, sending it now when its lane had a quiet
+    /// Hands a motion or wheel report (by `event.action`) to `role`'s `mouse_reports`, sending it now when its lane had a quiet
     /// frame and otherwise arming the frame-boundary flush. Returns `true` when bytes were written now.
-    fn forward_coalesced_mouse_report(
+    pub(crate) fn forward_coalesced_mouse_report(
         &mut self,
+        role: TerminalPaneRole,
         event: TerminalMouseEvent,
         surface: TerminalMouseSurface,
         steps: usize,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(session_id) = self.runtime.controller().active_session_id() else {
+        let Some(session_id) = self.pane_session_id(role) else {
             return false;
         };
         let report = MouseReport {
@@ -18021,72 +18185,102 @@ impl CockpitShell {
             steps,
         };
         let now_ms = self.elapsed_ms();
-        let ready = if event.action == TerminalMouseAction::Motion {
-            self.mouse_reports.offer_motion(report, now_ms)
-        } else {
-            self.mouse_reports.offer_wheel(report, now_ms)
-        };
-        let sent = ready.is_some_and(|report| self.send_mouse_report(report, cx));
-        self.arm_mouse_flush(cx);
+        let ready = self.pane_entity(role).update(cx, |pane, _| {
+            if event.action == TerminalMouseAction::Motion {
+                pane.mouse_reports.offer_motion(report, now_ms)
+            } else {
+                pane.mouse_reports.offer_wheel(report, now_ms)
+            }
+        });
+        let sent = ready.is_some_and(|report| self.send_mouse_report(role, report, cx));
+        self.arm_mouse_flush(role, cx);
         sent
     }
 
-    /// Sends the reports `mouse_reports` holds (only those whose frame has passed when `due_only`).
-    fn flush_mouse_reports(&mut self, due_only: bool, cx: &mut Context<Self>) {
+    /// Sends the reports `role`'s `mouse_reports` holds (only those whose frame has passed when `due_only`).
+    fn flush_mouse_reports(
+        &mut self,
+        role: TerminalPaneRole,
+        due_only: bool,
+        cx: &mut Context<Self>,
+    ) {
         let now_ms = self.elapsed_ms();
-        let reports = if due_only {
-            self.mouse_reports.take_due(now_ms)
-        } else {
-            self.mouse_reports.take_all()
-        };
+        let reports = self.pane_entity(role).update(cx, |pane, _| {
+            if due_only {
+                pane.mouse_reports.take_due(now_ms)
+            } else {
+                pane.mouse_reports.take_all()
+            }
+        });
         let [motion, wheel] = reports;
         if let Some(report) = motion {
-            self.send_mouse_report(report, cx);
+            self.send_mouse_report(role, report, cx);
         }
         if let Some(report) = wheel {
-            self.send_mouse_report(report, cx);
+            self.send_mouse_report(role, report, cx);
         }
-        self.arm_mouse_flush(cx);
+        self.arm_mouse_flush(role, cx);
     }
 
-    /// Arms one timer for the next pending report's frame boundary, if a report waits and none is armed.
-    fn arm_mouse_flush(&mut self, cx: &mut Context<Self>) {
-        if self.mouse_flush_task.is_some() {
-            return;
-        }
-        let Some(flush_at_ms) = self.mouse_reports.next_flush_ms() else {
-            return;
+    /// Arms one timer for `role`'s next pending report's frame boundary, if a report waits and none is armed.
+    fn arm_mouse_flush(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) {
+        let flush_at_ms = {
+            let pane = self.pane_entity(role).read(cx);
+            if pane.mouse_flush_task.is_some() {
+                return;
+            }
+            let Some(flush_at_ms) = pane.mouse_reports.next_flush_ms() else {
+                return;
+            };
+            flush_at_ms
         };
         let sleep_ms = flush_at_ms.saturating_sub(self.elapsed_ms());
-        self.mouse_flush_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(sleep_ms))
                 .await;
             if let Err(err) = this.update(cx, |shell, cx| {
-                shell.mouse_flush_task = None;
-                shell.flush_mouse_reports(true, cx);
+                shell
+                    .pane_entity(role)
+                    .update(cx, |pane, _| pane.mouse_flush_task = None);
+                shell.flush_mouse_reports(role, true, cx);
             }) {
                 eprintln!("owo-mux dropped held-back mouse reports after the shell closed: {err}");
             }
-        }));
+        });
+        self.pane_entity(role)
+            .update(cx, |pane, _| pane.mouse_flush_task = Some(task));
     }
 
-    /// Writes `report` and starts its lane's frame. Drops it when its pane is no longer active or the app stopped
-    /// capturing the mouse, since a send cancels pending prompt edits a click may have started meanwhile.
-    fn send_mouse_report(&mut self, report: MouseReport, cx: &mut Context<Self>) -> bool {
-        let sent = self.runtime.controller().active_session_id() == Some(report.session_id)
-            && self.query_active_mouse_tracking(cx)
-            && self.send_mouse_report_bytes(&report.event, report.surface, report.steps, cx);
+    /// Writes `report` and starts its lane's frame. Drops it when its pane is no longer bound to `report.session_id`
+    /// or the app stopped capturing the mouse.
+    fn send_mouse_report(
+        &mut self,
+        role: TerminalPaneRole,
+        report: MouseReport,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let sent = self.pane_session_id(role) == Some(report.session_id)
+            && self.query_pane_mouse_tracking(role, cx)
+            && self.send_mouse_report_bytes(
+                report.session_id,
+                &report.event,
+                report.surface,
+                report.steps,
+                cx,
+            );
         if sent {
             let now_ms = self.elapsed_ms();
-            self.mouse_reports.mark_sent(&report, now_ms);
+            self.pane_entity(role)
+                .update(cx, |pane, _| pane.mouse_reports.mark_sent(&report, now_ms));
         }
         sent
     }
 
-    /// Encodes `event` `steps` times into one write to the active Session's PTY, recording any backend error.
+    /// Encodes `event` `steps` times into one write to `session_id`'s PTY, recording any backend error.
     fn send_mouse_report_bytes(
         &mut self,
+        session_id: SessionId,
         event: &TerminalMouseEvent,
         surface: TerminalMouseSurface,
         steps: usize,
@@ -18094,7 +18288,7 @@ impl CockpitShell {
     ) -> bool {
         match self
             .runtime
-            .send_mouse_wheel_to_active(event, surface, steps)
+            .send_mouse_wheel_to_session(session_id, event, surface, steps)
         {
             Ok(true) => {
                 self.last_error = None;
@@ -18116,11 +18310,16 @@ impl CockpitShell {
         trigger: ClickCursorTrigger,
         cx: &mut Context<Self>,
     ) {
-        if !self.ensure_fresh_snapshot() {
+        if !self.ensure_fresh_pane_snapshot(TerminalPaneRole::Center, cx) {
             cx.notify();
             return;
         }
-        if let Some(snapshot) = self.cached_snapshot.as_deref() {
+        let snapshot = self
+            .center_terminal_pane
+            .read(cx)
+            .cached_snapshot
+            .clone();
+        if let Some(snapshot) = snapshot.as_deref() {
             self.runtime.set_timestamp_ms(self.elapsed_ms());
             match self
                 .runtime
@@ -18128,7 +18327,7 @@ impl CockpitShell {
             {
                 Ok(true) => {
                     self.last_error = None;
-                    self.snapshot_dirty = true;
+                    self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
                     if self.runtime.has_pending_cursor_move() {
                         self.reschedule_deadline_timer_if_sooner(cx);
                     }
@@ -18190,8 +18389,12 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.buddy_picker = None;
-        self.terminal_selection.end_drag();
-        self.terminal_selection.dismiss_context_menu();
+        for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
+            self.pane_entity(role).update(cx, |pane, _| {
+                pane.selection.end_drag();
+                pane.selection.dismiss_context_menu();
+            });
+        }
 
         let (target_session_id, mut panel_mask) = match target {
             macos_window::TerminalDropTarget::CenterTerminal => {
@@ -18205,7 +18408,6 @@ impl CockpitShell {
                     self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                     return;
                 }
-                let blur_mask = blur_docked_helper_pane(&mut self.helper_pane_focused);
                 let Some(session_id) = self.runtime.controller().active_session_id() else {
                     owo_mux_core::log_session_error(
                         "dnd.drop_skip",
@@ -18213,10 +18415,13 @@ impl CockpitShell {
                         None,
                         "skipped center terminal drop: no active session",
                     );
-                    self.notify_panels(PanelDirtyMask::TERMINAL.union(blur_mask), cx);
+                    self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                     return;
                 };
-                (session_id, PanelDirtyMask::TERMINAL.union(blur_mask))
+                (
+                    session_id,
+                    PanelDirtyMask::TERMINAL.union(PanelDirtyMask::RIGHT_DRAWER),
+                )
             }
             macos_window::TerminalDropTarget::HelperTerminal => {
                 if dropped_paths.is_empty() || !self.is_docked_helper_visible() {
@@ -18239,14 +18444,10 @@ impl CockpitShell {
                     self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                     return;
                 };
-                let focus_changed = !self.helper_pane_focused;
-                self.helper_pane_focused = true;
-                let mask = if focus_changed {
-                    PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::TERMINAL)
-                } else {
-                    PanelDirtyMask::RIGHT_DRAWER
-                };
-                (helper_id, mask)
+                (
+                    helper_id,
+                    PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::TERMINAL),
+                )
             }
         };
 
@@ -18275,7 +18476,16 @@ impl CockpitShell {
         };
 
         if request_terminal_focus {
-            self.pending_terminal_focus = true;
+            match target {
+                macos_window::TerminalDropTarget::CenterTerminal => {
+                    self.pending_terminal_focus = true;
+                    self.pending_helper_focus = false;
+                }
+                macos_window::TerminalDropTarget::HelperTerminal => {
+                    self.pending_helper_focus = true;
+                    self.pending_terminal_focus = false;
+                }
+            }
             panel_mask = panel_mask.union(PanelDirtyMask::SHELL_CHROME);
         }
         self.last_error = None;
@@ -18284,7 +18494,7 @@ impl CockpitShell {
         match host_snapshot.kind {
             HostKind::Local => match format_dropped_paths(&dropped_paths) {
                 Ok(formatted) => {
-                    self.deliver_dropped_paste_to_session(target_session_id, &formatted, true);
+                    self.deliver_dropped_paste_to_session(target_session_id, &formatted, true, cx);
                     self.notify_panels(panel_mask.union(PanelDirtyMask::SHELL_CHROME), cx);
                 }
                 Err(err) => {
@@ -18337,7 +18547,7 @@ impl CockpitShell {
                         };
                         match staging_result {
                             Ok(staged) => {
-                                let ok = shell.deliver_dropped_paste_to_session(target_session_id, &staged.formatted_paste, false);
+                                let ok = shell.deliver_dropped_paste_to_session(target_session_id, &staged.formatted_paste, false, cx);
                                 let mask = if ok { target_panel_mask } else { target_panel_mask.union(PanelDirtyMask::SHELL_CHROME) };
                                 shell.notify_panels(mask, cx);
                             }
@@ -18355,17 +18565,28 @@ impl CockpitShell {
 
     /// Pastes formatted dropped paths into `target_session_id`, surfacing all delivery errors
     /// (including `UnknownSession`) via `last_error` and preserving text selections in other Sessions.
-    fn deliver_dropped_paste_to_session(&mut self, target_session_id: SessionId, formatted_paths: &str, clear_error_on_success: bool) -> bool {
+    fn deliver_dropped_paste_to_session(
+        &mut self,
+        target_session_id: SessionId,
+        formatted_paths: &str,
+        clear_error_on_success: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.predictive_echo.rollback();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         let ok = deliver_dropped_paste_in_runtime(&mut self.runtime, target_session_id, formatted_paths, clear_error_on_success, &mut self.last_error, &mut self.last_toasted_error);
         if ok {
             if self.runtime.controller().active_session_id() == Some(target_session_id) {
-                self.snapshot_dirty = true;
-                self.terminal_selection.clear();
+                self.center_terminal_pane.update(cx, |pane, _| {
+                    pane.snapshot_dirty = true;
+                    pane.selection.clear();
+                });
             }
             if self.runtime.controller().helper_session_id() == Some(target_session_id) {
-                self.helper_snapshot_dirty = true;
+                self.helper_terminal_pane.update(cx, |pane, _| {
+                    pane.snapshot_dirty = true;
+                    pane.selection.clear();
+                });
             }
         }
         ok
@@ -18537,17 +18758,14 @@ impl CockpitShell {
             return;
         }
 
-        if self
-            .terminal_selection
-            .context_menu_for(self.runtime.controller().active_session_id())
-            .is_some()
+        if self.open_terminal_context_menu(cx).is_some()
             && !modifiers.platform
             && !modifiers.control
             && !modifiers.alt
             && !modifiers.shift
             && keystroke.key.as_str() == "escape"
         {
-            self.terminal_selection.dismiss_context_menu();
+            let _ = self.dismiss_all_terminal_context_menus(cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -18583,7 +18801,7 @@ impl CockpitShell {
                 cx.stop_propagation();
             } else if !dispatch_launcher_open
                 && !has_live_buddy_picker
-                && !self.has_open_overlay(self.runtime.controller().active_session_id())
+                && !self.has_open_overlay(cx)
             {
                 let input = TerminalKeyInput {
                     key: keystroke.key.clone(),
@@ -18631,26 +18849,29 @@ impl CockpitShell {
         self.send_terminal_key_input(&input, cx);
     }
 
-    /// Writes a validated terminal keyboard input to the active target (docked Helper PTY or center-stage Session), clearing selection and refreshing timers (`RULE-027`).
+    /// Writes a validated terminal keyboard input to the focused `TerminalPane` (`Helper` or `Center`), clearing selection and refreshing timers (`RULE-027`).
     fn send_terminal_key_input(&mut self, input: &TerminalKeyInput, cx: &mut Context<Self>) {
         let now_ms = self.elapsed_ms();
         self.runtime.set_timestamp_ms(now_ms);
-        let active_id = self.runtime.controller().active_session_id();
-        let helper_id = self.runtime.controller().helper_session_id();
-        if let Some(target_id) = resolve_terminal_input_target(
-            active_id,
-            helper_id,
-            self.is_docked_helper_visible(),
-            self.helper_pane_focused,
-        ) && helper_id == Some(target_id)
-            && active_id != Some(target_id)
-        {
-            match self.runtime.send_key_to_session(target_id, input) {
+        if self.focused_terminal_role(cx) == TerminalPaneRole::Helper {
+            let Some(helper_id) = self.pane_session_id(TerminalPaneRole::Helper) else {
+                return;
+            };
+            match self.runtime.send_key_to_session(helper_id, input) {
                 Ok(written) if written > 0 => {
-                    self.last_error = None;
-                    self.helper_snapshot_dirty = true;
+                    let cleared_error = self.last_error.take().is_some();
+                    let cleared_selection = self.helper_terminal_pane.update(cx, |pane, _| {
+                        pane.snapshot_dirty = true;
+                        pane.selection.clear()
+                    });
+                    let _ = self.reset_pane_cursor_blink_solid(TerminalPaneRole::Helper, now_ms, cx);
+                    self.reschedule_deadline_timer_if_sooner(cx);
                     cx.stop_propagation();
-                    self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                    if cleared_error || cleared_selection {
+                        cx.notify();
+                    } else {
+                        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                    }
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -18665,7 +18886,7 @@ impl CockpitShell {
         let mut snapshot_error = None;
         if prediction
             .is_some_and(|(_, gate)| self.predictive_echo.needs_fresh_snapshot(input, gate))
-            && !self.ensure_fresh_snapshot()
+            && !self.ensure_fresh_pane_snapshot(TerminalPaneRole::Center, cx)
         {
             prediction = None;
             snapshot_error = self.last_error.take();
@@ -18688,7 +18909,12 @@ impl CockpitShell {
                 if title_changed {
                     self.persist_sessions_now();
                 }
-                let prediction_changed = match (prediction, self.cached_snapshot.as_deref()) {
+                let cached_snapshot = self
+                    .center_terminal_pane
+                    .read(cx)
+                    .cached_snapshot
+                    .clone();
+                let prediction_changed = match (prediction, cached_snapshot.as_deref()) {
                     (Some((session_id, gate)), Some(snapshot)) => self
                         .predictive_echo
                         .on_key(session_id, input, gate, snapshot, now_ms),
@@ -18696,9 +18922,12 @@ impl CockpitShell {
                 };
                 let cleared_error = self.last_error.take().is_some() || snapshot_error.is_some();
                 self.last_error = snapshot_error;
-                self.snapshot_dirty = true;
-                let cleared_selection = self.terminal_selection.clear();
-                let blink_changed = self.reset_cursor_blink_solid(now_ms);
+                let cleared_selection = self.center_terminal_pane.update(cx, |pane, _| {
+                    pane.snapshot_dirty = true;
+                    pane.selection.clear()
+                });
+                let blink_changed =
+                    self.reset_pane_cursor_blink_solid(TerminalPaneRole::Center, now_ms, cx);
                 let cursor_hidden_changed = if self.app_settings.terminal.mouse_hide_while_typing
                     && !self.mouse_hidden_while_typing
                 {
@@ -18765,25 +18994,27 @@ impl CockpitShell {
     }
 
     /// Returns `true` when standard edit shortcuts (`Cmd+A/C/X/V`) should flow to the active native `WKWebView` instead of terminal selection/clipboard handlers.
-    pub(crate) fn should_route_edit_shortcut_to_webview(&self) -> bool {
-        !self.center_webview.is_terminal() && !self.is_docked_helper_focused()
+    pub(crate) fn should_route_edit_shortcut_to_webview(&self, cx: &App) -> bool {
+        !self.center_webview.is_terminal() && !self.is_docked_helper_focused(cx)
     }
 
     /// Executes `Edit -> Select All` from the macOS menu bar when a terminal target is active.
     pub(crate) fn menu_edit_select_all(&mut self, cx: &mut Context<Self>) {
-        if self.should_route_edit_shortcut_to_webview() {
+        if self.should_route_edit_shortcut_to_webview(cx) {
             return;
         }
-        self.select_all_terminal_text(cx);
+        let role = self.focused_terminal_role(cx);
+        self.select_all_pane_text(role, cx);
     }
 
     /// Executes `Edit -> Copy` from the macOS menu bar when a terminal target is active.
     pub(crate) fn menu_edit_copy(&mut self, cx: &mut Context<Self>) {
-        if self.should_route_edit_shortcut_to_webview() {
+        if self.should_route_edit_shortcut_to_webview(cx) {
             return;
         }
-        let closed_menu = self.terminal_selection.dismiss_context_menu();
-        self.copy_selected_terminal_text(cx);
+        let closed_menu = self.dismiss_all_terminal_context_menus(cx);
+        let role = self.focused_terminal_role(cx);
+        self.copy_selected_pane_text(role, cx);
         if closed_menu {
             cx.notify();
         }
@@ -18791,7 +19022,7 @@ impl CockpitShell {
 
     /// Executes `Edit -> Cut` from the macOS menu bar when a terminal target is active.
     pub(crate) fn menu_edit_cut(&mut self, cx: &mut Context<Self>) {
-        if self.should_route_edit_shortcut_to_webview() {
+        if self.should_route_edit_shortcut_to_webview(cx) {
             return;
         }
         self.cut_selected_terminal_text(cx);
@@ -18799,7 +19030,7 @@ impl CockpitShell {
 
     /// Executes `Edit -> Paste` from the macOS menu bar when a terminal target is active.
     pub(crate) fn menu_edit_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.should_route_edit_shortcut_to_webview() {
+        if self.should_route_edit_shortcut_to_webview(cx) {
             return;
         }
         self.paste_clipboard_to_active(window, cx);
@@ -18867,8 +19098,9 @@ impl CockpitShell {
                 platform: true,
             },
         ) {
-            let closed_menu = self.terminal_selection.dismiss_context_menu();
-            self.copy_selected_terminal_text_as_markdown(cx);
+            let closed_menu = self.dismiss_all_terminal_context_menus(cx);
+            let role = self.focused_terminal_role(cx);
+            self.copy_selected_pane_text_as_markdown(role, cx);
             if closed_menu {
                 cx.notify();
             }
@@ -18884,8 +19116,9 @@ impl CockpitShell {
                 platform: true,
             },
         ) {
-            let closed_menu = self.terminal_selection.dismiss_context_menu();
-            self.copy_visible_or_selected_terminal_text(cx);
+            let closed_menu = self.dismiss_all_terminal_context_menus(cx);
+            let role = self.focused_terminal_role(cx);
+            self.copy_visible_or_selected_pane_text(role, cx);
             if closed_menu {
                 cx.notify();
             }
@@ -18975,7 +19208,7 @@ impl CockpitShell {
             if should_defer_plain_command_shortcut_to_webview(
                 shortcut,
                 self.center_webview.is_terminal(),
-                self.is_docked_helper_focused(),
+                self.is_docked_helper_focused(cx),
             ) {
                 return false;
             }
@@ -19002,10 +19235,14 @@ impl CockpitShell {
                 PlainCommandShortcut::ToggleTicketsKanban => {
                     self.toggle_tickets_kanban(window, cx);
                 }
-                PlainCommandShortcut::SelectAll => self.select_all_terminal_text(cx),
+                PlainCommandShortcut::SelectAll => {
+                    let role = self.focused_terminal_role(cx);
+                    self.select_all_pane_text(role, cx);
+                }
                 PlainCommandShortcut::Copy => {
-                    let closed_menu = self.terminal_selection.dismiss_context_menu();
-                    self.copy_selected_terminal_text(cx);
+                    let closed_menu = self.dismiss_all_terminal_context_menus(cx);
+                    let role = self.focused_terminal_role(cx);
+                    self.copy_selected_pane_text(role, cx);
                     if closed_menu {
                         cx.notify();
                     }
@@ -19019,200 +19256,11 @@ impl CockpitShell {
         false
     }
 
-    /// Routes discrete line or smooth pixel scroll-wheel events to TUI wheel reporting (`64`/`65`),
-    /// `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen, or local viewport scrollback.
-    /// Wheel reports from the pane's border or banner clamp to the nearest cell instead of dropping the tick.
-    fn handle_scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
-        self.runtime.cancel_pending_prompt_edits();
-        let scroll_multiplier = f32::from(clamp_mouse_scroll_multiplier(
-            self.app_settings.terminal.mouse_scroll_multiplier,
-        ));
-        let mouse_tracking = self.query_active_mouse_tracking(cx);
-        let mouse_tracking_wheel = mouse_tracking && !event.modifiers.shift;
-        let painted_offset_px = self.terminal_selection.scroll_offset_px();
-        let (delta_lines, remainder) = wheel_scroll_lines(
-            event,
-            self.scroll_pixel_remainder,
-            painted_offset_px != 0.0,
-            mouse_tracking_wheel,
-            scroll_multiplier,
-            self.active_terminal_line_height_px(),
-        );
-        self.scroll_pixel_remainder = remainder;
-        self.scroll_remainder_is_precise =
-            matches!(event.delta, ScrollDelta::Pixels(_)) && !mouse_tracking_wheel;
-        self.smooth_scroll_anchor = None;
-
-        let Some(inverted_delta) = delta_lines.checked_neg() else {
-            return;
-        };
-        if inverted_delta == 0 {
-            if self.scroll_remainder_is_precise || painted_offset_px != 0.0 {
-                self.notify_panels(scroll_dirty_mask(false), cx);
-            }
-            return;
-        }
-        self.clear_hovered_terminal_link(false, cx);
-
-        if mouse_tracking && !event.modifiers.shift {
-            if let Some((surface, surface_x_px, surface_y_px, cell)) =
-                self.cached_snapshot.as_deref().and_then(|snapshot| {
-                    self.terminal_selection
-                        .mouse_surface_and_position(event.position, snapshot)
-                })
-            {
-                let wheel_button = if delta_lines > 0 {
-                    TerminalMouseButton::ScrollUp
-                } else {
-                    TerminalMouseButton::ScrollDown
-                };
-                let steps = delta_lines
-                    .unsigned_abs()
-                    .min(MAX_MOUSE_WHEEL_STEPS_PER_EVENT);
-                let mouse_event = TerminalMouseEvent {
-                    action: TerminalMouseAction::Press,
-                    button: Some(wheel_button),
-                    modifiers: to_key_modifiers(event.modifiers),
-                    surface_x_px,
-                    surface_y_px,
-                    cell,
-                    any_button_pressed: false,
-                };
-                self.forward_coalesced_mouse_report(mouse_event, surface, steps, cx);
-                if painted_offset_px != 0.0 {
-                    self.notify_panels(scroll_dirty_mask(false), cx);
-                }
-            }
-            return;
-        }
-
-        if !mouse_tracking {
-            match self.runtime.send_alt_scroll_to_active(delta_lines) {
-                Ok(true) => {
-                    self.last_error = None;
-                    self.snapshot_dirty = true;
-                    self.notify_panels(scroll_dirty_mask(false), cx);
-                    return;
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    self.last_error = Some(err.to_string());
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-
-        // Positive trackpad/wheel y scrolls up into scrollback, which Ghostty represents as negative delta.
-        match self
-            .runtime
-            .scroll_active_viewport(TerminalScroll::Delta(inverted_delta))
-        {
-            Ok(()) => {
-                self.last_error = None;
-                self.snapshot_dirty = true;
-                let dismissed_context_menu = self.terminal_selection.dismiss_context_menu();
-                self.reschedule_deadline_timer_if_sooner(cx);
-                self.notify_panels(scroll_dirty_mask(dismissed_context_menu), cx);
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                cx.notify();
-            }
-        }
-    }
-
-    /// Resolves the trackpad scroll remainder into the pixel offset and revealed edge row to paint, and records the
-    /// offset for hit-testing. Pins to whole rows for wheel deltas, mouse reporting, and edges with no row past them
-    /// (scrollback top, live bottom, alternate screen).
-    fn smooth_scroll_frame(
-        &mut self,
-        session_id: Option<SessionId>,
-        snapshot: Option<&TerminalSnapshot>,
-    ) -> Option<PreparedSmoothScroll> {
-        let frame = self.resolve_smooth_scroll_frame(session_id, snapshot);
-        self.terminal_selection
-            .set_scroll_offset_px(frame.as_ref().map_or(0.0, |frame| frame.offset_px));
-        frame
-    }
-
-    /// `smooth_scroll_frame` without recording the offset. A viewport move the wheel did not make (typing while
-    /// scrolled up, a jump, drag autoscroll) drops the remainder so the view lands on whole rows; output arriving
-    /// while the viewport follows the live bottom keeps it.
-    fn resolve_smooth_scroll_frame(
-        &mut self,
-        session_id: Option<SessionId>,
-        snapshot: Option<&TerminalSnapshot>,
-    ) -> Option<PreparedSmoothScroll> {
-        let offset_px = self.scroll_pixel_remainder;
-        if !self.scroll_remainder_is_precise || offset_px == 0.0 || !offset_px.is_finite() {
-            return None;
-        }
-        let (session_id, snapshot) = (session_id?, snapshot?);
-        let at_bottom = match self.runtime.terminal(session_id)?.is_viewport_at_bottom() {
-            Ok(at_bottom) => at_bottom,
-            Err(err) => {
-                eprintln!(
-                    "owo-mux failed to read the viewport position for smooth scrolling: {err}"
-                );
-                return None;
-            }
-        };
-        let anchor = (snapshot.scrollback.viewport_top, at_bottom);
-        if viewport_moved_without_wheel(self.smooth_scroll_anchor.replace(anchor), anchor) {
-            self.scroll_pixel_remainder = 0.0;
-            return None;
-        }
-        let key = (offset_px > 0.0, snapshot.scrollback);
-        let edge_row = match &self.smooth_scroll_edge {
-            Some((cached_key, row)) if *cached_key == key => row.clone(),
-            _ => {
-                let row = self.read_viewport_edge_row(session_id, key.0, snapshot);
-                self.smooth_scroll_edge = Some((key, row.clone()));
-                row
-            }
-        }?;
-        let edge_selection = self
-            .terminal_selection
-            .selection_for(Some(session_id), &edge_row);
-        Some(PreparedSmoothScroll {
-            offset_px,
-            edge_row,
-            edge_selection,
-        })
-    }
-
-    /// Reads the row just past `snapshot`'s top (`above`) or bottom edge in its palette; a read error only logs,
-    /// since the frame still paints correctly at whole rows.
-    fn read_viewport_edge_row(
-        &self,
-        session_id: SessionId,
-        above: bool,
-        snapshot: &TerminalSnapshot,
-    ) -> Option<Arc<TerminalSnapshot>> {
-        match self.runtime.terminal(session_id)?.viewport_edge_row(above) {
-            Ok(row) => row.map(|row| {
-                Arc::new(TerminalSnapshot {
-                    palette: snapshot.palette,
-                    ..row
-                })
-            }),
-            Err(err) => {
-                eprintln!("owo-mux failed to read the smooth-scroll edge row: {err}");
-                None
-            }
-        }
-    }
-
     /// Renders the center full-height raw Terminal canvas (plus top error banner, floating drop-staging overlay, or empty-state prompt).
-    fn render_terminal_panel(&self, is_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.theme_colors;
-        let render_config = self.active_terminal_render_config();
-        let selection_colors = render_config.resolved_selection_colors(colors);
         let effective_terminal_bg = self.app_settings.terminal.to_vt_config(&colors).default_bg;
-        let mouse_hidden_while_typing = self.mouse_hidden_while_typing;
         let ambient_visible = self.ambient_sliver.is_visible();
-        let shell_entity = cx.entity().clone();
         let active_session_id = self.runtime.controller().active_session_id();
         let active_external_app = active_session_id.and_then(|id| {
             self.runtime
@@ -19249,71 +19297,14 @@ impl CockpitShell {
             })
             .flatten();
         let has_active_error_banner = active_error_banner.is_some();
-        let has_open_overlay = self.has_open_overlay(active_session_id);
         let native_drag_hover = self.native_drag_hover_target
             == Some(macos_window::TerminalDropTarget::CenterTerminal);
-        let hovered_link = (!has_open_overlay)
-            .then(|| self.hovered_terminal_link.clone())
-            .flatten();
-        let hovered_link_for_paint = hovered_link.clone();
-        let hovered_link_active = hovered_link.is_some();
         let active_drop_hosts: Vec<&str> = self
             .in_flight_remote_drops
             .values()
             .map(String::as_str)
             .collect();
         let drop_status_banner = format_staging_status_banner(&active_drop_hosts);
-
-        let shaped_row_cache = Rc::clone(&self.shaped_row_cache);
-        let terminal_surface = canvas(
-            move |bounds, window, cx| {
-                shell_entity.update(cx, |shell, cx| {
-                    let cell_width = shell.cached_or_measure_cell_width(window);
-                    let (session_id, snapshot, selection) =
-                        shell.resize_and_snapshot(bounds, f32::from(cell_width), cx);
-                    let smooth_scroll = shell.smooth_scroll_frame(session_id, snapshot.as_deref());
-                    let now_ms = shell.elapsed_ms();
-                    let snapshot = snapshot.map(|real| {
-                        shell.predictive_echo.reconcile(session_id, &real, now_ms);
-                        shell.predictive_echo.overlay(session_id, real)
-                    });
-                    (cell_width, session_id, snapshot, selection, smooth_scroll)
-                })
-            },
-            move |bounds,
-                  (cell_width, session_id, snapshot, selection, smooth_scroll),
-                  window,
-                  cx| {
-                if let Some(snapshot) = snapshot {
-                    let smooth_scroll = smooth_scroll.as_ref().map(|prepared| SmoothScrollFrame {
-                        offset_px: prepared.offset_px,
-                        edge_row: &prepared.edge_row,
-                        edge_selection: prepared
-                            .edge_selection
-                            .map(|active| (active, selection_colors)),
-                    });
-                    let mut fallback_cache = ShapedRowCache::new();
-                    let mut borrowed_cache = shaped_row_cache.try_borrow_mut().ok();
-                    let active_cache = borrowed_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
-                    paint_terminal_snapshot(
-                        bounds,
-                        session_id,
-                        &snapshot,
-                        colors,
-                        &render_config,
-                        cell_width,
-                        is_focused,
-                        selection.map(|active| (active, selection_colors)),
-                        hovered_link_for_paint.as_ref(),
-                        smooth_scroll,
-                        active_cache,
-                        window,
-                        cx,
-                    );
-                }
-            },
-        )
-        .size_full();
 
         div()
             .id("center-terminal-panel")
@@ -19335,16 +19326,15 @@ impl CockpitShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
-                    shell.helper_pane_focused = false;
-                    shell.focus_handle.focus(window);
-                    shell.terminal_selection.dismiss_context_menu();
+                    shell.focus_center_terminal(window, cx);
+                    let _ = shell.dismiss_all_terminal_context_menus(cx);
                     shell.sidebar_rename = None;
                     shell.sidebar_context_menu = None;
                     cx.notify();
                 }),
             )
             .on_scroll_wheel(cx.listener(|shell, event, _window, cx| {
-                shell.handle_scroll_wheel(event, cx);
+                shell.handle_pane_scroll_wheel(TerminalPaneRole::Center, event, cx);
             }))
             .when_some(active_error_banner, |el, spec| {
                 let retry_session_id = spec.session_id;
@@ -19514,8 +19504,8 @@ impl CockpitShell {
                     let shell_for_bounds = cx.entity().clone();
                     let bounds_tracker = canvas(
                         move |bounds, window, cx| {
-                            shell_for_bounds.update(cx, |shell, _cx| {
-                                shell.record_stage_local_bounds(bounds);
+                            shell_for_bounds.update(cx, |shell, cx| {
+                                shell.record_stage_local_bounds(bounds, cx);
                                 shell.sync_stage_rect_from_window(window);
                             });
                         },
@@ -19614,41 +19604,9 @@ impl CockpitShell {
                                 )
                                 .child(focus_button_label),
                         )
+                        .into_any_element()
                 } else if has_active_session {
-                    div()
-                        .id("terminal-surface-wrapper")
-                        .flex_1()
-                        .w_full()
-                        .min_h_0()
-                        .when(ambient_visible && !has_active_error_banner, |el| {
-                            el.pt(px(AMBIENT_TERMINAL_TOP_INSET_PX))
-                        })
-                        .cursor(if mouse_hidden_while_typing {
-                            CursorStyle::None
-                        } else if hovered_link_active {
-                            CursorStyle::PointingHand
-                        } else {
-                            CursorStyle::IBeam
-                        })
-                        .on_hover(cx.listener(|shell, hovered: &bool, _window, cx| {
-                            if !*hovered {
-                                shell.clear_hovered_terminal_link(true, cx);
-                            }
-                        }))
-                        .on_mouse_move(cx.listener(Self::handle_terminal_mouse_move))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(Self::handle_terminal_mouse_down),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Middle,
-                            cx.listener(Self::handle_terminal_middle_click),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(Self::handle_terminal_right_click),
-                        )
-                        .child(terminal_surface)
+                    self.center_terminal_pane.clone().into_any_element()
                 } else {
                     crate::panels::render_empty_state_panel(
                         crate::panels::EmptyStatePanelSpec {
@@ -19666,29 +19624,9 @@ impl CockpitShell {
                         |shell, window, cx| shell.spawn_new_session(window, cx),
                         cx,
                     )
+                    .into_any_element()
                 },
             )
-            .when_some(hovered_link, |el, link| {
-                el.child(
-                    div()
-                        .absolute()
-                        .bottom_2()
-                        .left_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(colors.bg_panel))
-                        .border_1()
-                        .border_color(rgb(colors.border_accent))
-                        .shadow_md()
-                        .max_w(px(TERMINAL_LINK_PREVIEW_MAX_WIDTH_PX))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(rgb(colors.text_primary))
-                        .child(format!("⌘ Click · {}", link.url)),
-                )
-            })
             .when_some(drop_status_banner, |el, status_msg| {
                 el.child(
                     div()
@@ -19709,273 +19647,6 @@ impl CockpitShell {
                 )
             })
     }
-    /// Renders a clickable terminal context-menu action row that executes `on_click`, dismisses the menu, and notifies GPUI.
-    fn render_terminal_context_menu_action(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        shortcut_hint: Option<&'static str>,
-        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = self.theme_colors;
-        div()
-            .id(id)
-            .px_3()
-            .py_1()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .text_xs()
-            .text_color(rgb(colors.text_primary))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |shell, _, window, cx| {
-                    cx.stop_propagation();
-                    on_click(shell, window, cx);
-                    shell.terminal_selection.dismiss_context_menu();
-                    cx.notify();
-                }),
-            )
-            .child(label)
-            .when_some(shortcut_hint, |el, hint| {
-                el.child(div().text_color(rgb(colors.text_muted)).child(hint))
-            })
-            .into_any_element()
-    }
-
-    /// Renders a muted, non-interactive terminal context-menu row explaining an unavailable capability.
-    fn render_terminal_context_menu_disabled(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        hint: &'static str,
-    ) -> AnyElement {
-        let colors = self.theme_colors;
-        div()
-            .id(id)
-            .px_3()
-            .py_1()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .text_xs()
-            .text_color(rgb(colors.text_muted))
-            .child(label)
-            .child(div().text_color(rgb(colors.text_muted)).child(hint))
-            .into_any_element()
-    }
-
-    /// Renders a smart-copy menu row that moves the payload out of the open context menu on click without per-frame clones.
-    fn render_terminal_context_menu_copy_from_state(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        extract: fn(TerminalContextMenuState) -> Option<String>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.render_terminal_context_menu_action(
-            id,
-            label,
-            None,
-            move |shell, _, cx| {
-                if let Some(menu) = shell.terminal_selection.take_context_menu()
-                    && let Some(text) = extract(menu)
-                {
-                    shell.copy_text_to_clipboard(text, cx);
-                }
-            },
-            cx,
-        )
-    }
-
-    /// Renders the dynamically sized, viewport-clamped terminal right-click smart-copy context menu.
-    fn render_terminal_context_menu(
-        &self,
-        menu: &TerminalContextMenuState,
-        viewport_size: Size<Pixels>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        /// Horizontal divider separating smart-copy actions from Paste.
-        const SMART_CONTEXT_MENU_DIVIDER_COUNT: usize = 1;
-
-        let colors = self.theme_colors;
-        let has_selection = self
-            .terminal_selection
-            .has_selection_for(self.runtime.controller().active_session_id());
-
-        let mut copy_rows: Vec<AnyElement> = Vec::new();
-        if has_selection {
-            copy_rows.push(self.render_terminal_context_menu_action(
-                "terminal-context-copy",
-                "Copy",
-                Some("⌘C"),
-                |shell, _, cx| shell.copy_selected_terminal_text(cx),
-                cx,
-            ));
-            if menu.markdown_copy {
-                copy_rows.push(self.render_terminal_context_menu_action(
-                    "terminal-context-copy-markdown",
-                    "Copy as Markdown",
-                    Some("⌥⇧⌘C"),
-                    |shell, _, cx| shell.copy_selected_terminal_text_as_markdown(cx),
-                    cx,
-                ));
-            }
-        }
-        match &menu.target {
-            Some(SmartCopyTarget::Url(url)) => {
-                copy_rows.push(self.render_terminal_context_menu_copy_from_state(
-                    "terminal-context-copy-url",
-                    "Copy URL",
-                    |state| match state.target {
-                        Some(SmartCopyTarget::Url(uri)) => Some(uri),
-                        _ => None,
-                    },
-                    cx,
-                ));
-                if is_safe_openable_url(url) {
-                    copy_rows.push(self.render_terminal_context_menu_action(
-                        "terminal-context-open-url",
-                        "Open URL",
-                        Some("⌘Click"),
-                        |shell, _, cx| {
-                            if let Some(state) = shell.terminal_selection.take_context_menu()
-                                && let Some(SmartCopyTarget::Url(uri)) = state.target
-                                && is_safe_openable_url(&uri)
-                            {
-                                shell.last_error = None;
-                                cx.open_url(&uri);
-                            }
-                        },
-                        cx,
-                    ));
-                }
-            }
-            Some(SmartCopyTarget::Path(_)) => {
-                copy_rows.push(self.render_terminal_context_menu_copy_from_state(
-                    "terminal-context-copy-path",
-                    "Copy Path",
-                    |state| match state.target {
-                        Some(SmartCopyTarget::Path(path)) => Some(path),
-                        _ => None,
-                    },
-                    cx,
-                ));
-            }
-            None => {}
-        }
-        let can_open_html_in_browser = match &menu.target {
-            Some(SmartCopyTarget::Url(url)) => file_url_to_html_path(url).is_some(),
-            Some(SmartCopyTarget::Path(path)) => normalize_html_artifact_path(path).is_some(),
-            None => false,
-        };
-        if can_open_html_in_browser {
-            copy_rows.push(self.render_terminal_context_menu_action(
-                "terminal-context-open-in-browser",
-                "Open in Browser",
-                None,
-                |shell, _, cx| {
-                    if let Some(state) = shell.terminal_selection.take_context_menu()
-                        && let Some(target) = state.target
-                    {
-                        shell.open_smart_target_in_browser(target, cx);
-                    }
-                },
-                cx,
-            ));
-        }
-        if menu.word.is_some() {
-            copy_rows.push(self.render_terminal_context_menu_copy_from_state(
-                "terminal-context-copy-word",
-                "Copy Word",
-                |state| state.word,
-                cx,
-            ));
-        }
-        if menu.line.is_some() {
-            copy_rows.push(self.render_terminal_context_menu_copy_from_state(
-                "terminal-context-copy-line",
-                "Copy Line",
-                |state| state.line,
-                cx,
-            ));
-        }
-        copy_rows.push(if menu.output_block.is_some() {
-            self.render_terminal_context_menu_copy_from_state(
-                "terminal-context-copy-output",
-                "Copy Last Output",
-                |state| state.output_block,
-                cx,
-            )
-        } else {
-            self.render_terminal_context_menu_disabled(
-                "terminal-context-copy-output",
-                "Copy Last Output",
-                "(requires OSC 133)",
-            )
-        });
-        copy_rows.push(self.render_terminal_context_menu_action(
-            "terminal-context-copy-visible",
-            "Copy Visible Screen",
-            Some("⌘⇧C"),
-            |shell, _, cx| shell.copy_visible_terminal_text(cx),
-            cx,
-        ));
-
-        let paste_row = self.render_terminal_context_menu_action(
-            "terminal-context-paste",
-            "Paste",
-            Some("⌘V"),
-            |shell, window, cx| shell.paste_clipboard_to_active(window, cx),
-            cx,
-        );
-
-        let total_items = copy_rows.len().saturating_add(1);
-        let menu_height =
-            estimate_terminal_context_menu_height(total_items, SMART_CONTEXT_MENU_DIVIDER_COUNT);
-        let (menu_x, menu_y) = clamp_menu_origin(
-            f32::from(menu.position.x),
-            f32::from(menu.position.y),
-            TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX,
-            menu_height,
-            f32::from(viewport_size.width),
-            f32::from(viewport_size.height),
-        );
-
-        div()
-            .id("terminal-context-menu")
-            .occlude()
-            .absolute()
-            .left(px(menu_x))
-            .top(px(menu_y))
-            .w(px(TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX))
-            .py_1()
-            .rounded_md()
-            .bg(rgb(colors.bg_panel))
-            .border_1()
-            .border_color(rgb(colors.border_subtle))
-            .shadow_md()
-            .flex()
-            .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_mouse_down(MouseButton::Right, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .children(copy_rows)
-            .child(div().h_px().my_1().bg(rgb(colors.border_subtle)))
-            .child(paste_row)
-    }
-
     /// Renders the floating right-click context menu for Sidebar background, Folder headers, or Session rows.
     fn render_sidebar_context_menu(
         &self,
@@ -20229,8 +19900,8 @@ impl CockpitShell {
     ) -> Result<(), CoreError> {
         self.runtime.cancel_pending_prompt_edits();
         self.close_full_window_modals_immediately(cx);
-        self.dismiss_transient_overlays();
-        self.terminal_selection.end_interaction();
+        self.dismiss_transient_overlays(cx);
+        self.end_all_pane_interactions(cx);
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
         }
@@ -20487,8 +20158,8 @@ impl CockpitShell {
     ) -> Result<(), CoreError> {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
-        self.dismiss_transient_overlays();
-        self.terminal_selection.end_interaction();
+        self.dismiss_transient_overlays(cx);
+        self.end_all_pane_interactions(cx);
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
         }
@@ -20601,10 +20272,10 @@ impl CockpitShell {
 
     /// Dismisses competing full-window modals, transient popovers, terminal selection drags, and right-drawer drags
     /// before opening `Cmd+K` or `Cmd+Shift+S` (`RULE-027`).
-    fn prepare_for_full_window_modal(&mut self) {
+    fn prepare_for_full_window_modal(&mut self, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
-        self.dismiss_transient_overlays();
-        self.terminal_selection.end_interaction();
+        self.dismiss_transient_overlays(cx);
+        self.end_all_pane_interactions(cx);
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
         }
@@ -20616,7 +20287,7 @@ impl CockpitShell {
         initial_query: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.prepare_for_full_window_modal();
+        self.prepare_for_full_window_modal(cx);
 
         let items = self.build_command_palette_static_items();
         let mut palette = CommandPaletteState::new(items);
@@ -21736,8 +21407,8 @@ impl CockpitShell {
         self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
         self.command_palette = None;
-        self.dismiss_transient_overlays();
-        self.terminal_selection.end_interaction();
+        self.dismiss_transient_overlays(cx);
+        self.end_all_pane_interactions(cx);
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
         }
@@ -22047,62 +21718,11 @@ impl CockpitShell {
         self.finish_session_spawn_with_optional_window(result, window, cx);
     }
 
-    /// Pastes `text` into the focused terminal target (docked Helper PTY or active center-stage Session) via bracketed paste.
+    /// Pastes `text` into whichever terminal pane (`Center` or `Helper`) currently holds focus via bracketed paste.
     fn paste_text_to_active(&mut self, text: &str, cx: &mut Context<Self>) {
         self.predictive_echo.rollback();
-        self.runtime.set_timestamp_ms(self.elapsed_ms());
-        let active_id = self.runtime.controller().active_session_id();
-        let helper_id = self.runtime.controller().helper_session_id();
-        if let Some(target_id) = resolve_terminal_input_target(
-            active_id,
-            helper_id,
-            self.is_docked_helper_visible(),
-            self.helper_pane_focused,
-        ) && helper_id == Some(target_id)
-            && active_id != Some(target_id)
-        {
-            match self.runtime.send_paste_to_session(target_id, text) {
-                Ok(_) => {
-                    self.last_error = None;
-                    self.helper_snapshot_dirty = true;
-                    self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
-                }
-                Err(err) => {
-                    self.last_error = Some(err.to_string());
-                    cx.notify();
-                }
-            }
-            return;
-        }
-        let title_before = self
-            .runtime
-            .controller()
-            .active_session_id()
-            .and_then(|id| self.runtime.controller().session(id))
-            .map(|session| session.title.clone());
-        match self.runtime.send_paste_to_active(text) {
-            Ok(_) => {
-                if self
-                    .runtime
-                    .controller()
-                    .active_session_id()
-                    .and_then(|id| self.runtime.controller().session(id))
-                    .map(|session| session.title.as_str())
-                    != title_before.as_deref()
-                {
-                    self.persist_sessions_now();
-                }
-                self.last_error = None;
-                self.snapshot_dirty = true;
-                self.terminal_selection.clear();
-                self.reschedule_deadline_timer_if_sooner(cx);
-                cx.notify();
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                cx.notify();
-            }
-        }
+        let role = self.focused_terminal_role(cx);
+        self.paste_text_to_pane(role, text, cx);
     }
 
     /// Launches macOS `open -- <path>` on a `QOS_CLASS_UTILITY` queue so the child process is always reaped cleanly and failures surface in `last_error`.
@@ -22384,23 +22004,13 @@ impl CockpitShell {
             (Vec::new(), self.runtime.total_discovered_artifact_count())
         };
         let controller = self.runtime.controller();
-        let helper_terminal_bg = self
-            .app_settings
-            .terminal
-            .to_vt_config(&self.theme_colors)
-            .default_bg;
-        let helper_is_focused =
-            self.focus_handle.is_focused(window) && self.is_docked_helper_focused();
         render_right_drawer(
             controller,
             RightDrawerProps {
                 active_plugin,
                 dictation_visible,
                 helper_panel: HelperPanelProps {
-                    is_focused: helper_is_focused,
-                    drag_hover_active: self.native_drag_hover_target
-                        == Some(macos_window::TerminalDropTarget::HelperTerminal),
-                    terminal_bg: helper_terminal_bg,
+                    pane: self.helper_terminal_pane.clone(),
                 },
                 addons: &self.addons_state,
                 width_px: drawer_width_px,
@@ -22755,9 +22365,11 @@ impl CockpitShell {
             return;
         }
 
-        self.snapshot_dirty = true;
-        self.terminal_selection.clear();
-        self.focus_handle.focus(window);
+        self.center_terminal_pane.update(cx, |pane, _| {
+            pane.snapshot_dirty = true;
+            pane.selection.clear();
+        });
+        self.focus_center_terminal(window, cx);
         self.reschedule_deadline_timer_if_sooner(cx);
 
         if action == DailyAuditNudgePlan::PasteOnlyBusy {
@@ -22792,7 +22404,7 @@ impl CockpitShell {
                 shell.runtime.set_timestamp_ms(shell.elapsed_ms());
                 match shell.runtime.send_raw_input(active_session_id, b"\r") {
                     Ok(()) => {
-                        shell.snapshot_dirty = true;
+                        shell.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
                         let _ = shell.push_toast(
                             ToastRequest::new(
                                 ToastKind::Success,
@@ -22935,16 +22547,19 @@ impl Render for CockpitShell {
         if self.main_window_id.is_none() {
             self.main_window_id = macos_window::cg_window_id_from_window(window);
         }
-        if self.pending_terminal_focus {
+        if self.pending_helper_focus {
+            self.pending_helper_focus = false;
+            self.focus_docked_helper_pane(window, cx);
+        } else if self.pending_terminal_focus {
             self.pending_terminal_focus = false;
-            self.focus_handle.focus(window);
+            self.focus_center_terminal(window, cx);
         }
         let colors = self.theme_colors;
         let now_ms = self.elapsed_ms();
         if self.sync_last_error_toast(now_ms) {
             self.reschedule_deadline_timer_if_sooner(cx);
         }
-        self.sync_center_stage_to_active_session();
+        self.sync_center_stage_to_active_session(cx);
         self.sync_modal_webview_occlusion();
         let ambient_visible = self.ambient_sliver.is_visible();
         if !ambient_visible {
@@ -22957,8 +22572,7 @@ impl Render for CockpitShell {
         let active_right_tab = controller.active_right_drawer_tab();
         let viewport_size = window.viewport_size();
         let viewport_width_px = f32::from(viewport_size.width);
-        let active_session_id = controller.active_session_id();
-        self.sync_terminal_drop_bridge_acceptance();
+        self.sync_terminal_drop_bridge_acceptance(cx);
         let sidebar_context_menu =
             self.sidebar_context_menu
                 .clone()
@@ -23194,7 +22808,7 @@ impl Render for CockpitShell {
                 cx.listener(|shell, _, _window, cx| {
                     shell.runtime.cancel_pending_prompt_edits();
                     let mut changed = false;
-                    if shell.terminal_selection.dismiss_context_menu() {
+                    if shell.dismiss_all_terminal_context_menus(cx) {
                         changed = true;
                     }
                     if shell.sidebar_rename.take().is_some() {
@@ -23225,7 +22839,7 @@ impl Render for CockpitShell {
                 cx.listener(|shell, _, _window, cx| {
                     shell.runtime.cancel_pending_prompt_edits();
                     let mut changed = false;
-                    if shell.terminal_selection.dismiss_context_menu() {
+                    if shell.dismiss_all_terminal_context_menus(cx) {
                         changed = true;
                     }
                     if shell.sidebar_rename.take().is_some() {
@@ -23304,9 +22918,9 @@ impl Render for CockpitShell {
             )
             .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
             .when_some(
-                self.terminal_selection.context_menu_for(active_session_id),
-                |el, menu_state| {
-                    el.child(self.render_terminal_context_menu(menu_state, viewport_size, cx))
+                self.open_terminal_context_menu(cx),
+                |el, (role, menu_state)| {
+                    el.child(self.render_terminal_context_menu(role, &menu_state, viewport_size, cx))
                 },
             )
             .when_some(sidebar_context_menu, |el, (target, click_pos)| {
@@ -24084,33 +23698,6 @@ const DEFAULT_AGY_HELPER_MODEL: &str = "gemini-4-neon-low";
 /// Default reasoning effort passed when OwO Helper launches `agy` or `claude` and `[dispatch].helper_effort` is unset.
 const DEFAULT_HELPER_EFFORT: &str = "low";
 
-/// Clears docked Helper pane focus and returns the `PanelDirtyMask` required to repaint focus rings
-/// (`RIGHT_DRAWER | TERMINAL` when focus changed, `PanelDirtyMask::NONE` when already blurred).
-fn blur_docked_helper_pane(helper_pane_focused: &mut bool) -> PanelDirtyMask {
-    if std::mem::replace(helper_pane_focused, false) {
-        PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::TERMINAL)
-    } else {
-        PanelDirtyMask::NONE
-    }
-}
-
-/// Resolves which terminal Session receives keyboard/paste input: the docked Right Panel Helper PTY when
-/// visible and focused, or the active center-stage Session otherwise.
-const fn resolve_terminal_input_target(
-    active_session_id: Option<SessionId>,
-    helper_session_id: Option<SessionId>,
-    helper_drawer_visible: bool,
-    helper_pane_focused: bool,
-) -> Option<SessionId> {
-    if helper_drawer_visible
-        && helper_pane_focused
-        && let Some(helper_id) = helper_session_id
-    {
-        return Some(helper_id);
-    }
-    active_session_id
-}
-
 /// Computes and pushes center-terminal and docked-helper drop acceptance flags into `bridge`.
 fn sync_drop_bridge_acceptance(
     bridge: &macos_window::TerminalDropBridge,
@@ -24638,75 +24225,6 @@ fn finalize_docked_helper_spawn(
     } else if runtime.controller().active_session_id() == Some(session_id) {
         runtime.clear_active_session();
     }
-}
-
-/// Routes discrete line or smooth pixel scroll-wheel events for the docked OwO Helper PTY:
-/// accumulates fractional trackpad pixel remainders, forwards TUI wheel reports (`64`/`65`)
-/// when mouse tracking is active (unless Shift is held), forwards `DECSET 1007` (`ALT_SCROLL`)
-/// Up/Down arrows on the alternate screen, or scrolls the Helper viewport scrollback.
-fn dispatch_helper_scroll_wheel(
-    runtime: &mut AppRuntime,
-    event: &ScrollWheelEvent,
-    scroll_pixel_remainder: &mut f32,
-    helper_selection: &TerminalSelectionState,
-    helper_snapshot: Option<&TerminalSnapshot>,
-    scroll_multiplier: f32,
-    line_height_px: f32,
-) -> Result<bool, CoreError> {
-    let Some(helper_id) = runtime.controller().helper_session_id() else {
-        return Ok(false);
-    };
-    let mouse_tracking = runtime.session_mouse_tracking_enabled(helper_id)?;
-    let mouse_tracking_wheel = mouse_tracking && !event.modifiers.shift;
-    let (delta_lines, remainder) = wheel_scroll_lines(
-        event,
-        *scroll_pixel_remainder,
-        false,
-        mouse_tracking_wheel,
-        scroll_multiplier,
-        line_height_px,
-    );
-    *scroll_pixel_remainder = remainder;
-
-    let Some(inverted_delta) = delta_lines.checked_neg() else {
-        return Ok(false);
-    };
-    if inverted_delta == 0 {
-        return Ok(false);
-    }
-
-    if mouse_tracking_wheel {
-        if let Some((surface, surface_x_px, surface_y_px, cell)) = helper_snapshot
-            .and_then(|snapshot| helper_selection.mouse_surface_and_position(event.position, snapshot))
-        {
-            let wheel_button = if delta_lines > 0 {
-                TerminalMouseButton::ScrollUp
-            } else {
-                TerminalMouseButton::ScrollDown
-            };
-            let steps = delta_lines
-                .unsigned_abs()
-                .min(MAX_MOUSE_WHEEL_STEPS_PER_EVENT);
-            let mouse_event = TerminalMouseEvent {
-                action: TerminalMouseAction::Press,
-                button: Some(wheel_button),
-                modifiers: to_key_modifiers(event.modifiers),
-                surface_x_px,
-                surface_y_px,
-                cell,
-                any_button_pressed: false,
-            };
-            return runtime.send_mouse_wheel_to_session(helper_id, &mouse_event, surface, steps);
-        }
-        return Ok(false);
-    }
-
-    if !mouse_tracking && runtime.send_alt_scroll_to_session(helper_id, delta_lines)? {
-        return Ok(true);
-    }
-
-    runtime.scroll_session_viewport(helper_id, TerminalScroll::Delta(inverted_delta))?;
-    Ok(true)
 }
 
 /// Extracts a trailing `#N` label suffix (for example `"zsh #4"` -> `Some(4)`) to prevent duplicate numbers after restore.
@@ -25274,7 +24792,7 @@ fn sync_app_settings_terminal_font_size(settings: &mut AppSettings) {
 }
 
 /// Pure gating helper ensuring cursor blinking arms a timer ONLY when active, focused, visible, and enabled (strictly 0 Hz idle otherwise).
-const fn should_blink_terminal_cursor(
+pub(crate) const fn should_blink_terminal_cursor(
     window_is_active: bool,
     terminal_is_focused: bool,
     cursor: Option<TerminalCursor>,
@@ -25676,42 +25194,6 @@ fn handle_buddy_picker_key(
 }
 
 /// Steady selection-drag autoscroll cadence, matching Ghostty and Alacritty's ~15 ms selection-scroll timer.
-const DRAG_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(15);
-
-/// Selection-drag autoscroll state carried across display-link frames.
-#[derive(Debug, Clone, Copy)]
-struct DragAutoscroll {
-    /// Latest window-coordinate pointer position of the drag, held still between mouse moves.
-    pointer: Point<Pixels>,
-    /// When the last autoscroll step ran, `None` before the first.
-    last_scroll: Option<Instant>,
-}
-
-/// What one display-link frame of selection-drag autoscroll does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DragAutoscrollTick {
-    /// The pointer left the edge zone or the drag ended: disarm the loop.
-    Stop,
-    /// Inside the edge zone, but the last step was under `DRAG_AUTOSCROLL_INTERVAL` ago.
-    Wait,
-    /// Scroll `lines` and repaint the `dirty` panels.
-    Scroll { lines: isize, dirty: PanelDirtyMask },
-}
-
-/// Decides one autoscroll frame from the edge-zone `lines` and the time `since_last` step, so the cadence holds at 60 and 120 Hz.
-fn drag_autoscroll_tick(lines: isize, since_last: Option<Duration>) -> DragAutoscrollTick {
-    if lines == 0 {
-        DragAutoscrollTick::Stop
-    } else if since_last.is_some_and(|elapsed| elapsed < DRAG_AUTOSCROLL_INTERVAL) {
-        DragAutoscrollTick::Wait
-    } else {
-        DragAutoscrollTick::Scroll {
-            lines,
-            dirty: scroll_dirty_mask(false),
-        }
-    }
-}
-
 /// Hold duration required on a Sidebar Session `×` button to bypass close confirmation (`#457`).
 const CLOSE_BUTTON_HOLD_DURATION: Duration = Duration::from_millis(400);
 
@@ -25877,46 +25359,21 @@ fn arm_close_button_hold_frame(
     });
 }
 
-/// Arms one `CVDisplayLink`-aligned frame of selection-drag autoscroll, re-arming while the shell asks for more.
-fn arm_drag_autoscroll_frame(window: &mut Window, entity: gpui::WeakEntity<CockpitShell>) {
+/// Arms one `CVDisplayLink`-aligned frame of selection-drag autoscroll for `role`, re-arming while the shell asks for more.
+fn arm_drag_autoscroll_frame(
+    window: &mut Window,
+    entity: gpui::WeakEntity<CockpitShell>,
+    role: TerminalPaneRole,
+) {
     window.on_next_frame(move |window, cx| {
         // A dropped shell (`Err`) ends the loop on purpose; there is nothing left to scroll.
         if matches!(
-            entity.update(cx, |shell, cx| shell.drag_autoscroll_frame(cx)),
+            entity.update(cx, |shell, cx| shell.drag_autoscroll_frame(role, cx)),
             Ok(true)
         ) {
-            arm_drag_autoscroll_frame(window, entity);
+            arm_drag_autoscroll_frame(window, entity, role);
         }
     });
-}
-
-/// Panels to repaint after a scroll or selection-drag tick: only the terminal, plus shell chrome when a
-/// shell-drawn context menu was dismissed.
-/// Edge row read for `(above, viewport position)`; `None` inside when no row exists past that edge.
-type CachedEdgeRow = ((bool, TerminalScrollback), Option<Arc<TerminalSnapshot>>);
-
-/// Prepaint's smooth-scroll result: the pixel offset, the edge row it reveals, and the selection projected onto it.
-struct PreparedSmoothScroll {
-    /// Remainder painted as the grid's pixel offset (see `SmoothScrollFrame::offset_px`).
-    offset_px: f32,
-    /// One-row snapshot of the row just past the viewport edge.
-    edge_row: Arc<TerminalSnapshot>,
-    /// The active selection projected onto `edge_row`.
-    edge_selection: Option<owo_mux_core::TerminalSelection>,
-}
-
-/// `true` when the viewport moved between frames without a wheel event, unless it only followed output at the
-/// live bottom; `previous` is `None` right after a wheel event. Anchors are `(viewport_top, at_live_bottom)`.
-fn viewport_moved_without_wheel(previous: Option<(u64, bool)>, current: (u64, bool)) -> bool {
-    previous.is_some_and(|(top, at_bottom)| top != current.0 && !(at_bottom && current.1))
-}
-
-const fn scroll_dirty_mask(dismissed_context_menu: bool) -> PanelDirtyMask {
-    if dismissed_context_menu {
-        PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME)
-    } else {
-        PanelDirtyMask::TERMINAL
-    }
 }
 
 /// Cancels an armed or active Sidebar Session or Folder drag on unmodified `Escape`, returning `true` when consumed.
@@ -30768,31 +30225,7 @@ command = "true"
     }
 
     #[test]
-    fn docked_helper_focus_routing_and_zero_hz_dirty_mask() {
-        let center_id = SessionId::new(1);
-        let helper_id = SessionId::new(2);
-
-        // When docked Helper is visible AND focused, keyboard input routes to Helper PTY.
-        assert_eq!(
-            resolve_terminal_input_target(Some(center_id), Some(helper_id), true, true),
-            Some(helper_id)
-        );
-        // Clicking back to center stage restores center-stage focus cleanly.
-        assert_eq!(
-            resolve_terminal_input_target(Some(center_id), Some(helper_id), true, false),
-            Some(center_id)
-        );
-        // Hiding the Right Drawer or switching tabs routes input back to center stage.
-        assert_eq!(
-            resolve_terminal_input_target(Some(center_id), Some(helper_id), false, true),
-            Some(center_id)
-        );
-        // When no Helper session exists yet, falls back to center stage.
-        assert_eq!(
-            resolve_terminal_input_target(Some(center_id), None, true, true),
-            Some(center_id)
-        );
-
+    fn docked_helper_zero_hz_dirty_mask() {
         // 0 Hz idle: idle inputs produce NONE; dirty visible Helper repaints RIGHT_DRAWER only.
         assert_eq!(
             route_panel_dirty_mask(FrameDirtyInputs::default()),
@@ -30805,46 +30238,6 @@ command = "true"
             }),
             PanelDirtyMask::RIGHT_DRAWER
         );
-    }
-
-    #[test]
-    fn blur_docked_helper_pane_clears_focus_repaints_both_panes_and_restores_center_input() {
-        let center_id = SessionId::new(1);
-        let helper_id = SessionId::new(2);
-        let mut helper_pane_focused = true;
-
-        assert_eq!(
-            resolve_terminal_input_target(
-                Some(center_id),
-                Some(helper_id),
-                true,
-                helper_pane_focused,
-            ),
-            Some(helper_id)
-        );
-
-        let dirty = blur_docked_helper_pane(&mut helper_pane_focused);
-        assert!(!helper_pane_focused);
-        assert_eq!(
-            dirty,
-            PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::TERMINAL)
-        );
-        assert_eq!(
-            resolve_terminal_input_target(
-                Some(center_id),
-                Some(helper_id),
-                true,
-                helper_pane_focused,
-            ),
-            Some(center_id)
-        );
-
-        // Subsequent blurs while already unfocused are strict 0 Hz no-ops.
-        assert_eq!(
-            blur_docked_helper_pane(&mut helper_pane_focused),
-            PanelDirtyMask::NONE
-        );
-        assert!(!helper_pane_focused);
     }
 
     #[test]
@@ -31863,7 +31256,7 @@ command = "true"
 
     #[test]
     fn drag_autoscroll_tick_scrolls_every_interval_and_repaints_terminal_only() {
-        let first = drag_autoscroll_tick(3, None);
+        let first = drag_autoscroll_tick(TerminalPaneRole::Center, 3, None);
         assert_eq!(
             first,
             DragAutoscrollTick::Scroll {
@@ -31872,21 +31265,24 @@ command = "true"
             }
         );
         assert_eq!(
-            drag_autoscroll_tick(-1, Some(Duration::from_millis(8))),
+            drag_autoscroll_tick(TerminalPaneRole::Center, -1, Some(Duration::from_millis(8))),
             DragAutoscrollTick::Wait
         );
         assert_eq!(
-            drag_autoscroll_tick(-1, Some(DRAG_AUTOSCROLL_INTERVAL)),
+            drag_autoscroll_tick(TerminalPaneRole::Center, -1, Some(DRAG_AUTOSCROLL_INTERVAL)),
             DragAutoscrollTick::Scroll {
                 lines: -1,
                 dirty: PanelDirtyMask::TERMINAL
             }
         );
         assert_eq!(
-            drag_autoscroll_tick(0, Some(Duration::from_secs(1))),
+            drag_autoscroll_tick(TerminalPaneRole::Center, 0, Some(Duration::from_secs(1))),
             DragAutoscrollTick::Stop
         );
-        assert_eq!(drag_autoscroll_tick(0, None), DragAutoscrollTick::Stop);
+        assert_eq!(
+            drag_autoscroll_tick(TerminalPaneRole::Center, 0, None),
+            DragAutoscrollTick::Stop
+        );
     }
 
     #[test]
@@ -31922,7 +31318,7 @@ command = "true"
             PanelDirtyMask::STATUS_BAR,
         ];
         for dismissed in [false, true] {
-            let mask = scroll_dirty_mask(dismissed);
+            let mask = TerminalPaneRole::Center.scroll_dirty_mask(dismissed);
             assert!(mask.contains(PanelDirtyMask::TERMINAL));
             assert!(siblings.iter().all(|panel| !mask.contains(*panel)));
             assert_eq!(mask.contains(PanelDirtyMask::SHELL_CHROME), dismissed);
@@ -32353,6 +31749,71 @@ command = "true"
         Ok(())
     }
 
+    /// Test helper exercising the unified pane wheel-dispatch pipeline on the docked Helper session.
+    fn dispatch_test_helper_scroll_wheel(
+        runtime: &mut AppRuntime,
+        event: &ScrollWheelEvent,
+        scroll: &mut crate::panels::TerminalScrollController,
+        selection: &TerminalSelectionState,
+        snapshot: Option<&owo_mux_core::TerminalSnapshot>,
+        scroll_multiplier: f32,
+        line_height_px: f32,
+    ) -> Result<bool, CoreError> {
+        let Some(session_id) = runtime.controller().helper_session_id() else {
+            return Ok(false);
+        };
+        let mouse_tracking = runtime.session_mouse_tracking_enabled(session_id)?;
+        let mouse_tracking_wheel = mouse_tracking && !event.modifiers.shift;
+        let (delta_lines, remainder) = wheel_scroll_lines(
+            event,
+            scroll.pixel_remainder,
+            false,
+            mouse_tracking_wheel,
+            scroll_multiplier,
+            line_height_px,
+        );
+        scroll.record_wheel(
+            remainder,
+            matches!(event.delta, ScrollDelta::Pixels(_)) && !mouse_tracking_wheel,
+        );
+        let Some(inverted_delta) = delta_lines.checked_neg() else {
+            return Ok(false);
+        };
+        if inverted_delta == 0 {
+            return Ok(false);
+        }
+        if mouse_tracking_wheel {
+            if let Some((surface, surface_x_px, surface_y_px, cell)) = snapshot
+                .and_then(|snap| selection.mouse_surface_and_position(event.position, snap))
+            {
+                let wheel_button = if delta_lines > 0 {
+                    TerminalMouseButton::ScrollUp
+                } else {
+                    TerminalMouseButton::ScrollDown
+                };
+                let steps = delta_lines
+                    .unsigned_abs()
+                    .min(MAX_MOUSE_WHEEL_STEPS_PER_EVENT);
+                let mouse_event = TerminalMouseEvent {
+                    action: TerminalMouseAction::Press,
+                    button: Some(wheel_button),
+                    modifiers: to_key_modifiers(event.modifiers),
+                    surface_x_px,
+                    surface_y_px,
+                    cell,
+                    any_button_pressed: false,
+                };
+                return runtime.send_mouse_wheel_to_session(session_id, &mouse_event, surface, steps);
+            }
+            return Ok(false);
+        }
+        if !mouse_tracking && runtime.send_alt_scroll_to_session(session_id, delta_lines)? {
+            return Ok(true);
+        }
+        runtime.scroll_session_viewport(session_id, TerminalScroll::Delta(inverted_delta))?;
+        Ok(true)
+    }
+
     #[test]
     fn helper_scroll_wheel_accumulates_fractional_trackpad_pixels_across_events()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -32381,7 +31842,7 @@ command = "true"
         assert!(initial_snapshot.scrollback.viewport_top > initial_snapshot.scrollback.first_row);
 
         let helper_selection = TerminalSelectionState::new(8.0);
-        let mut remainder = 0.0_f32;
+        let mut scroll = crate::panels::TerminalScrollController::default();
         let line_height_px = 16.0_f32;
         let scroll_multiplier = f32::from(owo_mux_core::DEFAULT_MOUSE_SCROLL_MULTIPLIER);
 
@@ -32393,38 +31854,38 @@ command = "true"
             modifiers: gpui::Modifiers::default(),
             touch_phase,
         };
-        assert!(!dispatch_helper_scroll_wheel(
+        assert!(!dispatch_test_helper_scroll_wheel(
             &mut runtime,
             &tick(gpui::TouchPhase::Started),
-            &mut remainder,
+            &mut scroll,
             &helper_selection,
             Some(&initial_snapshot),
             scroll_multiplier,
             line_height_px,
         )?);
-        assert!((remainder - 6.0).abs() < 0.01);
+        assert!((scroll.pixel_remainder - 6.0).abs() < 0.01);
 
-        assert!(!dispatch_helper_scroll_wheel(
+        assert!(!dispatch_test_helper_scroll_wheel(
             &mut runtime,
             &tick(gpui::TouchPhase::Moved),
-            &mut remainder,
+            &mut scroll,
             &helper_selection,
             Some(&initial_snapshot),
             scroll_multiplier,
             line_height_px,
         )?);
-        assert!((remainder - 12.0).abs() < 0.01);
+        assert!((scroll.pixel_remainder - 12.0).abs() < 0.01);
 
-        assert!(dispatch_helper_scroll_wheel(
+        assert!(dispatch_test_helper_scroll_wheel(
             &mut runtime,
             &tick(gpui::TouchPhase::Moved),
-            &mut remainder,
+            &mut scroll,
             &helper_selection,
             Some(&initial_snapshot),
             scroll_multiplier,
             line_height_px,
         )?);
-        assert!((remainder - 2.0).abs() < 0.01);
+        assert!((scroll.pixel_remainder - 2.0).abs() < 0.01);
 
         let scrolled_snapshot = runtime
             .snapshot_session_shared(helper_id)?
@@ -32478,7 +31939,7 @@ command = "true"
             10.0,
         );
 
-        let mut remainder = 0.0_f32;
+        let mut scroll = crate::panels::TerminalScrollController::default();
         let line_height_px = 16.0_f32;
         let scroll_multiplier = f32::from(owo_mux_core::DEFAULT_MOUSE_SCROLL_MULTIPLIER);
 
@@ -32489,10 +31950,10 @@ command = "true"
             modifiers: gpui::Modifiers::default(),
             touch_phase: gpui::TouchPhase::Moved,
         };
-        assert!(dispatch_helper_scroll_wheel(
+        assert!(dispatch_test_helper_scroll_wheel(
             &mut runtime,
             &wheel_up,
-            &mut remainder,
+            &mut scroll,
             &helper_selection,
             Some(&snapshot),
             scroll_multiplier,
@@ -32543,10 +32004,10 @@ command = "true"
             },
             touch_phase: gpui::TouchPhase::Moved,
         };
-        assert!(dispatch_helper_scroll_wheel(
+        assert!(dispatch_test_helper_scroll_wheel(
             &mut runtime,
             &shift_wheel_up,
-            &mut remainder,
+            &mut scroll,
             &helper_selection,
             Some(&snapshot),
             scroll_multiplier,
@@ -32602,17 +32063,17 @@ command = "true"
             .snapshot_session_shared(helper_id)?
             .ok_or("expected helper snapshot")?;
         let helper_selection = TerminalSelectionState::new(8.0);
-        let mut remainder = 0.0_f32;
+        let mut scroll = crate::panels::TerminalScrollController::default();
         let wheel_down = ScrollWheelEvent {
             position: gpui::point(px(20.0), px(20.0)),
             delta: ScrollDelta::Lines(gpui::point(0.0, -1.0)),
             modifiers: gpui::Modifiers::default(),
             touch_phase: gpui::TouchPhase::Moved,
         };
-        assert!(dispatch_helper_scroll_wheel(
+        assert!(dispatch_test_helper_scroll_wheel(
             &mut runtime,
             &wheel_down,
-            &mut remainder,
+            &mut scroll,
             &helper_selection,
             Some(&snapshot),
             1.0,
