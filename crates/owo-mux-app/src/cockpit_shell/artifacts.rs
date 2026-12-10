@@ -1692,19 +1692,55 @@ impl CockpitShell {
         true
     }
 
-    /// Toggles the collapsible Global Context Artifacts section for `session_id` with 0 Hz idle preserved (`#513`).
+    /// Toggles the collapsible Global Context Artifacts section for `session_id` with 0 Hz idle preserved (`#513`, `#680`).
     pub(crate) fn toggle_artifact_session_section(
         &mut self,
         session_id: SessionId,
         cx: &mut Context<Self>,
     ) {
-        let is_active = self.runtime.controller().active_session_id() == Some(session_id);
-        let expanded = self.artifact_section_collapse.toggle(session_id, is_active);
+        let controller = self.runtime.controller();
+        let active_id = controller.active_session_id();
+        let (collapse_session_id, workspace_session_ids, is_active) =
+            if let Some(folder_id) = controller
+                .session(session_id)
+                .and_then(|session| session.folder_id.as_deref())
+            {
+                let members: Vec<SessionId> = controller
+                    .sessions()
+                    .iter()
+                    .filter(|session| session.folder_id.as_deref() == Some(folder_id))
+                    .map(|session| session.id)
+                    .collect();
+                let lead = members.first().copied().unwrap_or(session_id);
+                let active_in_folder = active_id.is_some_and(|id| members.contains(&id));
+                (lead, members, active_in_folder)
+            } else {
+                (session_id, vec![session_id], active_id == Some(session_id))
+            };
+        self.toggle_artifact_workspace_section(
+            collapse_session_id,
+            is_active,
+            workspace_session_ids,
+            cx,
+        );
+    }
+
+    /// Toggles a workspace-grouped collapsible section in the Artifacts drawer (`#680`).
+    pub(crate) fn toggle_artifact_workspace_section(
+        &mut self,
+        collapse_session_id: SessionId,
+        default_expanded: bool,
+        workspace_session_ids: Vec<SessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        let expanded = self
+            .artifact_section_collapse
+            .toggle(collapse_session_id, default_expanded);
         if !expanded
             && self
                 .artifact_hover_preview
                 .active_preview()
-                .is_some_and(|active| active.key.session_id == session_id)
+                .is_some_and(|active| workspace_session_ids.contains(&active.key.session_id))
         {
             self.dismiss_artifact_hover_preview_internal();
         }

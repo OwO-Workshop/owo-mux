@@ -1355,3 +1355,39 @@ fn worktree_setup_hook_runs_canonical_owo_mux_hook_and_ignores_legacy_path() -> 
     let _ = fs::remove_dir_all(&sandbox_root);
     Ok(())
 }
+
+#[test]
+fn iso8601_utc_parsing_and_compact_relative_timestamps_cover_all_buckets() {
+    use owo_mux_core::{
+        format_compact_relative_age, format_ticket_relative_updated_at,
+        parse_iso8601_utc_epoch_secs,
+    };
+
+    assert_eq!(parse_iso8601_utc_epoch_secs("1970-01-01T00:00:00Z"), Some(0));
+    let dec_2026 = parse_iso8601_utc_epoch_secs("2026-12-02T17:15:30Z");
+    assert!(dec_2026.is_some());
+    assert_eq!(
+        parse_iso8601_utc_epoch_secs("2026-12-02T17:15:30.456+00:00"),
+        dec_2026
+    );
+    assert!(parse_iso8601_utc_epoch_secs("2024-02-29T12:00:00Z").is_some());
+    assert_eq!(parse_iso8601_utc_epoch_secs("2025-02-29T12:00:00Z"), None);
+    assert_eq!(parse_iso8601_utc_epoch_secs("not-a-date"), None);
+
+    let base = 1_796_231_730u64;
+    assert_eq!(format_compact_relative_age(base + 10, base), "now");
+    assert_eq!(format_compact_relative_age(base, base + 59), "now");
+    assert_eq!(format_compact_relative_age(base, base + 60), "1m");
+    assert_eq!(format_compact_relative_age(base, base + 3_599), "59m");
+    assert_eq!(format_compact_relative_age(base, base + 3_600), "1h");
+    assert_eq!(format_compact_relative_age(base, base + 86_400), "1d");
+    assert_eq!(format_compact_relative_age(base, base + 30 * 86_400), "1mo");
+    assert_eq!(format_compact_relative_age(base, base + 365 * 86_400), "1y");
+
+    let parsed = dec_2026.unwrap_or(0);
+    assert_eq!(
+        format_ticket_relative_updated_at(Some("2026-12-02T17:15:30Z"), parsed + 180),
+        Some("3m".to_string())
+    );
+    assert_eq!(format_ticket_relative_updated_at(None, parsed + 180), None);
+}

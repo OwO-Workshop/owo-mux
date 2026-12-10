@@ -2573,6 +2573,158 @@ pub fn project_runbook_progress_popover(
     })
 }
 
+/// Parses a fixed-width ASCII decimal integer slice (`YYYY`, `MM`, `DD`, `HH`, `MM`, `SS`).
+fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
+    }
+    Some(acc)
+}
+
+/// Returns the number of calendar days in `(year, month)` for the proleptic Gregorian calendar.
+const fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Converts a validated Gregorian `(year, month, day)` date to signed days since `1970-01-01` (Howard Hinnant algorithm).
+const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let adjusted_year = year - if month <= 2 { 1 } else { 0 };
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let yoe = (adjusted_year - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`, optional fractional seconds or `+00:00`) into Unix epoch seconds.
+pub fn parse_iso8601_utc_epoch_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    let year = i64::from(parse_ascii_digits_u32(&bytes[0..4])?);
+    let month = parse_ascii_digits_u32(&bytes[5..7])?;
+    let day = parse_ascii_digits_u32(&bytes[8..10])?;
+    let hour = parse_ascii_digits_u32(&bytes[11..13])?;
+    let minute = parse_ascii_digits_u32(&bytes[14..16])?;
+    let second = parse_ascii_digits_u32(&bytes[17..19])?;
+
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+
+    let mut rest = &trimmed[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if frac_len == 0 {
+            return None;
+        }
+        rest = &after_dot[frac_len..];
+    }
+
+    let tz_offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
+        0
+    } else if rest.len() == 6 && matches!(rest.as_bytes()[0], b'+' | b'-') && rest.as_bytes()[3] == b':' {
+        let tz_bytes = rest.as_bytes();
+        let tz_h = i64::from(parse_ascii_digits_u32(&tz_bytes[1..3])?);
+        let tz_m = i64::from(parse_ascii_digits_u32(&tz_bytes[4..6])?);
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        let magnitude = tz_h * 3600 + tz_m * 60;
+        if tz_bytes[0] == b'+' {
+            magnitude
+        } else {
+            -magnitude
+        }
+    } else {
+        return None;
+    };
+
+    let days = days_from_civil(year, month, day);
+    let utc_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
+        .checked_sub(tz_offset_secs)?;
+    u64::try_from(utc_secs).ok()
+}
+
+/// Formats a concise coarse relative age label (`now`, `5m`, `3h`, `4d`, `2mo`, `1y`) without 1 Hz churn.
+///
+/// Deliberately clamps `now_epoch_secs < updated_epoch_secs` to `0` (`"now"`) via `saturating_sub` (`PROG-072`).
+pub fn format_compact_relative_age(updated_epoch_secs: u64, now_epoch_secs: u64) -> String {
+    const SECS_PER_MINUTE: u64 = 60;
+    const SECS_PER_HOUR: u64 = 3_600;
+    const SECS_PER_DAY: u64 = 86_400;
+    const SECS_PER_MONTH: u64 = 30 * SECS_PER_DAY;
+    const SECS_PER_YEAR: u64 = 365 * SECS_PER_DAY;
+
+    let elapsed = now_epoch_secs.saturating_sub(updated_epoch_secs);
+    if elapsed < SECS_PER_MINUTE {
+        "now".to_string()
+    } else if elapsed < SECS_PER_HOUR {
+        format!("{}m", elapsed / SECS_PER_MINUTE)
+    } else if elapsed < SECS_PER_DAY {
+        format!("{}h", elapsed / SECS_PER_HOUR)
+    } else if elapsed < SECS_PER_MONTH {
+        format!("{}d", elapsed / SECS_PER_DAY)
+    } else if elapsed < SECS_PER_YEAR {
+        format!("{}mo", elapsed / SECS_PER_MONTH)
+    } else {
+        format!("{}y", elapsed / SECS_PER_YEAR)
+    }
+}
+
+/// Formats an optional GitHub ISO-8601 `updated_at` string as a concise relative age (`now`, `12m`, `3h`, `2d`).
+pub fn format_ticket_relative_updated_at(
+    updated_at: Option<&str>,
+    now_epoch_secs: u64,
+) -> Option<String> {
+    let epoch_secs = parse_iso8601_utc_epoch_secs(updated_at?)?;
+    Some(format_compact_relative_age(epoch_secs, now_epoch_secs))
+}
+
 /// Formats an optional GitHub ISO-8601 `updated_at` timestamp into a compact single-line summary.
 fn format_ticket_updated_summary(raw: Option<&str>) -> Option<String> {
     let cleaned = sanitize_single_line_text(raw?);

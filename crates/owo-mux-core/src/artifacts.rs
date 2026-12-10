@@ -1280,3 +1280,50 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+/// Reads the Unix epoch modification time (in whole seconds) for a local artifact path, resolving relative paths against `session_cwd`.
+pub fn artifact_file_modified_epoch_secs(
+    raw_path: &str,
+    session_cwd: Option<&str>,
+) -> Option<u64> {
+    let resolved = crate::artifact_discovery::resolve_relative_artifact_path(raw_path, session_cwd);
+    let expanded = expand_tilde_path(&resolved).ok()?;
+    let metadata = fs::metadata(expanded).ok()?;
+    metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs())
+}
+
+/// Formats the concise `Last updated` telemetry label rendered in the Artifacts drawer footer.
+pub fn format_artifacts_last_updated_label(
+    latest_epoch_secs: Option<u64>,
+    now_epoch_secs: u64,
+    total_count: usize,
+    is_refreshing: bool,
+) -> String {
+    if is_refreshing {
+        return "Refreshing\u{2026}".to_string();
+    }
+    if total_count == 0 {
+        return "No artifacts yet".to_string();
+    }
+    let noun = if total_count == 1 {
+        "artifact"
+    } else {
+        "artifacts"
+    };
+    match latest_epoch_secs {
+        Some(epoch_secs) => {
+            let age = crate::tickets::format_compact_relative_age(epoch_secs, now_epoch_secs);
+            if age == "now" {
+                format!("Last updated just now \u{00B7} {total_count} {noun}")
+            } else {
+                format!("Last updated {age} ago \u{00B7} {total_count} {noun}")
+            }
+        }
+        None => format!("{total_count} {noun}"),
+    }
+}
