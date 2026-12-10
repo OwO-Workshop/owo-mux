@@ -745,6 +745,65 @@ impl CockpitShell {
             .collect();
         let drop_status_banner = format_staging_status_banner(&active_drop_hosts);
 
+        let active_session = active_session_id
+            .and_then(|id| self.runtime.controller().session(id));
+        let active_session_title = active_session
+            .map(|session| session.title.clone())
+            .unwrap_or_else(|| "Terminal".to_string());
+        let active_session_status = active_session.map(|session| session.status);
+        let center_sub_bar = div()
+            .id("center-session-sub-bar")
+            .flex_shrink_0()
+            .w_full()
+            .h(px(crate::theme::ROW2_SUB_BAR_HEIGHT_PX))
+            .px_3()
+            .bg(rgb(colors.bg_panel))
+            .border_b_1()
+            .border_color(rgb(colors.border_subtle))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(colors.accent_primary))
+                            .child("\u{25C6}"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(colors.text_primary))
+                            .child(active_session_title),
+                    )
+                    .when_some(active_session_status, |el, status| {
+                        el.child(
+                            div()
+                                .id("center-session-status-dot")
+                                .flex_shrink_0()
+                                .size(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(crate::panels::status_color(status, colors))),
+                        )
+                    }),
+            );
+
         div()
             .id("center-terminal-panel")
             .relative()
@@ -755,13 +814,11 @@ impl CockpitShell {
             .flex()
             .flex_col()
             .bg(rgb(effective_terminal_bg))
-            .border_2()
-            .border_color(rgb(if native_drag_hover {
-                colors.border_accent
-            } else {
-                effective_terminal_bg
-            }))
+            .when(native_drag_hover, |el| {
+                el.border_2().border_color(rgb(colors.border_accent))
+            })
             .overflow_hidden()
+            .child(center_sub_bar)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {

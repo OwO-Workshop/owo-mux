@@ -9,6 +9,7 @@ const EMBEDDED_SHARED_THEMES_JSON: &str = include_str!("../../../.owo-spec/theme
 
 /// Emergency all-zero fallback palette used only if embedded `themes.json` fails to parse (prevented by unit tests).
 const FALLBACK_EMPTY_PALETTE: ThemeColors = ThemeColors {
+    canvas_bg: 0,
     bg_window: 0,
     bg_panel: 0,
     bg_surface: 0,
@@ -26,6 +27,8 @@ const FALLBACK_EMPTY_PALETTE: ThemeColors = ThemeColors {
     context_warn: 0,
     accent_primary: 0,
     accent_primary_hover: 0,
+    helper_accent: 0,
+    helper_text: 0,
     terminal_bg: 0,
     terminal_fg: 0,
     terminal_cursor: 0,
@@ -144,6 +147,8 @@ impl ThemePreset {
 /// Complete live RGB color palette applied across every OwO Mux GPUI Panel and terminal canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeColors {
+    /// Recessed outer canvas backdrop behind the 3×3 Inset Canvas Grid cards.
+    pub canvas_bg: u32,
     pub bg_window: u32,
     pub bg_panel: u32,
     pub bg_surface: u32,
@@ -161,6 +166,10 @@ pub struct ThemeColors {
     pub context_warn: u32,
     pub accent_primary: u32,
     pub accent_primary_hover: u32,
+    /// OwO Helper role accent hue (glyph, active tile, and Row 2 Col 3 `--purple-border` base).
+    pub helper_accent: u32,
+    /// OwO Helper accent foreground text meeting WCAG AA contrast across dark and light surfaces.
+    pub helper_text: u32,
     /// Default terminal canvas background RGB hex color for this palette.
     pub terminal_bg: u32,
     /// Default terminal canvas foreground RGB hex color for unstyled cells in this palette.
@@ -199,6 +208,7 @@ impl ThemeColors {
     /// Updates a single named color token, returning `false` if `token` is unrecognized.
     pub(crate) fn set_token(&mut self, token: &str, color: u32) -> bool {
         match token {
+            "canvas_bg" => self.canvas_bg = color,
             "bg_window" => self.bg_window = color,
             "bg_panel" => self.bg_panel = color,
             "bg_surface" => self.bg_surface = color,
@@ -216,6 +226,8 @@ impl ThemeColors {
             "context_warn" => self.context_warn = color,
             "accent_primary" => self.accent_primary = color,
             "accent_primary_hover" => self.accent_primary_hover = color,
+            "helper_accent" => self.helper_accent = color,
+            "helper_text" => self.helper_text = color,
             "terminal_bg" => self.terminal_bg = color,
             "terminal_fg" => self.terminal_fg = color,
             "terminal_cursor" => self.terminal_cursor = color,
@@ -234,7 +246,8 @@ impl ThemeColors {
 
     /// Serializes the active palette tokens to `#RRGGBB` strings for MCP tool responses.
     pub fn to_json(&self) -> JsonValue {
-        let pairs: [(&str, u32); 20] = [
+        let pairs: [(&str, u32); 23] = [
+            ("canvas_bg", self.canvas_bg),
             ("bg_window", self.bg_window),
             ("bg_panel", self.bg_panel),
             ("bg_surface", self.bg_surface),
@@ -252,6 +265,8 @@ impl ThemeColors {
             ("context_warn", self.context_warn),
             ("accent_primary", self.accent_primary),
             ("accent_primary_hover", self.accent_primary_hover),
+            ("helper_accent", self.helper_accent),
+            ("helper_text", self.helper_text),
             ("terminal_bg", self.terminal_bg),
             ("terminal_fg", self.terminal_fg),
             ("terminal_cursor", self.terminal_cursor),
@@ -379,8 +394,10 @@ pub fn parse_shared_themes_json(
             )));
         };
 
+        let bg_window = parse_required_hex_token(colors_obj, id, "bg_window")?;
         slots[slot_idx] = Some(ThemeColors {
-            bg_window: parse_required_hex_token(colors_obj, id, "bg_window")?,
+            canvas_bg: parse_required_hex_token(colors_obj, id, "canvas_bg")?,
+            bg_window,
             bg_panel: parse_required_hex_token(colors_obj, id, "bg_panel")?,
             bg_surface: parse_required_hex_token(colors_obj, id, "bg_surface")?,
             bg_surface_active: parse_required_hex_token(colors_obj, id, "bg_surface_active")?,
@@ -397,6 +414,8 @@ pub fn parse_shared_themes_json(
             context_warn: parse_required_hex_token(colors_obj, id, "context_warn")?,
             accent_primary: parse_required_hex_token(colors_obj, id, "accent_primary")?,
             accent_primary_hover: parse_required_hex_token(colors_obj, id, "accent_primary_hover")?,
+            helper_accent: parse_required_hex_token(colors_obj, id, "helper_accent")?,
+            helper_text: parse_required_hex_token(colors_obj, id, "helper_text")?,
             terminal_bg: parse_required_hex_token(colors_obj, id, "terminal_bg")?,
             terminal_fg: parse_required_hex_token(colors_obj, id, "terminal_fg")?,
             terminal_cursor: parse_required_hex_token(colors_obj, id, "terminal_cursor")?,

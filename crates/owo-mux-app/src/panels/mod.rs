@@ -62,7 +62,10 @@ pub(crate) use sidebar::{
     render_sidebar_panel, resolve_default_spawn_host,
 };
 pub(crate) use status_bar::{STATUS_BAR_HEIGHT_PX, render_status_bar};
-pub(crate) use system_monitor::SystemMonitorState;
+pub(crate) use system_monitor::{
+    OWO_MONITOR_SESSION_TITLE, SystemMonitorState, find_live_owo_monitor_session,
+    resolve_owo_monitor_binary,
+};
 #[cfg(test)]
 pub(crate) use terminal_pane::{
     DRAG_AUTOSCROLL_INTERVAL, TerminalScrollController, viewport_moved_without_wheel,
@@ -85,8 +88,8 @@ pub(crate) use transcripts::{
 
 /// Diameter in logical pixels of the status indicator dot on Context Drawer plugin tiles (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
 const DRAWER_TAB_INDICATOR_DOT_PX: f32 = 6.0;
-/// Fixed height in logical pixels of each icon-first Context Drawer plugin tile.
-const CONTEXT_TILE_HEIGHT_PX: f32 = 32.0;
+/// Fixed height in logical pixels of each icon-first Context Drawer plugin tile (`30px` in Row 1 Col 3 4-up grid).
+const CONTEXT_TILE_HEIGHT_PX: f32 = 30.0;
 /// Width and height in logical pixels of the custom GPUI geometric icon box inside each Context Drawer tile.
 const CONTEXT_TILE_ICON_SIZE_PX: f32 = 14.0;
 /// Horizontal bar widths in logical pixels for the 3-row `Tickets` checklist icon inside the 14×14 px icon box.
@@ -109,10 +112,8 @@ const CONTEXT_MICRO_LABEL_FONT_PX: f32 = 10.5;
 /// rendering purple `#7C5CFF` as pink; switch back to `owo-mux.svg` directly once GPUI fixes SVG swizzling.
 const PRODUCT_LOGO_PNG_BYTES: &[u8] =
     include_bytes!("../../../../.owo-spec/assets/product-icons/png/owo-mux.png");
-/// Logical width and height in pixels of the OwO Mux product logo badge in the sidebar header.
-pub(super) const PRODUCT_LOGO_SIZE_PX: f32 = 28.0;
-/// Logical width and height in pixels of the OwO Mux product logo inside the top-right chrome badge.
-const TOP_RIGHT_PRODUCT_LOGO_SIZE_PX: f32 = 20.0;
+/// Logical width and height in pixels of the framed OwO Mux product emblem inside the Row 1 Col 1 Brand Card (`24×24px`).
+pub(super) const PRODUCT_LOGO_SIZE_PX: f32 = 24.0;
 
 static PRODUCT_LOGO_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 
@@ -142,37 +143,25 @@ pub(super) fn render_product_logo_badge_sized(id: &'static str, size_px: f32) ->
         )
 }
 
-/// Renders the crisp `#owo-mux-product-logo` canonical badge for the sidebar header.
-pub(super) fn render_product_logo_badge() -> Stateful<Div> {
-    render_product_logo_badge_sized("owo-mux-product-logo", PRODUCT_LOGO_SIZE_PX)
-}
-
-/// Renders the canonical top-right OwO Mux product badge (`SVG` + `OwO Mux` label) aligned to the `56 px` top bar.
-pub(crate) fn render_top_right_product_badge(colors: ThemeColors) -> Stateful<Div> {
+/// Renders the crisp `#owo-mux-product-logo` `24×24px` framed OwO emblem for the Row 1 Col 1 Brand Card.
+pub(super) fn render_product_logo_badge(colors: ThemeColors) -> Stateful<Div> {
     div()
-        .id("owo-mux-top-right-product-badge")
+        .id("owo-mux-product-logo")
         .flex_shrink_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(rgb(colors.bg_panel))
+        .w(px(PRODUCT_LOGO_SIZE_PX))
+        .h(px(PRODUCT_LOGO_SIZE_PX))
+        .rounded(px(6.0))
+        .bg(rgb(colors.bg_surface))
         .border_1()
-        .border_color(rgb(theme::top_bar_hairline_color(colors)))
-        .child(render_product_logo_badge_sized(
-            "owo-mux-top-right-logo-svg",
-            TOP_RIGHT_PRODUCT_LOGO_SIZE_PX,
-        ))
+        .border_color(gpui::rgba(theme::accent_card_border_rgba(colors)))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
         .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(colors.text_primary))
-                .whitespace_nowrap()
-                .child(crate::APP_DISPLAY_NAME),
+            img(ImageSource::Image(cached_product_logo_image()))
+                .size_full()
+                .object_fit(ObjectFit::Contain),
         )
 }
 
@@ -491,7 +480,11 @@ pub(crate) fn render_right_drawer(
     });
 
     let total_slots = tiles.len();
-    let cols = context_tile_grid_columns(total_slots, props.width_px);
+    let cols = if total_slots <= 4 {
+        total_slots.max(1)
+    } else {
+        context_tile_grid_columns(total_slots, props.width_px)
+    };
     let row_ranges = context_tile_row_ranges(total_slots, cols);
 
     let mut tile_grid = div()
@@ -499,18 +492,20 @@ pub(crate) fn render_right_drawer(
         .flex_shrink_0()
         .w_full()
         .min_w_0()
-        .min_h(px(theme::PANEL_HEADER_HEIGHT_PX))
-        .px_2()
-        .py_2()
-        .border_b_1()
-        .border_color(rgb(theme::top_bar_hairline_color(colors)))
+        .h(px(theme::PANEL_HEADER_HEIGHT_PX))
+        .px(px(10.0))
+        .rounded(px(theme::INSET_CARD_RADIUS_PX))
+        .border_1()
+        .border_color(rgb(colors.border_subtle))
+        .bg(rgb(colors.bg_panel))
+        .overflow_hidden()
         .flex()
         .flex_col()
         .justify_center()
-        .gap_1p5();
+        .gap(px(6.0));
 
     for range in row_ranges {
-        let mut row = div().w_full().min_w_0().flex().flex_row().gap_1p5();
+        let mut row = div().w_full().min_w_0().flex().flex_row().gap(px(6.0));
         let slot_count = range.len();
         for slot_index in range {
             if let Some(tile) = tiles.get(slot_index) {
@@ -546,31 +541,43 @@ pub(crate) fn render_right_drawer(
         }
     };
 
+    let footer_status = match &props.active_plugin {
+        ContextPluginId::Helper if helper_running => "OwO Helper · ready",
+        ContextPluginId::Helper => "OwO Helper · idle",
+        ContextPluginId::Tickets => "Tickets · synced",
+        ContextPluginId::Artifacts => "Artifacts · local",
+        ContextPluginId::Dictation => "Dictation · ⌘O",
+        ContextPluginId::Wasm(_) => "WASM · sandbox",
+    };
+    let right_footer = div()
+        .id("right-drawer-footer")
+        .flex_shrink_0()
+        .w_full()
+        .h(px(STATUS_BAR_HEIGHT_PX))
+        .px_1()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .text_size(px(10.5))
+        .text_color(rgb(colors.text_muted))
+        .child(div().overflow_hidden().whitespace_nowrap().child(footer_status))
+        .child(div().flex_shrink_0().whitespace_nowrap().child("⌘B"));
+
     let resize_handle = div()
         .id("right-drawer-resize-handle")
         .flex_shrink_0()
         .w(px(theme::RIGHT_DRAWER_DIVIDER_WIDTH_PX))
         .h_full()
         .cursor(CursorStyle::ResizeColumn)
-        .border_l_1()
-        .border_color(if props.is_resizing {
-            rgb(colors.border_accent)
-        } else {
-            rgb(colors.border_subtle)
-        })
         .bg(if props.is_resizing {
-            rgb(colors.bg_surface_active)
+            gpui::rgba(theme::accent_soft_rgba(colors))
         } else {
-            rgb(colors.bg_panel)
+            rgb(colors.canvas_bg)
         })
-        .when(props.is_resizing, |el| el.border_l_2())
-        .hover(|style| {
-            style
-                .border_color(rgb(colors.border_accent))
-                .bg(rgb(colors.bg_surface_hover))
-        })
+        .hover(|style| style.bg(gpui::rgba(theme::accent_soft_rgba(colors))))
         .tooltip(simple_tooltip_builder(
-            "Drag to resize · Double-click to collapse",
+            "Drag to resize · Double-click to reset width",
             colors,
         ))
         .on_mouse_down(
@@ -590,7 +597,7 @@ pub(crate) fn render_right_drawer(
         .overflow_hidden()
         .flex()
         .flex_row()
-        .bg(rgb(colors.bg_panel))
+        .bg(rgb(colors.canvas_bg))
         .child(resize_handle)
         .child(
             div()
@@ -598,20 +605,27 @@ pub(crate) fn render_right_drawer(
                 .min_w_0()
                 .h_full()
                 .min_h_0()
+                .gap(px(theme::INSET_CANVAS_GAP_PX))
                 .flex()
                 .flex_col()
                 .child(tile_grid)
                 .child(
                     div()
+                        .id("right-drawer-body-card")
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .min_w_0()
+                        .rounded(px(theme::INSET_CARD_RADIUS_PX))
+                        .border_1()
+                        .border_color(gpui::rgba(theme::helper_card_border_rgba(colors)))
+                        .bg(rgb(colors.bg_panel))
                         .flex()
                         .flex_col()
                         .overflow_hidden()
                         .child(body),
-                ),
+                )
+                .child(right_footer),
         )
 }
 
@@ -844,15 +858,20 @@ fn render_context_plugin_tile(
     let dot_color = tile
         .status_dot
         .map(|dot| plugin_status_dot_color(dot, colors));
-    let (icon_color, count_color) = context_plugin_tile_colors(selected, colors);
+    let is_active_helper = selected && tile.id == ContextPluginId::Helper;
+    let (icon_color, count_color) = if is_active_helper {
+        (colors.helper_text, colors.helper_text)
+    } else {
+        context_plugin_tile_colors(selected, colors)
+    };
 
     div()
         .id(element_id)
         .flex_1()
         .min_w_0()
         .h(px(CONTEXT_TILE_HEIGHT_PX))
-        .px_2()
-        .rounded_md()
+        .px_1()
+        .rounded(px(7.0))
         .border_1()
         .cursor_pointer()
         .flex()
@@ -860,12 +879,16 @@ fn render_context_plugin_tile(
         .items_center()
         .justify_center()
         .gap_1p5()
-        .bg(if selected {
+        .bg(if is_active_helper {
+            gpui::rgba(theme::helper_soft_rgba(colors))
+        } else if selected {
             rgb(colors.bg_surface_active)
         } else {
             rgb(colors.bg_surface)
         })
-        .border_color(if selected {
+        .border_color(if is_active_helper {
+            gpui::rgba(theme::helper_card_border_rgba(colors))
+        } else if selected {
             rgb(theme::contrasting_accent_ui(
                 colors,
                 colors.bg_surface_active,
@@ -1278,7 +1301,7 @@ mod tests {
         }
 
         const {
-            assert!(CONTEXT_TILE_HEIGHT_PX == 32.0);
+            assert!(CONTEXT_TILE_HEIGHT_PX == 30.0);
             assert!(CONTEXT_TILE_ICON_SIZE_PX == 14.0);
         }
         assert!(

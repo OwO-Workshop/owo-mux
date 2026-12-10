@@ -25,7 +25,6 @@ use crate::cockpit_shell::{
 };
 use crate::macos_window::{self, TerminalDropTarget};
 use crate::mouse_coalesce::MouseReportCoalescer;
-use crate::panels::sidebar::HELPER_ACCENT_PURPLE;
 use crate::terminal_canvas::{
     ShapedRowCache, SmoothScrollFrame, TerminalContextMenuState, TerminalRenderConfig,
     TerminalSelectionState, clamp_menu_origin, compute_terminal_size_from_pixels_with_padding,
@@ -783,7 +782,7 @@ impl Render for TerminalPane {
                         el.border_1().border_color(rgb(if props.native_drag_hover {
                             colors.border_accent
                         } else if is_focused {
-                            HELPER_ACCENT_PURPLE
+                            colors.helper_accent
                         } else {
                             props.effective_terminal_bg
                         }))

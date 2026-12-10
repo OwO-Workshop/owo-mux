@@ -38,8 +38,15 @@ use wry::{Rect, WebView, WebViewBuilder};
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
 
-/// Fixed logical height in pixels of the Center Stage header bar (matches `PANEL_HEADER_HEIGHT_PX` = `56 px` for a continuous top-bar hairline).
-pub(crate) const CENTER_STAGE_HEADER_HEIGHT_PX: f32 = crate::theme::PANEL_HEADER_HEIGHT_PX;
+/// Fixed logical height in pixels of the Row 2 Col 2 Active Session sub-bar (`40px`, mirrored across all 3 columns).
+pub(crate) const CENTER_STAGE_HEADER_HEIGHT_PX: f32 = crate::theme::ROW2_SUB_BAR_HEIGHT_PX;
+
+/// Returns `true` when the Row 2 Col 2 sub-bar should render WebView actions (`↗ ↻ ×`).
+///
+/// Native PTY terminals always return `false` (empty right action slot per `ui-grid-and-chrome.md` §3).
+pub(crate) const fn center_sub_bar_shows_webview_actions(view: &CenterStageView) -> bool {
+    !matches!(view, CenterStageView::Terminal)
+}
 /// Maximum file size in bytes served by `owo-artifact://` from a validated local artifact directory (`16 MiB`).
 const MAX_LOCAL_ARTIFACT_ASSET_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum milliseconds spent polling for `ui.sock` after lazily spawning `owo ui serve-socket`.
@@ -1632,15 +1639,26 @@ impl CenterStageWebViewHost {
             return;
         }
         let vp = window.viewport_size();
-        let width = (f32::from(vp.width) - crate::theme::SIDEBAR_WIDTH_PX)
+        let top_inset = crate::theme::INSET_CANVAS_PADDING_PX
+            + crate::theme::PANEL_HEADER_HEIGHT_PX
+            + crate::theme::INSET_CANVAS_GAP_PX
+            + CENTER_STAGE_HEADER_HEIGHT_PX;
+        let left_inset = crate::theme::INSET_CANVAS_PADDING_PX
+            + crate::theme::SIDEBAR_WIDTH_PX
+            + crate::theme::INSET_CANVAS_GAP_PX;
+        let width = (f32::from(vp.width) - left_inset - crate::theme::INSET_CANVAS_PADDING_PX)
             .round()
             .max(320.0) as u32;
-        let height = (f32::from(vp.height) - CENTER_STAGE_HEADER_HEIGHT_PX)
+        let height = (f32::from(vp.height)
+            - top_inset
+            - crate::theme::INSET_CANVAS_GAP_PX
+            - crate::panels::STATUS_BAR_HEIGHT_PX
+            - crate::theme::INSET_CANVAS_PADDING_PX)
             .round()
             .max(240.0) as u32;
         let bounds = WebViewBounds {
-            x: crate::theme::SIDEBAR_WIDTH_PX.round() as i32,
-            y: CENTER_STAGE_HEADER_HEIGHT_PX.round() as i32,
+            x: left_inset.round() as i32,
+            y: top_inset.round() as i32,
             width,
             height,
         };
@@ -2012,6 +2030,12 @@ pub(crate) fn render_center_stage_webview_panel(
     let error_banner = error_message.map(ToOwned::to_owned);
     let shell_entity = cx.entity().clone();
 
+    let show_webview_actions = center_sub_bar_shows_webview_actions(view);
+    let status_dot_color = if error_banner.is_some() {
+        colors.status_error
+    } else {
+        colors.status_running
+    };
     let header = div()
         .id("center-stage-header")
         .flex_shrink_0()
@@ -2020,7 +2044,7 @@ pub(crate) fn render_center_stage_webview_panel(
         .px_3()
         .bg(rgb(colors.bg_panel))
         .border_b_1()
-        .border_color(rgb(crate::theme::top_bar_hairline_color(colors)))
+        .border_color(rgb(colors.border_subtle))
         .flex()
         .items_center()
         .justify_between()
@@ -2029,54 +2053,35 @@ pub(crate) fn render_center_stage_webview_panel(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1p5()
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .when(is_artifact, |el| {
-                    el.child(
-                        div()
-                            .id("center-stage-back-to-terminal")
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(rgb(colors.bg_surface))
-                            .border_1()
-                            .border_color(rgb(colors.border_subtle))
-                            .hover(|style| {
-                                style
-                                    .bg(rgb(colors.bg_surface_hover))
-                                    .border_color(rgb(colors.border_accent))
-                            })
-                            .tooltip(simple_tooltip_builder(
-                                "Return to active Terminal session (keeps tab open)",
-                                colors,
-                            ))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(colors.text_primary))
-                            .whitespace_nowrap()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _, window, cx| {
-                                    cx.stop_propagation();
-                                    shell.show_terminal_keep_center_tabs(window, cx);
-                                }),
-                            )
-                            .child("← Back to Terminal"),
-                    )
-                })
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_sm()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(colors.accent_primary))
+                        .child("\u{25C6}"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .child(title.clone()),
+                )
+                .child(
+                    div()
+                        .id("center-stage-status-dot")
+                        .flex_shrink_0()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(status_dot_color)),
                 )
                 .when_some(header_subtitle, |el, sub| {
                     el.child(
@@ -2091,63 +2096,79 @@ pub(crate) fn render_center_stage_webview_panel(
                     )
                 }),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .id("center-stage-reload")
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .hover(|style| {
-                            style
-                                .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(colors.border_accent))
+        .when(show_webview_actions, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when_some(artifact_browser_path, |el, path| {
+                        let is_html = is_html_artifact_file(&path);
+                        let share_path = path.clone();
+                        let share_title = title.clone();
+                        let share_label = if is_sharing_artifact {
+                            "Sharing\u{2026}"
+                        } else {
+                            "Share"
+                        };
+                        let share_tooltip = if is_sharing_artifact {
+                            "Publishing secret Gist\u{2026}"
+                        } else {
+                            "Share link (publishes secret Gist)"
+                        };
+                        el.when(is_html, |el| {
+                            el.child(
+                                div()
+                                    .id("center-stage-share-artifact")
+                                    .flex_shrink_0()
+                                    .h(px(24.0))
+                                    .px_2()
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .bg(rgb(colors.bg_surface))
+                                    .border_1()
+                                    .border_color(rgb(colors.border_subtle))
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgb(colors.bg_surface_hover))
+                                            .border_color(rgb(colors.border_accent))
+                                    })
+                                    .tooltip(simple_tooltip_builder(share_tooltip, colors))
+                                    .text_xs()
+                                    .text_color(rgb(if is_sharing_artifact {
+                                        colors.text_muted
+                                    } else {
+                                        colors.text_secondary
+                                    }))
+                                    .whitespace_nowrap()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            shell.share_center_stage_artifact(
+                                                share_path.clone(),
+                                                share_title.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(share_label),
+                            )
                         })
-                        .tooltip(simple_tooltip_builder("Reload surface", colors))
-                        .text_xs()
-                        .text_color(rgb(colors.text_secondary))
-                        .whitespace_nowrap()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, _window, cx| {
-                                cx.stop_propagation();
-                                shell.reload_center_stage_view(cx);
-                            }),
-                        )
-                        .child("Reload"),
-                )
-                .when_some(artifact_browser_path, |el, path| {
-                    let is_html = is_html_artifact_file(&path);
-                    let share_path = path.clone();
-                    let share_title = title.clone();
-                    let share_label = if is_sharing_artifact {
-                        "Sharing\u{2026}"
-                    } else {
-                        "Share"
-                    };
-                    let share_tooltip = if is_sharing_artifact {
-                        "Publishing secret Gist\u{2026}"
-                    } else {
-                        "Share link (publishes secret Gist)"
-                    };
-                    el.when(is_html, |el| {
-                        el.child(
+                        .child(
                             div()
-                                .id("center-stage-share-artifact")
+                                .id("center-stage-open-browser")
                                 .flex_shrink_0()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
+                                .h(px(24.0))
+                                .w(px(24.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .cursor_pointer()
                                 .bg(rgb(colors.bg_surface))
                                 .border_1()
@@ -2156,36 +2177,35 @@ pub(crate) fn render_center_stage_webview_panel(
                                     style
                                         .bg(rgb(colors.bg_surface_hover))
                                         .border_color(rgb(colors.border_accent))
+                                        .text_color(rgb(colors.text_primary))
                                 })
-                                .tooltip(simple_tooltip_builder(share_tooltip, colors))
+                                .tooltip(simple_tooltip_builder(
+                                    "Pop out in external browser",
+                                    colors,
+                                ))
                                 .text_xs()
-                                .text_color(rgb(if is_sharing_artifact {
-                                    colors.text_muted
-                                } else {
-                                    colors.text_secondary
-                                }))
+                                .text_color(rgb(colors.text_secondary))
                                 .whitespace_nowrap()
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |shell, _, _window, cx| {
                                         cx.stop_propagation();
-                                        shell.share_center_stage_artifact(
-                                            share_path.clone(),
-                                            share_title.clone(),
-                                            cx,
-                                        );
+                                        shell.open_center_artifact_in_external_browser(&path, cx);
                                     }),
                                 )
-                                .child(share_label),
+                                .child("\u{2197}"),
                         )
                     })
                     .child(
                         div()
-                            .id("center-stage-open-browser")
+                            .id("center-stage-reload")
                             .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
+                            .h(px(24.0))
+                            .w(px(24.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
                             .bg(rgb(colors.bg_surface))
                             .border_1()
@@ -2194,9 +2214,47 @@ pub(crate) fn render_center_stage_webview_panel(
                                 style
                                     .bg(rgb(colors.bg_surface_hover))
                                     .border_color(rgb(colors.border_accent))
+                                    .text_color(rgb(colors.text_primary))
+                            })
+                            .tooltip(simple_tooltip_builder("Reload surface", colors))
+                            .text_xs()
+                            .text_color(rgb(colors.text_secondary))
+                            .whitespace_nowrap()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    shell.reload_center_stage_view(cx);
+                                }),
+                            )
+                            .child("\u{21BB}"),
+                    )
+                    .child(
+                        div()
+                            .id("center-stage-close-tab")
+                            .flex_shrink_0()
+                            .h(px(24.0))
+                            .w(px(24.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .bg(rgb(colors.bg_surface))
+                            .border_1()
+                            .border_color(rgb(colors.border_subtle))
+                            .hover(|style| {
+                                style
+                                    .bg(rgb(colors.bg_surface_hover))
+                                    .border_color(rgb(colors.border_accent))
+                                    .text_color(rgb(colors.text_primary))
                             })
                             .tooltip(simple_tooltip_builder(
-                                "Open local artifact in external browser",
+                                if is_artifact {
+                                    "Close tab (⌘W)"
+                                } else {
+                                    "Close session (⌘W)"
+                                },
                                 colors,
                             ))
                             .text_xs()
@@ -2204,53 +2262,15 @@ pub(crate) fn render_center_stage_webview_panel(
                             .whitespace_nowrap()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |shell, _, _window, cx| {
+                                cx.listener(|shell, _, window, cx| {
                                     cx.stop_propagation();
-                                    shell.open_center_artifact_in_external_browser(&path, cx);
+                                    shell.close_active_center_stage_tab(window, cx);
                                 }),
                             )
-                            .child("Open in Browser ↗"),
-                    )
-                })
-                .child(
-                    div()
-                        .id("center-stage-close-tab")
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .hover(|style| {
-                            style
-                                .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(colors.border_accent))
-                                .text_color(rgb(colors.text_primary))
-                        })
-                        .tooltip(simple_tooltip_builder(
-                            if is_artifact {
-                                "Close tab (⌘W)"
-                            } else {
-                                "Close session (⌘W)"
-                            },
-                            colors,
-                        ))
-                        .text_xs()
-                        .text_color(rgb(colors.text_secondary))
-                        .whitespace_nowrap()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
-                                cx.stop_propagation();
-                                shell.close_active_center_stage_tab(window, cx);
-                            }),
-                        )
-                        .child("× Close"),
-                )
-                .child(super::render_top_right_product_badge(colors)),
-        );
+                            .child("\u{00D7}"),
+                    ),
+            )
+        });
 
     let viewport_placeholder = if sim_mode || error_banner.is_some() {
         let body_copy = error_banner.unwrap_or_else(|| {
@@ -2981,8 +3001,24 @@ mod tests {
     fn webview_header_background_and_live_theme_sync_script_match_contract() {
         assert_eq!(
             CENTER_STAGE_HEADER_HEIGHT_PX,
-            crate::theme::PANEL_HEADER_HEIGHT_PX
+            crate::theme::ROW2_SUB_BAR_HEIGHT_PX
         );
+        assert_eq!(CENTER_STAGE_HEADER_HEIGHT_PX, 40.0);
+        assert!(!super::center_sub_bar_shows_webview_actions(
+            &CenterStageView::Terminal
+        ));
+        assert!(super::center_sub_bar_shows_webview_actions(
+            &CenterStageView::BuiltInWebViewSession {
+                session_id: SessionId::new(1),
+                surface: MuxBuiltInSurface::SystemMonitor,
+            }
+        ));
+        assert!(super::center_sub_bar_shows_webview_actions(
+            &CenterStageView::Artifact {
+                path: PathBuf::from("/tmp/demo.html"),
+                title: "demo.html".into(),
+            }
+        ));
 
         let dark = ThemeColors::from_preset(owo_mux_core::ThemePreset::OwoBrass);
         assert_eq!(webview_background_rgba(dark), (0x10, 0x11, 0x13, 0xFF));

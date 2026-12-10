@@ -1,9 +1,9 @@
-use gpui::{Context, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb};
+use gpui::{Context, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
 use owo_mux_core::{CockpitController, SessionStatus, ThemeColors};
 
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::sidebar::HELPER_ACCENT_PURPLE;
 use crate::panels::{TerminalPane, simple_tooltip_builder, status_color};
+use crate::theme;
 
 /// Props for the docked always-on `OwO Helper` Right Panel body (`#515`, `#618`).
 pub(crate) struct HelperPanelProps {
@@ -31,8 +31,8 @@ pub(crate) fn render_helper_context_panel(
         .flex_shrink_0()
         .w_full()
         .min_w_0()
-        .px_2p5()
-        .py_1p5()
+        .h(px(theme::ROW2_SUB_BAR_HEIGHT_PX))
+        .px_3()
         .border_b_1()
         .border_color(rgb(colors.border_subtle))
         .bg(rgb(colors.bg_panel))
@@ -56,7 +56,7 @@ pub(crate) fn render_helper_context_panel(
                         .flex_shrink_0()
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(HELPER_ACCENT_PURPLE))
+                        .text_color(rgb(colors.helper_accent))
                         .child("\u{2726}"),
                 )
                 .child(
@@ -90,20 +90,23 @@ pub(crate) fn render_helper_context_panel(
                     div()
                         .id("helper-panel-new-session")
                         .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_md()
+                        .h(px(24.0))
+                        .px_2()
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .bg(rgb(colors.bg_surface))
+                        .bg(rgba(theme::helper_soft_rgba(colors)))
                         .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .text_color(rgb(colors.text_secondary))
+                        .border_color(rgba(theme::helper_card_border_rgba(colors)))
+                        .text_color(rgb(colors.helper_text))
                         .hover(|style| {
                             style
                                 .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(HELPER_ACCENT_PURPLE))
+                                .border_color(rgb(colors.helper_accent))
                                 .text_color(rgb(colors.text_primary))
                         })
                         .tooltip(simple_tooltip_builder(
@@ -123,9 +126,12 @@ pub(crate) fn render_helper_context_panel(
                     div()
                         .id("helper-panel-open-control")
                         .flex_shrink_0()
+                        .h(px(24.0))
                         .px_2()
-                        .py_0p5()
-                        .rounded_md()
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
@@ -136,7 +142,7 @@ pub(crate) fn render_helper_context_panel(
                         .hover(|style| {
                             style
                                 .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(colors.border_accent))
+                                .border_color(rgb(colors.helper_accent))
                                 .text_color(rgb(colors.text_primary))
                         })
                         .tooltip(simple_tooltip_builder(
@@ -171,7 +177,7 @@ pub(crate) fn render_helper_context_panel(
                 action_id: "helper-panel-launch-button",
                 action_label: "Launch Helper",
                 action_tooltip: "Launch OwO Helper session",
-                action_border_color: Some(HELPER_ACCENT_PURPLE),
+                action_border_color: Some(colors.helper_accent),
             },
             colors,
             |shell, window, cx| {

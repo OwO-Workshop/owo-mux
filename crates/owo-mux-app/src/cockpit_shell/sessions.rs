@@ -1872,6 +1872,30 @@ impl CockpitShell {
         self.finish_session_spawn(result, window, cx);
     }
 
+    /// Opens or focuses the native PTY `owo-monitor` TUI session triggered from the Row 3 footer (`OwO Monitor ↗`).
+    pub(crate) fn open_or_focus_owo_monitor_pty_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing_id) =
+            crate::panels::find_live_owo_monitor_session(self.runtime.controller())
+        {
+            self.focus_session_by_id(existing_id, window, cx);
+            return;
+        }
+        let local_host_id = self.runtime.local_host_id().clone();
+        let program = crate::panels::resolve_owo_monitor_binary();
+        let result = self.runtime.spawn_session(
+            &local_host_id,
+            crate::panels::OWO_MONITOR_SESSION_TITLE.to_string(),
+            Some(program),
+            Vec::new(),
+            None,
+        );
+        self.finish_session_spawn(result, window, cx);
+    }
+
     /// Persists a validated remote SSH Host into `config.toml` and hot-registers its live `tmux` backend so it appears immediately in the Sidebar Host carousel.
     pub(crate) fn add_remote_host(
         &mut self,
