@@ -1112,14 +1112,14 @@ impl SimTerminalBackend {
         }
     }
 
-    /// Applies Kitty Keyboard Protocol push (`>flags u`), pop (`<n u`), and set (`=flags;mode u`) sequences.
+    /// Applies Kitty Keyboard Protocol push (`>flags u`) and pop (`<n u`) sequences.
     fn apply_kitty_keyboard_mode(&mut self, params: &[u8]) {
         const MAX_KITTY_STACK_DEPTH: usize = 8;
         if let Some(rest) = params.strip_prefix(b">") {
-            let flags = std::str::from_utf8(rest)
+            let flags = (std::str::from_utf8(rest)
                 .ok()
-                .and_then(|raw| raw.parse::<u8>().ok())
-                .unwrap_or(0)
+                .and_then(|raw| raw.parse::<u32>().ok())
+                .unwrap_or(0) as u8)
                 & KITTY_FLAGS_MASK;
             if self.kitty_keyboard_stack.len() >= MAX_KITTY_STACK_DEPTH {
                 self.kitty_keyboard_stack.remove(0);
@@ -1133,31 +1133,6 @@ impl SimTerminalBackend {
                 .unwrap_or(1);
             let new_len = self.kitty_keyboard_stack.len().saturating_sub(count);
             self.kitty_keyboard_stack.truncate(new_len);
-        } else if let Some(rest) = params.strip_prefix(b"=")
-            && let Ok(text) = std::str::from_utf8(rest)
-        {
-            let mut parts = text.split(';');
-            let flags = parts
-                .next()
-                .and_then(|raw| raw.parse::<u8>().ok())
-                .unwrap_or(0)
-                & KITTY_FLAGS_MASK;
-            let mode = parts
-                .next()
-                .and_then(|raw| raw.parse::<u8>().ok())
-                .unwrap_or(1);
-            let current = self.kitty_keyboard_stack.last().copied().unwrap_or(0);
-            let updated = match mode {
-                1 => flags,
-                2 => current | flags,
-                3 => current & !flags,
-                _ => return,
-            };
-            if let Some(top) = self.kitty_keyboard_stack.last_mut() {
-                *top = updated;
-            } else {
-                self.kitty_keyboard_stack.push(updated);
-            }
         }
     }
 

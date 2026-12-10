@@ -75,7 +75,8 @@ const BARE_HOSTNAME_SUFFIXES: [&str; 13] = [
 ];
 /// Generic shell/default window or Session titles that should auto-name from CWD and not be pinned on tmux adoption (`PROG-051`).
 const GENERIC_SHELL_TITLES: [&str; 12] = [
-    "zsh", "bash", "sh", "fish", "tcsh", "dash", "ksh", "csh", "tmux", "login", "shell", "terminal",
+    "zsh", "bash", "sh", "fish", "tcsh", "dash", "ksh", "csh", "tmux", "login", "shell",
+    "terminal",
 ];
 
 /// Factory function creating a `TerminalBackend` sized to the current viewport.
@@ -960,17 +961,6 @@ where
         Ok(self.send_key_to_session(active_id, input)? > 0)
     }
 
-    /// Encodes a keyboard event (press/repeat/release, IME composition, unshifted codepoint) for the active Session and writes the VT bytes to its PTY.
-    pub fn send_key_event_to_active(
-        &mut self,
-        event: &TerminalKeyEvent,
-    ) -> Result<bool, CoreError> {
-        let Some(active_id) = self.controller.active_session_id() else {
-            return Ok(false);
-        };
-        Ok(self.send_key_event_to_session(active_id, event)? > 0)
-    }
-
     /// Encodes a keyboard press for `session_id` (respecting DECCKM application cursor mode, Kitty Keyboard Protocol, and primary-screen Cmd line edits) and writes it to its PTY.
     /// A webview Session writes nothing and returns 0: its WKWebView takes its own keystrokes.
     pub fn send_key_to_session(
@@ -978,7 +968,7 @@ where
         session_id: SessionId,
         input: &TerminalKeyInput,
     ) -> Result<usize, CoreError> {
-        self.send_key_event_to_session(session_id, &input.as_press_event())
+        self.send_key_event_to_session(session_id, &TerminalKeyEvent::from_input(input.clone()))
     }
 
     /// Encodes a keyboard event for `session_id` by delegating to `TerminalBackend::encode_key_event`
@@ -994,11 +984,12 @@ where
             Some(session) if session.is_webview() => return Ok(0),
             Some(_) => {}
         }
-        if event.action != TerminalKeyAction::Release {
+        let is_release = event.action == TerminalKeyAction::Release;
+        if !is_release {
             self.cancel_pending_prompt_edits();
         }
         let option_as_alt = self.option_as_alt;
-        let allow_primary_cmd = !event.composing && event.action != TerminalKeyAction::Release;
+        let allow_primary_cmd = !event.composing && !is_release;
         let encoded = match self.terminals.get_mut(&session_id) {
             Some(terminal) => {
                 let active_screen_is_alternate = terminal.active_screen_is_alternate()?;
@@ -1019,7 +1010,11 @@ where
         let Some(bytes) = encoded else {
             return Ok(0);
         };
-        self.write_user_input(session_id, &bytes)?;
+        if is_release {
+            self.session_backend.write_input(session_id, &bytes)?;
+        } else {
+            self.write_user_input(session_id, &bytes)?;
+        }
         Ok(bytes.len())
     }
 
@@ -1530,10 +1525,7 @@ where
         let mut first_error: Option<CoreError> = self.deferred_errors.drain(..).next();
         let active_session_id = self.controller.active_session_id();
         let helper_session_id = self.controller.helper_session_id();
-        let prioritized_helper = self
-            .helper_prioritized
-            .then_some(helper_session_id)
-            .flatten();
+        let prioritized_helper = self.helper_prioritized.then_some(helper_session_id).flatten();
         let events = self
             .session_backend
             .poll_events_prioritized_with_secondary(active_session_id, prioritized_helper);

@@ -339,4 +339,69 @@ fn kitty_keyboard_protocol_disambiguates_modifiers_events_and_composition() {
         encode_key_event_with_options(&up_release, false, true, KITTY_FLAG_REPORT_EVENTS),
         Some(b"\x1b[1;1:3A".to_vec())
     );
+
+    let plain_a = TerminalKeyEvent::from_input(TerminalKeyInput {
+        key: "a".into(),
+        key_char: Some("a".into()),
+        modifiers: KeyModifiers::default(),
+    });
+    assert_eq!(
+        encode_key_event_with_options(
+            &plain_a.clone().with_action(TerminalKeyAction::Repeat),
+            false,
+            true,
+            flags
+        ),
+        Some(b"a".to_vec())
+    );
+    assert_eq!(
+        encode_key_event_with_options(
+            &plain_a.with_action(TerminalKeyAction::Release),
+            false,
+            true,
+            flags
+        ),
+        None
+    );
+
+    let opt_b = TerminalKeyEvent::from_input(TerminalKeyInput {
+        key: "b".into(),
+        key_char: Some("∫".into()),
+        modifiers: KeyModifiers {
+            alt: true,
+            ..KeyModifiers::default()
+        },
+    });
+    assert_eq!(
+        encode_key_event_with_options(&opt_b, false, false, KITTY_FLAG_REPORT_ALL_KEYS),
+        Some("∫".as_bytes().to_vec())
+    );
+    assert_eq!(
+        encode_key_event_with_options(
+            &opt_b.with_action(TerminalKeyAction::Release),
+            false,
+            false,
+            KITTY_FLAG_REPORT_ALL_KEYS | KITTY_FLAG_REPORT_EVENTS
+        ),
+        None
+    );
+
+    for (key, expected) in [
+        ("tab", &b"\x1b[9;5u"[..]),
+        ("backspace", &b"\x1b[127;5u"[..]),
+        ("escape", &b"\x1b[27;5u"[..]),
+    ] {
+        let ctrl_key = TerminalKeyEvent::from_input(TerminalKeyInput {
+            key: key.into(),
+            key_char: None,
+            modifiers: KeyModifiers {
+                control: true,
+                ..KeyModifiers::default()
+            },
+        });
+        assert_eq!(
+            encode_key_event_with_options(&ctrl_key, false, true, KITTY_FLAG_DISAMBIGUATE),
+            Some(expected.to_vec())
+        );
+    }
 }

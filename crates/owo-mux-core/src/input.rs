@@ -59,12 +59,8 @@ pub const MAX_CLICK_CURSOR_ARROW_STEPS: usize = 512;
 pub const KITTY_FLAG_DISAMBIGUATE: u8 = 0b0_0001;
 /// Kitty Keyboard Protocol flag: report repeat and release event types (bit 1).
 pub const KITTY_FLAG_REPORT_EVENTS: u8 = 0b0_0010;
-/// Kitty Keyboard Protocol flag: report alternate shifted/base layout codepoints (bit 2).
-pub const KITTY_FLAG_REPORT_ALTERNATE: u8 = 0b0_0100;
 /// Kitty Keyboard Protocol flag: report all keys as CSI escape codes (bit 3).
 pub const KITTY_FLAG_REPORT_ALL_KEYS: u8 = 0b0_1000;
-/// Kitty Keyboard Protocol flag: report associated UTF-8 text (bit 4).
-pub const KITTY_FLAG_REPORT_TEXT: u8 = 0b1_0000;
 /// 5-bit mask covering all defined Kitty Keyboard Protocol progressive-enhancement flags.
 pub const KITTY_FLAGS_MASK: u8 = 0b1_1111;
 
@@ -121,18 +117,6 @@ pub struct TerminalKeyInput {
     pub modifiers: KeyModifiers,
 }
 
-impl TerminalKeyInput {
-    /// Wraps this key input as a non-composing `TerminalKeyAction::Press` event.
-    pub fn into_event(self) -> TerminalKeyEvent {
-        TerminalKeyEvent::from_input(self)
-    }
-
-    /// Clones this key input into a non-composing `TerminalKeyAction::Press` event.
-    pub fn as_press_event(&self) -> TerminalKeyEvent {
-        TerminalKeyEvent::from_input(self.clone())
-    }
-}
-
 /// Keyboard event extending `TerminalKeyInput` with press/repeat/release lifecycle,
 /// IME composition state, and unshifted layout codepoint for Kitty Keyboard Protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,18 +158,6 @@ impl TerminalKeyEvent {
     pub const fn with_unshifted_codepoint(mut self, unshifted_codepoint: Option<char>) -> Self {
         self.unshifted_codepoint = unshifted_codepoint;
         self
-    }
-}
-
-impl From<TerminalKeyInput> for TerminalKeyEvent {
-    fn from(input: TerminalKeyInput) -> Self {
-        Self::from_input(input)
-    }
-}
-
-impl From<&TerminalKeyInput> for TerminalKeyEvent {
-    fn from(input: &TerminalKeyInput) -> Self {
-        Self::from_input(input.clone())
     }
 }
 
@@ -271,53 +243,12 @@ pub fn encode_key_input_with_options(
                 Some(b" ".to_vec())
             }
         }
-        "up" => Some(encode_cursor_key(
-            b'A',
-            effective_modifiers,
-            application_cursor_keys,
-        )),
-        "down" => Some(encode_cursor_key(
-            b'B',
-            effective_modifiers,
-            application_cursor_keys,
-        )),
-        "right" => Some(encode_cursor_key(
-            b'C',
-            effective_modifiers,
-            application_cursor_keys,
-        )),
-        "left" => Some(encode_cursor_key(
-            b'D',
-            effective_modifiers,
-            application_cursor_keys,
-        )),
-        "home" => Some(encode_cursor_key(
-            b'H',
-            effective_modifiers,
-            application_cursor_keys,
-        )),
-        "end" => Some(encode_cursor_key(
-            b'F',
-            effective_modifiers,
-            application_cursor_keys,
-        )),
-        "insert" => Some(encode_tilde_key(2, effective_modifiers)),
-        "delete" => Some(encode_tilde_key(3, effective_modifiers)),
-        "pageup" => Some(encode_tilde_key(5, effective_modifiers)),
-        "pagedown" => Some(encode_tilde_key(6, effective_modifiers)),
-        "f1" => Some(encode_cursor_key(b'P', effective_modifiers, true)),
-        "f2" => Some(encode_cursor_key(b'Q', effective_modifiers, true)),
-        "f3" => Some(encode_cursor_key(b'R', effective_modifiers, true)),
-        "f4" => Some(encode_cursor_key(b'S', effective_modifiers, true)),
-        "f5" => Some(encode_tilde_key(15, effective_modifiers)),
-        "f6" => Some(encode_tilde_key(17, effective_modifiers)),
-        "f7" => Some(encode_tilde_key(18, effective_modifiers)),
-        "f8" => Some(encode_tilde_key(19, effective_modifiers)),
-        "f9" => Some(encode_tilde_key(20, effective_modifiers)),
-        "f10" => Some(encode_tilde_key(21, effective_modifiers)),
-        "f11" => Some(encode_tilde_key(23, effective_modifiers)),
-        "f12" => Some(encode_tilde_key(24, effective_modifiers)),
         _ => {
+            if let Some(bytes) =
+                encode_special_nav_key(key, effective_modifiers, application_cursor_keys, None)
+            {
+                return Some(bytes);
+            }
             // Unrecognized Ctrl+<key> combinations must not drop Ctrl and type literal text.
             if input.modifiers.control {
                 return None;
@@ -354,8 +285,9 @@ pub fn encode_key_input_with_options(
     }
 }
 
-/// Encodes a `TerminalKeyEvent` into VT escape bytes honoring DECCKM, `option_as_alt`,
-/// IME composition suppression, and Kitty Keyboard Protocol progressive-enhancement flags.
+/// Pure-Rust fallback encoder for `TerminalKeyEvent` honoring DECCKM, `option_as_alt`,
+/// IME composition suppression, and Kitty Keyboard Protocol flags `DISAMBIGUATE`, `REPORT_EVENTS`,
+/// and `REPORT_ALL_KEYS` (full Kitty KBP including alternate keys/text is delegated to `libghostty-vt`).
 pub fn encode_key_event_with_options(
     event: &TerminalKeyEvent,
     application_cursor_keys: bool,
@@ -395,99 +327,35 @@ pub fn encode_key_event_with_options(
     let has_mods = effective_modifiers.xterm_parameter().is_some();
     let key = event.input.key.as_str();
 
+    if let Some(bytes) = encode_special_nav_key(
+        key,
+        effective_modifiers,
+        application_cursor_keys,
+        event_type,
+    ) {
+        return Some(bytes);
+    }
+
     match key {
-        "escape" if disambiguate || report_all || has_mods || event_type.is_some() => {
-            Some(encode_csi_u_key(27, effective_modifiers, event_type))
+        "escape" if disambiguate || report_all || has_mods => {
+            return Some(encode_csi_u_key(27, effective_modifiers, event_type));
         }
-        "enter" if report_all || event_type.is_some() || (disambiguate && has_mods) => {
-            Some(encode_csi_u_key(13, effective_modifiers, event_type))
+        "enter" if report_all || (disambiguate && has_mods) => {
+            return Some(encode_csi_u_key(13, effective_modifiers, event_type));
         }
-        "tab" if report_all || event_type.is_some() || (disambiguate && has_mods) => {
-            Some(encode_csi_u_key(9, effective_modifiers, event_type))
+        "tab" if report_all || (disambiguate && has_mods) => {
+            return Some(encode_csi_u_key(9, effective_modifiers, event_type));
         }
-        "backspace" if report_all || event_type.is_some() || (disambiguate && has_mods) => {
-            Some(encode_csi_u_key(127, effective_modifiers, event_type))
+        "backspace" if report_all || (disambiguate && has_mods) => {
+            return Some(encode_csi_u_key(127, effective_modifiers, event_type));
         }
         "space"
             if report_all
-                || event_type.is_some()
                 || (disambiguate && (effective_modifiers.control || effective_modifiers.alt)) =>
         {
-            Some(encode_csi_u_key(32, effective_modifiers, event_type))
+            return Some(encode_csi_u_key(32, effective_modifiers, event_type));
         }
-        "up" => Some(encode_cursor_key_kitty(
-            b'A',
-            effective_modifiers,
-            application_cursor_keys,
-            event_type,
-        )),
-        "down" => Some(encode_cursor_key_kitty(
-            b'B',
-            effective_modifiers,
-            application_cursor_keys,
-            event_type,
-        )),
-        "right" => Some(encode_cursor_key_kitty(
-            b'C',
-            effective_modifiers,
-            application_cursor_keys,
-            event_type,
-        )),
-        "left" => Some(encode_cursor_key_kitty(
-            b'D',
-            effective_modifiers,
-            application_cursor_keys,
-            event_type,
-        )),
-        "home" => Some(encode_cursor_key_kitty(
-            b'H',
-            effective_modifiers,
-            application_cursor_keys,
-            event_type,
-        )),
-        "end" => Some(encode_cursor_key_kitty(
-            b'F',
-            effective_modifiers,
-            application_cursor_keys,
-            event_type,
-        )),
-        "insert" => Some(encode_tilde_key_kitty(2, effective_modifiers, event_type)),
-        "delete" => Some(encode_tilde_key_kitty(3, effective_modifiers, event_type)),
-        "pageup" => Some(encode_tilde_key_kitty(5, effective_modifiers, event_type)),
-        "pagedown" => Some(encode_tilde_key_kitty(6, effective_modifiers, event_type)),
-        "f1" => Some(encode_cursor_key_kitty(
-            b'P',
-            effective_modifiers,
-            true,
-            event_type,
-        )),
-        "f2" => Some(encode_cursor_key_kitty(
-            b'Q',
-            effective_modifiers,
-            true,
-            event_type,
-        )),
-        "f3" => Some(encode_cursor_key_kitty(
-            b'R',
-            effective_modifiers,
-            true,
-            event_type,
-        )),
-        "f4" => Some(encode_cursor_key_kitty(
-            b'S',
-            effective_modifiers,
-            true,
-            event_type,
-        )),
-        "f5" => Some(encode_tilde_key_kitty(15, effective_modifiers, event_type)),
-        "f6" => Some(encode_tilde_key_kitty(17, effective_modifiers, event_type)),
-        "f7" => Some(encode_tilde_key_kitty(18, effective_modifiers, event_type)),
-        "f8" => Some(encode_tilde_key_kitty(19, effective_modifiers, event_type)),
-        "f9" => Some(encode_tilde_key_kitty(20, effective_modifiers, event_type)),
-        "f10" => Some(encode_tilde_key_kitty(21, effective_modifiers, event_type)),
-        "f11" => Some(encode_tilde_key_kitty(23, effective_modifiers, event_type)),
-        "f12" => Some(encode_tilde_key_kitty(24, effective_modifiers, event_type)),
-        _ => {
+        _ if !(event.input.modifiers.alt && !option_as_alt) => {
             let base_char = event.unshifted_codepoint.or_else(|| {
                 (key.chars().count() == 1)
                     .then(|| key.chars().next())
@@ -495,15 +363,19 @@ pub fn encode_key_event_with_options(
             });
             if let Some(ch) = base_char
                 && (report_all
-                    || event_type.is_some()
                     || (disambiguate && (effective_modifiers.control || effective_modifiers.alt)))
             {
                 let codepoint = u32::from(ch.to_ascii_lowercase());
                 return Some(encode_csi_u_key(codepoint, effective_modifiers, event_type));
             }
-            encode_key_input_with_options(&event.input, application_cursor_keys, option_as_alt)
         }
+        _ => {}
     }
+
+    if event.action == TerminalKeyAction::Release {
+        return None;
+    }
+    encode_key_input_with_options(&event.input, application_cursor_keys, option_as_alt)
 }
 
 /// Encodes macOS primary-screen `Cmd` line-editing shortcuts into readline/Emacs control bytes.
@@ -670,6 +542,70 @@ fn encode_control_key(key: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Encodes cursor, navigation, and F1-F12 keys with optional Kitty `REPORT_EVENTS` suffix.
+fn encode_special_nav_key(
+    key: &str,
+    modifiers: KeyModifiers,
+    application_cursor_keys: bool,
+    event_type: Option<u8>,
+) -> Option<Vec<u8>> {
+    match key {
+        "up" => Some(encode_cursor_key(
+            b'A',
+            modifiers,
+            application_cursor_keys,
+            event_type,
+        )),
+        "down" => Some(encode_cursor_key(
+            b'B',
+            modifiers,
+            application_cursor_keys,
+            event_type,
+        )),
+        "right" => Some(encode_cursor_key(
+            b'C',
+            modifiers,
+            application_cursor_keys,
+            event_type,
+        )),
+        "left" => Some(encode_cursor_key(
+            b'D',
+            modifiers,
+            application_cursor_keys,
+            event_type,
+        )),
+        "home" => Some(encode_cursor_key(
+            b'H',
+            modifiers,
+            application_cursor_keys,
+            event_type,
+        )),
+        "end" => Some(encode_cursor_key(
+            b'F',
+            modifiers,
+            application_cursor_keys,
+            event_type,
+        )),
+        "insert" => Some(encode_tilde_key(2, modifiers, event_type)),
+        "delete" => Some(encode_tilde_key(3, modifiers, event_type)),
+        "pageup" => Some(encode_tilde_key(5, modifiers, event_type)),
+        "pagedown" => Some(encode_tilde_key(6, modifiers, event_type)),
+        "f1" => Some(encode_cursor_key(b'P', modifiers, true, event_type)),
+        "f2" => Some(encode_cursor_key(b'Q', modifiers, true, event_type)),
+        "f3" => Some(encode_cursor_key(b'R', modifiers, true, event_type)),
+        "f4" => Some(encode_cursor_key(b'S', modifiers, true, event_type)),
+        "f5" => Some(encode_tilde_key(15, modifiers, event_type)),
+        "f6" => Some(encode_tilde_key(17, modifiers, event_type)),
+        "f7" => Some(encode_tilde_key(18, modifiers, event_type)),
+        "f8" => Some(encode_tilde_key(19, modifiers, event_type)),
+        "f9" => Some(encode_tilde_key(20, modifiers, event_type)),
+        "f10" => Some(encode_tilde_key(21, modifiers, event_type)),
+        "f11" => Some(encode_tilde_key(23, modifiers, event_type)),
+        "f12" => Some(encode_tilde_key(24, modifiers, event_type)),
+        _ => None,
+    }
+}
+
 /// Encodes a Kitty CSI u sequence (`\x1b[<code>u`, `\x1b[<code>;<mod>u`, or `\x1b[<code>;<mod>:<event>u`).
 fn encode_csi_u_key(codepoint: u32, modifiers: KeyModifiers, event_type: Option<u8>) -> Vec<u8> {
     if let Some(ev) = event_type {
@@ -682,17 +618,8 @@ fn encode_csi_u_key(codepoint: u32, modifiers: KeyModifiers, event_type: Option<
     format!("\x1b[{codepoint}u").into_bytes()
 }
 
-/// Encodes an xterm CSI/SS3 cursor or F1-F4 key using DECCKM application prefix when unmodified or CSI `1;<mod>` when modified.
-fn encode_cursor_key(code: u8, modifiers: KeyModifiers, application_cursor_keys: bool) -> Vec<u8> {
-    if let Some(modifier_param) = modifiers.xterm_parameter() {
-        return format!("\x1b[1;{modifier_param}{}", char::from(code)).into_bytes();
-    }
-    let prefix = if application_cursor_keys { b'O' } else { b'[' };
-    vec![ASCII_ESC, prefix, code]
-}
-
-/// Encodes a cursor or F1-F4 key with an optional Kitty `REPORT_EVENTS` event-type suffix.
-fn encode_cursor_key_kitty(
+/// Encodes an xterm CSI/SS3 cursor or F1-F4 key with optional Kitty `REPORT_EVENTS` suffix.
+fn encode_cursor_key(
     code: u8,
     modifiers: KeyModifiers,
     application_cursor_keys: bool,
@@ -702,24 +629,23 @@ fn encode_cursor_key_kitty(
         let mod_param = modifiers.xterm_parameter().unwrap_or(1);
         return format!("\x1b[1;{mod_param}:{ev}{}", char::from(code)).into_bytes();
     }
-    encode_cursor_key(code, modifiers, application_cursor_keys)
-}
-
-/// Encodes a VT tilde-terminated navigation or F5-F12 key (`\x1b[<code>~` or `\x1b[<code>;<mod>~`).
-fn encode_tilde_key(code: u8, modifiers: KeyModifiers) -> Vec<u8> {
     if let Some(modifier_param) = modifiers.xterm_parameter() {
-        return format!("\x1b[{code};{modifier_param}~").into_bytes();
+        return format!("\x1b[1;{modifier_param}{}", char::from(code)).into_bytes();
     }
-    format!("\x1b[{code}~").into_bytes()
+    let prefix = if application_cursor_keys { b'O' } else { b'[' };
+    vec![ASCII_ESC, prefix, code]
 }
 
-/// Encodes a VT tilde-terminated key with an optional Kitty `REPORT_EVENTS` event-type suffix.
-fn encode_tilde_key_kitty(code: u8, modifiers: KeyModifiers, event_type: Option<u8>) -> Vec<u8> {
+/// Encodes a VT tilde-terminated navigation or F5-F12 key with optional Kitty `REPORT_EVENTS` suffix.
+fn encode_tilde_key(code: u8, modifiers: KeyModifiers, event_type: Option<u8>) -> Vec<u8> {
     if let Some(ev) = event_type {
         let mod_param = modifiers.xterm_parameter().unwrap_or(1);
         return format!("\x1b[{code};{mod_param}:{ev}~").into_bytes();
     }
-    encode_tilde_key(code, modifiers)
+    if let Some(modifier_param) = modifiers.xterm_parameter() {
+        return format!("\x1b[{code};{modifier_param}~").into_bytes();
+    }
+    format!("\x1b[{code}~").into_bytes()
 }
 
 /// Platform-neutral mouse action forwarded to terminal mouse reporting encoders.

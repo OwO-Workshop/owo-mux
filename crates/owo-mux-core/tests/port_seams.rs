@@ -319,6 +319,11 @@ fn cockpit_runtime_delegates_key_paste_focus_and_preserves_primary_cmd_shortcuts
         },
     };
     assert_eq!(runtime.send_key_to_session(session_id, &cmd_left)?, 1);
+    let composing_cmd_left = TerminalKeyEvent::from_input(cmd_left.clone()).with_composing(true);
+    assert_eq!(
+        runtime.send_key_event_to_session(session_id, &composing_cmd_left)?,
+        0
+    );
 
     assert_eq!(runtime.send_paste_to_session(session_id, "hi")?, 8);
 
