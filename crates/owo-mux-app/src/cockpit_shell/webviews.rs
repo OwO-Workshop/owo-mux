@@ -1046,4 +1046,211 @@ impl CockpitShell {
             }
         }
     }
+
+    /// Opens or focuses the `owo-ui://room/` WebView Session in Center Stage.
+    pub(super) fn open_room_webview_session(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(SessionId, bool), CoreError> {
+        let target = OwOUiWebViewTarget::new(OwOUiSurface::Room, None)?;
+        self.open_ui_webview_session(target, window, cx)
+    }
+
+    /// Confirms the pending Join Room sheet using canonical `owod.sock` / `room/control.sock` paths.
+    pub(crate) fn confirm_pending_room_join(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let owod_sock = owo_ctl::resolve_socket_path().ok();
+        let room_sock = owo_mux_core::default_owo_room_socket_path();
+        let _ = self.confirm_pending_room_join_with_sockets(
+            owod_sock.as_deref(),
+            room_sock.as_deref(),
+            window,
+            cx,
+        );
+    }
+
+    /// Confirms the pending Join Room sheet against explicit `owod.sock` and `room/control.sock` paths.
+    ///
+    /// On success, clears and zeroizes `k` and opens `OwOUiSurface::Room`.
+    /// When `owo-roomd` is offline or not installed, keeps the sheet open with an inline error
+    /// and optional safe HTTPS browser fallback (`https://<host>/room/<id>`, never containing `k`).
+    pub(crate) fn confirm_pending_room_join_with_sockets(
+        &mut self,
+        owod_sock: Option<&Path>,
+        room_sock: Option<&Path>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RoomJoinIpcError> {
+        let Some(link) = self
+            .pending_room_join
+            .as_ref()
+            .map(|pending| pending.link.clone())
+        else {
+            return Ok(());
+        };
+        let result = forward_room_join_ipc(&link, owod_sock, room_sock);
+        match result {
+            Ok(()) => {
+                if let Some(mut pending) = self.pending_room_join.take() {
+                    pending.clear_and_zeroize();
+                }
+                self.sync_modal_webview_occlusion();
+                if let Err(err) = self.open_room_webview_session(window, cx) {
+                    self.last_error = Some(err.to_string());
+                }
+                cx.notify();
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(pending) = self.pending_room_join.as_mut() {
+                    let message = err.message().to_string();
+                    match &err {
+                        RoomJoinIpcError::Offline(_) => {
+                            pending.set_offline_fallback(message);
+                        }
+                        RoomJoinIpcError::SecurityRejected(_) | RoomJoinIpcError::Failed(_) => {
+                            pending.set_error(message);
+                        }
+                    }
+                }
+                cx.notify();
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Per-attempt timeout used when forwarding a confirmed `room.join` request over local `AF_UNIX`.
+const ROOM_JOIN_IPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Returns `true` when `err` represents a fail-closed socket permission, symlink, or peer-auth violation.
+fn is_room_join_security_error(err: &owo_ctl::CtlError) -> bool {
+    matches!(
+        err,
+        owo_ctl::CtlError::SymlinkRefused(_)
+            | owo_ctl::CtlError::InsecurePermissions { .. }
+            | owo_ctl::CtlError::PeerAuth(_)
+            | owo_ctl::CtlError::PeerUidMismatch { .. }
+            | owo_ctl::CtlError::PtyAncestryDenied(_)
+            | owo_ctl::CtlError::InvalidPath { .. }
+    )
+}
+
+/// Returns `true` when `err` indicates the target daemon socket is absent, not running, or missing `room`.
+fn is_room_join_offline_error(err: &owo_ctl::CtlError) -> bool {
+    match err {
+        owo_ctl::CtlError::Io { source, .. } => matches!(
+            source.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::TimedOut
+        ),
+        owo_ctl::CtlError::Timeout(_) => true,
+        owo_ctl::CtlError::Remote(obj) => matches!(
+            obj.code,
+            owo_ctl::ErrorCode::Unavailable | owo_ctl::ErrorCode::MethodNotFound
+        ),
+        _ => false,
+    }
+}
+
+/// Connects to a verified `0600` `AF_UNIX` socket (`getpeereid()` checked), completes `hello`,
+/// and invokes `command.invoke` (`room.join`) without ever echoing raw `k` in errors.
+fn invoke_room_join_on_socket(
+    socket_path: &Path,
+    link: &owo_mux_core::OwoRoomJoinLink,
+) -> Result<(), Box<owo_ctl::CtlError>> {
+    let mut client =
+        owo_ctl::CtlClient::connect(socket_path, ROOM_JOIN_IPC_TIMEOUT).map_err(Box::new)?;
+    let hello = owo_ctl::HelloParams {
+        protocol: owo_ctl::PROTOCOL_NAME.to_string(),
+        protocol_version: owo_ctl::PROTOCOL_VERSION,
+        min_version: owo_ctl::PROTOCOL_VERSION,
+        max_frame_bytes: owo_ctl::MAX_FRAME_BYTES as u32,
+        role: owo_ctl::PeerRole::Client,
+        client: owo_ctl::ClientIdentity {
+            service_id: Some("mux".to_string()),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            instance_id: format!("mux-room-join-{}", std::process::id()),
+        },
+        capabilities: Vec::new(),
+    };
+    client.handshake(&hello).map_err(Box::new)?;
+
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("host".into(), serde_json::Value::String(link.host.clone()));
+    arguments.insert("id".into(), serde_json::Value::String(link.room_id.clone()));
+    arguments.insert(
+        "k".into(),
+        serde_json::Value::String(link.key.expose().to_string()),
+    );
+    let invoke = owo_ctl::CommandInvokeParams {
+        command: "room.join".to_string(),
+        arguments,
+        timeout_ms: Some(5_000),
+        approval_token: None,
+    };
+    invoke.validate().map_err(Box::new)?;
+    let params_val = serde_json::to_value(&invoke)
+        .map_err(|err| Box::new(owo_ctl::CtlError::InvalidFrame(format!("serialize command.invoke: {err}"))))?;
+    let serde_json::Value::Object(params) = params_val else {
+        return Err(Box::new(owo_ctl::CtlError::InvalidFrame(
+            "command.invoke params did not serialize to object".into(),
+        )));
+    };
+    let _ = client.call("command.invoke", params).map_err(Box::new)?;
+    Ok(())
+}
+
+/// Forwards a confirmed `owo://room/join` request to `owod.sock` (`command.invoke` on `room`) or
+/// falls back to `~/Library/Application Support/owo/room/control.sock` (`0600` + `getpeereid()`).
+pub(crate) fn forward_room_join_ipc(
+    link: &owo_mux_core::OwoRoomJoinLink,
+    owod_sock: Option<&Path>,
+    room_sock: Option<&Path>,
+) -> Result<(), RoomJoinIpcError> {
+    if let Some(path) = owod_sock {
+        match invoke_room_join_on_socket(path, link) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_room_join_security_error(&err) => {
+                return Err(RoomJoinIpcError::SecurityRejected(
+                    "Refused to connect to owod.sock: socket failed permission or peer identity check.".into(),
+                ));
+            }
+            Err(err) if is_room_join_offline_error(&err) => {}
+            Err(_) => {
+                return Err(RoomJoinIpcError::Failed(
+                    "OwO daemon rejected the room join request.".into(),
+                ));
+            }
+        }
+    }
+
+    if let Some(path) = room_sock {
+        match invoke_room_join_on_socket(path, link) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_room_join_security_error(&err) => {
+                return Err(RoomJoinIpcError::SecurityRejected(
+                    "Refused to connect to owo-roomd: control.sock failed 0600 or peer identity check.".into(),
+                ));
+            }
+            Err(err) if is_room_join_offline_error(&err) => {}
+            Err(_) => {
+                return Err(RoomJoinIpcError::Failed(
+                    "owo-roomd rejected the room join request.".into(),
+                ));
+            }
+        }
+    }
+
+    Err(RoomJoinIpcError::Offline(
+        "OwO Room daemon (owo-roomd) is not installed or running. Start OwO Room or open the room in your browser.".into(),
+    ))
 }

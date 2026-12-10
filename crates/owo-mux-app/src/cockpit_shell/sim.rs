@@ -427,6 +427,7 @@ impl CockpitShell {
             deadline_timer_task: None,
             hot_reload_task: None,
             command_palette: None,
+            pending_room_join: None,
             selected_kanban_ticket_id: None,
             close_button_hold: None,
             close_button_hold_generation: 0,

@@ -242,6 +242,7 @@ mod artifacts;
 mod command_palette;
 mod control;
 mod power;
+mod room_join;
 mod sessions;
 mod sidebar;
 mod sim;
@@ -254,6 +255,7 @@ mod tests;
 mod tickets;
 mod webviews;
 
+pub use self::room_join::ColdLaunchUrlBuffer;
 pub(crate) use self::sidebar::CloseHoldTarget;
 #[cfg(any(test, feature = "sim-harness"))]
 pub use self::sim::SimArtifactPreviewState;
@@ -268,6 +270,7 @@ use self::artifacts::*;
 use self::command_palette::*;
 use self::control::*;
 use self::power::*;
+use self::room_join::*;
 use self::sessions::*;
 use self::sidebar::*;
 use self::startup::*;
@@ -873,6 +876,8 @@ pub struct CockpitShell {
     hot_reload_task: Option<Task<()>>,
     /// Active Cmd+K fuzzy search & command palette modal state, present only while open.
     command_palette: Option<CommandPaletteState>,
+    /// Active fail-closed `owo://room/join` confirmation sheet state, present only while open.
+    pending_room_join: Option<PendingRoomJoinState>,
     /// Canonical Ticket ID selected inside the built-in `owo-mux://kanban` WebView Session, if any.
     selected_kanban_ticket_id: Option<TicketId>,
     /// Active press-and-hold state on a Sidebar Session or Folder `×` button (`#457`, `#529`), present only while held.
@@ -1628,6 +1633,9 @@ impl CockpitShell {
     fn close_full_window_modals_immediately(&mut self, cx: &mut Context<Self>) {
         let had_modal = self.has_open_modal_overlay();
         self.command_palette = None;
+        if let Some(mut pending) = self.pending_room_join.take() {
+            pending.clear_and_zeroize();
+        }
         self.tickets.dismiss_runbook_popover();
         self.sync_modal_webview_occlusion();
         if had_modal {
@@ -1689,7 +1697,7 @@ impl CockpitShell {
 
     /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
     pub(crate) fn has_open_modal_overlay(&self) -> bool {
-        self.command_palette.is_some()
+        modal_overlay_blocks_input(self.command_palette.is_some(), self.pending_room_join.is_some())
     }
 
     /// Pauses the native ambient bar and hides/restores the docked Artifact `WKWebView`
@@ -2458,29 +2466,18 @@ impl Render for CockpitShell {
                     .when_some(right_drawer_panel, |el, panel| el.child(panel)),
             )
             .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
-            .when_some(
-                self.open_terminal_context_menu(cx),
-                |el, (role, menu_state)| {
-                    el.child(self.render_terminal_context_menu(
-                        role,
-                        &menu_state,
-                        viewport_size,
-                        cx,
-                    ))
-                },
-            )
+            .when_some(self.open_terminal_context_menu(cx), |el, (role, menu_state)| {
+                el.child(self.render_terminal_context_menu(role, &menu_state, viewport_size, cx))
+            })
             .when_some(sidebar_context_menu, |el, (target, click_pos)| {
                 el.child(self.render_sidebar_context_menu(target, click_pos, viewport_size, cx))
             })
             .when_some(runbook_popover_overlay, |el, popover| el.child(popover))
             .when_some(self.command_palette.as_ref(), |el, palette| {
-                el.child(render_command_palette(
-                    palette,
-                    viewport_width_px,
-                    f32::from(viewport_size.height),
-                    colors,
-                    cx,
-                ))
+                el.child(render_command_palette(palette, viewport_width_px, f32::from(viewport_size.height), colors, cx))
+            })
+            .when_some(self.pending_room_join.as_ref(), |el, join| {
+                el.child(render_room_join_sheet(join, colors, cx))
             })
             .when_some(toast_overlay, |el, overlay| el.child(overlay))
             .when_some(resize_drag_capture, |el, capture| el.child(capture))

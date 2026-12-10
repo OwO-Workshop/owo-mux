@@ -41,7 +41,7 @@ mod theme;
 pub mod wakeup;
 mod worktree_dispatch;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -55,7 +55,7 @@ use owo_mux_core::{
     TerminalBackend, ThemeColors, ThemePreset, WorkspacePreset,
 };
 
-pub use cockpit_shell::CockpitShell;
+pub use cockpit_shell::{CockpitShell, ColdLaunchUrlBuffer};
 #[cfg(any(test, feature = "sim-harness"))]
 pub use cockpit_shell::SimArtifactPreviewState;
 pub use gh_tickets::{
@@ -269,6 +269,13 @@ pub fn launch_app_with_options(options: LaunchOptions) {
     } else {
         Application::new()
     };
+    let open_url_buffer = Rc::new(RefCell::new(ColdLaunchUrlBuffer::new()));
+    {
+        let open_url_buffer = Rc::clone(&open_url_buffer);
+        app.on_open_urls(move |urls| {
+            open_url_buffer.borrow_mut().push_raw_urls(urls);
+        });
+    }
     app.run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-,", OpenSettings, None),
@@ -334,6 +341,19 @@ pub fn launch_app_with_options(options: LaunchOptions) {
 
         match open_result {
             Ok(window_handle) => {
+                let async_app = cx.to_async();
+                open_url_buffer.borrow_mut().attach_sink(move |link| {
+                    let async_app = async_app.clone();
+                    async_app
+                        .spawn(async move |cx| {
+                            let _ = cx.update(|cx| {
+                                let _ = window_handle.update(cx, |shell, window, cx| {
+                                    shell.present_room_join_link(link, Some(window), cx);
+                                });
+                            });
+                        })
+                        .detach();
+                });
                 let cockpit_weak: Option<WeakEntity<CockpitShell>> =
                     cockpit_entity.take().map(|entity| entity.downgrade());
                 on_window_action::<OpenSettings, _>(window_handle, cx, |shell, window, cx| {

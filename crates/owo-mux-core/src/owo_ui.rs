@@ -107,11 +107,13 @@ pub enum OwOUiSurface {
     Approve,
     /// OwO Print queue and printer settings surface (`owo-ui://print/`).
     Print,
+    /// OwO Room collaborative session surface (`owo-ui://room/`).
+    Room,
 }
 
 impl OwOUiSurface {
     /// Canonical ordered list of every allowed `owo ui` surface.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Config,
         Self::Mux,
         Self::Speak,
@@ -122,9 +124,10 @@ impl OwOUiSurface {
         Self::Install,
         Self::Approve,
         Self::Print,
+        Self::Room,
     ];
 
-    /// Parses a canonical surface slug (`config|mux|speak|hardware|macros|maker|harness|install|approve|print`), rejecting arbitrary values.
+    /// Parses a canonical surface slug (`config|mux|speak|hardware|macros|maker|harness|install|approve|print|room`), rejecting arbitrary values.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "config" => Some(Self::Config),
@@ -137,6 +140,7 @@ impl OwOUiSurface {
             "install" => Some(Self::Install),
             "approve" => Some(Self::Approve),
             "print" => Some(Self::Print),
+            "room" => Some(Self::Room),
             _ => None,
         }
     }
@@ -154,6 +158,7 @@ impl OwOUiSurface {
             Self::Install => "install",
             Self::Approve => "approve",
             Self::Print => "print",
+            Self::Room => "room",
         }
     }
 
@@ -170,6 +175,7 @@ impl OwOUiSurface {
             Self::Install => "Install Products",
             Self::Approve => "Approvals",
             Self::Print => "OwO Print",
+            Self::Room => "OwO Room",
         }
     }
 
@@ -6006,4 +6012,419 @@ pub fn build_sidebar_app_menu_items(
             }
         })
         .collect()
+}
+
+/// Custom macOS URL scheme registered by `OwO Mux.app` (`owo://`).
+pub const OWO_URL_SCHEME: &str = "owo";
+/// Maximum total byte length accepted for an incoming `owo://room/join` URL.
+pub const OWO_ROOM_MAX_URL_BYTES: usize = 2048;
+/// Maximum byte length accepted for a DNS hostname in `owo://room/join?host=...`.
+pub const OWO_ROOM_MAX_HOST_BYTES: usize = 253;
+/// Maximum byte length accepted for a room identifier in `owo://room/join?id=...`.
+pub const OWO_ROOM_MAX_ID_BYTES: usize = 128;
+/// Maximum byte length accepted for a room secret in `owo://room/join?k=...`.
+pub const OWO_ROOM_MAX_KEY_BYTES: usize = 256;
+/// Canonical macOS relative path under `$HOME` for `owo-roomd`'s `0600` direct control socket.
+pub const OWO_ROOM_SOCKET_RELATIVE_PATH: &str = "Library/Application Support/owo/room/control.sock";
+
+/// Redacting and zeroizing wrapper holding a room join secret `k`.
+///
+/// `Debug` and `Display` always print `[REDACTED]`, and `Drop` overwrites the backing buffer
+/// with volatile zero writes followed by a `SeqCst` compiler fence.
+#[derive(Clone)]
+pub struct RoomSecret {
+    bytes: Vec<u8>,
+}
+
+impl RoomSecret {
+    /// Wraps a validated room secret string in a zeroizing buffer.
+    pub fn new(raw: String) -> Self {
+        Self {
+            bytes: raw.into_bytes(),
+        }
+    }
+
+    /// Exposes the secret string strictly for authenticated local IPC forwarding.
+    pub fn expose(&self) -> &str {
+        std::str::from_utf8(&self.bytes).unwrap_or("")
+    }
+
+    /// Returns a UI-safe redacted representation that never reveals secret characters.
+    pub fn redacted_preview(&self) -> String {
+        format!("[REDACTED] ({} chars)", self.bytes.len())
+    }
+
+    /// Returns the byte length of the secret.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Returns `true` when the secret buffer is empty (including after zeroization).
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Overwrites every byte in the backing buffer with zeros and clears the length.
+    pub fn zeroize(&mut self) {
+        let len = self.bytes.capacity();
+        let ptr = self.bytes.as_mut_ptr();
+        for idx in 0..len {
+            unsafe {
+                std::ptr::write_volatile(ptr.add(idx), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.bytes.clear();
+    }
+}
+
+impl Drop for RoomSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for RoomSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl fmt::Display for RoomSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl PartialEq for RoomSecret {
+    fn eq(&self, other: &Self) -> bool {
+        if self.bytes.len() != other.bytes.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (a, b) in self.bytes.iter().zip(other.bytes.iter()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+}
+
+impl Eq for RoomSecret {}
+
+/// Parsed and fail-closed validated `owo://room/join?host=...&id=...&k=...` link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwoRoomJoinLink {
+    /// Validated lowercase DNS hostname (never an IP literal, scheme, or userinfo).
+    pub host: String,
+    /// Validated URL-safe room identifier (`[A-Za-z0-9_-]`).
+    pub room_id: String,
+    /// Redacted and zeroizing room secret `k`.
+    pub key: RoomSecret,
+}
+
+impl OwoRoomJoinLink {
+    /// Returns a safe HTTPS browser fallback URL (`https://<host>/room/<id>`) without leaking `k`.
+    pub fn browser_fallback_url(&self) -> String {
+        format!("https://{}/room/{}", self.host, self.room_id)
+    }
+}
+
+/// Returns the default `~/Library/Application Support/owo/room/control.sock` path under `$HOME`.
+pub fn default_owo_room_socket_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    default_owo_room_socket_path_from(home.as_deref())
+}
+
+/// Resolves `owo-roomd`'s direct control socket path from an explicit `home` directory.
+pub fn default_owo_room_socket_path_from(home: Option<&Path>) -> Option<PathBuf> {
+    let home = home?;
+    let path = home.join(OWO_ROOM_SOCKET_RELATIVE_PATH);
+    let len = path.to_str().map(str::len)?;
+    (len <= MAX_UNIX_SOCKET_PATH_BYTES).then_some(path)
+}
+
+/// Validates a DNS hostname for `owo://room/join?host=...`, rejecting userinfo, schemes, ports,
+/// IP literals (IPv4/IPv6/numeric-only), path traversal, and invalid hostname characters.
+fn validate_owo_room_host(raw: &str) -> Result<String, CoreError> {
+    if raw.is_empty() || raw.len() > OWO_ROOM_MAX_HOST_BYTES {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url.host".into(),
+            message: format!(
+                "invalid room host length (expected 1..={OWO_ROOM_MAX_HOST_BYTES} bytes)"
+            ),
+        });
+    }
+    if contains_control_or_backslash(raw)
+        || raw.contains('@')
+        || raw.contains(':')
+        || raw.contains('/')
+        || raw.contains('%')
+        || raw.contains('[')
+        || raw.contains(']')
+        || raw.contains("..")
+        || raw.starts_with('.')
+        || raw.ends_with('.')
+    {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url.host".into(),
+            message: "invalid room host: must be a plain DNS hostname without scheme, userinfo, port, or path".into(),
+        });
+    }
+    if raw.parse::<std::net::IpAddr>().is_ok() {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url.host".into(),
+            message: "invalid room host: IP literals are not allowed".into(),
+        });
+    }
+    let labels: Vec<&str> = raw.split('.').collect();
+    if labels.is_empty() {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url.host".into(),
+            message: "invalid room host: empty hostname".into(),
+        });
+    }
+    let mut all_numeric_labels = true;
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(CoreError::InvalidConfig {
+                key: "owo_url.host".into(),
+                message: "invalid room host: labels must contain only [A-Za-z0-9-] and cannot start or end with `-`".into(),
+            });
+        }
+        if !label.bytes().all(|b| b.is_ascii_digit()) {
+            all_numeric_labels = false;
+        }
+    }
+    let last_label = labels.last().copied().unwrap_or("");
+    let looks_numeric_ip = all_numeric_labels
+        || last_label.bytes().all(|b| b.is_ascii_digit())
+        || (labels.len() == 1
+            && (last_label.starts_with("0x") || last_label.starts_with("0X"))
+            && last_label.len() > 2
+            && last_label[2..].bytes().all(|b| b.is_ascii_hexdigit()));
+    if looks_numeric_ip {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url.host".into(),
+            message: "invalid room host: numeric IP literals are not allowed".into(),
+        });
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+/// Validates a room identifier (`1..=128` ASCII `[A-Za-z0-9_-]`, no traversal or control chars).
+fn validate_owo_room_id(raw: &str) -> Result<String, CoreError> {
+    if raw.is_empty()
+        || raw.len() > OWO_ROOM_MAX_ID_BYTES
+        || raw.contains("..")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url.id".into(),
+            message: format!(
+                "invalid room id (expected 1..={OWO_ROOM_MAX_ID_BYTES} chars of [A-Za-z0-9_-])"
+            ),
+        });
+    }
+    Ok(raw.to_string())
+}
+
+/// Validates a room secret `k` (`1..=256` ASCII `[A-Za-z0-9_=-]`) without ever echoing `raw` in errors.
+fn validate_owo_room_key(raw: &str) -> Result<RoomSecret, CoreError> {
+    if raw.is_empty()
+        || raw.len() > OWO_ROOM_MAX_KEY_BYTES
+        || raw.contains("..")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'=')
+    {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url.k".into(),
+            message: format!(
+                "invalid room key (expected 1..={OWO_ROOM_MAX_KEY_BYTES} chars of [A-Za-z0-9_=-])"
+            ),
+        });
+    }
+    Ok(RoomSecret::new(raw.to_string()))
+}
+
+/// Pure, fail-closed parser for `owo://room/join?host=<host>&id=<id>&k=<secret>` links.
+///
+/// Rejects unknown or duplicate query keys, missing required fields, control characters,
+/// backslashes, fragments, path traversal, percent-encoding smuggling, oversized inputs,
+/// and invalid `host` values (userinfo `@`, schemes, ports, IP literals, invalid hostname chars).
+/// Never includes raw `k` in returned errors.
+pub fn parse_owo_room_join_url(raw: &str) -> Result<OwoRoomJoinLink, CoreError> {
+    if raw.is_empty() || raw.len() > OWO_ROOM_MAX_URL_BYTES {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url".into(),
+            message: format!(
+                "invalid owo:// URL length (expected 1..={OWO_ROOM_MAX_URL_BYTES} bytes)"
+            ),
+        });
+    }
+    if contains_control_or_backslash(raw)
+        || raw.bytes().any(|b| b.is_ascii_whitespace())
+        || raw.contains('#')
+        || contains_forbidden_percent_encoding(raw)
+    {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url".into(),
+            message: "invalid owo:// URL: forbidden control, whitespace, fragment, or encoded delimiter characters".into(),
+        });
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url".into(),
+            message: "invalid owo:// URL: missing scheme separator".into(),
+        });
+    };
+    if !scheme.eq_ignore_ascii_case(OWO_URL_SCHEME) {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url".into(),
+            message: "invalid owo:// URL: unsupported scheme".into(),
+        });
+    }
+    let Some((authority_and_path, query)) = rest.split_once('?') else {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url".into(),
+            message: "invalid owo:// URL: missing required query parameters".into(),
+        });
+    };
+    if path_has_traversal_segment(authority_and_path) || authority_and_path != "room/join" {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url".into(),
+            message: "invalid owo:// URL: expected exact route `owo://room/join`".into(),
+        });
+    }
+    if query.is_empty() || query.contains('?') {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_url".into(),
+            message: "invalid owo:// URL: malformed query string".into(),
+        });
+    }
+
+    let mut host: Option<String> = None;
+    let mut room_id: Option<String> = None;
+    let mut key: Option<RoomSecret> = None;
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            return Err(CoreError::InvalidConfig {
+                key: "owo_url".into(),
+                message: "invalid owo:// URL: empty query parameter".into(),
+            });
+        }
+        let Some((param_key, param_val)) = pair.split_once('=') else {
+            return Err(CoreError::InvalidConfig {
+                key: "owo_url".into(),
+                message: "invalid owo:// URL: malformed query parameter".into(),
+            });
+        };
+        match param_key {
+            "host" => {
+                if host.is_some() {
+                    return Err(CoreError::InvalidConfig {
+                        key: "owo_url.host".into(),
+                        message: "duplicate `host` query parameter".into(),
+                    });
+                }
+                host = Some(validate_owo_room_host(param_val)?);
+            }
+            "id" => {
+                if room_id.is_some() {
+                    return Err(CoreError::InvalidConfig {
+                        key: "owo_url.id".into(),
+                        message: "duplicate `id` query parameter".into(),
+                    });
+                }
+                room_id = Some(validate_owo_room_id(param_val)?);
+            }
+            "k" => {
+                if key.is_some() {
+                    return Err(CoreError::InvalidConfig {
+                        key: "owo_url.k".into(),
+                        message: "duplicate `k` query parameter".into(),
+                    });
+                }
+                key = Some(validate_owo_room_key(param_val)?);
+            }
+            _ => {
+                return Err(CoreError::InvalidConfig {
+                    key: "owo_url".into(),
+                    message: "unknown query parameter in owo://room/join URL".into(),
+                });
+            }
+        }
+    }
+
+    let host = host.ok_or_else(|| CoreError::InvalidConfig {
+        key: "owo_url.host".into(),
+        message: "missing required `host` query parameter".into(),
+    })?;
+    let room_id = room_id.ok_or_else(|| CoreError::InvalidConfig {
+        key: "owo_url.id".into(),
+        message: "missing required `id` query parameter".into(),
+    })?;
+    let key = key.ok_or_else(|| CoreError::InvalidConfig {
+        key: "owo_url.k".into(),
+        message: "missing required `k` query parameter".into(),
+    })?;
+
+    Ok(OwoRoomJoinLink { host, room_id, key })
+}
+
+#[cfg(test)]
+mod room_join_unit_tests {
+    use super::*;
+
+    #[test]
+    fn room_secret_redacts_debug_and_display_and_zeroizes_backing_buffer() {
+        let mut secret = RoomSecret::new("super-secret-room-key-999".to_string());
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+        assert_eq!(format!("{secret}"), "[REDACTED]");
+        assert!(!secret.redacted_preview().contains("super-secret"));
+        assert_eq!(secret.expose(), "super-secret-room-key-999");
+
+        let ptr = secret.bytes.as_ptr();
+        let cap = secret.bytes.capacity();
+        assert!(cap >= 25);
+        secret.zeroize();
+        assert!(secret.is_empty());
+        let slice = unsafe { std::slice::from_raw_parts(ptr, cap) };
+        assert!(slice.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn parse_owo_room_join_url_accepts_valid_and_redacts_errors() -> Result<(), CoreError> {
+        let parsed = parse_owo_room_join_url(
+            "owo://room/join?host=Relay.OwO.Dev&id=room_abc-123&k=AbCdEf_012345=",
+        )?;
+        assert_eq!(parsed.host, "relay.owo.dev");
+        assert_eq!(parsed.room_id, "room_abc-123");
+        assert_eq!(parsed.key.expose(), "AbCdEf_012345=");
+        assert_eq!(
+            parsed.browser_fallback_url(),
+            "https://relay.owo.dev/room/room_abc-123"
+        );
+        assert!(!format!("{parsed:?}").contains("AbCdEf_012345="));
+
+        let err = parse_owo_room_join_url(
+            "owo://room/join?host=127.0.0.1&id=room1&k=SENSITIVE_TOKEN_NEVER_LOG",
+        );
+        let err_msg = match err {
+            Ok(_) => return Err(CoreError::backend("test", "expected IP host rejection")),
+            Err(err) => err.to_string(),
+        };
+        assert!(!err_msg.contains("SENSITIVE_TOKEN_NEVER_LOG"));
+        Ok(())
+    }
 }
