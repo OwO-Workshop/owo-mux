@@ -55,9 +55,9 @@ use owo_mux_core::{
     TerminalBackend, ThemeColors, ThemePreset, WorkspacePreset,
 };
 
-pub use cockpit_shell::{CockpitShell, ColdLaunchUrlBuffer};
 #[cfg(any(test, feature = "sim-harness"))]
 pub use cockpit_shell::SimArtifactPreviewState;
+pub use cockpit_shell::{CockpitShell, ColdLaunchUrlBuffer};
 pub use gh_tickets::{
     CommandOutput, GhCommandRunner, GhTicketSource, SystemGhRunner, load_tickets_config,
     load_tickets_config_from_path, parse_gh_issue_json, parse_gh_issues_json,
@@ -274,11 +274,7 @@ fn install_panic_log_hook() {
                 .payload()
                 .downcast_ref::<&str>()
                 .copied()
-                .or_else(|| {
-                    info.payload()
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                })
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("non-string panic payload");
             let bt_raw = std::backtrace::Backtrace::force_capture().to_string();
             let compact_bt: String = bt_raw
@@ -291,13 +287,7 @@ fn install_panic_log_hook() {
             let message = format!(
                 "thread={thread_name} location={location} payload={payload} backtrace={compact_bt}"
             );
-            owo_mux_core::log_event(
-                owo_mux_core::LogLevel::Error,
-                "panic",
-                None,
-                None,
-                &message,
-            );
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "panic", None, None, &message);
             previous(info);
         }));
     });
@@ -310,8 +300,24 @@ fn install_panic_log_hook() {
 /// `sessions.json` persistence, `tmux -C` client detach, remote artifact cache cleanup, and
 /// `control.sock` cleanup on app quit, and exits if window creation fails.
 pub fn launch_app_with_options(options: LaunchOptions) {
-    let _ = owo_mux_core::init_default_file_logger();
+    let (logging_cfg, logging_err) = owo_mux_core::default_owo_config_dir()
+        .map(|dir| owo_mux_core::load_shared_logging_config_from_config_dir(&dir))
+        .unwrap_or_default();
+    let _ = owo_mux_core::init_mux_logger(
+        logging_cfg.effective_mux_level(),
+        logging_cfg.max_file_mb,
+        logging_cfg.max_rotated_files,
+    );
     install_panic_log_hook();
+    if let Some(err) = logging_err {
+        owo_mux_core::log_event(
+            owo_mux_core::LogLevel::Warn,
+            "startup.logging_config",
+            None,
+            None,
+            &format!("failed to parse [logging] in owo.toml; using defaults: {err}"),
+        );
+    }
     owo_mux_core::log_event(
         owo_mux_core::LogLevel::Info,
         "startup",

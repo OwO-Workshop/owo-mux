@@ -1839,20 +1839,40 @@ impl CockpitShell {
             macos_window::TerminalDropTarget::CenterTerminal => {
                 if dropped_paths.is_empty() || !self.center_webview.is_terminal() {
                     let reason = if dropped_paths.is_empty() {
-                        "skipped center terminal drop: empty path list"
+                        "empty_path_list"
                     } else {
-                        "skipped center terminal drop: center stage is not showing a terminal"
+                        "center_not_terminal"
                     };
-                    owo_mux_core::log_session_error("dnd.drop_skip", None, None, reason);
+                    let mut fields = serde_json::Map::new();
+                    fields.insert("target".into(), serde_json::Value::String("center".into()));
+                    fields.insert("reason".into(), serde_json::Value::String(reason.into()));
+                    fields.insert(
+                        "path_count".into(),
+                        serde_json::Value::from(dropped_paths.len()),
+                    );
+                    owo_mux_core::log_structured(
+                        owo_mux_core::LogLevel::Debug,
+                        "mux::dnd",
+                        "dnd.drop_skip",
+                        None,
+                        fields,
+                    );
                     self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                     return;
                 }
                 let Some(session_id) = self.runtime.controller().active_session_id() else {
-                    owo_mux_core::log_session_error(
+                    let mut fields = serde_json::Map::new();
+                    fields.insert("target".into(), serde_json::Value::String("center".into()));
+                    fields.insert(
+                        "reason".into(),
+                        serde_json::Value::String("no_active_session".into()),
+                    );
+                    owo_mux_core::log_structured(
+                        owo_mux_core::LogLevel::Debug,
+                        "mux::dnd",
                         "dnd.drop_skip",
                         None,
-                        None,
-                        "skipped center terminal drop: no active session",
+                        fields,
                     );
                     self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                     return;
@@ -1865,20 +1885,40 @@ impl CockpitShell {
             macos_window::TerminalDropTarget::HelperTerminal => {
                 if dropped_paths.is_empty() || !self.is_docked_helper_visible() {
                     let reason = if dropped_paths.is_empty() {
-                        "skipped helper terminal drop: empty path list"
+                        "empty_path_list"
                     } else {
-                        "skipped helper terminal drop: docked helper panel is not visible"
+                        "helper_not_visible"
                     };
-                    owo_mux_core::log_session_error("dnd.drop_skip", None, None, reason);
+                    let mut fields = serde_json::Map::new();
+                    fields.insert("target".into(), serde_json::Value::String("helper".into()));
+                    fields.insert("reason".into(), serde_json::Value::String(reason.into()));
+                    fields.insert(
+                        "path_count".into(),
+                        serde_json::Value::from(dropped_paths.len()),
+                    );
+                    owo_mux_core::log_structured(
+                        owo_mux_core::LogLevel::Debug,
+                        "mux::dnd",
+                        "dnd.drop_skip",
+                        None,
+                        fields,
+                    );
                     self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                     return;
                 }
                 let Some(helper_id) = self.runtime.controller().helper_session_id() else {
-                    owo_mux_core::log_session_error(
+                    let mut fields = serde_json::Map::new();
+                    fields.insert("target".into(), serde_json::Value::String("helper".into()));
+                    fields.insert(
+                        "reason".into(),
+                        serde_json::Value::String("no_active_helper_session".into()),
+                    );
+                    owo_mux_core::log_structured(
+                        owo_mux_core::LogLevel::Debug,
+                        "mux::dnd",
                         "dnd.drop_skip",
                         None,
-                        None,
-                        "skipped helper terminal drop: no active helper session",
+                        fields,
                     );
                     self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                     return;
@@ -1904,15 +1944,54 @@ impl CockpitShell {
             })
             .cloned()
         else {
-            owo_mux_core::log_session_error(
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                "reason".into(),
+                serde_json::Value::String("target_non_terminal_or_missing_host".into()),
+            );
+            owo_mux_core::log_structured(
+                owo_mux_core::LogLevel::Debug,
+                "mux::dnd",
                 "dnd.drop_skip",
                 Some(target_session_id),
-                None,
-                "skipped file drop: target session is an external app/webview or its host was not found",
+                fields,
             );
             self.notify_panels(panel_mask, cx);
             return;
         };
+
+        let mut dnd_fields = serde_json::Map::new();
+        dnd_fields.insert(
+            "target".into(),
+            serde_json::Value::String(
+                match target {
+                    macos_window::TerminalDropTarget::CenterTerminal => "center",
+                    macos_window::TerminalDropTarget::HelperTerminal => "helper",
+                }
+                .into(),
+            ),
+        );
+        dnd_fields.insert(
+            "path_count".into(),
+            serde_json::Value::from(dropped_paths.len()),
+        );
+        dnd_fields.insert(
+            "host_kind".into(),
+            serde_json::Value::String(
+                match host_snapshot.kind {
+                    HostKind::Local => "local",
+                    HostKind::RemoteSsh { .. } => "remote_ssh",
+                }
+                .into(),
+            ),
+        );
+        owo_mux_core::log_structured(
+            owo_mux_core::LogLevel::Info,
+            "mux::dnd",
+            "dnd.drop_dispatched",
+            Some(target_session_id),
+            dnd_fields,
+        );
 
         if request_terminal_focus {
             match target {
@@ -2419,10 +2498,7 @@ impl CockpitShell {
                 None
             },
         });
-        self.send_terminal_key_event(
-            &TerminalKeyEvent::from_input(input).with_action(action),
-            cx,
-        );
+        self.send_terminal_key_event(&TerminalKeyEvent::from_input(input).with_action(action), cx);
     }
 
     /// Forwards key-release events to the focused terminal PTY when Kitty Keyboard Protocol `REPORT_EVENTS` is active.
@@ -2461,7 +2537,10 @@ impl CockpitShell {
             modifiers: to_key_modifiers(event.keystroke.modifiers),
         })
         .with_action(TerminalKeyAction::Release);
-        match self.runtime.send_key_event_to_session(session_id, &key_event) {
+        match self
+            .runtime
+            .send_key_event_to_session(session_id, &key_event)
+        {
             Ok(written) if written > 0 => {
                 cx.stop_propagation();
             }

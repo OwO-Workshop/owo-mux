@@ -1194,7 +1194,9 @@ impl SampleArtifactKind {
             "html" => Ok(Self::Html),
             _ => Err(ControlError::InvalidParams {
                 tool: tool.into(),
-                message: format!("unknown sample artifact kind `{raw}` (expected `wasm` or `html`)"),
+                message: format!(
+                    "unknown sample artifact kind `{raw}` (expected `wasm` or `html`)"
+                ),
             }),
         }
     }
@@ -1266,9 +1268,7 @@ impl DrawerSectionTarget {
             "artifacts" | "artifact" => Ok(Self::Artifacts),
             _ => Err(ControlError::InvalidParams {
                 tool: tool.into(),
-                message: format!(
-                    "unknown drawer `{raw}` (expected `tickets` or `artifacts`)"
-                ),
+                message: format!("unknown drawer `{raw}` (expected `tickets` or `artifacts`)"),
             }),
         }
     }
@@ -3038,12 +3038,13 @@ impl ControlCommand {
                 };
                 let level = match args.get("level") {
                     None | Some(JsonValue::Null) => None,
-                    Some(JsonValue::String(raw)) => match LogLevel::parse(raw) {
+                    Some(JsonValue::String(raw)) => match crate::parse_log_level(raw) {
                         Some(parsed) => Some(parsed),
                         None => {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
-                                message: "`level` must be one of `error`, `warn`, or `info`".into(),
+                                message: "`level` must be one of `trace`, `debug`, `info`, `warn`, `error`, or `off`"
+                                    .into(),
                             });
                         }
                     },
@@ -4776,7 +4777,9 @@ impl ControlCommand {
                 {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
-                        message: "specify at least one non-empty `session_ids` or `folder_ids` array".into(),
+                        message:
+                            "specify at least one non-empty `session_ids` or `folder_ids` array"
+                                .into(),
                     });
                 }
                 Ok(Self::ReorderSidebarItems {
@@ -4813,7 +4816,9 @@ impl ControlCommand {
                 if index.is_none() && tmux_pane_id.is_none() && title.is_none() {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
-                        message: "specify at least one selector: `index`, `tmux_pane_id`, or `title`".into(),
+                        message:
+                            "specify at least one selector: `index`, `tmux_pane_id`, or `title`"
+                                .into(),
                     });
                 }
                 Ok(Self::ReopenClosedSession {
@@ -4830,7 +4835,9 @@ impl ControlCommand {
                 if index.is_none() && tmux_pane_id.is_none() && title.is_none() {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
-                        message: "specify at least one selector: `index`, `tmux_pane_id`, or `title`".into(),
+                        message:
+                            "specify at least one selector: `index`, `tmux_pane_id`, or `title`"
+                                .into(),
                     });
                 }
                 Ok(Self::DeleteSessionHistoryEntry {
@@ -4982,15 +4989,15 @@ impl ControlCommand {
                         })
                     })
                     .transpose()?;
-                let custom_ambient_id =
-                    optional_non_empty_string(name, args, "custom_ambient_id")?
-                        .map(|raw| validate_asset_id(&raw))
-                        .transpose()?;
+                let custom_ambient_id = optional_non_empty_string(name, args, "custom_ambient_id")?
+                    .map(|raw| validate_asset_id(&raw))
+                    .transpose()?;
                 match (&preset, &custom_ambient_id) {
                     (Some(_), Some(_)) | (None, None) => {
                         return Err(ControlError::InvalidParams {
                             tool: name.into(),
-                            message: "specify exactly one of `preset` or `custom_ambient_id`".into(),
+                            message: "specify exactly one of `preset` or `custom_ambient_id`"
+                                .into(),
                         });
                     }
                     _ => {}
@@ -6236,7 +6243,9 @@ fn optional_usize_in_range(
             if parsed < min || parsed > max {
                 return Err(ControlError::InvalidParams {
                     tool: tool.into(),
-                    message: format!("field `{key}` must be between {min} and {max} (got {parsed})"),
+                    message: format!(
+                        "field `{key}` must be between {min} and {max} (got {parsed})"
+                    ),
                 });
             }
             Ok(Some(parsed))
@@ -6261,7 +6270,9 @@ fn optional_session_id_array(
             for item in items {
                 let raw = item.as_u64().ok_or_else(|| ControlError::InvalidParams {
                     tool: tool.into(),
-                    message: format!("field `{key}` must be an array of positive integer session IDs"),
+                    message: format!(
+                        "field `{key}` must be an array of positive integer session IDs"
+                    ),
                 })?;
                 if raw == 0 {
                     return Err(ControlError::InvalidParams {
@@ -8598,7 +8609,10 @@ pub fn execute_read_terminal<S: SessionBackend, T: TerminalBackend>(
         let end = total.saturating_sub(tail_offset);
         let start = end.saturating_sub(requested_lines);
         let slice = &lines[start..end];
-        (slice.join("\n"), Some((total, slice.len(), tail_offset, requested_lines)))
+        (
+            slice.join("\n"),
+            Some((total, slice.len(), tail_offset, requested_lines)),
+        )
     } else {
         (runtime.session_visible_text(target_id)?, None)
     };
@@ -11128,10 +11142,7 @@ pub fn encode_control_pty_stream_attach_request(
     request: &PtyStreamAttachRequest,
 ) -> String {
     let mut params = BTreeMap::new();
-    params.insert(
-        "session_id".into(),
-        session_id_to_json(request.session_id),
-    );
+    params.insert("session_id".into(), session_id_to_json(request.session_id));
     params.insert(
         "mode".into(),
         JsonValue::String(request.mode.as_str().into()),
@@ -11172,8 +11183,9 @@ pub fn parse_control_pty_stream_attach_request(
             response_id,
             ControlError::InvalidParams {
                 tool: "pty_stream_attach".into(),
-                message: "params must be a JSON object with `session_id`, `mode`, and `approval_id`"
-                    .into(),
+                message:
+                    "params must be a JSON object with `session_id`, `mode`, and `approval_id`"
+                        .into(),
             },
         )));
     };
@@ -11260,11 +11272,12 @@ pub fn parse_pty_stream_frame(line: &str) -> Result<PtyStreamFrame, ControlError
                     });
                 }
             };
-            let bytes = decode_base64_bounded(encoded, MAX_PTY_STREAM_FRAME_BYTES, false)
-                .map_err(|message| ControlError::InvalidParams {
+            let bytes = decode_base64_bounded(encoded, MAX_PTY_STREAM_FRAME_BYTES, false).map_err(
+                |message| ControlError::InvalidParams {
                     tool: "pty_stream_attach".into(),
                     message,
-                })?;
+                },
+            )?;
             Ok(PtyStreamFrame::Output { bytes })
         }
         "resize" => {
@@ -11284,11 +11297,12 @@ pub fn parse_pty_stream_frame(line: &str) -> Result<PtyStreamFrame, ControlError
                     });
                 }
             };
-            let bytes = decode_base64_bounded(encoded, MAX_PTY_STREAM_FRAME_BYTES, false)
-                .map_err(|message| ControlError::InvalidParams {
+            let bytes = decode_base64_bounded(encoded, MAX_PTY_STREAM_FRAME_BYTES, false).map_err(
+                |message| ControlError::InvalidParams {
                     tool: "pty_stream_attach".into(),
                     message,
-                })?;
+                },
+            )?;
             Ok(PtyStreamFrame::Stdin { bytes })
         }
         "error" => {
@@ -12078,8 +12092,16 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Create a new collapsible Sidebar Session folder, optionally wrapping an existing Session.",
             json_object_schema(
                 &[
-                    ("name", SchemaType::Scalar("string"), "Optional display name for the folder (defaults to New Folder)"),
-                    ("session_id", SchemaType::Scalar("integer"), "Optional existing Session id to move into the new folder"),
+                    (
+                        "name",
+                        SchemaType::Scalar("string"),
+                        "Optional display name for the folder (defaults to New Folder)",
+                    ),
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Optional existing Session id to move into the new folder",
+                    ),
                 ],
                 &[],
             ),
@@ -12089,8 +12111,16 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Rename an existing collapsible Sidebar Session folder.",
             json_object_schema(
                 &[
-                    ("folder_id", SchemaType::Scalar("string"), "Target folder id"),
-                    ("name", SchemaType::Scalar("string"), "New non-empty folder name"),
+                    (
+                        "folder_id",
+                        SchemaType::Scalar("string"),
+                        "Target folder id",
+                    ),
+                    (
+                        "name",
+                        SchemaType::Scalar("string"),
+                        "New non-empty folder name",
+                    ),
                 ],
                 &["folder_id", "name"],
             ),
@@ -12100,8 +12130,16 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Collapse or expand an existing Sidebar Session folder.",
             json_object_schema(
                 &[
-                    ("folder_id", SchemaType::Scalar("string"), "Target folder id"),
-                    ("collapsed", SchemaType::Scalar("boolean"), "True to collapse, false to expand"),
+                    (
+                        "folder_id",
+                        SchemaType::Scalar("string"),
+                        "Target folder id",
+                    ),
+                    (
+                        "collapsed",
+                        SchemaType::Scalar("boolean"),
+                        "True to collapse, false to expand",
+                    ),
                 ],
                 &["folder_id", "collapsed"],
             ),
@@ -12111,8 +12149,16 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Move a Session into a Sidebar folder or pass null to ungroup it back to root.",
             json_object_schema(
                 &[
-                    ("session_id", SchemaType::Scalar("integer"), "Target Session numeric id"),
-                    ("folder_id", SchemaType::NullableString, "Destination folder id, or null to ungroup to root"),
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
+                    (
+                        "folder_id",
+                        SchemaType::NullableString,
+                        "Destination folder id, or null to ungroup to root",
+                    ),
                 ],
                 &["session_id"],
             ),
@@ -12121,7 +12167,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "ungroup_folder",
             "Delete a Sidebar folder while keeping all member Sessions open at root.",
             json_object_schema(
-                &[("folder_id", SchemaType::Scalar("string"), "Target folder id to ungroup")],
+                &[(
+                    "folder_id",
+                    SchemaType::Scalar("string"),
+                    "Target folder id to ungroup",
+                )],
                 &["folder_id"],
             ),
         ),
@@ -12130,8 +12180,16 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Reorder Sidebar Sessions and/or folders into an explicit sequence.",
             json_object_schema(
                 &[
-                    ("session_ids", SchemaType::Scalar("array"), "Optional ordered array of Session numeric ids"),
-                    ("folder_ids", SchemaType::StringArray, "Optional ordered array of folder ids"),
+                    (
+                        "session_ids",
+                        SchemaType::Scalar("array"),
+                        "Optional ordered array of Session numeric ids",
+                    ),
+                    (
+                        "folder_ids",
+                        SchemaType::StringArray,
+                        "Optional ordered array of folder ids",
+                    ),
                 ],
                 &[],
             ),
@@ -12156,9 +12214,21 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Delete a single closed Session history entry by 0-based index, tmux_pane_id, or title.",
             json_object_schema(
                 &[
-                    ("index", SchemaType::Scalar("integer"), "Optional 0-based index from list_session_history"),
-                    ("tmux_pane_id", SchemaType::Scalar("string"), "Optional tmux pane id to match"),
-                    ("title", SchemaType::Scalar("string"), "Optional closed Session title to match"),
+                    (
+                        "index",
+                        SchemaType::Scalar("integer"),
+                        "Optional 0-based index from list_session_history",
+                    ),
+                    (
+                        "tmux_pane_id",
+                        SchemaType::Scalar("string"),
+                        "Optional tmux pane id to match",
+                    ),
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "Optional closed Session title to match",
+                    ),
                 ],
                 &[],
             ),
@@ -12172,7 +12242,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "delete_preset",
             "Delete a saved workspace preset file from ~/.config/owo/workspaces/<slug>.toml.",
             json_object_schema(
-                &[("slug", SchemaType::Scalar("string"), "Validated workspace preset slug to delete")],
+                &[(
+                    "slug",
+                    SchemaType::Scalar("string"),
+                    "Validated workspace preset slug to delete",
+                )],
                 &["slug"],
             ),
         ),
@@ -12200,7 +12274,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "open_artifact_in_browser",
             "Open the active center-stage artifact or a specified artifact path in the default external browser.",
             json_object_schema(
-                &[("path", SchemaType::Scalar("string"), "Optional artifact path (defaults to active center-stage artifact)")],
+                &[(
+                    "path",
+                    SchemaType::Scalar("string"),
+                    "Optional artifact path (defaults to active center-stage artifact)",
+                )],
                 &[],
             ),
         ),
@@ -12213,7 +12291,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "open_sample_artifact",
             "Materialize and open a bundled sample WASM or HTML artifact.",
             json_object_schema(
-                &[("kind", SchemaType::StringEnum(&["wasm", "html"]), "Sample artifact kind: wasm (default) or html")],
+                &[(
+                    "kind",
+                    SchemaType::StringEnum(&["wasm", "html"]),
+                    "Sample artifact kind: wasm (default) or html",
+                )],
                 &[],
             ),
         ),
@@ -12231,7 +12313,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "select_speak_tab",
             "Select the active filter tab inside the OwO Speak transcripts drawer.",
             json_object_schema(
-                &[("tab", SchemaType::StringEnum(&["all", "dictations", "meetings", "snippets"]), "Target OwO Speak filter tab")],
+                &[(
+                    "tab",
+                    SchemaType::StringEnum(&["all", "dictations", "meetings", "snippets"]),
+                    "Target OwO Speak filter tab",
+                )],
                 &["tab"],
             ),
         ),
@@ -12252,7 +12338,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "select_system_monitor_host",
             "Select a registered Host to display in the built-in System Monitor WebView.",
             json_object_schema(
-                &[("host_id", SchemaType::Scalar("string"), "Registered Host id")],
+                &[(
+                    "host_id",
+                    SchemaType::Scalar("string"),
+                    "Registered Host id",
+                )],
                 &["host_id"],
             ),
         ),
@@ -12266,8 +12356,16 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Preview a built-in ambient preset or saved custom ambient without persisting it.",
             json_object_schema(
                 &[
-                    ("preset", SchemaType::Scalar("string"), "Built-in ambient preset id (mutually exclusive with custom_ambient_id)"),
-                    ("custom_ambient_id", SchemaType::Scalar("string"), "Saved custom ambient id (mutually exclusive with preset)"),
+                    (
+                        "preset",
+                        SchemaType::Scalar("string"),
+                        "Built-in ambient preset id (mutually exclusive with custom_ambient_id)",
+                    ),
+                    (
+                        "custom_ambient_id",
+                        SchemaType::Scalar("string"),
+                        "Saved custom ambient id (mutually exclusive with preset)",
+                    ),
                 ],
                 &[],
             ),
@@ -12292,8 +12390,16 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Toggle a per-Session collapsible section inside the Tickets or Artifacts drawer.",
             json_object_schema(
                 &[
-                    ("drawer", SchemaType::StringEnum(&["tickets", "artifacts"]), "Target drawer: tickets or artifacts"),
-                    ("session_id", SchemaType::Scalar("integer"), "Target Session numeric id"),
+                    (
+                        "drawer",
+                        SchemaType::StringEnum(&["tickets", "artifacts"]),
+                        "Target drawer: tickets or artifacts",
+                    ),
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
                 ],
                 &["drawer", "session_id"],
             ),
@@ -13058,7 +13164,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "close_folder",
             "[orchestrate] Close every Session assigned to a Sidebar folder and remove the folder.",
             json_object_schema(
-                &[("folder_id", SchemaType::Scalar("string"), "Target folder id to close")],
+                &[(
+                    "folder_id",
+                    SchemaType::Scalar("string"),
+                    "Target folder id to close",
+                )],
                 &["folder_id"],
             ),
         ));
@@ -13067,8 +13177,16 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "[orchestrate] Attach a live unattached tmux pane into the Sidebar as a Session.",
             json_object_schema(
                 &[
-                    ("host_id", SchemaType::Scalar("string"), "Host id owning the tmux pane"),
-                    ("tmux_pane_id", SchemaType::Scalar("string"), "Target tmux pane id (e.g. %3)"),
+                    (
+                        "host_id",
+                        SchemaType::Scalar("string"),
+                        "Host id owning the tmux pane",
+                    ),
+                    (
+                        "tmux_pane_id",
+                        SchemaType::Scalar("string"),
+                        "Target tmux pane id (e.g. %3)",
+                    ),
                 ],
                 &["host_id", "tmux_pane_id"],
             ),
@@ -15826,13 +15944,13 @@ impl ControlServer for SimControlServer {
                     .unwrap_or_else(|| HostId::new(crate::host_config::DEFAULT_LOCAL_HOST_ID));
                 let (resolved_program, resolved_args, canonical_profile) =
                     if let Some(ref profile_id) = agent_profile {
-                        let profile = self
-                            .agent_registry
-                            .resolve_profile(profile_id)
-                            .ok_or_else(|| ControlError::InvalidParams {
-                                tool: "create_session".into(),
-                                message: format!("unknown agent_profile `{profile_id}`"),
-                            })?;
+                        let profile =
+                            self.agent_registry
+                                .resolve_profile(profile_id)
+                                .ok_or_else(|| ControlError::InvalidParams {
+                                    tool: "create_session".into(),
+                                    message: format!("unknown agent_profile `{profile_id}`"),
+                                })?;
                         let mut profile_args = args;
                         profile_args = self.agent_registry.apply_skip_permissions_flag(
                             &profile.command,
@@ -16217,13 +16335,15 @@ impl ControlServer for SimControlServer {
                 let target_id = if let Some(sid) = session_id {
                     Some(sid)
                 } else if role == TerminalRoleTarget::Helper {
-                    let helper_id = self
-                        .runtime
-                        .controller()
-                        .helper_session_id()
-                        .ok_or_else(|| {
-                            ControlError::ExecutionFailed("no active helper session to copy".into())
-                        })?;
+                    let helper_id =
+                        self.runtime
+                            .controller()
+                            .helper_session_id()
+                            .ok_or_else(|| {
+                                ControlError::ExecutionFailed(
+                                    "no active helper session to copy".into(),
+                                )
+                            })?;
                     Some(helper_id)
                 } else {
                     None
