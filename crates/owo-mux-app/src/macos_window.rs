@@ -1551,13 +1551,8 @@ mod macos_ffi {
         })
     }
 
-    /// Shows or hides the 3 standard macOS window traffic-light buttons on `ns_window`.
-    fn set_standard_window_buttons_hidden(ns_window: &NSWindow, hidden: bool) {
-        restore_standard_window_buttons_hidden(ns_window, [hidden; 3]);
-    }
-
-    /// Restores per-button `isHidden` states for the 3 standard macOS window traffic-light buttons.
-    fn restore_standard_window_buttons_hidden(ns_window: &NSWindow, hidden_states: [bool; 3]) {
+    /// Sets per-button `isHidden` states for the 3 standard macOS window traffic-light buttons.
+    fn set_standard_window_buttons_hidden(ns_window: &NSWindow, hidden_states: [bool; 3]) {
         for (button_kind, hidden) in STANDARD_WINDOW_BUTTONS.into_iter().zip(hidden_states) {
             if let Some(button) = ns_window.standardWindowButton(button_kind) {
                 button.setHidden(hidden);
@@ -1607,7 +1602,7 @@ mod macos_ffi {
         ns_window.setTitlebarAppearsTransparent(true);
         ns_window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         ns_window.setHasShadow(false);
-        set_standard_window_buttons_hidden(&ns_window, true);
+        set_standard_window_buttons_hidden(&ns_window, [true; 3]);
         ns_window.setFrame_display(screen.frame(), true);
         ns_window.makeKeyAndOrderFront(None);
 
@@ -1635,7 +1630,7 @@ mod macos_ffi {
             ns_window.setTitlebarAppearsTransparent(saved.saved_titlebar_transparent);
             ns_window.setTitleVisibility(NSWindowTitleVisibility(saved.saved_title_visibility));
             ns_window.setHasShadow(saved.saved_has_shadow);
-            restore_standard_window_buttons_hidden(
+            set_standard_window_buttons_hidden(
                 &ns_window,
                 [
                     saved.saved_close_button_hidden,
@@ -1756,27 +1751,24 @@ mod macos_ffi {
                 blocks.push(block);
             }
 
-            let window_names: [&NSNotificationName; 8] = unsafe {
+            let window_names: [(&NSNotificationName, bool); 8] = unsafe {
                 [
-                    NSWindowDidMoveNotification,
-                    NSWindowDidResizeNotification,
-                    NSWindowDidChangeScreenNotification,
-                    NSWindowDidMiniaturizeNotification,
-                    NSWindowDidDeminiaturizeNotification,
-                    NSWindowWillEnterFullScreenNotification,
-                    NSWindowDidEnterFullScreenNotification,
-                    NSWindowDidExitFullScreenNotification,
+                    (NSWindowDidMoveNotification, false),
+                    (NSWindowDidResizeNotification, false),
+                    (NSWindowDidChangeScreenNotification, false),
+                    (NSWindowDidMiniaturizeNotification, false),
+                    (NSWindowDidDeminiaturizeNotification, false),
+                    (NSWindowWillEnterFullScreenNotification, true),
+                    (NSWindowDidEnterFullScreenNotification, false),
+                    (NSWindowDidExitFullScreenNotification, false),
                 ]
             };
             let window_obj: &AnyObject = &ns_window;
-            for (idx, name) in window_names.into_iter().enumerate() {
-                let is_will_enter_fullscreen = idx == 5;
+            for (name, is_will_enter_fullscreen) in window_names {
                 let win_ref = Retained::clone(&ns_window);
                 let hub_ref = Arc::clone(&hub);
                 let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
-                    if is_will_enter_fullscreen
-                        && let Some(mtm) = MainThreadMarker::new()
-                    {
+                    if is_will_enter_fullscreen && let Some(mtm) = MainThreadMarker::new() {
                         let app = NSApplication::sharedApplication(mtm);
                         if app.presentationOptions() != NSApplicationPresentationOptions::Default {
                             app.setPresentationOptions(NSApplicationPresentationOptions::Default);
@@ -3923,29 +3915,9 @@ trailer << /Size 4 /Root 1 0 R >>\nstartxref\n183\n%%EOF\n";
     #[cfg(target_os = "macos")]
     #[test]
     fn cg_window_id_from_ns_view_returns_none_for_null_ptr() {
-        assert_eq!(super::macos_ffi::cg_window_id_from_ns_view(std::ptr::null_mut()), None);
-    }
-
-    #[test]
-    fn borderless_fullscreen_state_preserves_shadow_and_per_button_hidden_flags() {
-        let state = super::BorderlessFullScreenState {
-            saved_frame: super::CocoaRect {
-                x: 100.0,
-                y: 200.0,
-                width: 1200.0,
-                height: 800.0,
-            },
-            saved_style_mask: 0x0f,
-            saved_titlebar_transparent: true,
-            saved_title_visibility: 1,
-            saved_has_shadow: true,
-            saved_close_button_hidden: false,
-            saved_miniaturize_button_hidden: true,
-            saved_zoom_button_hidden: false,
-        };
-        assert!(state.saved_has_shadow);
-        assert!(!state.saved_close_button_hidden);
-        assert!(state.saved_miniaturize_button_hidden);
-        assert!(!state.saved_zoom_button_hidden);
+        assert_eq!(
+            super::macos_ffi::cg_window_id_from_ns_view(std::ptr::null_mut()),
+            None
+        );
     }
 }

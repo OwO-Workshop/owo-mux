@@ -1039,7 +1039,8 @@ fn current_macos_cursor_style() -> Option<CursorStyle> {
     use objc2_app_kit::NSCursor;
 
     let current = NSCursor::currentCursor();
-    let check = |candidate: Retained<NSCursor>| Retained::as_ptr(&current) == Retained::as_ptr(&candidate);
+    let check =
+        |candidate: Retained<NSCursor>| Retained::as_ptr(&current) == Retained::as_ptr(&candidate);
     if check(NSCursor::arrowCursor()) {
         Some(CursorStyle::Arrow)
     } else if check(NSCursor::IBeamCursor()) {
