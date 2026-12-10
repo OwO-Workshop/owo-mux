@@ -3234,7 +3234,8 @@ where
 
             let result = match term_event {
                 TerminalEvent::PtyWrite(reply_bytes) => ignore_unknown_session(
-                    self.session_backend.write_input(session_id, &reply_bytes),
+                    self.session_backend
+                        .write_terminal_reply(session_id, &reply_bytes),
                 )
                 .map(|()| false),
                 TerminalEvent::WorkingDirectoryChanged(pwd) => {

@@ -56,8 +56,16 @@ const SEND_KEYS_CMD_PREFIX_CAPACITY: usize = 24;
 const HEX_BYTE_FORMAT_LEN: usize = 3;
 /// Prefix used by `tmux` when wrapping raw escape sequences under `allow-passthrough`.
 const TMUX_DCS_PASSTHROUGH_PREFIX: &[u8] = b"\x1bPtmux;";
-/// Maximum bytes buffered while reassembling a split `\x1bPtmux;...\x1b\\` passthrough frame.
-const MAX_PASSTHROUGH_BUFFER_BYTES: usize = 16 * 1024;
+/// Safety cap on decoded bytes streamed inside a single `\x1bPtmux;...\x1b\\` passthrough frame (4 MiB).
+const MAX_PASSTHROUGH_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Format string queried via `display-message` immediately before `capture-pane` to restore pane modes and cursor.
+const TMUX_PANE_MODES_FORMAT_STRING: &str = concat!(
+    "#{alternate_on}\t#{cursor_x}\t#{cursor_y}\t#{cursor_flag}\t",
+    "#{bracket_paste_flag}\t#{keypad_cursor_flag}\t#{keypad_flag}\t",
+    "#{mouse_standard_flag}\t#{mouse_button_flag}\t#{mouse_all_flag}\t",
+    "#{mouse_sgr_flag}\t#{mouse_utf8_flag}\t#{wrap_flag}\t#{insert_flag}\t",
+    "#{pane_height}"
+);
 /// Minimum number of tab-separated columns accepted in a `list-panes` row (legacy 11-column format without `#{pane_title}`).
 const PANE_LIST_MIN_COLUMN_COUNT: usize = 11;
 /// Maximum number of tab-separated fields split from a `list-panes` row (`11` legacy fields plus optional trailing `#{pane_title}`).
@@ -228,6 +236,110 @@ impl TmuxPaneInfo {
             self.dead_signal
                 .and_then(|signal| SIGNAL_EXIT_CODE_OFFSET.checked_add(signal))
         })
+    }
+}
+
+/// Snapshot of remote `tmux` pane terminal modes and cursor state queried before `capture-pane`.
+///
+/// Each field is optional so older `tmux` servers that omit newer format variables degrade
+/// gracefully instead of aborting resync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TmuxPaneModes {
+    /// `#{alternate_on}`: alternate screen buffer active (`DECSET 1049`).
+    pub alternate_on: Option<bool>,
+    /// `#{cursor_x}`: 0-based cursor column within the visible pane.
+    pub cursor_x: Option<u16>,
+    /// `#{cursor_y}`: 0-based cursor row within the visible pane.
+    pub cursor_y: Option<u16>,
+    /// `#{cursor_flag}`: cursor visible (`DECTCEM`, `DECSET 25`).
+    pub cursor_visible: Option<bool>,
+    /// `#{bracket_paste_flag}`: bracketed paste mode (`DECSET 2004`).
+    pub bracket_paste: Option<bool>,
+    /// `#{keypad_cursor_flag}`: application cursor keys (`DECCKM`, `DECSET 1`).
+    pub keypad_cursor: Option<bool>,
+    /// `#{keypad_flag}`: application keypad mode (`DECKPAM` / `DECKPNM`).
+    pub keypad_application: Option<bool>,
+    /// `#{mouse_standard_flag}`: X10/VT200 mouse button tracking (`DECSET 1000`).
+    pub mouse_standard: Option<bool>,
+    /// `#{mouse_button_flag}`: button-event mouse tracking (`DECSET 1002`).
+    pub mouse_button: Option<bool>,
+    /// `#{mouse_all_flag}`: any-event mouse tracking (`DECSET 1003`).
+    pub mouse_all: Option<bool>,
+    /// `#{mouse_sgr_flag}`: SGR extended mouse coordinates (`DECSET 1006`).
+    pub mouse_sgr: Option<bool>,
+    /// `#{mouse_utf8_flag}`: UTF-8 extended mouse coordinates (`DECSET 1005`).
+    pub mouse_utf8: Option<bool>,
+    /// `#{wrap_flag}`: auto-wrap mode (`DECAWM`, `DECSET 7`).
+    pub wrap: Option<bool>,
+    /// `#{insert_flag}`: insert mode (`IRM`, `SM 4` / `RM 4`).
+    pub insert: Option<bool>,
+    /// `#{pane_height}`: visible pane height in rows.
+    pub pane_height: Option<u16>,
+}
+
+impl TmuxPaneModes {
+    /// Appends VT escape sequences restoring every known terminal mode, cursor visibility, and cursor position.
+    ///
+    /// Mutually exclusive mouse tracking (`1000`/`1002`/`1003`) and encoding (`1005`/`1006`) resets
+    /// are emitted before enables so a trailing `DECRST` cannot clobber an active mode.
+    pub fn append_restore_modes_vt(&self, out: &mut Vec<u8>) {
+        if let Some(enabled) = self.bracket_paste {
+            out.extend_from_slice(if enabled { b"\x1b[?2004h" } else { b"\x1b[?2004l" });
+        }
+        if let Some(enabled) = self.keypad_cursor {
+            out.extend_from_slice(if enabled { b"\x1b[?1h" } else { b"\x1b[?1l" });
+        }
+        if let Some(enabled) = self.keypad_application {
+            out.extend_from_slice(if enabled { b"\x1b=" } else { b"\x1b>" });
+        }
+
+        let mouse_tracking = [
+            (self.mouse_standard, &b"\x1b[?1000l"[..], &b"\x1b[?1000h"[..]),
+            (self.mouse_button, &b"\x1b[?1002l"[..], &b"\x1b[?1002h"[..]),
+            (self.mouse_all, &b"\x1b[?1003l"[..], &b"\x1b[?1003h"[..]),
+        ];
+        // Emit mouse tracking resets before enables because 1000/1002/1003 are mutually exclusive.
+        for &(flag, reset, _) in &mouse_tracking {
+            if flag == Some(false) {
+                out.extend_from_slice(reset);
+            }
+        }
+        for &(flag, _, set) in &mouse_tracking {
+            if flag == Some(true) {
+                out.extend_from_slice(set);
+            }
+        }
+
+        let mouse_encoding = [
+            (self.mouse_utf8, &b"\x1b[?1005l"[..], &b"\x1b[?1005h"[..]),
+            (self.mouse_sgr, &b"\x1b[?1006l"[..], &b"\x1b[?1006h"[..]),
+        ];
+        for &(flag, reset, _) in &mouse_encoding {
+            if flag == Some(false) {
+                out.extend_from_slice(reset);
+            }
+        }
+        for &(flag, _, set) in &mouse_encoding {
+            if flag == Some(true) {
+                out.extend_from_slice(set);
+            }
+        }
+
+        if let Some(enabled) = self.wrap {
+            out.extend_from_slice(if enabled { b"\x1b[?7h" } else { b"\x1b[?7l" });
+        }
+        if let Some(enabled) = self.insert {
+            out.extend_from_slice(if enabled { b"\x1b[4h" } else { b"\x1b[4l" });
+        }
+        if let Some(visible) = self.cursor_visible {
+            out.extend_from_slice(if visible { b"\x1b[?25h" } else { b"\x1b[?25l" });
+        }
+        if let (Some(x), Some(y)) = (self.cursor_x, self.cursor_y) {
+            use std::io::Write;
+            let row = y.saturating_add(1);
+            let col = x.saturating_add(1);
+            let _ = write!(out, "\x1b[{row};{col}H");
+        }
     }
 }
 
@@ -588,13 +700,28 @@ fn decode_octal_runs_neon(input: &[u8], index: &mut usize, output: &mut Vec<u8>)
     *index = cursor;
 }
 
-/// Stateful per-pane unwrapper for `tmux` `allow-passthrough` DCS frames (`\x1bPtmux;...\x1b\\`).
+/// Streaming state for `TmuxPassthroughUnwrapper`, using O(1) memory across chunk boundaries.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum PassthroughState {
+    #[default]
+    Ground,
+    /// Matched `1..TMUX_DCS_PASSTHROUGH_PREFIX.len()` leading bytes of `\x1bPtmux;`.
+    MatchingPrefix(u8),
+    /// Actively streaming decoded bytes inside `\x1bPtmux;...\x1b\\`.
+    InBody {
+        pending_esc: bool,
+        body_bytes: usize,
+    },
+}
+
+/// Stateful per-pane streaming unwrapper for `tmux` `allow-passthrough` DCS frames (`\x1bPtmux;...\x1b\\`).
 ///
-/// Buffers incomplete frames across `%output` chunk boundaries so split OSC 7501 sequences
-/// still arrive intact at the local terminal engine.
+/// Streams unwrapped body bytes directly to output in O(1) memory across arbitrary `%output` chunk
+/// boundaries (with a 4 MiB safety cap on unterminated frames) so large OSC 52 clipboard payloads
+/// never truncate.
 #[derive(Debug, Default, Clone)]
 pub struct TmuxPassthroughUnwrapper {
-    pending: Vec<u8>,
+    state: PassthroughState,
 }
 
 impl TmuxPassthroughUnwrapper {
@@ -603,34 +730,177 @@ impl TmuxPassthroughUnwrapper {
         Self::default()
     }
 
-    /// Clears any partial buffered frame (called on reconnect or terminal resync).
+    /// Resets any in-progress passthrough frame (called on reconnect or terminal resync).
     pub fn clear(&mut self) {
-        self.pending.clear();
+        self.state = PassthroughState::Ground;
     }
 
     /// Processes the next owned chunk of raw pane bytes, returning it untouched with zero allocation
-    /// when no `\x1bPtmux;` frame or trailing partial prefix exists.
+    /// when in `Ground` state and no `\x1bPtmux;` frame or trailing partial prefix exists.
     pub fn feed(&mut self, chunk: Vec<u8>) -> Vec<u8> {
-        if self.pending.is_empty() {
-            let Some(first_candidate) = find_passthrough_candidate(&chunk) else {
-                return chunk;
-            };
-            let mut output = Vec::with_capacity(chunk.len());
-            output.extend_from_slice(&chunk[..first_candidate]);
-            unwrap_passthrough_into(&chunk, first_candidate, &mut self.pending, &mut output);
-            return output;
+        if self.state == PassthroughState::Ground && find_passthrough_candidate(&chunk).is_none() {
+            return chunk;
         }
 
-        let mut combined = std::mem::take(&mut self.pending);
-        combined.extend_from_slice(&chunk);
-        let mut output = Vec::with_capacity(combined.len());
-        unwrap_passthrough_into(&combined, 0, &mut self.pending, &mut output);
+        let mut output = Vec::with_capacity(chunk.len());
+        let mut cursor = 0usize;
+        while cursor < chunk.len() {
+            match self.state {
+                PassthroughState::Ground => match simd::find_byte(&chunk[cursor..], ASCII_ESC) {
+                    Some(rel_esc) => {
+                        let esc_pos = cursor + rel_esc;
+                        output.extend_from_slice(&chunk[cursor..esc_pos]);
+                        self.state = PassthroughState::MatchingPrefix(1);
+                        cursor = esc_pos + 1;
+                    }
+                    None => {
+                        output.extend_from_slice(&chunk[cursor..]);
+                        break;
+                    }
+                },
+                PassthroughState::MatchingPrefix(matched) => {
+                    let matched_len = usize::from(matched);
+                    let byte = chunk[cursor];
+                    if byte == TMUX_DCS_PASSTHROUGH_PREFIX[matched_len] {
+                        let next_matched = matched_len + 1;
+                        cursor += 1;
+                        if next_matched == TMUX_DCS_PASSTHROUGH_PREFIX.len() {
+                            self.state = PassthroughState::InBody {
+                                pending_esc: false,
+                                body_bytes: 0,
+                            };
+                        } else {
+                            self.state = PassthroughState::MatchingPrefix(next_matched as u8);
+                        }
+                    } else {
+                        output.extend_from_slice(&TMUX_DCS_PASSTHROUGH_PREFIX[..matched_len]);
+                        self.state = PassthroughState::Ground;
+                    }
+                }
+                PassthroughState::InBody {
+                    pending_esc: true,
+                    body_bytes,
+                } => {
+                    let byte = chunk[cursor];
+                    cursor += 1;
+                    match byte {
+                        // Doubled ESC inside tmux DCS passthrough represents a single inner ESC.
+                        ASCII_ESC => {
+                            output.push(ASCII_ESC);
+                            let next_bytes = body_bytes.saturating_add(1);
+                            self.state = if next_bytes > MAX_PASSTHROUGH_BODY_BYTES {
+                                PassthroughState::Ground
+                            } else {
+                                PassthroughState::InBody {
+                                    pending_esc: false,
+                                    body_bytes: next_bytes,
+                                }
+                            };
+                        }
+                        // Single ESC followed by '\' terminates the outer DCS passthrough wrapper.
+                        b'\\' => {
+                            self.state = PassthroughState::Ground;
+                        }
+                        other => {
+                            output.push(ASCII_ESC);
+                            output.push(other);
+                            let next_bytes = body_bytes.saturating_add(2);
+                            self.state = if next_bytes > MAX_PASSTHROUGH_BODY_BYTES {
+                                PassthroughState::Ground
+                            } else {
+                                PassthroughState::InBody {
+                                    pending_esc: false,
+                                    body_bytes: next_bytes,
+                                }
+                            };
+                        }
+                    }
+                }
+                PassthroughState::InBody {
+                    pending_esc: false,
+                    mut body_bytes,
+                } => {
+                    let remaining = &chunk[cursor..];
+                    let literal_len =
+                        simd::find_byte(remaining, ASCII_ESC).unwrap_or(remaining.len());
+                    let next_bytes = body_bytes.saturating_add(literal_len);
+                    if next_bytes > MAX_PASSTHROUGH_BODY_BYTES {
+                        let emit_len = MAX_PASSTHROUGH_BODY_BYTES.saturating_sub(body_bytes);
+                        output.extend_from_slice(&remaining[..emit_len]);
+                        cursor += emit_len;
+                        self.state = PassthroughState::Ground;
+                        continue;
+                    }
+                    output.extend_from_slice(&remaining[..literal_len]);
+                    body_bytes = next_bytes;
+                    cursor += literal_len;
+                    if cursor >= chunk.len() {
+                        self.state = PassthroughState::InBody {
+                            pending_esc: false,
+                            body_bytes,
+                        };
+                        break;
+                    }
+                    if cursor + 1 >= chunk.len() {
+                        self.state = PassthroughState::InBody {
+                            pending_esc: true,
+                            body_bytes,
+                        };
+                        break;
+                    }
+                    match chunk[cursor + 1] {
+                        ASCII_ESC => {
+                            output.push(ASCII_ESC);
+                            cursor += 2;
+                            body_bytes = body_bytes.saturating_add(1);
+                            self.state = if body_bytes > MAX_PASSTHROUGH_BODY_BYTES {
+                                PassthroughState::Ground
+                            } else {
+                                PassthroughState::InBody {
+                                    pending_esc: false,
+                                    body_bytes,
+                                }
+                            };
+                        }
+                        b'\\' => {
+                            cursor += 2;
+                            self.state = PassthroughState::Ground;
+                        }
+                        other => {
+                            output.push(ASCII_ESC);
+                            output.push(other);
+                            cursor += 2;
+                            body_bytes = body_bytes.saturating_add(2);
+                            self.state = if body_bytes > MAX_PASSTHROUGH_BODY_BYTES {
+                                PassthroughState::Ground
+                            } else {
+                                PassthroughState::InBody {
+                                    pending_esc: false,
+                                    body_bytes,
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+        }
         output
     }
 
-    /// Flushes any trailing incomplete bytes on stream close.
+    /// Flushes any trailing incomplete opener prefix or pending ESC byte on stream close.
     pub fn flush(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.pending)
+        match std::mem::take(&mut self.state) {
+            PassthroughState::Ground
+            | PassthroughState::InBody {
+                pending_esc: false, ..
+            } => Vec::new(),
+            PassthroughState::MatchingPrefix(matched) => {
+                TMUX_DCS_PASSTHROUGH_PREFIX[..usize::from(matched)].to_vec()
+            }
+            PassthroughState::InBody {
+                pending_esc: true, ..
+            } => vec![ASCII_ESC],
+        }
     }
 }
 
@@ -709,6 +979,52 @@ pub fn encode_bracket_paste_query(pane_id: &str) -> Result<String, TmuxProtocolE
     Ok(format!(
         "display-message -p -t {pane_id} '#{{bracket_paste_flag}}'\n"
     ))
+}
+
+/// Encodes `display-message` querying all terminal mode flags, cursor position, and height for `pane_id`.
+pub fn encode_pane_modes_query(pane_id: &str) -> Result<String, TmuxProtocolError> {
+    validate_pane_id(pane_id)?;
+    Ok(format!(
+        "display-message -p -t {pane_id} '{TMUX_PANE_MODES_FORMAT_STRING}'\n"
+    ))
+}
+
+/// Parses a tab-delimited `display-message` reply from `encode_pane_modes_query`.
+///
+/// Returns `None` when the reply is empty or contains no recognized values (for example on an
+/// older `tmux` server or empty test stub), while preserving any subset of recognized columns.
+pub fn parse_pane_modes(line: &str) -> Option<TmuxPaneModes> {
+    if line.is_empty() || !line.contains('\t') {
+        return None;
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    let flag = |idx: usize| -> Option<bool> {
+        match cols.get(idx).copied().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    };
+    let num = |idx: usize| -> Option<u16> { cols.get(idx).copied()?.trim().parse::<u16>().ok() };
+
+    let modes = TmuxPaneModes {
+        alternate_on: flag(0),
+        cursor_x: num(1),
+        cursor_y: num(2),
+        cursor_visible: flag(3),
+        bracket_paste: flag(4),
+        keypad_cursor: flag(5),
+        keypad_application: flag(6),
+        mouse_standard: flag(7),
+        mouse_button: flag(8),
+        mouse_all: flag(9),
+        mouse_sgr: flag(10),
+        mouse_utf8: flag(11),
+        wrap: flag(12),
+        insert: flag(13),
+        pane_height: num(14),
+    };
+    (modes != TmuxPaneModes::default()).then_some(modes)
 }
 
 /// Encodes `list-panes -s -F ...` covering every pane in the attached remote `tmux` session.
@@ -1059,99 +1375,11 @@ fn find_passthrough_candidate(chunk: &[u8]) -> Option<usize> {
     None
 }
 
-/// Unwraps complete `\x1bPtmux;...\x1b\\` frames from `source[start..]` into `output`, buffering any
-/// incomplete trailing frame or prefix in `pending`.
-fn unwrap_passthrough_into(
-    source: &[u8],
-    start: usize,
-    pending: &mut Vec<u8>,
-    output: &mut Vec<u8>,
-) {
-    let mut index = start;
-    while index < source.len() {
-        let Some(rel_esc) = simd::find_byte(&source[index..], ASCII_ESC) else {
-            output.extend_from_slice(&source[index..]);
-            break;
-        };
-        let esc_pos = index + rel_esc;
-        output.extend_from_slice(&source[index..esc_pos]);
-        let tail = &source[esc_pos..];
-
-        if tail.starts_with(TMUX_DCS_PASSTHROUGH_PREFIX) {
-            let body_start = esc_pos + TMUX_DCS_PASSTHROUGH_PREFIX.len();
-            if let Some(next_index) = decode_passthrough_body_into(source, body_start, output) {
-                index = next_index;
-                continue;
-            }
-            if tail.len() <= MAX_PASSTHROUGH_BUFFER_BYTES {
-                pending.extend_from_slice(tail);
-                break;
-            }
-            // Bounded overflow guard: flush raw bytes rather than growing unboundedly.
-            output.extend_from_slice(tail);
-            break;
-        }
-
-        if is_proper_prefix_of_passthrough(tail) {
-            pending.extend_from_slice(tail);
-            break;
-        }
-
-        output.push(ASCII_ESC);
-        index = esc_pos + 1;
-    }
-}
-
 /// Returns `true` when `tail` is a non-empty strict prefix of the `\x1bPtmux;` DCS passthrough opener.
 fn is_proper_prefix_of_passthrough(tail: &[u8]) -> bool {
     !tail.is_empty()
         && tail.len() < TMUX_DCS_PASSTHROUGH_PREFIX.len()
         && TMUX_DCS_PASSTHROUGH_PREFIX.starts_with(tail)
-}
-
-/// Unescapes a `tmux;` DCS passthrough body starting at `body_start` into `output`.
-///
-/// Returns `Some(next_index)` immediately following the closing `ESC \`, or `None` if incomplete
-/// (restoring `output` to its pre-call length).
-fn decode_passthrough_body_into(
-    input: &[u8],
-    body_start: usize,
-    output: &mut Vec<u8>,
-) -> Option<usize> {
-    let saved_len = output.len();
-    let mut cursor = body_start;
-
-    while cursor < input.len() {
-        let Some(rel_esc) = simd::find_byte(&input[cursor..], ASCII_ESC) else {
-            output.truncate(saved_len);
-            return None;
-        };
-        let esc_pos = cursor + rel_esc;
-        output.extend_from_slice(&input[cursor..esc_pos]);
-        if esc_pos + 1 >= input.len() {
-            output.truncate(saved_len);
-            return None;
-        }
-        match input[esc_pos + 1] {
-            // Doubled ESC inside tmux DCS passthrough represents a single inner ESC.
-            ASCII_ESC => {
-                output.push(ASCII_ESC);
-                cursor = esc_pos + 2;
-            }
-            // Single ESC followed by '\' terminates the outer DCS passthrough wrapper.
-            b'\\' => {
-                return Some(esc_pos + 2);
-            }
-            other => {
-                output.push(ASCII_ESC);
-                output.push(other);
-                cursor = esc_pos + 2;
-            }
-        }
-    }
-
-    output.truncate(saved_len);
-    None
 }
 
 /// Strips `%end ` or `%error ` from `line`, returning `(is_error, remainder)`.

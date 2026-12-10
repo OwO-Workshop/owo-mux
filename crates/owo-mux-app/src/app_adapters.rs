@@ -264,6 +264,18 @@ impl SessionBackend for AppSessionBackend {
         }
     }
 
+    fn write_terminal_reply(
+        &mut self,
+        session_id: SessionId,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        match self {
+            Self::Live(backend) => backend.write_terminal_reply(session_id, bytes),
+            #[cfg(any(test, feature = "sim-harness"))]
+            Self::Sim { backend, .. } => backend.write_terminal_reply(session_id, bytes),
+        }
+    }
+
     fn resize_session(
         &mut self,
         session_id: SessionId,
