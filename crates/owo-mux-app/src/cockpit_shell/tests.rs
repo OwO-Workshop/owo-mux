@@ -6165,7 +6165,7 @@ fn clear_all_sessions_closes_user_sessions_preserves_helper_and_tracker_prunes_f
 }
 
 #[test]
-fn reconcile_adopted_tmux_windows_pins_custom_names_seeds_pane_title_and_recovers_clobbered_hostnames()
+fn reconcile_adopted_tmux_windows_preserves_persisted_titles_and_ignores_pane_title_overwrites()
 -> Result<(), CoreError> {
     let (transport, wire_tx, cmd_rx) = OneShotTestTransport::pair();
     let local_id = HostId::new("local");
@@ -6195,8 +6195,7 @@ fn reconcile_adopted_tmux_windows_pins_custom_names_seeds_pane_title_and_recover
     let mut buddies = BuddiesSliverState::new();
     let mut last_error = None;
 
-    // Seed sessions.json with two clobbered non-user_named bare-hostname entries (%1, %2)
-    // and leave %3 and %4 unpersisted (newly adopted) to verify both restore & fresh adoption.
+    // Seed sessions.json with persisted entries (%1, %2) and leave %3 and %4 unpersisted.
     let temp_path = std::env::temp_dir().join(format!(
         "owo-mux-test-adopt-pin-recover-{}.json",
         std::process::id()
@@ -6206,8 +6205,8 @@ fn reconcile_adopted_tmux_windows_pins_custom_names_seeds_pane_title_and_recover
         sessions: vec![
             PersistedSession {
                 host_id: mini_id.clone(),
-                title: "workstation.attlocal.net".into(),
-                user_named: false,
+                title: "Saved API Tab".into(),
+                user_named: true,
                 working_directory: Some("/Users/tester/owo-mux".into()),
                 linked_ticket_id: None,
                 buddy_species: None,
@@ -6224,7 +6223,7 @@ fn reconcile_adopted_tmux_windows_pins_custom_names_seeds_pane_title_and_recover
             },
             PersistedSession {
                 host_id: mini_id.clone(),
-                title: "workstation.attlocal.net".into(),
+                title: "Saved WSD".into(),
                 user_named: false,
                 working_directory: Some("/Users/tester/wsd".into()),
                 linked_ticket_id: None,
@@ -6342,21 +6341,20 @@ fn reconcile_adopted_tmux_windows_pins_custom_names_seeds_pane_title_and_recover
     let (s3, t3, p3) = by_pane("%3").ok_or_else(|| CoreError::backend("test", "missing %3"))?;
     let (s4, t4, p4) = by_pane("%4").ok_or_else(|| CoreError::backend("test", "missing %4"))?;
 
-    assert_eq!((t1.as_str(), p1), ("owo-mux:api", true));
-    assert_eq!((t2.as_str(), p2), ("wsd", false));
+    assert_eq!((t1.as_str(), p1), ("Saved API Tab", true));
+    assert_eq!((t2.as_str(), p2), ("Saved WSD", false));
     assert_eq!((t3.as_str(), p3), ("owo-mux:worker", true));
     assert_eq!((t4.as_str(), p4), ("blog", false));
 
-    // Pump events once: %4 had pane_title "Claude Code" seeded on adoption even without
-    // matched_persisted, so unchanged pane_title must NOT overwrite "blog", and %1/%3 stay pinned!
+    // Pump events once: pane_title updates must never overwrite any session title.
     let poll = runtime.pump_events_detailed_at(2_000)?;
     assert_eq!(
         runtime.controller().session(s1).map(|s| s.title.as_str()),
-        Some("owo-mux:api")
+        Some("Saved API Tab")
     );
     assert_eq!(
         runtime.controller().session(s2).map(|s| s.title.as_str()),
-        Some("wsd")
+        Some("Saved WSD")
     );
     assert_eq!(
         runtime.controller().session(s3).map(|s| s.title.as_str()),

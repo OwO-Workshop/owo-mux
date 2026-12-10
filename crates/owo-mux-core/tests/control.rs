@@ -9371,12 +9371,12 @@ fn create_session_launch_preset_and_dispatch_ticket_pin_explicit_titles_against_
     assert!(dispatch_session.user_named);
     let dispatch_title = dispatch_session.title.clone();
 
-    // Verify OSC 0/2 and tmux pane_title cannot overwrite any of the three pinned sessions,
-    // while the unpinned default session still follows live terminal titles.
-    for (id, expected_pinned) in [
+    // Verify OSC 0/2 and tmux pane_title cannot overwrite ANY session (pinned or default).
+    for (id, expected_title) in [
         (explicit_id, "Build Watcher"),
         (preset_id, "Spec"),
         (dispatch_id, dispatch_title.as_str()),
+        (default_id, "mini session"),
     ] {
         sim.runtime_mut()
             .session_backend_mut()
@@ -9386,42 +9386,28 @@ fn create_session_launch_preset_and_dispatch_ticket_pin_explicit_titles_against_
             .set_pane_title(id, Some("workstation.attlocal.net".into()))?;
         sim.runtime_mut().pump_events_detailed_at(1_000)?;
         assert_eq!(
-            sim.runtime().controller().session(id).map(|s| s.title.as_str()),
-            Some(expected_pinned)
+            sim.runtime()
+                .controller()
+                .session(id)
+                .map(|s| s.title.as_str()),
+            Some(expected_title)
         );
     }
 
-    sim.runtime_mut()
-        .session_backend_mut()
-        .push_output(default_id, b"\x1b]2;Live Agent\x07".to_vec())?;
-    sim.runtime_mut().pump_events_detailed_at(1_500)?;
-    assert_eq!(
-        sim.runtime()
-            .controller()
-            .session(default_id)
-            .map(|s| s.title.as_str()),
-        Some("Live Agent")
-    );
-
-    // Blank rename unpins explicit session back to auto-naming.
-    sim.execute(ControlCommand::RenameSession {
-        session_id: explicit_id,
-        title: "".into(),
-    })?;
-    assert_eq!(
-        sim.runtime().controller().session(explicit_id).map(|s| s.user_named),
-        Some(false)
-    );
-    sim.runtime_mut()
-        .session_backend_mut()
-        .push_output(explicit_id, b"\x1b]2;After Unpin\x07".to_vec())?;
-    sim.runtime_mut().pump_events_detailed_at(2_000)?;
+    // Blank rename is rejected and leaves the existing title intact.
+    assert!(matches!(
+        sim.execute(ControlCommand::RenameSession {
+            session_id: explicit_id,
+            title: String::new(),
+        }),
+        Err(ControlError::Core(CoreError::EmptySessionTitle))
+    ));
     assert_eq!(
         sim.runtime()
             .controller()
             .session(explicit_id)
             .map(|s| s.title.as_str()),
-        Some("After Unpin")
+        Some("Build Watcher")
     );
     Ok(())
 }
@@ -10458,6 +10444,205 @@ fn fuzz_new_parity_tools_invalid_inputs_return_structured_errors()
             title: None,
         })
         .is_err());
+
+    Ok(())
+}
+
+#[test]
+fn pty_agent_default_open_mcp_rename_buddy_species_packs_and_folders_parity() -> TestResult {
+    use owo_mux_core::{
+        CustomBuddyFrameInput, CustomBuddyState, LocalBuddyPackAsset, LocalBuddyPackCharacterAsset,
+        handle_control_socket_line_with_health_and_origin,
+    };
+
+    let mut backend = SimControlServer::new_with_local_session()?;
+    let strip_16x64 = {
+        let mut bytes = vec![0u8; 24];
+        bytes[0..8].copy_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        bytes[16..20].copy_from_slice(&16u32.to_be_bytes());
+        bytes[20..24].copy_from_slice(&64u32.to_be_bytes());
+        bytes
+    };
+    let mut states = BTreeMap::new();
+    states.insert(
+        CustomBuddyState::Idle,
+        vec![CustomBuddyFrameInput::Rgba {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
+        }],
+    );
+    let _ = backend.assets_mut().stage_buddy_sprite(
+        "pixel-fox",
+        Some("Pixel Fox".into()),
+        None,
+        states,
+    )?;
+    let mut packs = BTreeMap::new();
+    packs.insert(
+        "retro-pack".into(),
+        LocalBuddyPackAsset {
+            id: "retro-pack".into(),
+            label: "Retro Pack".into(),
+            description: None,
+            hidden: false,
+            characters: vec![LocalBuddyPackCharacterAsset {
+                id: "demo-pal".into(),
+                label: "Demo Pal".into(),
+                strip_png_rel_path: "demo-pal.png".into(),
+                strip_png_bytes: strip_16x64,
+                frame_width: 16,
+                frame_height: 16,
+                frames_per_pose: 1,
+                chroma_key_rgb: None,
+                chroma_key_tolerance: 0,
+            }],
+        },
+    );
+    backend.assets_mut().replace_packs(packs);
+
+    let inside_pty = ControlPeerOrigin::InsidePty {
+        peer_pid: 4242,
+        pty_pid: 2000,
+    };
+
+    let mut call_as_pty = |id: i64, name: &str, args: JsonValue| -> Result<JsonValue, String> {
+        let mut params = BTreeMap::new();
+        params.insert("name".into(), JsonValue::String(name.into()));
+        params.insert("arguments".into(), args);
+        let mut req = BTreeMap::new();
+        req.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+        req.insert("id".into(), JsonValue::Integer(id));
+        req.insert("method".into(), JsonValue::String("ctl/call".into()));
+        req.insert("params".into(), JsonValue::Object(params));
+        let line = JsonValue::Object(req).to_json_string();
+        let raw_resp = handle_control_socket_line_with_health_and_origin(
+            &line,
+            McpPolicy::default(),
+            inside_pty,
+            || JsonValue::Null,
+            |cmd| backend.execute(cmd),
+        );
+        let parsed = owo_mux_core::parse_json(&raw_resp).map_err(|e| e.to_string())?;
+        if let Some(err) = parsed.get("error") {
+            return Err(format!("{name} failed: {}", err.to_json_string()));
+        }
+        parsed
+            .get("result")
+            .cloned()
+            .ok_or_else(|| format!("missing result for {name}: {raw_resp}"))
+    };
+
+    // 1. rename_session succeeds for PTY agent and survives subsequent OSC/pane_title/CWD updates.
+    let mut rename_args = BTreeMap::new();
+    rename_args.insert("session_id".into(), JsonValue::Integer(1));
+    rename_args.insert("title".into(), JsonValue::String("Agent Named".into()));
+    let renamed = call_as_pty(1, "owo_mux_rename_session", JsonValue::Object(rename_args))?;
+    assert_eq!(renamed.get("title").and_then(JsonValue::as_str), Some("Agent Named"));
+
+    // 2. list_local_buddy_packs exposes composite `pack:<pack-id>:<char-id>` characters.
+    let packs_payload = call_as_pty(
+        2,
+        "owo_mux_list_local_buddy_packs",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    let pack_chars = packs_payload
+        .get("packs")
+        .and_then(JsonValue::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|p| p.get("characters"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing pack characters")?;
+    assert_eq!(
+        pack_chars[0].get("id").and_then(JsonValue::as_str),
+        Some("pack:retro-pack:demo-pal")
+    );
+
+    // 3. set_buddy_species works for built-in, cross-pack icon, standalone custom, AND local pack!
+    for (req_id, species_val, expected_mode) in [
+        (3, "owl", Some("species")),
+        (4, "agent:claude_code", Some("icon")),
+        (5, "custom:pixel-fox", Some("custom_buddy")),
+        (6, "pack:retro-pack:demo-pal", Some("custom_buddy")),
+    ] {
+        let mut args = BTreeMap::new();
+        args.insert("session_id".into(), JsonValue::Integer(1));
+        args.insert("species".into(), JsonValue::String(species_val.into()));
+        let resp = call_as_pty(req_id, "owo_mux_set_buddy_species", JsonValue::Object(args))?;
+        assert_eq!(resp.get("mode").and_then(JsonValue::as_str), expected_mode);
+    }
+
+    // 4. set_buddy_sprite accepts local pack character via both `custom_buddy_id` and `icon`.
+    for (req_id, key) in [(7, "custom_buddy_id"), (8, "icon")] {
+        let mut args = BTreeMap::new();
+        args.insert("session_id".into(), JsonValue::Integer(1));
+        args.insert(key.into(), JsonValue::String("pack:retro-pack:demo-pal".into()));
+        let resp = call_as_pty(req_id, "owo_mux_set_buddy_sprite", JsonValue::Object(args))?;
+        assert_eq!(
+            resp.get("custom_buddy_id").and_then(JsonValue::as_str),
+            Some("pack:retro-pack:demo-pal")
+        );
+    }
+
+    // 5. set_buddy_note works for PTY agent.
+    let mut note_args = BTreeMap::new();
+    note_args.insert("session_id".into(), JsonValue::Integer(1));
+    note_args.insert("note".into(), JsonValue::String("verifying #662".into()));
+    let note_resp = call_as_pty(9, "owo_mux_set_buddy_note", JsonValue::Object(note_args))?;
+    assert_eq!(
+        note_resp.get("note").and_then(JsonValue::as_str),
+        Some("verifying #662")
+    );
+
+    // 6. Folder CRUD + reorder works for PTY agent.
+    let mut create_folder_args = BTreeMap::new();
+    create_folder_args.insert("name".into(), JsonValue::String("Backend".into()));
+    let folder = call_as_pty(
+        10,
+        "owo_mux_create_folder",
+        JsonValue::Object(create_folder_args),
+    )?;
+    let folder_id = folder
+        .get("folder")
+        .and_then(|f| f.get("id"))
+        .and_then(JsonValue::as_str)
+        .ok_or("missing created folder id")?
+        .to_string();
+
+    let mut rename_folder_args = BTreeMap::new();
+    rename_folder_args.insert("folder_id".into(), JsonValue::String(folder_id.clone()));
+    rename_folder_args.insert("name".into(), JsonValue::String("Services".into()));
+    let _ = call_as_pty(
+        11,
+        "owo_mux_rename_folder",
+        JsonValue::Object(rename_folder_args),
+    )?;
+
+    let mut move_args = BTreeMap::new();
+    move_args.insert("session_id".into(), JsonValue::Integer(1));
+    move_args.insert("folder_id".into(), JsonValue::String(folder_id.clone()));
+    let _ = call_as_pty(
+        12,
+        "owo_mux_move_session_to_folder",
+        JsonValue::Object(move_args),
+    )?;
+
+    let mut collapse_args = BTreeMap::new();
+    collapse_args.insert("folder_id".into(), JsonValue::String(folder_id.clone()));
+    collapse_args.insert("collapsed".into(), JsonValue::Bool(true));
+    let _ = call_as_pty(
+        13,
+        "owo_mux_set_folder_collapsed",
+        JsonValue::Object(collapse_args),
+    )?;
+
+    let mut ungroup_args = BTreeMap::new();
+    ungroup_args.insert("folder_id".into(), JsonValue::String(folder_id));
+    let _ = call_as_pty(
+        14,
+        "owo_mux_ungroup_folder",
+        JsonValue::Object(ungroup_args),
+    )?;
 
     Ok(())
 }

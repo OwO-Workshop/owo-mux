@@ -179,9 +179,6 @@ pub(super) fn reconcile_discovered_panes_into_runtime(
                             &pane.pane.pane_id,
                         );
                     }
-                    if let Some(pane_title) = pane.pane.pane_title.as_deref() {
-                        runtime.seed_terminal_title_baseline(session_id, pane_title);
-                    }
                     if should_pin
                         && let Err(pin_err) = runtime.set_session_user_named(session_id, true)
                     {
@@ -366,9 +363,6 @@ pub(super) fn attach_unadopted_remote_pane_in_runtime(
         }
         unadopted_remote_panes.insert(position, pane);
         return Err(err);
-    }
-    if let Some(pane_title) = pane.pane.pane_title.as_deref() {
-        runtime.seed_terminal_title_baseline(session_id, pane_title);
     }
     if should_pin && let Err(pin_err) = runtime.set_session_user_named(session_id, true) {
         eprintln!("owo-mux failed to pin attached remote session: {pin_err}");

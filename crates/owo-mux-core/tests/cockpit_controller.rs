@@ -1237,21 +1237,15 @@ fn adopt_and_release_external_app_session_preserves_slot_buddy_folder_and_restor
 }
 
 #[test]
-fn user_named_session_title_is_immune_to_auto_title_paths_until_cleared() -> Result<(), CoreError> {
+fn user_named_session_title_survives_external_app_adoption_and_re_registration()
+-> Result<(), CoreError> {
     let mut controller = CockpitController::new(local_host());
     let local = HostId::new("local");
     let shell = controller.create_session(&local, "zsh".into(), None)?;
     assert_eq!(controller.session(shell).map(|s| s.user_named), Some(false));
 
-    assert!(controller.apply_auto_session_title(shell, "claude".into())?);
-    assert_eq!(
-        controller.session(shell).map(|s| s.title.as_str()),
-        Some("claude")
-    );
-
     controller.set_session_title(shell, "My Pick".into())?;
     assert_eq!(controller.session(shell).map(|s| s.user_named), Some(true));
-    assert!(!controller.apply_auto_session_title(shell, "codex".into())?);
     assert_eq!(
         controller.session(shell).map(|s| s.title.as_str()),
         Some("My Pick")
@@ -1286,13 +1280,6 @@ fn user_named_session_title_is_immune_to_auto_title_paths_until_cleared() -> Res
     assert_eq!(
         controller.session(ext).map(|s| s.title.as_str()),
         Some("Pinned Monitor")
-    );
-
-    controller.set_session_user_named(shell, false)?;
-    assert!(controller.apply_auto_session_title(shell, "codex".into())?);
-    assert_eq!(
-        controller.session(shell).map(|s| s.title.as_str()),
-        Some("codex")
     );
     Ok(())
 }

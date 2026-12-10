@@ -1275,29 +1275,7 @@ impl CockpitController {
         Ok(())
     }
 
-    /// Applies an automatic (terminal-reported) title, returning `false` without change when the user named the Session.
-    pub fn apply_auto_session_title(
-        &mut self,
-        session_id: SessionId,
-        title: String,
-    ) -> Result<bool, CoreError> {
-        let trimmed = title.trim();
-        if trimmed.is_empty() {
-            return Err(CoreError::EmptySessionTitle);
-        }
-        let session = self
-            .sessions
-            .iter_mut()
-            .find(|candidate| candidate.id == session_id)
-            .ok_or(CoreError::UnknownSession(session_id))?;
-        if session.user_named {
-            return Ok(false);
-        }
-        session.title = trimmed.to_string();
-        Ok(true)
-    }
-
-    /// Marks whether the user named this Session (restored from `sessions.json` or cleared by a blank rename).
+    /// Marks whether the user named this Session (restored from `sessions.json` or pinned at creation).
     pub fn set_session_user_named(
         &mut self,
         session_id: SessionId,

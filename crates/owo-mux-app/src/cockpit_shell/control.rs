@@ -2890,6 +2890,19 @@ impl CockpitShell {
                     .local_buddy_packs
                     .iter()
                     .map(|pack| {
+                        let characters: Vec<JsonValue> = pack
+                            .characters()
+                            .iter()
+                            .map(|ch| {
+                                let mut ch_obj = BTreeMap::new();
+                                ch_obj.insert("id".into(), JsonValue::String(ch.id().to_string()));
+                                ch_obj.insert(
+                                    "label".into(),
+                                    JsonValue::String(ch.label().to_string()),
+                                );
+                                JsonValue::Object(ch_obj)
+                            })
+                            .collect();
                         let mut obj = BTreeMap::new();
                         obj.insert("id".into(), JsonValue::String(pack.id().to_string()));
                         obj.insert("label".into(), JsonValue::String(pack.label().to_string()));
@@ -2897,6 +2910,7 @@ impl CockpitShell {
                             "active".into(),
                             JsonValue::Bool(active_id == Some(pack.id())),
                         );
+                        obj.insert("characters".into(), JsonValue::Array(characters));
                         JsonValue::Object(obj)
                     })
                     .collect();

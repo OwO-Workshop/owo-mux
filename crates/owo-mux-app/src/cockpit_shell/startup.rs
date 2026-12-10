@@ -49,52 +49,28 @@ pub(super) fn resolve_adopted_pane_title(
     resolve_adopted_pane_title_and_pin(pane, local_host_id, None, matched_persisted).0
 }
 
-/// Resolves `(title, should_pin_user_named)` for an adopted `tmux` pane, recovering clobbered
-/// non-`user_named` bare-hostname persisted titles, pinning custom `window_name` values, and falling
-/// back to working-directory basename when `window_name` is generic.
+/// Resolves `(title, should_pin_user_named)` for an adopted `tmux` pane, preserving persisted
+/// titles verbatim, pinning custom `window_name` values, and falling back to working-directory
+/// basename when `window_name` is generic.
 pub(super) fn resolve_adopted_pane_title_and_pin(
     pane: &DiscoveredRemotePane,
     local_host_id: &HostId,
-    host: Option<&Host>,
+    _host: Option<&Host>,
     matched_persisted: Option<&PersistedSession>,
 ) -> (String, bool) {
     if let Some(saved) = matched_persisted {
-        if saved.user_named {
-            return (saved.title.clone(), true);
-        }
-        if is_bare_hostname_title(&saved.title, host) {
-            if is_custom_tmux_window_name(&pane.pane.window_name, host) {
-                return unpersisted_adopted_pane_title_and_pin(pane, local_host_id, host);
-            }
-            if let Some(dir_title) = pane
-                .pane
-                .working_directory
-                .as_deref()
-                .and_then(auto_session_title_from_working_directory)
-                .or_else(|| {
-                    saved
-                        .working_directory
-                        .as_deref()
-                        .and_then(auto_session_title_from_working_directory)
-                })
-            {
-                return (dir_title, false);
-            }
-            return unpersisted_adopted_pane_title_and_pin(pane, local_host_id, host);
-        }
-        return (saved.title.clone(), false);
+        return (saved.title.clone(), saved.user_named);
     }
-    unpersisted_adopted_pane_title_and_pin(pane, local_host_id, host)
+    unpersisted_adopted_pane_title_and_pin(pane, local_host_id)
 }
 
 pub(super) fn unpersisted_adopted_pane_title_and_pin(
     pane: &DiscoveredRemotePane,
     local_host_id: &HostId,
-    host: Option<&Host>,
 ) -> (String, bool) {
     let is_local = &pane.host_id == local_host_id;
     let window_name = pane.pane.window_name.trim();
-    if is_custom_tmux_window_name(window_name, host) {
+    if !window_name.is_empty() && !is_generic_shell_title(window_name) {
         let title = if is_local {
             window_name.to_string()
         } else {
@@ -111,23 +87,13 @@ pub(super) fn unpersisted_adopted_pane_title_and_pin(
         return (dir_title, false);
     }
     let fallback = if is_local {
-        if !window_name.is_empty() && !is_bare_hostname_title(window_name, host) {
+        if !window_name.is_empty() {
             window_name.to_string()
         } else {
             default_shell_label()
         }
     } else {
-        let display = pane.display_title();
-        if !is_bare_hostname_title(&display, host) && !is_bare_hostname_title(window_name, host) {
-            display
-        } else {
-            let session_name = pane.pane.session_name.trim();
-            if !session_name.is_empty() && !is_bare_hostname_title(session_name, host) {
-                session_name.to_string()
-            } else {
-                default_shell_label()
-            }
-        }
+        pane.display_title()
     };
     (fallback, false)
 }
