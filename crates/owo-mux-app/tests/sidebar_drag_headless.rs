@@ -296,6 +296,190 @@ fn main() {
                     ));
                 }
 
+                let reorder_spans = window_handle
+                    .update(cx, |shell, _window, _cx| shell.sim_sidebar_item_spans())
+                    .map_err(|err| format!("Scenario C spans failed: {err}"))?;
+                let (alpha_top_y, _) = reorder_spans[1];
+                let (billing_top_y, billing_bottom_y) = reorder_spans[2];
+                let billing_mid_y = (billing_top_y + billing_bottom_y) * 0.5;
+                let persisted_titles = window_handle
+                    .update(cx, |shell, window, cx| {
+                        let billing_id = shell.sim_session_ids()[2];
+                        shell.sim_sidebar_session_mouse_down(billing_id, 2, billing_mid_y, window, cx);
+                        let _ = shell.sim_sidebar_drag_mouse_move(
+                            &MouseMoveEvent {
+                                position: point(px(sidebar_x), px(alpha_top_y + 2.0)),
+                                pressed_button: Some(MouseButton::Left),
+                                modifiers: Modifiers::none(),
+                            },
+                            cx,
+                        );
+                        let _ = shell.sim_sidebar_drag_mouse_up(
+                            &MouseUpEvent {
+                                button: MouseButton::Left,
+                                position: point(px(sidebar_x), px(alpha_top_y + 2.0)),
+                                modifiers: Modifiers::none(),
+                                click_count: 1,
+                            },
+                            window,
+                            cx,
+                        );
+                        shell.sim_roundtrip_persisted_session_titles()
+                    })
+                    .map_err(|err| format!("Scenario C persistence update failed: {err}"))??;
+                if persisted_titles != vec!["Billing API".to_string(), "Alpha Ecosystem".to_string()] {
+                    return Err(format!(
+                        "Scenario C persistence: expected reordered PTY sessions [\"Billing API\", \"Alpha Ecosystem\"] after reload, got {persisted_titles:?}"
+                    ));
+                }
+
+                let (folder_id, dragged_root_id) = window_handle
+                    .update(cx, |shell, window, cx| {
+                        let ids = shell.sim_session_ids();
+                        let foldered_id = ids[1];
+                        let root_id = ids[2];
+                        let folder_id = shell
+                            .sim_create_folder_with_session("Collapsed Group", foldered_id, true, cx)
+                            .map_err(|err| format!("Scenario D create folder failed: {err}"))?;
+                        window.refresh();
+                        Ok::<_, String>((folder_id, root_id))
+                    })
+                    .map_err(|err| format!("Scenario D setup failed: {err}"))??;
+
+                capture_ns_view_png(ns_view)
+                    .map_err(|err| format!("Scenario D collapsed frame draw failed: {err}"))?;
+
+                let folder_spans = window_handle
+                    .update(cx, |shell, _window, _cx| shell.sim_sidebar_item_spans())
+                    .map_err(|err| format!("Scenario D spans failed: {err}"))?;
+                if folder_spans.len() < 3 {
+                    return Err(format!(
+                        "Scenario D: expected folder header + 2 root rows, got {folder_spans:?}"
+                    ));
+                }
+                let (folder_top_y, folder_bottom_y) = folder_spans[0];
+                let (root_top_y, root_bottom_y) = folder_spans[2];
+                let folder_mid_y = (folder_top_y + folder_bottom_y) * 0.5;
+                let root_mid_y = (root_top_y + root_bottom_y) * 0.5;
+
+                window_handle
+                    .update(cx, |shell, window, cx| {
+                        shell.sim_sidebar_session_mouse_down(
+                            dragged_root_id,
+                            2,
+                            root_mid_y,
+                            window,
+                            cx,
+                        );
+                        let moved = shell.sim_sidebar_drag_mouse_move(
+                            &MouseMoveEvent {
+                                position: point(px(sidebar_x), px(folder_mid_y)),
+                                pressed_button: Some(MouseButton::Left),
+                                modifiers: Modifiers::none(),
+                            },
+                            cx,
+                        );
+                        if !moved {
+                            return Err("Scenario D: drag move over collapsed folder was not consumed".into());
+                        }
+                        let Some(generation) = shell.sim_sidebar_auto_expand_generation() else {
+                            return Err("Scenario D: expected 400ms collapsed-folder auto-expand timer to arm".into());
+                        };
+                        if shell.sim_try_auto_expand_hovered_folder(
+                            generation,
+                            std::time::Duration::from_millis(399),
+                            cx,
+                        ) {
+                            return Err("Scenario D: collapsed folder expanded before 400ms".into());
+                        }
+                        if shell.sim_is_folder_collapsed(&folder_id) != Some(true) {
+                            return Err("Scenario D: folder should still be collapsed at 399ms".into());
+                        }
+                        if !shell.sim_try_auto_expand_hovered_folder(
+                            generation,
+                            std::time::Duration::from_millis(400),
+                            cx,
+                        ) {
+                            return Err("Scenario D: collapsed folder failed to auto-expand at 400ms".into());
+                        }
+                        if shell.sim_is_folder_collapsed(&folder_id) != Some(false) {
+                            return Err("Scenario D: folder should be expanded after 400ms hover".into());
+                        }
+                        let _ = shell.sim_sidebar_drag_mouse_up(
+                            &MouseUpEvent {
+                                button: MouseButton::Left,
+                                position: point(px(sidebar_x), px(root_mid_y)),
+                                modifiers: Modifiers::none(),
+                                click_count: 1,
+                            },
+                            window,
+                            cx,
+                        );
+                        Ok::<_, String>(())
+                    })
+                    .map_err(|err| format!("Scenario D auto-expand failed: {err}"))??;
+
+                capture_ns_view_png(ns_view)
+                    .map_err(|err| format!("Scenario D expanded frame draw failed: {err}"))?;
+
+                let hold_target_id = dragged_root_id;
+                window_handle
+                    .update(cx, |shell, window, cx| {
+                        shell.sim_begin_session_close_hold(hold_target_id, cx);
+                        if !shell.sim_has_active_close_hold() {
+                            return Err("Scenario E: expected active hold on × mouse_down".into());
+                        }
+                        if !shell.sim_release_session_close_hold_at(
+                            hold_target_id,
+                            std::time::Duration::from_millis(50),
+                            window,
+                            cx,
+                        ) {
+                            return Err("Scenario E: single-click release was not consumed".into());
+                        }
+                        if !shell.sim_session_ids().contains(&hold_target_id) {
+                            return Err("Scenario E: single-click on × unexpectedly closed session".into());
+                        }
+                        shell.sim_begin_session_close_hold(hold_target_id, cx);
+                        Ok::<_, String>(())
+                    })
+                    .map_err(|err| format!("Scenario E single-click safety failed: {err}"))??;
+
+                capture_ns_view_png(ns_view)
+                    .map_err(|err| format!("Scenario E mid-hold frame draw failed: {err}"))?;
+
+                window_handle
+                    .update(cx, |shell, window, cx| {
+                        if !shell.sim_release_session_close_hold_at(
+                            hold_target_id,
+                            std::time::Duration::from_millis(599),
+                            window,
+                            cx,
+                        ) {
+                            return Err("Scenario E: early release at 599ms was not consumed".into());
+                        }
+                        if shell.sim_has_active_close_hold() {
+                            return Err("Scenario E: early release did not clear hold state".into());
+                        }
+                        if !shell.sim_session_ids().contains(&hold_target_id) {
+                            return Err("Scenario E: early release at 599ms unexpectedly closed session".into());
+                        }
+                        shell.sim_begin_session_close_hold(hold_target_id, cx);
+                        if !shell.sim_release_session_close_hold_at(
+                            hold_target_id,
+                            std::time::Duration::from_millis(600),
+                            window,
+                            cx,
+                        ) {
+                            return Err("Scenario E: 600ms hold completion was not consumed".into());
+                        }
+                        if shell.sim_session_ids().contains(&hold_target_id) {
+                            return Err("Scenario E: 600ms hold-to-close failed to close session".into());
+                        }
+                        Ok::<_, String>(())
+                    })
+                    .map_err(|err| format!("Scenario E 600ms hold completion failed: {err}"))??;
+
                 Ok(())
             })();
 

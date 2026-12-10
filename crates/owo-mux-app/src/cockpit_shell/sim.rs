@@ -621,6 +621,137 @@ impl CockpitShell {
         self.handle_sidebar_drag_mouse_up(event, window, cx)
     }
 
+    /// Creates a collapsed or expanded folder containing `session_id` in `sim-harness` headless tests.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_create_folder_with_session(
+        &mut self,
+        name: &str,
+        session_id: SessionId,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<String, CoreError> {
+        let folder = self.runtime.create_folder(name)?;
+        self.runtime
+            .set_session_folder(session_id, Some(&folder.id))?;
+        if collapsed {
+            self.runtime.toggle_folder_collapsed(&folder.id)?;
+        }
+        self.notify_panels(
+            PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        Ok(folder.id)
+    }
+
+    /// Returns whether `folder_id` is currently collapsed in `sim-harness` headless tests.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_is_folder_collapsed(&self, folder_id: &str) -> Option<bool> {
+        self.runtime
+            .controller()
+            .folder(folder_id)
+            .map(|folder| folder.collapsed)
+    }
+
+    /// Returns the active collapsed-folder auto-expand timer generation while dragging over a collapsed folder.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_sidebar_auto_expand_generation(&self) -> Option<u64> {
+        self.sidebar_drag
+            .as_ref()
+            .and_then(|drag| drag.hovered_collapsed_folder.as_ref())
+            .map(|(_, _, generation)| *generation)
+    }
+
+    /// Evaluates collapsed-folder drag auto-expand at `elapsed` past hover start in `sim-harness` headless tests.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_try_auto_expand_hovered_folder(
+        &mut self,
+        generation: u64,
+        elapsed: Duration,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(started_at) = self
+            .sidebar_drag
+            .as_ref()
+            .and_then(|drag| drag.hovered_collapsed_folder.as_ref())
+            .map(|(_, started_at, _)| *started_at)
+        else {
+            return false;
+        };
+        self.try_auto_expand_hovered_folder(generation, started_at + elapsed, cx)
+    }
+
+    /// Starts a Sidebar Session `×` hold-to-close gesture in `sim-harness` headless tests.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_begin_session_close_hold(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_settings.confirm_close_session = true;
+        let target = CloseHoldTarget::Session(session_id);
+        if !self.close_hold_target_exists(&target) {
+            return;
+        }
+        self.close_button_hold_generation = self.close_button_hold_generation.wrapping_add(1);
+        self.close_button_hold = Some(CloseButtonHoldState::new(
+            target,
+            Instant::now(),
+            self.close_button_hold_generation,
+        ));
+        self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+    }
+
+    /// Releases a Sidebar Session `×` hold-to-close gesture at `elapsed` past press start in `sim-harness` headless tests.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_release_session_close_hold_at(
+        &mut self,
+        session_id: SessionId,
+        elapsed: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(started_at) = self.close_button_hold.as_ref().map(|hold| hold.started_at) else {
+            return false;
+        };
+        let target = CloseHoldTarget::Session(session_id);
+        match release_close_button_hold(&mut self.close_button_hold, &target, started_at + elapsed)
+        {
+            CloseButtonHoldRelease::Ignored => false,
+            CloseButtonHoldRelease::ShortClick(_) => {
+                self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                true
+            }
+            CloseButtonHoldRelease::Completed(completed_target) => {
+                self.complete_close_hold_target(completed_target, window, cx);
+                true
+            }
+        }
+    }
+
+    /// Returns whether a Sidebar `×` hold-to-close gesture is currently active.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_has_active_close_hold(&self) -> bool {
+        self.close_button_hold.is_some()
+    }
+
+    /// Snapshots and round-trips persisted session ordering through `owo_mux_core::session_persistence` JSON.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_roundtrip_persisted_session_titles(&self) -> Result<Vec<String>, String> {
+        let backend = self.runtime.session_backend();
+        let state = capture_persisted_sessions_preserving_order(
+            self.runtime.controller(),
+            &self.buddies.controller,
+            &self.pending_remote_sessions,
+            &self.live_saved_session_slots,
+            |session_id| backend.session_tmux_pane_id(session_id),
+        )
+        .with_sidebar_mode(self.sidebar_mode);
+        let payload = serialize_sessions_state(&state);
+        let loaded =
+            owo_mux_core::parse_sessions_state(&payload).map_err(|err| err.to_string())?;
+        Ok(loaded.sessions.into_iter().map(|s| s.title).collect())
+    }
+
     /// Drives any synchronous `UiNavigationTarget` directly in-process and returns the resulting `UiStateSnapshot`.
     #[cfg(any(test, feature = "sim-harness"))]
     pub fn sim_navigate_ui(

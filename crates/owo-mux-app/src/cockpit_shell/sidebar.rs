@@ -201,8 +201,8 @@ pub(super) fn handle_buddy_picker_key(
 }
 
 /// Steady selection-drag autoscroll cadence, matching Ghostty and Alacritty's ~15 ms selection-scroll timer.
-/// Hold duration required on a Sidebar Session `×` button to bypass close confirmation (`#457`).
-pub(super) const CLOSE_BUTTON_HOLD_DURATION: Duration = Duration::from_millis(400);
+/// Hold duration (`600 ms`) required on a Sidebar Session or Folder `×` button before closing (`#678`).
+pub(super) const CLOSE_BUTTON_HOLD_DURATION: Duration = Duration::from_millis(600);
 
 /// Target of a Sidebar `×` hold-to-close gesture (`#457`, `#529`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -917,10 +917,10 @@ impl CockpitShell {
         }
     }
 
-    /// Handles `MouseDown(Left)` on a Sidebar Session or Folder `×` button (`#457`, `#529`).
+    /// Handles `MouseDown(Left)` on a Sidebar Session or Folder `×` button (`#457`, `#529`, `#678`).
     ///
-    /// Closes immediately when `confirm_close_session` is disabled; otherwise starts a 400 ms hold
-    /// that fills the button and closes immediately upon completion without opening a modal.
+    /// Closes immediately when `confirm_close_session` is disabled; otherwise starts a 600 ms hold
+    /// that fills the centered crimson radial ring and sweeps crimson across the row before closing.
     pub(crate) fn begin_close_button_press(
         &mut self,
         target: CloseHoldTarget,
@@ -2139,17 +2139,64 @@ impl CockpitShell {
             );
             return true;
         };
+        let previous_y_px = drag.current_y_px;
         drag.source_index = current_source_index;
         let spans = self.sidebar_item_spans.borrow();
         let visual_changed = drag.update_pointer(f32::from(event.position.y), &spans, item_count);
         drop(spans);
+        let ghost_moved = drag.is_dragging && (drag.current_y_px - previous_y_px).abs() >= 1.0;
+        let newly_armed_folder_expand = drag.sync_collapsed_folder_hover(
+            |folder_id| {
+                self.runtime
+                    .controller()
+                    .folder(folder_id)
+                    .is_some_and(|folder| folder.collapsed)
+            },
+            Instant::now(),
+        );
         self.sidebar_drag = Some(drag);
-        if visual_changed {
+        if let Some((_, generation)) = newly_armed_folder_expand {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::panels::FOLDER_DRAG_AUTO_EXPAND_DURATION)
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.try_auto_expand_hovered_folder(generation, Instant::now(), cx);
+                });
+            })
+            .detach();
+        }
+        if visual_changed || ghost_moved {
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME),
                 cx,
             );
         }
+        true
+    }
+
+    /// Auto-expands a collapsed Sidebar folder when a drag has hovered over it for `400 ms` (`#678`).
+    pub(crate) fn try_auto_expand_hovered_folder(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let folder_to_expand = {
+            let Some(drag) = self.sidebar_drag.as_mut() else {
+                return false;
+            };
+            let controller = self.runtime.controller();
+            drag.take_ready_auto_expand_folder(
+                generation,
+                |folder_id| controller.folder(folder_id).is_some_and(|f| f.collapsed),
+                now,
+            )
+        };
+        let Some(folder_id) = folder_to_expand else {
+            return false;
+        };
+        self.toggle_folder_collapsed(&folder_id, cx);
         true
     }
 
