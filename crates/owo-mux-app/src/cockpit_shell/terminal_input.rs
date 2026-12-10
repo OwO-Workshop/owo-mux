@@ -398,6 +398,39 @@ pub(super) fn resolve_terminal_key_ime_route(
     }
 }
 
+/// Classifies a keystroke into a coarse `InputKeyKind` for `OWO_LOG=debug` diagnostics without exposing raw typed characters (`ADR-0002`).
+pub(super) fn classify_input_key_kind(
+    key: &str,
+    modifiers: KeyModifiers,
+) -> owo_mux_core::InputKeyKind {
+    if modifiers.platform {
+        return owo_mux_core::InputKeyKind::Shortcut;
+    }
+    if modifiers.control {
+        return owo_mux_core::InputKeyKind::Control;
+    }
+    match key {
+        "enter" | "return" | "tab" | "backspace" | "delete" | "escape" | "esc" => {
+            owo_mux_core::InputKeyKind::Control
+        }
+        "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown" | "insert" => {
+            owo_mux_core::InputKeyKind::Navigation
+        }
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12"
+        | "f13" | "f14" | "f15" | "f16" | "f17" | "f18" | "f19" | "f20" | "f21" | "f22" | "f23"
+        | "f24" | "f25" => owo_mux_core::InputKeyKind::Function,
+        _ => owo_mux_core::InputKeyKind::Printable,
+    }
+}
+
+/// Stable lowercase pane label for structured `DEBUG` input logging.
+const fn pane_role_log_label(role: TerminalPaneRole) -> &'static str {
+    match role {
+        TerminalPaneRole::Center => "center",
+        TerminalPaneRole::Helper => "helper",
+    }
+}
+
 /// Terminal font-size zoom actions matched from macOS `Cmd` keyboard shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TerminalZoomShortcut {
@@ -773,6 +806,22 @@ impl CockpitShell {
         {
             self.paste_text_to_pane(role, &text, cx);
             self.focus_pane(role, window, cx);
+            if closed_menu {
+                self.notify_panels(PanelDirtyMask::SHELL_CHROME, cx);
+            }
+            owo_mux_core::log_input_debug(&owo_mux_core::InputDebugEvent {
+                source: "input.paste",
+                focused_pane: pane_role_log_label(role),
+                key_kind: owo_mux_core::InputKeyKind::Paste,
+                ime_active: self
+                    .pane_entity(role)
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+                    && !self.has_open_overlay(cx),
+                handled: true,
+                drop_reason: None,
+            });
             return;
         }
         if self.paste_confirm_pending {
@@ -2273,9 +2322,34 @@ impl CockpitShell {
         }
 
         let focused_role = self.focused_terminal_role(cx);
-        if self.pane_entity(focused_role).read(cx).has_ime_marked_text() {
+        let key_modifiers = to_key_modifiers(modifiers);
+        let key_kind = classify_input_key_kind(keystroke.key.as_str(), key_modifiers);
+        let (pane_focus_handle, has_marked_text) = {
+            let pane = self.pane_entity(focused_role).read(cx);
+            (pane.focus_handle(), pane.has_ime_marked_text())
+        };
+        let pane_is_focused = pane_focus_handle.is_focused(window);
+        let has_open_overlay = self.has_open_overlay(cx);
+        let ime_handler_active = pane_is_focused && !has_open_overlay;
+        let focused_pane_label = if pane_is_focused {
+            pane_role_log_label(focused_role)
+        } else if self.focus_handle.is_focused(window) {
+            "shell_root"
+        } else {
+            "none"
+        };
+
+        if has_marked_text && ime_handler_active {
             // Active macOS IME / dead-key / press-and-hold composition owns this keystroke;
             // leave propagation un-stopped so AppKit `inputContext` drives composition cleanly.
+            owo_mux_core::log_input_debug(&owo_mux_core::InputDebugEvent {
+                source: "input.key_down",
+                focused_pane: focused_pane_label,
+                key_kind,
+                ime_active: true,
+                handled: false,
+                drop_reason: Some("ime_marked_composition"),
+            });
             return;
         }
         let kitty_flags = self
@@ -2283,20 +2357,25 @@ impl CockpitShell {
             .and_then(|sid| self.runtime.terminal(sid))
             .and_then(|term| term.kitty_keyboard_flags().ok())
             .unwrap_or(0);
-        let pane_is_focused = self
-            .pane_entity(focused_role)
-            .read(cx)
-            .focus_handle()
-            .is_focused(window);
         match resolve_terminal_key_ime_route(
             keystroke.key.as_str(),
-            to_key_modifiers(modifiers),
+            key_modifiers,
             self.app_settings.terminal.macos_option_as_alt,
             kitty_flags,
             pane_is_focused,
-            self.has_open_overlay(cx),
+            has_open_overlay,
         ) {
-            TerminalKeyImeRoute::DelegateToIme => return,
+            TerminalKeyImeRoute::DelegateToIme => {
+                owo_mux_core::log_input_debug(&owo_mux_core::InputDebugEvent {
+                    source: "input.key_down",
+                    focused_pane: focused_pane_label,
+                    key_kind,
+                    ime_active: true,
+                    handled: false,
+                    drop_reason: Some("delegated_to_ime"),
+                });
+                return;
+            }
             TerminalKeyImeRoute::RestorePaneFocusAndSendDirectly => {
                 owo_mux_core::log_event(
                     owo_mux_core::LogLevel::Warn,
@@ -2306,6 +2385,14 @@ impl CockpitShell {
                     "restored unfocused TerminalPane focus on key_down",
                 );
                 self.focus_pane(focused_role, window, cx);
+                owo_mux_core::log_input_debug(&owo_mux_core::InputDebugEvent {
+                    source: "input.key_down",
+                    focused_pane: focused_pane_label,
+                    key_kind,
+                    ime_active: false,
+                    handled: true,
+                    drop_reason: Some("reasserted_pane_focus"),
+                });
             }
             TerminalKeyImeRoute::SendDirectly => {}
         }
@@ -2313,13 +2400,25 @@ impl CockpitShell {
         let input = TerminalKeyInput {
             key: keystroke.key.clone(),
             key_char: keystroke.key_char.clone(),
-            modifiers: to_key_modifiers(modifiers),
+            modifiers: key_modifiers,
         };
         let action = if event.is_held {
             TerminalKeyAction::Repeat
         } else {
             TerminalKeyAction::Press
         };
+        owo_mux_core::log_input_debug(&owo_mux_core::InputDebugEvent {
+            source: "input.key_down",
+            focused_pane: focused_pane_label,
+            key_kind,
+            ime_active: ime_handler_active,
+            handled: true,
+            drop_reason: if !pane_is_focused {
+                Some("fallback_direct_key_down")
+            } else {
+                None
+            },
+        });
         self.send_terminal_key_event(
             &TerminalKeyEvent::from_input(input).with_action(action),
             cx,
@@ -2389,12 +2488,28 @@ impl CockpitShell {
             return;
         }
         let Some(session_id) = self.pane_session_id(role) else {
+            owo_mux_core::log_input_debug(&owo_mux_core::InputDebugEvent {
+                source: "input.ime_commit",
+                focused_pane: pane_role_log_label(role),
+                key_kind: owo_mux_core::InputKeyKind::ImeCommit,
+                ime_active: true,
+                handled: false,
+                drop_reason: Some("no_bound_session"),
+            });
             return;
         };
         let now_ms = self.elapsed_ms();
         self.runtime.set_timestamp_ms(now_ms);
         match self.runtime.send_raw_input(session_id, text.as_bytes()) {
             Ok(()) => {
+                owo_mux_core::log_input_debug(&owo_mux_core::InputDebugEvent {
+                    source: "input.ime_commit",
+                    focused_pane: pane_role_log_label(role),
+                    key_kind: owo_mux_core::InputKeyKind::ImeCommit,
+                    ime_active: true,
+                    handled: true,
+                    drop_reason: None,
+                });
                 let cleared_error = self.last_error.take().is_some();
                 let cleared_selection = self.pane_entity(role).update(cx, |pane, _| {
                     pane.snapshot_dirty = true;

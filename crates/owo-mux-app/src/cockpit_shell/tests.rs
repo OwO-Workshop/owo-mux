@@ -6075,6 +6075,31 @@ fn ime_delegated_keystroke_gate_passes_printable_and_dead_keys_only() {
         true,
         owo_mux_core::KITTY_FLAG_REPORT_ALL_KEYS
     ));
+
+    assert_eq!(
+        classify_input_key_kind("a", plain),
+        owo_mux_core::InputKeyKind::Printable
+    );
+    assert_eq!(
+        classify_input_key_kind("backspace", plain),
+        owo_mux_core::InputKeyKind::Control
+    );
+    assert_eq!(
+        classify_input_key_kind("up", plain),
+        owo_mux_core::InputKeyKind::Navigation
+    );
+    assert_eq!(
+        classify_input_key_kind("f5", plain),
+        owo_mux_core::InputKeyKind::Function
+    );
+    assert_eq!(
+        classify_input_key_kind("v", cmd),
+        owo_mux_core::InputKeyKind::Shortcut
+    );
+    assert_eq!(
+        classify_input_key_kind("c", ctrl),
+        owo_mux_core::InputKeyKind::Control
+    );
 }
 
 #[test]

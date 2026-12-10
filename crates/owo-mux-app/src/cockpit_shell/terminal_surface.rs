@@ -115,7 +115,8 @@ impl CockpitShell {
     /// Focuses the Center Terminal pane's native GPUI `FocusHandle` when a center terminal surface is active,
     /// otherwise focuses the shell root handle so global shortcuts remain reachable (natively blurring Helper).
     pub(super) fn focus_center_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_active_center_terminal_surface() {
+        let has_surface = self.has_active_center_terminal_surface();
+        if has_surface {
             self.center_terminal_pane
                 .read(cx)
                 .focus_handle()
@@ -124,6 +125,20 @@ impl CockpitShell {
         } else {
             self.focus_handle.focus(window);
         }
+        // Invalidate both cached terminal panels so GPUI's `AnyView::cached` `reuse_paint`
+        // drops any stale `Helper` `EntityInputHandler` and registers `Center` on the next frame (`#668`).
+        self.notify_panels(
+            PanelDirtyMask::TERMINAL.union(PanelDirtyMask::RIGHT_DRAWER),
+            cx,
+        );
+        owo_mux_core::log_input_debug(&owo_mux_core::InputDebugEvent {
+            source: "input.focus_center",
+            focused_pane: if has_surface { "center" } else { "shell_root" },
+            key_kind: owo_mux_core::InputKeyKind::FocusChange,
+            ime_active: has_surface && !self.has_open_overlay(cx),
+            handled: true,
+            drop_reason: None,
+        });
     }
 
     /// Called via deferred notification when a `TerminalPane`'s native GPUI `FocusHandle` gains or loses focus.
@@ -141,8 +156,22 @@ impl CockpitShell {
         {
             self.mouse_hidden_while_typing = false;
         }
+        owo_mux_core::log_input_debug(&owo_mux_core::InputDebugEvent {
+            source: "input.pane_focus_changed",
+            focused_pane: match role {
+                TerminalPaneRole::Center => "center",
+                TerminalPaneRole::Helper => "helper",
+            },
+            key_kind: owo_mux_core::InputKeyKind::FocusChange,
+            ime_active: focused && !self.has_open_overlay(cx),
+            handled: true,
+            drop_reason: if focused { None } else { Some("pane_blurred") },
+        });
         self.reschedule_deadline_timer(cx);
-        self.notify_panels(role.dirty_mask(), cx);
+        self.notify_panels(
+            PanelDirtyMask::TERMINAL.union(PanelDirtyMask::RIGHT_DRAWER),
+            cx,
+        );
     }
 
     /// Marks `role`'s cached snapshot dirty without dropping the last painted frame.

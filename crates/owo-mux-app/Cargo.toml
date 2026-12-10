@@ -56,6 +56,11 @@ name = "terminal_focus_typing_headless"
 harness = false
 required-features = ["sim-harness"]
 
+[[test]]
+name = "helper_paste_keyboard_focus_headless"
+harness = false
+required-features = ["sim-harness"]
+
 [[bench]]
 name = "vt_pipeline"
 harness = false
