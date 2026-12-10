@@ -29,7 +29,6 @@ use crate::state_detector::{SessionStateDetector, status_for_exit_code};
 use crate::telemetry::{
     TELEMETRY_POLL_INTERVAL_MS, is_builtin_statusline_keyword, merge_session_telemetry,
 };
-use crate::viewport_observer::ViewportObserver;
 use crate::terminal::{
     MAX_OSC52_CLIPBOARD_BYTES, ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent,
     TerminalBackend, TerminalEvent, TerminalScroll, TerminalScrollbackPoint, TerminalSize,
@@ -37,6 +36,7 @@ use crate::terminal::{
 };
 use crate::terminal_settings::{TerminalClipboardWritePolicy, TerminalVtConfig};
 use crate::tickets::decode_working_directory_path;
+use crate::viewport_observer::ViewportObserver;
 
 /// Minimum interval between Layer 2 OS foreground process liveness polls (`tcgetpgrp`).
 const LIVENESS_POLL_INTERVAL_MS: u64 = 500;
@@ -53,8 +53,7 @@ const ASCII_BEL: u8 = 0x07;
 pub const MAX_SESSION_TITLE_CHARS: usize = 128;
 /// Generic shell/default window titles that fall back to CWD basename on unpersisted tmux adoption (`PROG-051`).
 const GENERIC_SHELL_TITLES: [&str; 12] = [
-    "zsh", "bash", "sh", "fish", "tcsh", "dash", "ksh", "csh", "tmux", "login", "shell",
-    "terminal",
+    "zsh", "bash", "sh", "fish", "tcsh", "dash", "ksh", "csh", "tmux", "login", "shell", "terminal",
 ];
 
 /// Default bounded per-subscriber queue capacity for `PtyStreamHub` (`PROG-051`).
@@ -107,12 +106,20 @@ impl PtyStreamHubState {
         let Some(entries) = self.subscribers.get(&session_id) else {
             return SessionShareMode::None;
         };
-        if let Some(driver) = entries.iter().rev().find(|e| e.mode == PtyStreamMode::Drive) {
+        if let Some(driver) = entries
+            .iter()
+            .rev()
+            .find(|e| e.mode == PtyStreamMode::Drive)
+        {
             return SessionShareMode::Drive {
                 peer_label: driver.peer_label.clone(),
             };
         }
-        if let Some(watcher) = entries.iter().rev().find(|e| e.mode == PtyStreamMode::Watch) {
+        if let Some(watcher) = entries
+            .iter()
+            .rev()
+            .find(|e| e.mode == PtyStreamMode::Watch)
+        {
             return SessionShareMode::Watch {
                 peer_label: watcher.peer_label.clone(),
             };
@@ -322,7 +329,11 @@ impl PtyStreamHub {
             if !state.subscribers.contains_key(&session_id) {
                 return;
             }
-            self.broadcast_locked(&mut state, session_id, PtyStreamEvent::Output(bytes.to_vec()))
+            self.broadcast_locked(
+                &mut state,
+                session_id,
+                PtyStreamEvent::Output(bytes.to_vec()),
+            )
         };
         for wake in wakes {
             wake();
@@ -925,6 +936,27 @@ where
         Ok(opened)
     }
 
+    /// Creates and focuses a unified Browser (`WKWebView`) Session for validated `url` without spawning a PTY.
+    pub fn open_browser_session(
+        &mut self,
+        url: String,
+        title: Option<String>,
+    ) -> Result<(SessionId, bool), CoreError> {
+        let host_id = self.local_host_id.clone();
+        let opened = self.controller.open_browser_session(&host_id, url, title)?;
+        self.reconcile_all_focus_deferred();
+        Ok(opened)
+    }
+
+    /// Updates the validated destination URL of an existing Browser Session.
+    pub fn set_browser_session_url(
+        &mut self,
+        session_id: SessionId,
+        url: String,
+    ) -> Result<String, CoreError> {
+        self.controller.set_browser_session_url(session_id, url)
+    }
+
     /// Registers or idempotently updates a generic external desktop app Session on the local Host
     /// without spawning a PTY, `tmux` pane, or VT terminal instance.
     pub fn register_external_app_session(
@@ -1340,10 +1372,11 @@ where
         session_id: SessionId,
         event: &TerminalKeyEvent,
     ) -> Result<usize, CoreError> {
-        match self.controller.session(session_id) {
-            None => return Err(CoreError::UnknownSession(session_id)),
-            Some(session) if session.is_webview() => return Ok(0),
-            Some(_) => {}
+        if self.controller.session(session_id).is_none() {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        if self.controller.is_webview_session(session_id) {
+            return Ok(0);
         }
         let is_release = event.action == TerminalKeyAction::Release;
         let option_as_alt = self.option_as_alt;
@@ -1392,10 +1425,11 @@ where
         session_id: SessionId,
         text: &str,
     ) -> Result<usize, CoreError> {
-        match self.controller.session(session_id) {
-            None => return Err(CoreError::UnknownSession(session_id)),
-            Some(session) if session.is_webview() => return Ok(0),
-            Some(_) => {}
+        if self.controller.session(session_id).is_none() {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        if self.controller.is_webview_session(session_id) {
+            return Ok(0);
         }
         let bytes = match self.terminals.get(&session_id) {
             Some(terminal) => terminal.encode_paste(text)?,
@@ -1743,7 +1777,10 @@ where
         let mut first_error: Option<CoreError> = self.deferred_errors.drain(..).next();
         let active_session_id = self.controller.active_session_id();
         let helper_session_id = self.controller.helper_session_id();
-        let prioritized_helper = self.helper_prioritized.then_some(helper_session_id).flatten();
+        let prioritized_helper = self
+            .helper_prioritized
+            .then_some(helper_session_id)
+            .flatten();
         let events = self
             .session_backend
             .poll_events_prioritized_with_secondary(active_session_id, prioritized_helper);
@@ -3027,7 +3064,8 @@ where
                 self.footer_telemetry.insert(session_id, merged);
             }
         } else if !observation.telemetry.is_empty() {
-            self.footer_telemetry.insert(session_id, observation.telemetry);
+            self.footer_telemetry
+                .insert(session_id, observation.telemetry);
         }
         let telemetry_changed = self.sync_session_telemetry(session_id, now_ms)?;
         let active_work_changed = if let Some(detector) = self.detectors.get_mut(&session_id) {

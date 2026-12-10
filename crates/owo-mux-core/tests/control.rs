@@ -12,17 +12,16 @@ use owo_mux_core::{
     JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue, MAX_GHOSTTY_CONFIG_BYTES,
     MAX_PROCESS_ANCESTRY_DEPTH, MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
     MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer,
-    NotificationSettingsUpdate, PanelSlot, PowerEnvironment, PowerSource, RepoSlug,
-    SessionId, SessionStatus, SettingsTab, SimControlServer, StatusBarSettingsUpdate,
-    TerminalPalettePreset, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
-    TicketRecord, TicketState, TicketSyncPhase, UiHeartbeat, UiNavigationTarget,
-    classify_peer_origin, classify_peer_origin_with_tty, decode_base64,
-    decode_control_health_response, decode_control_socket_response,
-    default_app_control_socket_path, encode_control_ctl_request, encode_control_health_request,
-    encode_control_socket_request, encode_key_input, evaluate_ui_heartbeat,
-    handle_control_socket_line_with_health, handle_control_socket_line_with_health_and_origin,
-    parse_json, parse_mcp_config, parse_terminal_key_name, tool_tier_by_name,
-    validate_unix_socket_path,
+    NotificationSettingsUpdate, PanelSlot, PowerEnvironment, PowerSource, RepoSlug, SessionId,
+    SessionStatus, SettingsTab, SimControlServer, StatusBarSettingsUpdate, TerminalPalettePreset,
+    ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketState,
+    TicketSyncPhase, UiHeartbeat, UiNavigationTarget, classify_peer_origin,
+    classify_peer_origin_with_tty, decode_base64, decode_control_health_response,
+    decode_control_socket_response, default_app_control_socket_path, encode_control_ctl_request,
+    encode_control_health_request, encode_control_socket_request, encode_key_input,
+    evaluate_ui_heartbeat, handle_control_socket_line_with_health,
+    handle_control_socket_line_with_health_and_origin, parse_json, parse_mcp_config,
+    parse_terminal_key_name, tool_tier_by_name, validate_unix_socket_path,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -306,7 +305,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 87);
+    assert_eq!(tool_names.len(), 91);
     for expected in [
         "owo_mux_get_state",
         "owo_mux_get_settings",
@@ -363,6 +362,10 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "owo_mux_list_tickets",
         "owo_mux_set_ticket_filter",
         "owo_mux_focus_ticket",
+        "owo_mux_browser_navigate",
+        "owo_mux_browser_reload",
+        "owo_mux_browser_back",
+        "owo_mux_browser_forward",
     ] {
         assert!(
             tool_names.contains(&expected),
@@ -386,6 +389,15 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "owo_mux_add_remote_host",
         "owo_mux_remove_remote_host",
         "owo_mux_manage_addon",
+        "owo_mux_browser_click",
+        "owo_mux_browser_type",
+        "owo_mux_browser_key",
+        "owo_mux_browser_scroll",
+        "owo_mux_browser_screenshot",
+        "owo_mux_browser_dom_snapshot",
+        "owo_mux_browser_console_logs",
+        "owo_mux_browser_network_log",
+        "owo_mux_browser_eval_js",
         "owo_mux_quit",
     ] {
         assert!(
@@ -408,7 +420,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 115);
+    assert_eq!(opt_in_names.len(), 128);
     for orchestrate_tool in [
         "owo_mux_create_session",
         "owo_mux_dispatch_ticket",
@@ -425,6 +437,15 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "owo_mux_add_remote_host",
         "owo_mux_remove_remote_host",
         "owo_mux_manage_addon",
+        "owo_mux_browser_click",
+        "owo_mux_browser_type",
+        "owo_mux_browser_key",
+        "owo_mux_browser_scroll",
+        "owo_mux_browser_screenshot",
+        "owo_mux_browser_dom_snapshot",
+        "owo_mux_browser_console_logs",
+        "owo_mux_browser_network_log",
+        "owo_mux_browser_eval_js",
         "owo_mux_quit",
     ] {
         assert!(opt_in_names.contains(&orchestrate_tool));
@@ -6145,8 +6166,7 @@ fn mcp_import_ghostty_config_content_path_dry_run_and_symlink_rejection() -> Tes
 
         let dir_link_path = fixture.path().join("dir-link");
         std::os::unix::fs::symlink(fixture.path(), &dir_link_path)?;
-        let dir_link_json =
-            JsonValue::String(dir_link_path.display().to_string()).to_json_string();
+        let dir_link_json = JsonValue::String(dir_link_path.display().to_string()).to_json_string();
         let dir_link_resp = call_mcp(
             &mut server,
             &format!(
@@ -7867,7 +7887,6 @@ fn ambient_picker_navigation_opens_and_closes_built_in_ambient_webview_session()
         .count();
     assert_eq!(ambient_sessions_after_first, 1);
 
-    // Second open focuses the existing singleton session without duplicating it.
     let open_second = nav(&mut server, 2, "open")?;
     assert_eq!(
         open_second
@@ -9005,7 +9024,10 @@ fn service_describe_returns_canonical_ability_manifest() -> Result<(), Box<dyn s
 #[test]
 fn register_external_app_session_window_key_wire_parsing_and_ability_manifest()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut server = McpServer::new(McpPolicy::default(), SimControlServer::new_with_local_session()?);
+    let mut server = McpServer::new(
+        McpPolicy::default(),
+        SimControlServer::new_with_local_session()?,
+    );
 
     // AbilityManifest advertises `window_key` on `mux.register_external_app_session`.
     let manifest = owo_mux_core::build_ability_manifest_json();
@@ -9119,9 +9141,8 @@ fn authorize_command_for_peer_allows_inside_pty_secondary_window_key_for_own_pid
     let models_target = ExternalAppTarget::new(None, Some("RuneLite".into()), Some(2001), None)?
         .with_window_key(Some("consts-models:1".into()))?;
     let no_key_target = ExternalAppTarget::new(None, Some("RuneLite".into()), Some(2001), None)?;
-    let other_pty_target =
-        ExternalAppTarget::new(None, Some("Other".into()), Some(2002), None)?
-            .with_window_key(Some("other:1".into()))?;
+    let other_pty_target = ExternalAppTarget::new(None, Some("Other".into()), Some(2002), None)?
+        .with_window_key(Some("other:1".into()))?;
 
     let release_models = ControlCommand::ReleaseExternalAppSession {
         session_id: s_models,
@@ -9514,7 +9535,10 @@ fn set_session_status_indicator_round_trips_preserves_omitted_and_rejects_unknow
     );
 
     for (id, args) in [
-        (4, r#"{"session_id":1,"status":"running","indicator":"blinking"}"#),
+        (
+            4,
+            r#"{"session_id":1,"status":"running","indicator":"blinking"}"#,
+        ),
         (5, r#"{"session_id":1,"status":"running","indicator":123}"#),
     ] {
         let line = format!(
@@ -9544,11 +9568,10 @@ fn set_session_status_indicator_round_trips_preserves_omitted_and_rejects_unknow
         indicator: Some(owo_mux_core::SessionIndicator::Recording),
     };
     let rec_encoded = encode_control_ctl_request(6, &rec_cmd);
-    let rec_resp = owo_mux_core::handle_control_socket_line(
-        &rec_encoded,
-        McpPolicy::default(),
-        |cmd| sim_ctl.execute(cmd),
-    );
+    let rec_resp =
+        owo_mux_core::handle_control_socket_line(&rec_encoded, McpPolicy::default(), |cmd| {
+            sim_ctl.execute(cmd)
+        });
     let rec_payload = decode_control_socket_response(
         6,
         "set_session_status",
@@ -9567,11 +9590,10 @@ fn set_session_status_indicator_round_trips_preserves_omitted_and_rejects_unknow
         indicator: Some(owo_mux_core::SessionIndicator::None),
     };
     let clear_encoded = encode_control_ctl_request(7, &clear_cmd);
-    let clear_resp = owo_mux_core::handle_control_socket_line(
-        &clear_encoded,
-        McpPolicy::default(),
-        |cmd| sim_ctl.execute(cmd),
-    );
+    let clear_resp =
+        owo_mux_core::handle_control_socket_line(&clear_encoded, McpPolicy::default(), |cmd| {
+            sim_ctl.execute(cmd)
+        });
     let clear_payload = decode_control_socket_response(
         7,
         "set_session_status",
@@ -9657,11 +9679,8 @@ verify_peer_token = false
     let explicit_no_orch = parse_mcp_policy_toml(
         "schema_version = 1\ndefault_action = \"allow\"\n[services.mux]\nmode = \"allow\"\nallow_orchestrate = false\n",
     )?;
-    let loaded_staged = McpPolicy::from_policy_file(
-        &McpPolicyLoadOutcome::Loaded(explicit_no_orch),
-        None,
-        None,
-    );
+    let loaded_staged =
+        McpPolicy::from_policy_file(&McpPolicyLoadOutcome::Loaded(explicit_no_orch), None, None);
     assert!(!loaded_staged.allow_orchestrate);
     assert!(loaded_staged.prompt_user_staging);
     assert_eq!(
@@ -9676,10 +9695,19 @@ verify_peer_token = false
     let loaded_ro =
         McpPolicy::from_policy_file(&McpPolicyLoadOutcome::Loaded(read_only_file), None, None);
     assert_eq!(loaded_ro.tier, McpPolicyTier::ReadOnly);
-    assert_eq!(loaded_ro.evaluate_tier(CapabilityTier::Read), McpPolicyDecision::Allow);
-    assert_eq!(loaded_ro.evaluate_tier(CapabilityTier::Customize), McpPolicyDecision::Deny);
+    assert_eq!(
+        loaded_ro.evaluate_tier(CapabilityTier::Read),
+        McpPolicyDecision::Allow
+    );
+    assert_eq!(
+        loaded_ro.evaluate_tier(CapabilityTier::Customize),
+        McpPolicyDecision::Deny
+    );
 
-    let too_long = format!("schema_version = 1\ndefault_action = \"allow\"\n[services.{}]\nmode = \"allow\"\n", "a".repeat(33));
+    let too_long = format!(
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.{}]\nmode = \"allow\"\n",
+        "a".repeat(33)
+    );
     for bad_section in [
         "schema_version = 1\ndefault_action = \"allow\"\n[services.]\nmode = \"allow\"\n",
         "schema_version = 1\ndefault_action = \"allow\"\n[services.UPPER]\nmode = \"allow\"\n",
@@ -9726,7 +9754,11 @@ verify_peer_token = false
     let approvals = std::sync::Mutex::new(McpApprovalQueue::new());
     for (id, name, args) in [
         (1, "capture_screenshot", r#"{}"#),
-        (2, "set_buddy_species", r#"{"session_id":1,"species":"owl"}"#),
+        (
+            2,
+            "set_buddy_species",
+            r#"{"session_id":1,"species":"owl"}"#,
+        ),
         (3, "set_buddy_note", r#"{"session_id":1,"note":"hi"}"#),
         (4, "request_orchestrate", r#"{}"#),
     ] {
@@ -9831,13 +9863,21 @@ fn owo_ctl_semver_2_0_0_advertised_in_health_manifest_and_service_describe() -> 
 
     let manifest = build_ability_manifest_json();
     assert_eq!(
-        manifest.get("ctl_protocol_version").and_then(JsonValue::as_str),
+        manifest
+            .get("ctl_protocol_version")
+            .and_then(JsonValue::as_str),
         Some(OWO_CTL_PROTOCOL_SEMVER)
     );
 
-    let describe = build_service_describe_result("0.1.0", 4242, "~/Library/Application Support/owo/mux/control.sock");
+    let describe = build_service_describe_result(
+        "0.1.0",
+        4242,
+        "~/Library/Application Support/owo/mux/control.sock",
+    );
     assert_eq!(
-        describe.get("ctl_protocol_version").and_then(JsonValue::as_str),
+        describe
+            .get("ctl_protocol_version")
+            .and_then(JsonValue::as_str),
         Some(OWO_CTL_PROTOCOL_SEMVER)
     );
     assert_eq!(
@@ -9868,7 +9908,9 @@ fn owo_ctl_semver_2_0_0_advertised_in_health_manifest_and_service_describe() -> 
     );
     let snap_json = snap.to_json();
     assert_eq!(
-        snap_json.get("ctl_protocol_version").and_then(JsonValue::as_str),
+        snap_json
+            .get("ctl_protocol_version")
+            .and_then(JsonValue::as_str),
         Some(OWO_CTL_PROTOCOL_SEMVER)
     );
     assert_eq!(HealthReport::from_json(&snap_json)?, snap);
@@ -9939,9 +9981,9 @@ fn mcp_action_parity_tool_catalog_and_ability_manifest_match_exact_counts()
         .and_then(JsonValue::as_array)
         .ok_or("missing manifest commands")?;
 
-    assert_eq!(default_tools.len(), 87);
-    assert_eq!(full_tools.len(), 115);
-    assert_eq!(manifest_cmds.len(), 119);
+    assert_eq!(default_tools.len(), 91);
+    assert_eq!(full_tools.len(), 128);
+    assert_eq!(manifest_cmds.len(), 132);
 
     assert_eq!(tool_tier_by_name("set_keep_alive_popover"), None);
     assert!(!full_tools.iter().any(|t| {
@@ -10152,7 +10194,10 @@ fn folder_lifecycle_and_state_serialization_parity() -> Result<(), Box<dyn std::
         .and_then(JsonValue::as_array)
         .ok_or("get_state missing folders")?;
     assert_eq!(folders.len(), 2);
-    assert_eq!(folders[0].get("name").and_then(JsonValue::as_str), Some("Alpha"));
+    assert_eq!(
+        folders[0].get("name").and_then(JsonValue::as_str),
+        Some("Alpha")
+    );
     assert_eq!(folders[0].get("order").and_then(JsonValue::as_u64), Some(0));
     assert_eq!(folders[1].get("order").and_then(JsonValue::as_u64), Some(1));
 
@@ -10250,7 +10295,11 @@ fn create_session_agent_profile_folder_presets_and_scrollback_read()
         .get("profiles")
         .and_then(JsonValue::as_array)
         .ok_or("missing profiles array")?;
-    assert!(profiles.iter().any(|p| p.get("id").and_then(JsonValue::as_str) == Some("claude")));
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p.get("id").and_then(JsonValue::as_str) == Some("claude"))
+    );
 
     let folder_res = sim.execute(ControlCommand::CreateFolder {
         name: Some("Agents".into()),
@@ -10295,7 +10344,10 @@ fn create_session_agent_profile_folder_presets_and_scrollback_read()
     let deleted = sim.execute(ControlCommand::DeletePreset {
         slug: "test-preset".into(),
     })?;
-    assert_eq!(deleted.get("deleted").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        deleted.get("deleted").and_then(JsonValue::as_bool),
+        Some(true)
+    );
 
     sim.runtime_mut()
         .session_backend_mut()
@@ -10384,22 +10436,24 @@ fn fuzz_new_parity_tools_invalid_inputs_return_structured_errors()
         );
     }
 
-    assert!(sim
-        .execute(ControlCommand::PreviewAmbient {
+    assert!(
+        sim.execute(ControlCommand::PreviewAmbient {
             preset: None,
             custom_ambient_id: Some("missing-ambient".into()),
         })
-        .is_err());
-    assert!(sim
-        .execute(ControlCommand::CopyTerminalScreen {
+        .is_err()
+    );
+    assert!(
+        sim.execute(ControlCommand::CopyTerminalScreen {
             session_id: None,
             role: owo_mux_core::TerminalRoleTarget::Helper,
             format: owo_mux_core::TerminalOutputFormat::Plain,
         })
-        .is_err());
+        .is_err()
+    );
 
-    assert!(sim
-        .execute(ControlCommand::CreateSession {
+    assert!(
+        sim.execute(ControlCommand::CreateSession {
             host_id: None,
             title: None,
             working_directory: None,
@@ -10409,9 +10463,10 @@ fn fuzz_new_parity_tools_invalid_inputs_return_structured_errors()
             folder_id: None,
             activate: false,
         })
-        .is_err());
-    assert!(sim
-        .execute(ControlCommand::CreateSession {
+        .is_err()
+    );
+    assert!(
+        sim.execute(ControlCommand::CreateSession {
             host_id: None,
             title: None,
             working_directory: None,
@@ -10421,31 +10476,36 @@ fn fuzz_new_parity_tools_invalid_inputs_return_structured_errors()
             folder_id: Some("folder-missing".into()),
             activate: false,
         })
-        .is_err());
-    assert!(sim
-        .execute(ControlCommand::RenameFolder {
+        .is_err()
+    );
+    assert!(
+        sim.execute(ControlCommand::RenameFolder {
             folder_id: "folder-missing".into(),
             name: "Nope".into(),
         })
-        .is_err());
-    assert!(sim
-        .execute(ControlCommand::CloseFolder {
+        .is_err()
+    );
+    assert!(
+        sim.execute(ControlCommand::CloseFolder {
             folder_id: "folder-missing".into(),
         })
-        .is_err());
-    assert!(sim
-        .execute(ControlCommand::AttachTmuxPane {
+        .is_err()
+    );
+    assert!(
+        sim.execute(ControlCommand::AttachTmuxPane {
             host_id: HostId::new("local"),
             tmux_pane_id: "%9999".into(),
         })
-        .is_err());
-    assert!(sim
-        .execute(ControlCommand::ReopenClosedSession {
+        .is_err()
+    );
+    assert!(
+        sim.execute(ControlCommand::ReopenClosedSession {
             index: Some(99),
             tmux_pane_id: None,
             title: None,
         })
-        .is_err());
+        .is_err()
+    );
 
     Ok(())
 }
@@ -10540,7 +10600,10 @@ fn pty_agent_default_open_mcp_rename_buddy_species_packs_and_folders_parity() ->
     rename_args.insert("session_id".into(), JsonValue::Integer(1));
     rename_args.insert("title".into(), JsonValue::String("Agent Named".into()));
     let renamed = call_as_pty(1, "owo_mux_rename_session", JsonValue::Object(rename_args))?;
-    assert_eq!(renamed.get("title").and_then(JsonValue::as_str), Some("Agent Named"));
+    assert_eq!(
+        renamed.get("title").and_then(JsonValue::as_str),
+        Some("Agent Named")
+    );
 
     // 2. list_local_buddy_packs exposes composite `pack:<pack-id>:<char-id>` characters.
     let packs_payload = call_as_pty(
@@ -10578,7 +10641,10 @@ fn pty_agent_default_open_mcp_rename_buddy_species_packs_and_folders_parity() ->
     for (req_id, key) in [(7, "custom_buddy_id"), (8, "icon")] {
         let mut args = BTreeMap::new();
         args.insert("session_id".into(), JsonValue::Integer(1));
-        args.insert(key.into(), JsonValue::String("pack:retro-pack:demo-pal".into()));
+        args.insert(
+            key.into(),
+            JsonValue::String("pack:retro-pack:demo-pal".into()),
+        );
         let resp = call_as_pty(req_id, "owo_mux_set_buddy_sprite", JsonValue::Object(args))?;
         assert_eq!(
             resp.get("custom_buddy_id").and_then(JsonValue::as_str),
@@ -10704,7 +10770,12 @@ fn get_recent_logs_rpc_returns_log_path_error_count_and_lines()
         "get_recent_logs",
         json_args(&[("limit", JsonValue::Integer(5))]),
     )?)?;
-    assert!(payload.get("log_path").and_then(JsonValue::as_str).is_some());
+    assert!(
+        payload
+            .get("log_path")
+            .and_then(JsonValue::as_str)
+            .is_some()
+    );
     assert!(
         payload
             .get("error_count")

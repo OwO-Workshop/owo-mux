@@ -157,6 +157,10 @@ impl CockpitShell {
             ControlCommand::ConfirmTicketLauncher => {
                 self.execute_control_confirm_launcher(reply, timed_out, cx)
             }
+            ControlCommand::Browser(browser_cmd) => {
+                self.execute_control_browser_command(browser_cmd, reply, timed_out, cx);
+                false
+            }
             ControlCommand::CaptureScreenshot {
                 window,
                 open,
@@ -657,6 +661,12 @@ impl CockpitShell {
                 self.notify_panels(PanelDirtyMask::SHELL_CHROME, cx);
                 (Ok(payload), true)
             }
+            ControlCommand::Browser(_) => (
+                Err(ControlError::ExecutionFailed(
+                    "browser commands must run on the async control dispatcher".into(),
+                )),
+                false,
+            ),
             ControlCommand::CaptureScreenshot { .. } => (
                 Err(ControlError::ExecutionFailed(
                     "capture_screenshot must run on the async control dispatcher".into(),

@@ -195,8 +195,175 @@ pub(crate) fn render_helper_context_panel(
         .child(body)
 }
 
+/// Renders the Brass-coupled Agent Driver right panel paired with an active Unified Browser (`WKWebView`) session (`#675`).
+pub(crate) fn render_coupled_driver_panel(
+    controller: &CockpitController,
+    browser_title: &str,
+    props: HelperPanelProps,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let driver_session = controller
+        .helper_session_id()
+        .and_then(|id| controller.session(id));
+    let driver_status = driver_session.map(|session| session.status);
+    let driver_running = driver_session.is_some();
+
+    let header = div()
+        .id("coupled-driver-header")
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
+        .h(px(crate::theme::PANEL_HEADER_HEIGHT_PX))
+        .px_2p5()
+        .border_b_1()
+        .border_color(rgb(colors.accent_primary))
+        .bg(rgb(colors.bg_panel))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(colors.accent_primary))
+                        .child("\u{25C6}"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .child(format!("Agent Driver · {browser_title}")),
+                )
+                .when_some(driver_status, |el, status| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(rgb(status_color(status, colors))),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.accent_primary))
+                        .text_color(rgb(colors.accent_primary))
+                        .child("browser.*"),
+                )
+                .child(
+                    div()
+                        .id("coupled-driver-new-session")
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .text_color(rgb(colors.text_secondary))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.accent_primary))
+                                .text_color(rgb(colors.text_primary))
+                        })
+                        .tooltip(simple_tooltip_builder(
+                            "Start a fresh coupled Agent Driver session",
+                            colors,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.restart_helper_session(window, cx);
+                            }),
+                        )
+                        .child("+"),
+                ),
+        );
+
+    let body = if driver_running {
+        props.pane.into_any_element()
+    } else {
+        let exited = controller
+            .sessions()
+            .iter()
+            .rev()
+            .find(|session| session.is_helper && session.pty_exited);
+        let status_copy = format_helper_empty_state_copy(exited);
+        super::render_empty_state_panel(
+            super::EmptyStatePanelSpec {
+                id: "coupled-driver-empty",
+                heading: None,
+                body: gpui::SharedString::from(status_copy),
+                action_id: "coupled-driver-launch-button",
+                action_label: "Launch Agent Driver",
+                action_tooltip: "Launch coupled Agent Driver terminal with browser.* tools",
+                action_border_color: Some(colors.accent_primary),
+            },
+            colors,
+            |shell, window, cx| {
+                let _ = shell.ensure_docked_helper_session(window, cx);
+            },
+            cx,
+        )
+        .into_any_element()
+    };
+
+    div()
+        .id("coupled-agent-driver-panel")
+        .flex_1()
+        .w_full()
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .border_l_1()
+        .border_color(rgb(colors.accent_primary))
+        .child(header)
+        .child(body)
+}
+
 /// Formats the Helper panel empty-state body copy, including `error_message` when the exited Helper errored.
-pub(crate) fn format_helper_empty_state_copy(exited_helper: Option<&owo_mux_core::Session>) -> String {
+pub(crate) fn format_helper_empty_state_copy(
+    exited_helper: Option<&owo_mux_core::Session>,
+) -> String {
     match exited_helper {
         Some(session) if session.status == SessionStatus::Error => {
             match session
@@ -219,7 +386,8 @@ mod tests {
     use owo_mux_core::{CockpitController, Host, HostId, SessionStatus};
 
     #[test]
-    fn helper_empty_state_copy_surfaces_error_message_or_fallback() -> Result<(), owo_mux_core::CoreError> {
+    fn helper_empty_state_copy_surfaces_error_message_or_fallback()
+    -> Result<(), owo_mux_core::CoreError> {
         assert_eq!(
             format_helper_empty_state_copy(None),
             "Start OwO Helper to chat with your configured agent."

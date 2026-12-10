@@ -14,11 +14,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::HostConnectionStatus;
 use crate::agent_detect::DetectedAgentKind;
 use crate::ambient::{AmbientCategory, AmbientPreset};
 use crate::artifacts::{encode_url_path_segments, mime_type_for_path};
 use crate::control::{MAX_UNIX_SOCKET_PATH_BYTES, session_id_to_json};
-use crate::HostConnectionStatus;
 use crate::domain::{BuddySpecies, HostId, Session, SessionId, TicketId};
 use crate::error::CoreError;
 #[cfg(unix)]
@@ -28,13 +28,13 @@ use crate::mux_apps::{ConfiguredMuxApp, find_matching_session_for_configured_app
 use crate::power::KeepAliveSummary;
 use crate::presets::{WorkspacePreset, validate_workspace_preset_slug};
 use crate::selection::is_safe_openable_url;
-use crate::system_metrics::{
-    LoadLevel, SystemMetricsSnapshot, UsageCacheState, classify_load_level, format_bytes,
-    format_duration_compact, usage_percent,
-};
 use crate::session_history::{
     SessionHistoryEntry, SessionTrackerItem, UnattachedPaneItem, format_history_entry_subtitle,
     format_relative_closed_age, format_unattached_pane_subtitle, tracker_item_live_session_id,
+};
+use crate::system_metrics::{
+    LoadLevel, SystemMetricsSnapshot, UsageCacheState, classify_load_level, format_bytes,
+    format_duration_compact, usage_percent,
 };
 use crate::theme::{ThemeColors, format_hex_rgb_color};
 use crate::tickets::{
@@ -609,6 +609,15 @@ pub enum CenterStageView {
         /// Human-readable title displayed in the Center Stage header and Left Sidebar `MENUS`.
         title: String,
     },
+    /// Unified Browser (`WKWebView`) session hosting arbitrary validated URLs, WASM games, or dev servers.
+    BrowserSession {
+        /// The browser Session this view belongs to.
+        session_id: SessionId,
+        /// Current validated URL loaded in the WebView.
+        url: String,
+        /// Human-readable title displayed in the Center Stage header.
+        title: String,
+    },
 }
 
 impl CenterStageView {
@@ -617,11 +626,14 @@ impl CenterStageView {
         matches!(self, Self::Terminal)
     }
 
-    /// Returns the active `OwOUiSurface`, or `None` when Terminal, built-in, or Artifact is active.
+    /// Returns the active `OwOUiSurface`, or `None` when Terminal, built-in, Artifact, or BrowserSession is active.
     pub const fn surface(&self) -> Option<OwOUiSurface> {
         match self {
             Self::WebViewSession { target, .. } => Some(target.surface),
-            Self::Terminal | Self::BuiltInWebViewSession { .. } | Self::Artifact { .. } => None,
+            Self::Terminal
+            | Self::BuiltInWebViewSession { .. }
+            | Self::Artifact { .. }
+            | Self::BrowserSession { .. } => None,
         }
     }
 
@@ -629,26 +641,42 @@ impl CenterStageView {
     pub const fn built_in_surface(&self) -> Option<MuxBuiltInSurface> {
         match self {
             Self::BuiltInWebViewSession { surface, .. } => Some(*surface),
-            Self::Terminal | Self::WebViewSession { .. } | Self::Artifact { .. } => None,
+            Self::Terminal
+            | Self::WebViewSession { .. }
+            | Self::Artifact { .. }
+            | Self::BrowserSession { .. } => None,
         }
     }
 
-    /// Returns the owning `SessionId` when this view is a WebView Session (`owo-ui://` or `owo-mux://`).
+    /// Returns the owning `SessionId` when this view is a WebView or Browser Session.
     pub const fn webview_session_id(&self) -> Option<SessionId> {
         match self {
             Self::WebViewSession { session_id, .. }
-            | Self::BuiltInWebViewSession { session_id, .. } => Some(*session_id),
+            | Self::BuiltInWebViewSession { session_id, .. }
+            | Self::BrowserSession { session_id, .. } => Some(*session_id),
             Self::Terminal | Self::Artifact { .. } => None,
         }
     }
 
-    /// Returns the active local Artifact file path, or `None` when Terminal or a WebView Session is active.
+    /// Returns the active Browser Session URL, or `None` for other views.
+    pub fn browser_url(&self) -> Option<&str> {
+        match self {
+            Self::BrowserSession { url, .. } => Some(url.as_str()),
+            Self::Terminal
+            | Self::WebViewSession { .. }
+            | Self::BuiltInWebViewSession { .. }
+            | Self::Artifact { .. } => None,
+        }
+    }
+
+    /// Returns the active local Artifact file path, or `None` when Terminal or a WebView/Browser Session is active.
     pub fn artifact_path(&self) -> Option<&Path> {
         match self {
             Self::Artifact { path, .. } => Some(path.as_path()),
-            Self::Terminal | Self::WebViewSession { .. } | Self::BuiltInWebViewSession { .. } => {
-                None
-            }
+            Self::Terminal
+            | Self::WebViewSession { .. }
+            | Self::BuiltInWebViewSession { .. }
+            | Self::BrowserSession { .. } => None,
         }
     }
 
@@ -669,16 +697,25 @@ impl CenterStageView {
                         .to_string()
                 }
             }
+            Self::BrowserSession { title, url, .. } => {
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    trimmed.to_string()
+                } else {
+                    crate::browser::default_browser_session_title(url)
+                }
+            }
         }
     }
 
-    /// Stable lowercase wire kind string (`terminal`, `webview_session`, `built_in_webview_session`, or `artifact`) for `get_state`.
+    /// Stable lowercase wire kind string (`terminal`, `webview_session`, `built_in_webview_session`, `artifact`, or `browser_session`) for `get_state`.
     pub const fn kind_str(&self) -> &'static str {
         match self {
             Self::Terminal => "terminal",
             Self::WebViewSession { .. } => "webview_session",
             Self::BuiltInWebViewSession { .. } => "built_in_webview_session",
             Self::Artifact { .. } => "artifact",
+            Self::BrowserSession { .. } => "browser_session",
         }
     }
 
@@ -708,7 +745,8 @@ impl CenterStageView {
                     .as_ref()
                     .map_or(JsonValue::Null, |path| JsonValue::String(path.clone())),
             ),
-            Self::BuiltInWebViewSession { session_id, .. } => (
+            Self::BuiltInWebViewSession { session_id, .. }
+            | Self::BrowserSession { session_id, .. } => (
                 crate::control::session_id_to_json(*session_id),
                 JsonValue::Null,
             ),
@@ -716,6 +754,13 @@ impl CenterStageView {
         };
         map.insert("session_id".into(), session_id);
         map.insert("path".into(), path);
+        map.insert(
+            "url".into(),
+            match self.browser_url() {
+                Some(url) => JsonValue::String(url.to_string()),
+                None => JsonValue::Null,
+            },
+        );
         map.insert(
             "artifact_path".into(),
             match self.artifact_path() {
@@ -730,9 +775,24 @@ impl CenterStageView {
 
 /// Center Stage view a Session owns: `BuiltInWebViewSession` for an `owo-mux://` Session, `WebViewSession` for `owo-ui://`, else `Terminal`.
 pub fn center_view_for_session(session: Option<&Session>) -> CenterStageView {
+    center_view_for_session_with_browser(session, None)
+}
+
+/// Center Stage view a Session owns, including unified `BrowserSession` URLs tracked by `CockpitController`.
+pub fn center_view_for_session_with_browser(
+    session: Option<&Session>,
+    browser_url: Option<&str>,
+) -> CenterStageView {
     let Some(session) = session else {
         return CenterStageView::Terminal;
     };
+    if let Some(url) = browser_url {
+        return CenterStageView::BrowserSession {
+            session_id: session.id,
+            url: url.to_string(),
+            title: session.title.clone(),
+        };
+    }
     if let Some(surface) = session.built_in_webview {
         return CenterStageView::BuiltInWebViewSession {
             session_id: session.id,
@@ -1913,7 +1973,10 @@ fn serialize_linked_session_json(
             JsonValue::String(session.status.as_str().to_string()),
         );
     } else {
-        map.insert("title".into(), JsonValue::String(format!("Session #{session_id}")));
+        map.insert(
+            "title".into(),
+            JsonValue::String(format!("Session #{session_id}")),
+        );
         map.insert("host_id".into(), JsonValue::String(String::new()));
         map.insert("status".into(), JsonValue::String("idle".into()));
     }
@@ -1928,7 +1991,10 @@ fn serialize_ticket_base_fields(
     sessions_by_id: &HashMap<SessionId, &Session>,
 ) -> BTreeMap<String, JsonValue> {
     let mut map = BTreeMap::new();
-    map.insert("id".into(), JsonValue::String(record.id.as_str().to_string()));
+    map.insert(
+        "id".into(),
+        JsonValue::String(record.id.as_str().to_string()),
+    );
     map.insert(
         "repository".into(),
         JsonValue::String(record.repository.to_string()),
@@ -2026,8 +2092,14 @@ fn serialize_ticket_base_fields(
                         .total_steps
                         .map_or(JsonValue::Null, |t| JsonValue::Integer(i64::from(t))),
                 );
-                rb.insert("step_name".into(), JsonValue::String(progress.step_name.clone()));
-                rb.insert("pill_label".into(), JsonValue::String(progress.pill_label()));
+                rb.insert(
+                    "step_name".into(),
+                    JsonValue::String(progress.step_name.clone()),
+                );
+                rb.insert(
+                    "pill_label".into(),
+                    JsonValue::String(progress.pill_label()),
+                );
                 rb.insert(
                     "progress_percent".into(),
                     progress.progress_fraction().map_or(JsonValue::Null, |f| {
@@ -2158,7 +2230,9 @@ pub fn build_kanban_webview_snapshot(input: &KanbanSnapshotInput<'_>) -> JsonVal
             .chain(input.columns.active.iter())
             .chain(input.columns.needs_human.iter())
             .chain(input.columns.blocked.iter());
-        let matched_card = all_cards.into_iter().find(|c| c.grouped.record.id == record.id);
+        let matched_card = all_cards
+            .into_iter()
+            .find(|c| c.grouped.record.id == record.id);
         let open_blockers: Vec<u64> = matched_card
             .map(|c| c.open_blocker_numbers.clone())
             .unwrap_or_else(|| record.blocked_by_numbers.clone());
@@ -2407,7 +2481,10 @@ fn serialize_system_metrics_json(snapshot: &SystemMetricsSnapshot) -> JsonValue 
         "ram_total_label".into(),
         JsonValue::String(format_bytes(mem.ram_total_bytes)),
     );
-    mem_map.insert("ram_percent".into(), JsonValue::Float(sanitize_percent(ram_pct)));
+    mem_map.insert(
+        "ram_percent".into(),
+        JsonValue::Float(sanitize_percent(ram_pct)),
+    );
     mem_map.insert(
         "ram_level".into(),
         JsonValue::String(load_level_slug(classify_load_level(ram_pct)).into()),
@@ -2478,7 +2555,10 @@ fn serialize_system_metrics_json(snapshot: &SystemMetricsSnapshot) -> JsonValue 
                     "total_label".into(),
                     JsonValue::String(format_bytes(volume.total_bytes)),
                 );
-                row.insert("used_percent".into(), JsonValue::Float(sanitize_percent(pct)));
+                row.insert(
+                    "used_percent".into(),
+                    JsonValue::Float(sanitize_percent(pct)),
+                );
                 row.insert(
                     "level".into(),
                     JsonValue::String(load_level_slug(classify_load_level(pct)).into()),
@@ -2498,8 +2578,8 @@ fn serialize_system_metrics_json(snapshot: &SystemMetricsSnapshot) -> JsonValue 
         }
         UsageCacheState::Available(usage) => {
             let stale = usage.is_stale(snapshot.collected_at_epoch_secs);
-            let stale_mins = usage.age_secs(snapshot.collected_at_epoch_secs)
-                / SYSTEM_MONITOR_SECS_PER_MINUTE;
+            let stale_mins =
+                usage.age_secs(snapshot.collected_at_epoch_secs) / SYSTEM_MONITOR_SECS_PER_MINUTE;
             let mood = usage.pace_mood();
             usage_map.insert("state".into(), JsonValue::String("available".into()));
             usage_map.insert("stale".into(), JsonValue::Bool(stale));
@@ -2762,7 +2842,9 @@ impl AmbientWebViewAction {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| CoreError::InvalidConfig {
                     key: "ipc.payload.id".into(),
-                    message: format!("ambient action `{name}` requires non-empty string `payload.id`"),
+                    message: format!(
+                        "ambient action `{name}` requires non-empty string `payload.id`"
+                    ),
                 })?;
             Ok(raw.to_string())
         };
@@ -2786,7 +2868,10 @@ impl AmbientWebViewAction {
             }),
             other => Err(CoreError::InvalidConfig {
                 key: "ipc.name".into(),
-                message: format!("unknown ambient webview action `{}`", other.escape_default()),
+                message: format!(
+                    "unknown ambient webview action `{}`",
+                    other.escape_default()
+                ),
             }),
         }
     }
@@ -2933,10 +3018,12 @@ impl SessionTrackerWebViewAction {
     /// Parses and validates a Session Tracker [`BuiltInWebViewMessage::Action`] `(name, payload)` pair.
     pub fn from_built_in_action(name: &str, payload: &JsonValue) -> Result<Self, CoreError> {
         let parse_history_key = || -> Result<(HostId, String, u64), CoreError> {
-            let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
-                key: "ipc.payload".into(),
-                message: format!("session-tracker action `{name}` requires object payload"),
-            })?;
+            let obj = payload
+                .as_object()
+                .ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload".into(),
+                    message: format!("session-tracker action `{name}` requires object payload"),
+                })?;
             let host_raw = obj
                 .get("host_id")
                 .and_then(JsonValue::as_str)
@@ -3022,10 +3109,12 @@ impl SessionTrackerWebViewAction {
             "clear_history" => Ok(Self::ClearHistory),
             "clear_all_sessions" => Ok(Self::ClearAllSessions),
             "launch_workspace_preset" | "delete_workspace_preset" => {
-                let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
-                    key: "ipc.payload".into(),
-                    message: format!("session-tracker action `{name}` requires object payload"),
-                })?;
+                let obj = payload
+                    .as_object()
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload".into(),
+                        message: format!("session-tracker action `{name}` requires object payload"),
+                    })?;
                 let slug_raw = obj
                     .get("slug")
                     .and_then(JsonValue::as_str)
@@ -3037,11 +3126,12 @@ impl SessionTrackerWebViewAction {
                             "session-tracker action `{name}` requires non-empty `payload.slug`"
                         ),
                     })?;
-                let slug =
-                    validate_workspace_preset_slug(slug_raw).map_err(|err| CoreError::InvalidConfig {
+                let slug = validate_workspace_preset_slug(slug_raw).map_err(|err| {
+                    CoreError::InvalidConfig {
                         key: "ipc.payload.slug".into(),
                         message: err.to_string(),
-                    })?;
+                    }
+                })?;
                 if name == "launch_workspace_preset" {
                     Ok(Self::LaunchWorkspacePreset { slug })
                 } else {
@@ -3049,10 +3139,14 @@ impl SessionTrackerWebViewAction {
                 }
             }
             "save_workspace_preset" => {
-                let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
-                    key: "ipc.payload".into(),
-                    message: "session-tracker action `save_workspace_preset` requires object payload".into(),
-                })?;
+                let obj = payload
+                    .as_object()
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload".into(),
+                        message:
+                            "session-tracker action `save_workspace_preset` requires object payload"
+                                .into(),
+                    })?;
                 let slug_raw = obj
                     .get("slug")
                     .and_then(JsonValue::as_str)
@@ -3062,11 +3156,12 @@ impl SessionTrackerWebViewAction {
                         key: "ipc.payload.slug".into(),
                         message: "session-tracker action `save_workspace_preset` requires non-empty `payload.slug`".into(),
                     })?;
-                let slug =
-                    validate_workspace_preset_slug(slug_raw).map_err(|err| CoreError::InvalidConfig {
+                let slug = validate_workspace_preset_slug(slug_raw).map_err(|err| {
+                    CoreError::InvalidConfig {
                         key: "ipc.payload.slug".into(),
                         message: err.to_string(),
-                    })?;
+                    }
+                })?;
                 let label = match obj.get("label") {
                     None | Some(JsonValue::Null) => None,
                     Some(JsonValue::String(raw)) => {
@@ -3144,13 +3239,10 @@ pub fn build_session_tracker_webview_snapshot(
                         .and_then(|app| app.app_name.as_deref())
                 })
                 .or_else(|| session.built_in_webview.map(MuxBuiltInSurface::title));
-            let folder_label = session.folder_id.as_deref().map(|id| {
-                input
-                    .folder_names
-                    .get(id)
-                    .map(String::as_str)
-                    .unwrap_or(id)
-            });
+            let folder_label = session
+                .folder_id
+                .as_deref()
+                .map(|id| input.folder_names.get(id).map(String::as_str).unwrap_or(id));
 
             let mut item = BTreeMap::new();
             item.insert("id".into(), session_id_to_json(session.id));
@@ -3183,7 +3275,9 @@ pub fn build_session_tracker_webview_snapshot(
                 session
                     .linked_ticket_id
                     .as_ref()
-                    .map_or(JsonValue::Null, |t| JsonValue::String(t.as_str().to_string())),
+                    .map_or(JsonValue::Null, |t| {
+                        JsonValue::String(t.as_str().to_string())
+                    }),
             );
             item.insert(
                 "agent_session_id".into(),
@@ -3307,7 +3401,9 @@ pub fn build_session_tracker_webview_snapshot(
                 entry
                     .linked_ticket_id
                     .as_ref()
-                    .map_or(JsonValue::Null, |t| JsonValue::String(t.as_str().to_string())),
+                    .map_or(JsonValue::Null, |t| {
+                        JsonValue::String(t.as_str().to_string())
+                    }),
             );
             item.insert(
                 "agent_session_id".into(),
@@ -3362,7 +3458,10 @@ pub fn build_session_tracker_webview_snapshot(
         .collect();
 
     let mut root = BTreeMap::new();
-    root.insert("surface".into(), MuxBuiltInSurface::SessionTracker.to_json());
+    root.insert(
+        "surface".into(),
+        MuxBuiltInSurface::SessionTracker.to_json(),
+    );
     root.insert("theme".into(), JsonValue::String(input.theme.to_string()));
     root.insert("workspaces".into(), JsonValue::Array(workspaces));
     root.insert("active_sessions".into(), JsonValue::Array(active_sessions));
@@ -5939,7 +6038,8 @@ fn center_tab_to_sidebar_menu_item(
     match tab {
         CenterStageView::Terminal
         | CenterStageView::WebViewSession { .. }
-        | CenterStageView::BuiltInWebViewSession { .. } => None,
+        | CenterStageView::BuiltInWebViewSession { .. }
+        | CenterStageView::BrowserSession { .. } => None,
         CenterStageView::Artifact { path, title } => {
             let display_title = tab.title();
             Some(SidebarMenuItem {

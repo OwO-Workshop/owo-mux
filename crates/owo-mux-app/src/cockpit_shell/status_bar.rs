@@ -1339,6 +1339,7 @@ impl CockpitShell {
                 format!("Built-in ({})", surface.slug())
             }
             owo_mux_core::CenterStageView::Artifact { .. } => "Artifact".into(),
+            owo_mux_core::CenterStageView::BrowserSession { .. } => "Browser".into(),
         };
         let right_drawer_plugin = match controller.active_right_drawer_tab() {
             None => "Hidden".into(),

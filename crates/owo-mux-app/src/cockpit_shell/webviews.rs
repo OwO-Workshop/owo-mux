@@ -550,11 +550,12 @@ impl CockpitShell {
         if self.center_webview.active_view().artifact_path().is_some() {
             return;
         }
+        let was_terminal = self.center_webview.is_terminal();
         let controller = self.runtime.controller();
-        let desired = center_view_for_session(
-            controller
-                .active_session_id()
-                .and_then(|id| controller.session(id)),
+        let active_id = controller.active_session_id();
+        let desired = owo_mux_core::center_view_for_session_with_browser(
+            active_id.and_then(|id| controller.session(id)),
+            active_id.and_then(|id| controller.browser_url(id)),
         );
         if &desired == self.center_webview.active_view() {
             self.push_built_in_webview_snapshot_if_active(false);
@@ -579,10 +580,25 @@ impl CockpitShell {
                     self.push_built_in_webview_snapshot_if_active(true);
                 }
             }
+            owo_mux_core::CenterStageView::BrowserSession {
+                session_id,
+                url,
+                title,
+            } => {
+                if let Err(err) = self
+                    .center_webview
+                    .show_browser_session(session_id, url, title)
+                {
+                    self.set_last_error("cockpit.webviews", err.to_string());
+                }
+            }
             owo_mux_core::CenterStageView::Terminal
             | owo_mux_core::CenterStageView::Artifact { .. } => {
                 self.center_webview.show_terminal();
             }
+        }
+        if was_terminal != self.center_webview.is_terminal() {
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
         }
         self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
         self.sync_modal_webview_occlusion();
@@ -983,9 +999,12 @@ impl CockpitShell {
                     self.attach_unattached_pane(pane, None, None, cx);
                     true
                 } else {
-                    self.set_last_error("cockpit.webviews", format!(
-                        "Unattached pane `{tmux_pane_id}` on `{host_id}` is no longer available"
-                    ));
+                    self.set_last_error(
+                        "cockpit.webviews",
+                        format!(
+                            "Unattached pane `{tmux_pane_id}` on `{host_id}` is no longer available"
+                        ),
+                    );
                     let _ = self.push_built_in_webview_snapshot_if_active(true);
                     true
                 }
@@ -1007,9 +1026,10 @@ impl CockpitShell {
                     self.reopen_session_from_history(entry, None, cx);
                     true
                 } else {
-                    self.set_last_error("cockpit.webviews", format!(
-                        "Session history entry `{title}` is no longer available"
-                    ));
+                    self.set_last_error(
+                        "cockpit.webviews",
+                        format!("Session history entry `{title}` is no longer available"),
+                    );
                     let _ = self.push_built_in_webview_snapshot_if_active(true);
                     true
                 }
@@ -1210,8 +1230,11 @@ fn invoke_room_join_on_socket(
         approval_token: None,
     };
     invoke.validate().map_err(Box::new)?;
-    let params_val = serde_json::to_value(&invoke)
-        .map_err(|err| Box::new(owo_ctl::CtlError::InvalidFrame(format!("serialize command.invoke: {err}"))))?;
+    let params_val = serde_json::to_value(&invoke).map_err(|err| {
+        Box::new(owo_ctl::CtlError::InvalidFrame(format!(
+            "serialize command.invoke: {err}"
+        )))
+    })?;
     let serde_json::Value::Object(params) = params_val else {
         return Err(Box::new(owo_ctl::CtlError::InvalidFrame(
             "command.invoke params did not serialize to object".into(),

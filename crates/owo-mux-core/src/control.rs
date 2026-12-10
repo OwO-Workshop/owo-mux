@@ -22,6 +22,10 @@ use crate::assets::{
 #[cfg(any(test, feature = "sim"))]
 use crate::assets::{local_pack_character_id, parse_local_pack_character_id};
 use crate::bridges::{AddonLifecycleAction, OwOAddonId, SpeakTabMode};
+use crate::browser::{
+    BrowserCommand, browser_mcp_tool_definitions, browser_tool_tier, normalize_browser_tool_name,
+    parse_browser_command,
+};
 use crate::buddies::{
     BuddyError, BuddyStateController, BuddyViewState, CustomSpriteGrid, MAX_CUSTOM_NOTE_CHARS,
     parse_species_name,
@@ -66,7 +70,7 @@ use crate::notifications::{
 #[cfg(any(test, feature = "sim"))]
 use crate::notifications::{SimBellPlayer, ToastCenter, ToastRequest};
 #[cfg(any(test, feature = "sim"))]
-use crate::owo_ui::center_view_for_session;
+use crate::owo_ui::center_view_for_session_with_browser;
 use crate::owo_ui::{CenterStageView, MuxBuiltInSurface, OwOUiSurface, OwOUiWebViewTarget};
 use crate::power::KeepAliveSummary;
 #[cfg(any(test, feature = "sim"))]
@@ -503,7 +507,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "manage_addon"
         | "request_orchestrate"
         | "quit" => Some(CapabilityTier::Orchestrate),
-        _ => None,
+        other => browser_tool_tier(other),
     }
 }
 
@@ -2747,6 +2751,8 @@ pub enum ControlCommand {
         /// Approval card identifier (`apr_<hex>`).
         approval_id: String,
     },
+    /// Unified Browser (`WKWebView`) control & debug command (`browser.*`).
+    Browser(BrowserCommand),
     /// Cleanly quits the running OwO Mux desktop application and unlinks `control.sock`.
     Quit,
 }
@@ -2849,6 +2855,7 @@ impl ControlCommand {
             | Self::SavePreset { .. }
             | Self::ToggleDebugHud { .. }
             | Self::RunDebugBenchmark => CapabilityTier::Customize,
+            Self::Browser(cmd) => cmd.capability_tier(),
             Self::CreateSession { .. }
             | Self::CloseSession { .. }
             | Self::CloseFolder { .. }
@@ -2999,6 +3006,7 @@ impl ControlCommand {
             Self::DismissTicketDispatchNotice => "dismiss_ticket_dispatch_notice",
             Self::RequestOrchestrate { .. } => "request_orchestrate",
             Self::GetApproval { .. } => "get_approval",
+            Self::Browser(cmd) => cmd.tool_name(),
             Self::Quit => "quit",
         }
     }
@@ -5091,7 +5099,13 @@ impl ControlCommand {
                 reject_unknown_keys(name, args, &[])?;
                 Ok(Self::Quit)
             }
-            _ => Err(ControlError::UnknownTool(name.to_string())),
+            other => {
+                if let Some(browser_name) = normalize_browser_tool_name(other) {
+                    Ok(Self::Browser(parse_browser_command(browser_name, args)?))
+                } else {
+                    Err(ControlError::UnknownTool(name.to_string()))
+                }
+            }
         }
     }
 
@@ -5099,6 +5113,7 @@ impl ControlCommand {
     pub fn to_wire_params(&self) -> JsonValue {
         let mut map = BTreeMap::new();
         match self {
+            Self::Browser(cmd) => return cmd.to_wire_params(),
             Self::GetState
             | Self::GetSettings
             | Self::ListTerminalThemes
@@ -8347,6 +8362,10 @@ pub fn serialize_cockpit_state(snapshot: &CockpitStateSnapshot<'_>) -> JsonValue
         serialize_artifact_state_payload(snapshot.artifact),
     );
     out.insert("center_view".into(), snapshot.center_view.to_json());
+    out.insert(
+        "coupled_driver_active".into(),
+        JsonValue::Bool(!snapshot.center_view.is_terminal()),
+    );
     out.insert(
         "tickets".into(),
         serialize_tickets_state_payload(snapshot.tickets),
@@ -13466,6 +13485,8 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ));
     }
 
+    tools.extend(browser_mcp_tool_definitions(policy.allow_orchestrate));
+
     tools.retain(|descriptor| {
         descriptor
             .get("name")
@@ -14014,10 +14035,10 @@ impl SimControlServer {
     fn effective_center_view(&self) -> CenterStageView {
         if self.center_view.is_terminal() {
             let controller = self.runtime.controller();
-            center_view_for_session(
-                controller
-                    .active_session_id()
-                    .and_then(|id| controller.session(id)),
+            let active_id = controller.active_session_id();
+            center_view_for_session_with_browser(
+                active_id.and_then(|id| controller.session(id)),
+                active_id.and_then(|id| controller.browser_url(id)),
             )
         } else {
             self.center_view.clone()
@@ -15284,7 +15305,8 @@ impl ControlServer for SimControlServer {
                     CenterStageView::Terminal => false,
                     CenterStageView::Artifact { .. } => true,
                     CenterStageView::WebViewSession { session_id, .. }
-                    | CenterStageView::BuiltInWebViewSession { session_id, .. } => {
+                    | CenterStageView::BuiltInWebViewSession { session_id, .. }
+                    | CenterStageView::BrowserSession { session_id, .. } => {
                         self.runtime.close_session(session_id)?;
                         true
                     }
@@ -15294,6 +15316,10 @@ impl ControlServer for SimControlServer {
                 out.insert("closed".into(), JsonValue::Bool(true));
                 out.insert("had_active_view".into(), JsonValue::Bool(had_active_view));
                 out.insert("center_view".into(), self.effective_center_view().to_json());
+                out.insert(
+                    "coupled_driver_active".into(),
+                    JsonValue::Bool(!self.effective_center_view().is_terminal()),
+                );
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::RegisterWasmPanel {
@@ -16655,6 +16681,57 @@ impl ControlServer for SimControlServer {
             ControlCommand::GetApproval { approval_id } => Err(ControlError::ExecutionFailed(
                 format!("approval card `{approval_id}` is managed by McpServer/control listener"),
             )),
+            ControlCommand::Browser(browser_cmd) => match browser_cmd {
+                BrowserCommand::Navigate {
+                    url,
+                    session_id,
+                    title,
+                } => {
+                    let (target_id, created) = if let Some(id) = session_id {
+                        self.runtime.set_browser_session_url(id, url.clone())?;
+                        self.runtime.focus_session(id)?;
+                        (id, false)
+                    } else if let Some(active_id) = self.runtime.controller().active_session_id()
+                        && self.runtime.controller().browser_url(active_id).is_some()
+                    {
+                        self.runtime
+                            .set_browser_session_url(active_id, url.clone())?;
+                        (active_id, false)
+                    } else {
+                        self.runtime.open_browser_session(url.clone(), title)?
+                    };
+                    self.center_view = CenterStageView::Terminal;
+                    let mut out = BTreeMap::new();
+                    out.insert("ok".into(), JsonValue::Bool(true));
+                    out.insert("session_id".into(), session_id_to_json(target_id));
+                    out.insert("created".into(), JsonValue::Bool(created));
+                    out.insert("url".into(), JsonValue::String(url));
+                    out.insert("center_view".into(), self.effective_center_view().to_json());
+                    out.insert("coupled_driver_active".into(), JsonValue::Bool(true));
+                    Ok(JsonValue::Object(out))
+                }
+                BrowserCommand::Reload { .. }
+                | BrowserCommand::Back { .. }
+                | BrowserCommand::Forward { .. } => {
+                    Ok(sim_ok_payload("action", browser_cmd.tool_name()))
+                }
+                BrowserCommand::ConsoleLogs { .. } => {
+                    let mut out = BTreeMap::new();
+                    out.insert("ok".into(), JsonValue::Bool(true));
+                    out.insert("logs".into(), JsonValue::Array(Vec::new()));
+                    Ok(JsonValue::Object(out))
+                }
+                BrowserCommand::NetworkLog { .. } => {
+                    let mut out = BTreeMap::new();
+                    out.insert("ok".into(), JsonValue::Bool(true));
+                    out.insert("requests".into(), JsonValue::Array(Vec::new()));
+                    Ok(JsonValue::Object(out))
+                }
+                other => Err(ControlError::ExecutionFailed(format!(
+                    "{} requires a live macOS WKWebView session",
+                    other.tool_name()
+                ))),
+            },
             ControlCommand::Quit => {
                 self.quit_requested = true;
                 let mut out = BTreeMap::new();

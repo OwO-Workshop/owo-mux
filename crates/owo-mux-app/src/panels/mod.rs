@@ -277,6 +277,8 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) transcripts: &'a TranscriptsPanelState,
     /// Registered custom Rust -> WASM plugin panels rendered as tiles in the Context Drawer grid.
     pub(crate) wasm_plugins: &'a [ContextDrawerWasmPluginSummary],
+    /// Active Browser/WebView title when Center Stage is non-Terminal, switching the right panel to the Brass-coupled Agent Driver.
+    pub(crate) coupled_browser_title: Option<&'a str>,
 }
 
 /// Tracks per-Session expand/collapse overrides for Global Context Right Panel sections (`#513`).
@@ -523,29 +525,7 @@ pub(crate) fn render_right_drawer(
         tile_grid = tile_grid.child(row);
     }
 
-    let body = match &props.active_plugin {
-        ContextPluginId::Tickets => {
-            render_tickets_tab_content(controller, props.tickets, props.now_ms, colors, cx)
-                .into_any_element()
-        }
-        ContextPluginId::Artifacts => {
-            render_artifact_tab_content(controller, props.artifact_list, colors, cx)
-                .into_any_element()
-        }
-        ContextPluginId::Dictation => {
-            render_transcripts_tab_content(props.transcripts, props.addons, colors, cx)
-                .into_any_element()
-        }
-        ContextPluginId::Helper => {
-            render_helper_context_panel(controller, props.helper_panel, colors, cx)
-                .into_any_element()
-        }
-        ContextPluginId::Wasm(panel_id) => {
-            render_wasm_plugin_context_panel(panel_id, props.wasm_plugins, colors, cx)
-                .into_any_element()
-        }
-    };
-
+    let is_coupled_driver = props.coupled_browser_title.is_some();
     let resize_handle = div()
         .id("right-drawer-resize-handle")
         .flex_shrink_0()
@@ -555,6 +535,8 @@ pub(crate) fn render_right_drawer(
         .border_l_1()
         .border_color(if props.is_resizing {
             rgb(colors.border_accent)
+        } else if is_coupled_driver {
+            rgb(colors.accent_primary)
         } else {
             rgb(colors.border_subtle)
         })
@@ -581,6 +563,60 @@ pub(crate) fn render_right_drawer(
             }),
         );
 
+    let right_column_content = if let Some(browser_title) = props.coupled_browser_title {
+        helper::render_coupled_driver_panel(
+            controller,
+            browser_title,
+            props.helper_panel,
+            colors,
+            cx,
+        )
+        .into_any_element()
+    } else {
+        let body = match &props.active_plugin {
+            ContextPluginId::Tickets => {
+                render_tickets_tab_content(controller, props.tickets, props.now_ms, colors, cx)
+                    .into_any_element()
+            }
+            ContextPluginId::Artifacts => {
+                render_artifact_tab_content(controller, props.artifact_list, colors, cx)
+                    .into_any_element()
+            }
+            ContextPluginId::Dictation => {
+                render_transcripts_tab_content(props.transcripts, props.addons, colors, cx)
+                    .into_any_element()
+            }
+            ContextPluginId::Helper => {
+                render_helper_context_panel(controller, props.helper_panel, colors, cx)
+                    .into_any_element()
+            }
+            ContextPluginId::Wasm(panel_id) => {
+                render_wasm_plugin_context_panel(panel_id, props.wasm_plugins, colors, cx)
+                    .into_any_element()
+            }
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(tile_grid)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(body),
+            )
+            .into_any_element()
+    };
+
     div()
         .id("unified-right-drawer")
         .flex_shrink_0()
@@ -592,27 +628,7 @@ pub(crate) fn render_right_drawer(
         .flex_row()
         .bg(rgb(colors.bg_panel))
         .child(resize_handle)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(tile_grid)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(body),
-                ),
-        )
+        .child(right_column_content)
 }
 
 /// Returns the stable GPUI element id for a Context Drawer plugin tile.
@@ -1355,18 +1371,27 @@ mod tests {
     fn empty_state_helper_and_all_panels_center_vertically_horizontally_with_action_buttons()
     -> Result<(), owo_mux_core::CoreError> {
         fn prod_section<'a>(src: &'a str, name: &str) -> Result<&'a str, owo_mux_core::CoreError> {
-            src.split("\n#[cfg(test)]\nmod tests").next().ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", format!("missing prod section in {name}"))
-            })
+            src.split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .ok_or_else(|| {
+                    owo_mux_core::CoreError::backend(
+                        "test",
+                        format!("missing prod section in {name}"),
+                    )
+                })
         }
 
         let mod_prod = prod_section(include_str!("mod.rs"), "mod.rs")?;
         let helper_start = mod_prod
             .find("pub(crate) fn render_empty_state_panel")
-            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing render_empty_state_panel"))?;
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing render_empty_state_panel")
+            })?;
         let wasm_start = mod_prod
             .find("fn render_wasm_plugin_context_panel")
-            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing render_wasm_plugin_context_panel"))?;
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing render_wasm_plugin_context_panel")
+            })?;
         let helper_body = &mod_prod[helper_start..wasm_start];
         for required in [
             ".flex_1()",
@@ -1417,7 +1442,8 @@ mod tests {
         assert!(tickets_prod.contains("\"tickets-empty-new-session-button\""));
         assert!(tickets_prod.contains("\"tickets-empty-refresh-button\""));
 
-        let artifacts_prod = prod_section(include_str!("artifact_webview.rs"), "artifact_webview.rs")?;
+        let artifacts_prod =
+            prod_section(include_str!("artifact_webview.rs"), "artifact_webview.rs")?;
         assert!(artifacts_prod.contains("render_empty_state_panel("));
         assert!(artifacts_prod.contains("\"artifact-empty-new-session-button\""));
         assert!(artifacts_prod.contains("\"artifact-empty-refresh-button\""));
@@ -1425,7 +1451,9 @@ mod tests {
         let addons_prod = prod_section(include_str!("addons.rs"), "addons.rs")?;
         let addon_shell_start = addons_prod
             .find("fn render_inline_addon_card_shell")
-            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing render_inline_addon_card_shell"))?;
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing render_inline_addon_card_shell")
+            })?;
         let addon_shell_body = &addons_prod[addon_shell_start..];
         for required in [
             ".h_full()",
@@ -1443,7 +1471,9 @@ mod tests {
         let transcripts_prod = prod_section(include_str!("transcripts.rs"), "transcripts.rs")?;
         let socket_off_start = transcripts_prod
             .find("\"speak-socket-off-empty-state\"")
-            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing speak-socket-off-empty-state"))?;
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing speak-socket-off-empty-state")
+            })?;
         let socket_off_end = transcripts_prod[socket_off_start..]
             .find("SpeakFilterTab::Snippets")
             .map(|offset| socket_off_start + offset)

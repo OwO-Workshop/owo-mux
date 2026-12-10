@@ -3,14 +3,14 @@
 //! via `owo-artifact://local/<path>` — zero TCP ports, zero external network requests.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,14 +21,16 @@ use gpui::{
 #[cfg(unix)]
 use owo_mux_core::validate_owo_ui_socket_path_before_connect;
 use owo_mux_core::{
-    BuiltInWebViewMessage, CenterStageView, CoreError, JsonValue, MuxBuiltInSurface,
-    OWO_ARTIFACT_SCHEME, OWO_MUX_BUILT_IN_CSP, OWO_MUX_SCHEME, OWO_UI_SCHEME, OWO_UI_STRICT_CSP,
-    OpenCenterTabList, OwOUiSurface, OwOUiWebViewTarget, SessionId, SidebarMenuTarget, ThemeColors,
-    WebViewBounds, build_owo_artifact_uri, default_owo_ui_socket_path,
-    encode_built_in_webview_update_script, fetch_owo_ui_unix_socket, is_html_artifact_file,
-    is_owo_ui_socket_unavailable_error, parse_owo_artifact_request_path,
-    parse_owo_mux_request_surface, parse_owo_ui_request_target, render_built_in_surface_html,
-    render_owo_ui_offline_fallback_html, resolve_owo_cli_binary, resolve_scoped_artifact_file,
+    BROWSER_DEBUG_INIT_SCRIPT, BrowserBridgeMessage, BrowserConsoleEntry, BrowserConsoleLevel,
+    BrowserNetworkEntry, BrowserTelemetryBuffer, BuiltInWebViewMessage, CenterStageView, CoreError,
+    JsonValue, MuxBuiltInSurface, OWO_ARTIFACT_SCHEME, OWO_MUX_BUILT_IN_CSP, OWO_MUX_SCHEME,
+    OWO_UI_SCHEME, OWO_UI_STRICT_CSP, OpenCenterTabList, OwOUiSurface, OwOUiWebViewTarget,
+    SessionId, SidebarMenuTarget, ThemeColors, WebViewBounds, build_owo_artifact_uri,
+    default_owo_ui_socket_path, encode_built_in_webview_update_script, fetch_owo_ui_unix_socket,
+    is_html_artifact_file, is_owo_ui_socket_unavailable_error, parse_browser_bridge_ipc,
+    parse_owo_artifact_request_path, parse_owo_mux_request_surface, parse_owo_ui_request_target,
+    render_built_in_surface_html, render_owo_ui_offline_fallback_html, resolve_owo_cli_binary,
+    resolve_scoped_artifact_file, validate_browser_url,
 };
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::{Request, Response, StatusCode, header};
@@ -36,6 +38,9 @@ use wry::{Rect, WebView, WebViewBuilder};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
+
+/// Completion callback receiving `(png_bytes, width, height)` from `WKWebView::takeSnapshot`.
+pub(crate) type WebViewPngCallback = Box<dyn FnOnce(Result<(Vec<u8>, u32, u32), CoreError>) + Send>;
 
 /// Fixed logical height in pixels of the Center Stage header bar (matches `PANEL_HEADER_HEIGHT_PX` = `56 px` for a continuous top-bar hairline).
 pub(crate) const CENTER_STAGE_HEADER_HEIGHT_PX: f32 = crate::theme::PANEL_HEADER_HEIGHT_PX;
@@ -66,6 +71,14 @@ struct CenterWebViewProtocolState {
     ipc_queue: Mutex<VecDeque<BuiltInWebViewMessage>>,
     /// Optional wakeup callback signaling the GPUI shell to drain `ipc_queue`.
     ipc_wakeup: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// True only while a unified `CenterStageView::BrowserSession` is active, enabling validated `http(s)://` navigation.
+    allow_http_navigation: AtomicBool,
+    /// Bounded console and network log ring buffers captured from the live `WKWebView`.
+    browser_telemetry: Mutex<BrowserTelemetryBuffer>,
+    /// Monotonic ID generator for in-flight `browser.*` JS evaluation requests.
+    next_eval_req_id: AtomicU64,
+    /// Pending `browser.*` JS evaluation reply channels keyed by `req_id`.
+    pending_evals: Mutex<HashMap<u64, mpsc::SyncSender<Result<JsonValue, String>>>>,
 }
 
 impl CenterWebViewProtocolState {
@@ -77,7 +90,108 @@ impl CenterWebViewProtocolState {
             last_owo_ui_offline: AtomicBool::new(false),
             ipc_queue: Mutex::new(VecDeque::new()),
             ipc_wakeup: Mutex::new(None),
+            allow_http_navigation: AtomicBool::new(false),
+            browser_telemetry: Mutex::new(BrowserTelemetryBuffer::new()),
+            next_eval_req_id: AtomicU64::new(1),
+            pending_evals: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn set_allow_http_navigation(&self, allow: bool) {
+        self.allow_http_navigation.store(allow, Ordering::Release);
+    }
+
+    fn allows_http_navigation(&self) -> bool {
+        self.allow_http_navigation.load(Ordering::Acquire)
+    }
+
+    fn handle_browser_bridge_message(&self, msg: BrowserBridgeMessage) {
+        match msg {
+            BrowserBridgeMessage::Console(entry) => {
+                let mut guard = match self.browser_telemetry.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.push_console(entry);
+            }
+            BrowserBridgeMessage::Network(entry) => {
+                let mut guard = match self.browser_telemetry.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.push_network(entry);
+            }
+            BrowserBridgeMessage::EvalResult {
+                req_id,
+                ok,
+                value,
+                error,
+            } => {
+                let sender = {
+                    let mut guard = match self.pending_evals.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard.remove(&req_id)
+                };
+                if let Some(tx) = sender {
+                    let result = if ok {
+                        Ok(value)
+                    } else {
+                        Err(error.unwrap_or_else(|| "JavaScript evaluation failed".into()))
+                    };
+                    let _ = tx.send(result);
+                }
+            }
+        }
+    }
+
+    fn register_pending_eval(&self) -> (u64, mpsc::Receiver<Result<JsonValue, String>>) {
+        let req_id = self.next_eval_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut guard = match self.pending_evals.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(req_id, tx);
+        (req_id, rx)
+    }
+
+    fn cancel_pending_eval(&self, req_id: u64) {
+        let mut guard = match self.pending_evals.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(&req_id);
+    }
+
+    fn query_console_logs(
+        &self,
+        level: Option<BrowserConsoleLevel>,
+        limit: usize,
+        clear: bool,
+    ) -> Vec<BrowserConsoleEntry> {
+        let mut guard = match self.browser_telemetry.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.query_console(level, limit, clear)
+    }
+
+    fn query_network_log(&self, limit: usize, clear: bool) -> Vec<BrowserNetworkEntry> {
+        let mut guard = match self.browser_telemetry.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.query_network(limit, clear)
+    }
+
+    fn clear_browser_telemetry(&self) {
+        let mut guard = match self.browser_telemetry.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clear_all();
     }
 
     fn set_ipc_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
@@ -621,12 +735,34 @@ impl CenterStageWebViewHost {
         )
     }
 
+    /// Shows unified Browser (`WKWebView`) Session `session_id` in Center Stage for validated `url`.
+    pub(crate) fn show_browser_session(
+        &mut self,
+        session_id: SessionId,
+        url: String,
+        title: String,
+    ) -> Result<(), CoreError> {
+        let validated_url = validate_browser_url(&url)?;
+        self.protocol_state.clear_browser_telemetry();
+        self.navigate_webview_session(
+            CenterStageView::BrowserSession {
+                session_id,
+                url: validated_url.clone(),
+                title,
+            },
+            validated_url,
+            "open browser session",
+        )
+    }
+
     fn navigate_webview_session(
         &mut self,
         view: CenterStageView,
         uri: String,
         error_context: &'static str,
     ) -> Result<(), CoreError> {
+        let allow_http = matches!(view, CenterStageView::BrowserSession { .. });
+        self.protocol_state.set_allow_http_navigation(allow_http);
         self.protocol_state.set_artifact_root(None);
         self.protocol_state.clear_ipc_queue();
         self.active_view = view;
@@ -643,6 +779,199 @@ impl CenterStageWebViewHost {
         }
         self.apply_native_visibility();
         Ok(())
+    }
+
+    /// Navigates backward in the active `WKWebView` history via native `WKWebView::goBack`.
+    pub(crate) fn go_back(&mut self) -> Result<(), CoreError> {
+        if self.active_view.is_terminal() {
+            return Err(CoreError::backend(
+                "browser.back",
+                "no active Browser or WebView session",
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(webview) = &self.webview {
+            use wry::WebViewExtMacOS;
+            let wk = webview.webview();
+            // SAFETY: `goBack` is invoked on the AppKit main thread against a live `WKWebView`.
+            let _ = unsafe { wk.goBack() };
+        }
+        Ok(())
+    }
+
+    /// Navigates forward in the active `WKWebView` history via native `WKWebView::goForward`.
+    pub(crate) fn go_forward(&mut self) -> Result<(), CoreError> {
+        if self.active_view.is_terminal() {
+            return Err(CoreError::backend(
+                "browser.forward",
+                "no active Browser or WebView session",
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(webview) = &self.webview {
+            use wry::WebViewExtMacOS;
+            let wk = webview.webview();
+            // SAFETY: `goForward` is invoked on the AppKit main thread against a live `WKWebView`.
+            let _ = unsafe { wk.goForward() };
+        }
+        Ok(())
+    }
+
+    /// Dispatches a `browser.*` JavaScript action against the live `WKWebView` and returns `(req_id, rx)`
+    /// for its asynchronous `window.ipc.postMessage` result.
+    pub(crate) fn eval_browser_script(
+        &mut self,
+        build_script: impl FnOnce(u64) -> String,
+    ) -> Result<(u64, mpsc::Receiver<Result<JsonValue, String>>), CoreError> {
+        if self.active_view.is_terminal() {
+            return Err(CoreError::backend(
+                "browser.eval",
+                "no active Browser or WebView session",
+            ));
+        }
+        let Some(webview) = &self.webview else {
+            return Err(CoreError::backend(
+                "browser.eval",
+                "Browser WKWebView is not yet mounted (wait for first layout paint)",
+            ));
+        };
+        let (req_id, rx) = self.protocol_state.register_pending_eval();
+        let script = build_script(req_id);
+        if let Err(err) = webview.evaluate_script(&script) {
+            self.protocol_state.cancel_pending_eval(req_id);
+            return Err(CoreError::backend(
+                "browser.eval",
+                format!("failed to evaluate JavaScript on WKWebView: {err}"),
+            ));
+        }
+        Ok((req_id, rx))
+    }
+
+    /// Cancels a timed-out `browser.*` JS evaluation request.
+    pub(crate) fn cancel_pending_eval(&self, req_id: u64) {
+        self.protocol_state.cancel_pending_eval(req_id);
+    }
+
+    /// Reads buffered `console.*` logs captured from the active `WKWebView`.
+    pub(crate) fn query_console_logs(
+        &self,
+        level: Option<BrowserConsoleLevel>,
+        limit: usize,
+        clear: bool,
+    ) -> Vec<BrowserConsoleEntry> {
+        self.protocol_state.query_console_logs(level, limit, clear)
+    }
+
+    /// Reads buffered `fetch`/`XHR` network logs captured from the active `WKWebView`.
+    pub(crate) fn query_network_log(&self, limit: usize, clear: bool) -> Vec<BrowserNetworkEntry> {
+        self.protocol_state.query_network_log(limit, clear)
+    }
+
+    /// Captures a live PNG screenshot of the mounted `WKWebView` via native `WKWebView::takeSnapshot`.
+    pub(crate) fn capture_webview_png(
+        &self,
+        max_width: Option<u32>,
+        on_complete: WebViewPngCallback,
+    ) -> Result<(), CoreError> {
+        if self.active_view.is_terminal() {
+            return Err(CoreError::backend(
+                "browser.screenshot",
+                "no active Browser or WebView session",
+            ));
+        }
+        let Some(webview) = &self.webview else {
+            return Err(CoreError::backend(
+                "browser.screenshot",
+                "Browser WKWebView is not yet mounted",
+            ));
+        };
+        #[cfg(target_os = "macos")]
+        {
+            use block2::RcBlock;
+            use objc2::MainThreadMarker;
+            use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
+            use objc2_foundation::{NSDictionary, NSError, NSNumber};
+            use objc2_web_kit::WKSnapshotConfiguration;
+            use wry::WebViewExtMacOS;
+
+            let mtm = MainThreadMarker::new().ok_or_else(|| {
+                CoreError::backend(
+                    "browser.screenshot",
+                    "WKWebView snapshot must be invoked on the macOS main thread",
+                )
+            })?;
+            let wk = webview.webview();
+            let callback_slot = Mutex::new(Some(on_complete));
+            let completion = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
+                let Some(cb) = callback_slot.lock().ok().and_then(|mut guard| guard.take()) else {
+                    return;
+                };
+                // SAFETY: WebKit passes valid `NSError*`/`NSImage*` pointers for this callback scope, and `NSBitmapImageRep` PNG encoding is a standard AppKit call.
+                let encoded = unsafe {
+                    if !error.is_null() {
+                        let desc = (&*error).localizedDescription().to_string();
+                        Err(CoreError::backend(
+                            "browser.screenshot",
+                            format!("WKWebView takeSnapshot failed: {desc}"),
+                        ))
+                    } else if image.is_null() {
+                        Err(CoreError::backend(
+                            "browser.screenshot",
+                            "WKWebView takeSnapshot returned null NSImage",
+                        ))
+                    } else {
+                        let ns_image = &*image;
+                        let Some(tiff_data) = ns_image.TIFFRepresentation() else {
+                            cb(Err(CoreError::backend(
+                                "browser.screenshot",
+                                "NSImage TIFFRepresentation returned nil",
+                            )));
+                            return;
+                        };
+                        let Some(rep) = NSBitmapImageRep::imageRepWithData(&tiff_data) else {
+                            cb(Err(CoreError::backend(
+                                "browser.screenshot",
+                                "failed to decode NSBitmapImageRep from WKWebView snapshot",
+                            )));
+                            return;
+                        };
+                        let width = u32::try_from(rep.pixelsWide()).unwrap_or(0);
+                        let height = u32::try_from(rep.pixelsHigh()).unwrap_or(0);
+                        let empty_props = NSDictionary::new();
+                        match rep.representationUsingType_properties(
+                            NSBitmapImageFileType::PNG,
+                            &empty_props,
+                        ) {
+                            Some(png_data) => Ok((png_data.to_vec(), width, height)),
+                            None => Err(CoreError::backend(
+                                "browser.screenshot",
+                                "failed to encode WKWebView snapshot as PNG",
+                            )),
+                        }
+                    }
+                };
+                cb(encoded);
+            });
+            // SAFETY: Configuring `WKSnapshotConfiguration` and invoking `takeSnapshotWithConfiguration:completionHandler:` on the main thread.
+            unsafe {
+                let config = WKSnapshotConfiguration::new(mtm);
+                if let Some(width) = max_width {
+                    let ns_width = NSNumber::new_f64(f64::from(width));
+                    config.setSnapshotWidth(Some(&ns_width));
+                }
+                config.setAfterScreenUpdates(true);
+                wk.takeSnapshotWithConfiguration_completionHandler(Some(&config), &completion);
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (webview, max_width, on_complete);
+            Err(CoreError::backend(
+                "browser.screenshot",
+                "WKWebView screenshot is only supported on macOS",
+            ))
+        }
     }
 
     /// Pushes a JSON state snapshot into `window.__owoMuxUpdate(snapshot)` when a built-in `owo-mux://` surface is active.
@@ -709,6 +1038,7 @@ impl CenterStageWebViewHost {
             path: canonical,
             title,
         };
+        self.protocol_state.set_allow_http_navigation(false);
         self.protocol_state.set_artifact_root(Some(root_dir));
         self.protocol_state.clear_ipc_queue();
         self.open_tabs.open(view.clone());
@@ -736,6 +1066,7 @@ impl CenterStageWebViewHost {
         self.synced_bounds = None;
         self.last_error = None;
         self.last_pushed_snapshot = None;
+        self.protocol_state.set_allow_http_navigation(false);
         self.protocol_state.set_artifact_root(None);
         self.protocol_state.clear_ipc_queue();
         self.apply_native_visibility();
@@ -940,9 +1271,7 @@ impl CenterStageWebViewHost {
             match webview.set_visible(visible) {
                 Ok(()) => {
                     self.webview_hidden = should_be_hidden;
-                    if should_be_hidden
-                        && let Err(err) = webview.focus_parent()
-                    {
+                    if should_be_hidden && let Err(err) = webview.focus_parent() {
                         self.last_error = Some(format!(
                             "failed to restore parent focus after hiding center webview: {err}"
                         ));
@@ -969,6 +1298,7 @@ impl CenterStageWebViewHost {
         let mux_state = Arc::clone(&self.protocol_state);
         let artifact_state = Arc::clone(&self.protocol_state);
         let ipc_state = Arc::clone(&self.protocol_state);
+        let nav_state = Arc::clone(&self.protocol_state);
 
         let rect = Rect {
             position: LogicalPosition::new(bounds.x, bounds.y).into(),
@@ -979,6 +1309,7 @@ impl CenterStageWebViewHost {
         let webview = WebViewBuilder::new()
             .with_bounds(rect)
             .with_background_color(webview_background_rgba(initial_theme))
+            .with_initialization_script(BROWSER_DEBUG_INIT_SCRIPT)
             .with_asynchronous_custom_protocol(
                 OWO_UI_SCHEME.to_string(),
                 move |_id, req, responder| {
@@ -997,12 +1328,22 @@ impl CenterStageWebViewHost {
                 handle_owo_artifact_protocol_request(&req, root.as_deref())
             })
             .with_ipc_handler(move |req| {
+                if let Some(browser_msg) = parse_browser_bridge_ipc(req.body()) {
+                    ipc_state.handle_browser_bridge_message(browser_msg);
+                    return;
+                }
                 let origin = req.uri().to_string();
                 if let Err(err) = ipc_state.enqueue_ipc_payload(&origin, req.body()) {
                     eprintln!("owo-mux ignored invalid built-in webview IPC message: {err}");
                 }
             })
-            .with_navigation_handler(|url| is_allowed_center_webview_navigation(&url))
+            .with_navigation_handler(move |url| {
+                if nav_state.allows_http_navigation() {
+                    validate_browser_url(&url).is_ok()
+                } else {
+                    is_allowed_center_webview_navigation(&url)
+                }
+            })
             .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Deny)
             .with_url(&initial_url)
             .build_as_child(window)
@@ -1132,10 +1473,12 @@ pub(crate) fn render_center_stage_webview_panel(
         CenterStageView::WebViewSession { target, .. } => target.uri(),
         CenterStageView::BuiltInWebViewSession { surface, .. } => surface.uri(),
         CenterStageView::Artifact { path, .. } => path.display().to_string(),
+        CenterStageView::BrowserSession { url, .. } => url.clone(),
     };
     let artifact_browser_path = view.artifact_path().map(Path::to_path_buf);
     let is_artifact = artifact_browser_path.is_some();
-    let header_subtitle = is_artifact.then(|| placeholder_subtitle.clone());
+    let header_subtitle = (is_artifact || matches!(view, CenterStageView::BrowserSession { .. }))
+        .then(|| placeholder_subtitle.clone());
     let error_banner = error_message.map(ToOwned::to_owned);
     let shell_entity = cx.entity().clone();
 
@@ -1953,7 +2296,9 @@ mod tests {
         assert!(host.reload_if_owo_ui_offline_with_socket(Some(&missing_sock))?);
 
         // Protocol request against missing socket sets last_owo_ui_offline = true.
-        let req = Request::builder().uri("owo-ui://config/").body(Vec::new())?;
+        let req = Request::builder()
+            .uri("owo-ui://config/")
+            .body(Vec::new())?;
         let resp =
             handle_owo_ui_protocol_request(&req, Some(&missing_sock), false, &host.protocol_state);
         assert_eq!(resp.status().as_u16(), 200);
@@ -2017,7 +2362,9 @@ mod tests {
         let warm_sock = dir.path.join("warm-ui.sock");
         let warm_server = spawn_single_http_listener(&warm_sock, "<h1>Warm owod ui.sock</h1>")?;
         let spawns = AtomicUsize::new(0);
-        let req = Request::builder().uri("owo-ui://config/").body(Vec::new())?;
+        let req = Request::builder()
+            .uri("owo-ui://config/")
+            .body(Vec::new())?;
         let resp = handle_owo_ui_protocol_request_with_spawner(
             &req,
             Some(&warm_sock),
@@ -2045,9 +2392,7 @@ mod tests {
             &state,
             |path, _| {
                 cold_spawns.fetch_add(1, Ordering::SeqCst);
-                if let Ok(handle) =
-                    spawn_single_http_listener(path, "<h1>Lazy Fallback</h1>")
-                {
+                if let Ok(handle) = spawn_single_http_listener(path, "<h1>Lazy Fallback</h1>") {
                     cold_server = Some(handle);
                     true
                 } else {

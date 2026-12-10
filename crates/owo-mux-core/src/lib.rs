@@ -9,6 +9,7 @@ mod artifacts;
 mod assets;
 mod blake3;
 mod bridges;
+mod browser;
 mod buddies;
 mod context_drawer;
 mod control;
@@ -136,6 +137,19 @@ pub use bridges::{
     resolve_speak_tab_enabled, sanitize_speak_terminal_insert_text, should_probe_speak_bridge,
     show_addons_plus_button, speak_next_deadline_ms, speak_next_deadline_ms_with_owod,
     validate_speak_transcript_id, visible_right_drawer_tabs,
+};
+pub use browser::{
+    BROWSER_DEBUG_INIT_SCRIPT, BrowserBridgeMessage, BrowserCommand, BrowserConsoleEntry,
+    BrowserConsoleLevel, BrowserNetworkEntry, BrowserTelemetryBuffer, DEFAULT_BROWSER_LOG_LIMIT,
+    DEFAULT_DOM_SNAPSHOT_MAX_CHARS, MAX_BROWSER_CONSOLE_LOGS, MAX_BROWSER_EVAL_JS_BYTES,
+    MAX_BROWSER_KEY_DURATION_MS, MAX_BROWSER_LOG_FIELD_BYTES, MAX_BROWSER_NETWORK_LOGS,
+    MAX_BROWSER_SCREENSHOT_WIDTH_PX, MAX_BROWSER_SELECTOR_BYTES, MAX_BROWSER_TYPE_TEXT_BYTES,
+    MAX_BROWSER_URL_BYTES, MAX_DOM_SNAPSHOT_MAX_CHARS, MIN_BROWSER_SCREENSHOT_WIDTH_PX,
+    browser_mcp_tool_definitions, browser_tool_tier, build_browser_click_script,
+    build_browser_dom_snapshot_script, build_browser_eval_js_script, build_browser_key_script,
+    build_browser_scroll_script, build_browser_type_script, default_browser_session_title,
+    normalize_browser_tool_name, parse_browser_bridge_ipc, parse_browser_command,
+    validate_browser_url,
 };
 pub use buddies::{
     ALARMED_FRAME_DURATION_MS, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyError,
@@ -350,8 +364,9 @@ pub use owo_ui::{
     SystemMonitorSnapshotInput, SystemMonitorWebViewAction, build_ambient_webview_snapshot,
     build_kanban_webview_snapshot, build_owo_artifact_uri, build_session_tracker_webview_snapshot,
     build_sidebar_app_menu_items, build_sidebar_menu_items, build_system_monitor_webview_snapshot,
-    center_view_for_session, default_owo_room_socket_path, default_owo_room_socket_path_from,
-    default_owo_ui_socket_path, default_owo_ui_socket_path_from, default_owo_ui_socket_path_with,
+    center_view_for_session, center_view_for_session_with_browser, default_owo_room_socket_path,
+    default_owo_room_socket_path_from, default_owo_ui_socket_path,
+    default_owo_ui_socket_path_from, default_owo_ui_socket_path_with,
     encode_built_in_webview_update_script, fetch_owo_ui_unix_socket, format_owo_ui_http_request,
     is_owo_ui_socket_unavailable_error, parse_owo_artifact_request_path,
     parse_owo_mux_request_surface, parse_owo_room_join_url, parse_owo_ui_http_response,

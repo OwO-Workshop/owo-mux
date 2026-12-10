@@ -64,7 +64,7 @@ use owo_mux_core::{
     build_reopen_session_palette_item, build_sidebar_app_menu_items, build_sidebar_menu_items,
     build_terminal_text_palette_items, build_ticket_dispatch_prompt,
     capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
-    center_view_for_session, clamp_terminal_font_size_px, clear_dismissed_remote_pane,
+    clamp_terminal_font_size_px, clear_dismissed_remote_pane,
     current_epoch_ms, debug_hud_next_deadline_ms, decode_working_directory_path,
     default_ambient_state_path, default_assets_dir, default_owo_config_dir,
     default_session_history_path, default_sessions_state_path, default_settings_path,
@@ -253,6 +253,7 @@ mod terminal_surface;
 #[cfg(test)]
 mod tests;
 mod tickets;
+mod browser;
 mod webviews;
 
 pub use self::room_join::ColdLaunchUrlBuffer;
@@ -2004,6 +2005,8 @@ impl CockpitShell {
         } else {
             (Vec::new(), self.runtime.total_discovered_artifact_count())
         };
+        let coupled_title = (!self.center_webview.is_terminal())
+            .then(|| self.center_webview.active_view().title());
         let controller = self.runtime.controller();
         render_right_drawer(
             controller,
@@ -2033,6 +2036,7 @@ impl CockpitShell {
                 artifacts_count,
                 transcripts: &self.transcripts_panel,
                 wasm_plugins: &wasm_plugins,
+                coupled_browser_title: coupled_title.as_deref(),
             },
             self.theme_colors,
             cx,

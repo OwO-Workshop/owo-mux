@@ -64,6 +64,8 @@ pub struct CockpitController {
     next_entity_raw_id: u64,
     /// Next numeric suffix considered when allocating a new deterministic `folder-<N>` identifier.
     next_folder_seq: u64,
+    /// Validated destination URLs for unified Browser (`WKWebView`) Sessions.
+    browser_urls: HashMap<SessionId, String>,
 }
 
 impl CockpitController {
@@ -121,6 +123,7 @@ impl CockpitController {
             debug_mode: false,
             next_entity_raw_id: INITIAL_ENTITY_ID,
             next_folder_seq: INITIAL_ENTITY_ID,
+            browser_urls: HashMap::new(),
         }
     }
 
@@ -700,6 +703,51 @@ impl CockpitController {
         Ok((session_id, true))
     }
 
+    /// Creates and focuses a unified Browser (`WKWebView`) Session on `host_id` for validated `url`.
+    /// No PTY is spawned.
+    pub fn open_browser_session(
+        &mut self,
+        host_id: &HostId,
+        url: String,
+        title: Option<String>,
+    ) -> Result<(SessionId, bool), CoreError> {
+        let validated_url = crate::browser::validate_browser_url(&url)?;
+        let session_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::browser::default_browser_session_title(&validated_url));
+        let session_id = self.create_session(host_id, session_title, None)?;
+        self.browser_urls.insert(session_id, validated_url);
+        Ok((session_id, true))
+    }
+
+    /// Updates the validated URL of an existing Browser Session.
+    pub fn set_browser_session_url(
+        &mut self,
+        session_id: SessionId,
+        url: String,
+    ) -> Result<String, CoreError> {
+        if self.session(session_id).is_none() {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        let validated_url = crate::browser::validate_browser_url(&url)?;
+        self.browser_urls.insert(session_id, validated_url.clone());
+        Ok(validated_url)
+    }
+
+    /// Returns the active URL for a unified Browser Session, if `session_id` is one.
+    pub fn browser_url(&self, session_id: SessionId) -> Option<&str> {
+        self.browser_urls.get(&session_id).map(String::as_str)
+    }
+
+    /// Returns `true` when `session_id` is any WebView or unified Browser Session (no PTY).
+    pub fn is_webview_session(&self, session_id: SessionId) -> bool {
+        self.browser_urls.contains_key(&session_id)
+            || self.session(session_id).is_some_and(Session::is_webview)
+    }
+
     /// Registers or idempotently updates a generic external desktop app or headless `owo ui` surface Session on `host_id`.
     ///
     /// Upsert matching checks `(pid, window_key)` (when `pid` is `Some`), else `(bundle_id, window_key)`
@@ -1040,6 +1088,7 @@ impl CockpitController {
             .ok_or(CoreError::UnknownSession(session_id))?;
 
         self.sessions.remove(position);
+        self.browser_urls.remove(&session_id);
         self.buddies.retain(|buddy| buddy.session_id != session_id);
         for ticket in &mut self.tickets {
             if ticket.linked_session_id == Some(session_id) {
