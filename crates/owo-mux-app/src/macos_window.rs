@@ -574,6 +574,41 @@ pub fn cg_window_id_from_window(window: &Window) -> Option<u32> {
     }
 }
 
+/// Restores AppKit `NSWindow.firstResponder` to `window`'s GPUI `NSView` when it has drifted onto a
+/// child `WKWebView`, sheet, or window object, returning `true` when the GPUI view is first responder.
+pub fn ensure_window_first_responder(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(window_handle) = HasWindowHandle::window_handle(window) else {
+            return false;
+        };
+        match window_handle.as_raw() {
+            RawWindowHandle::AppKit(appkit_handle) => {
+                ensure_window_first_responder_from_ns_view(appkit_handle.ns_view.as_ptr())
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+/// Restores AppKit `NSWindow.firstResponder` to `ns_view` when it is not already first responder.
+pub fn ensure_window_first_responder_from_ns_view(ns_view: *mut std::ffi::c_void) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::ensure_window_first_responder_from_ns_view(ns_view)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ns_view;
+        false
+    }
+}
+
 /// Queries live AppKit window geometry, visibility, and native full-screen state for a realized GPUI `Window`.
 pub fn query_window_stage_metrics(window: &Window) -> Option<WindowStageMetrics> {
     #[cfg(target_os = "macos")]
@@ -1456,6 +1491,29 @@ mod macos_ffi {
     pub(super) fn cg_window_id_from_ns_view(ns_view: *mut c_void) -> Option<u32> {
         let ns_window = ns_window_from_view_ptr(ns_view)?;
         validate_cg_window_id(ns_window.windowNumber())
+    }
+
+    /// Ensures `ns_view_ptr` is its owning `NSWindow`'s `firstResponder` on the AppKit main thread.
+    pub(super) fn ensure_window_first_responder_from_ns_view(ns_view_ptr: *mut c_void) -> bool {
+        let Some(_mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(view_ptr) = NonNull::new(ns_view_ptr.cast::<NSView>()) else {
+            return false;
+        };
+        let ns_view: &NSView = unsafe { view_ptr.as_ref() };
+        let Some(ns_window) = ns_view.window() else {
+            return false;
+        };
+        if ns_window.firstResponder().is_some_and(|responder| {
+            ptr::eq(
+                Retained::as_ptr(&responder).cast::<c_void>(),
+                ns_view_ptr.cast_const(),
+            )
+        }) {
+            return true;
+        }
+        ns_window.makeFirstResponder(Some(ns_view))
     }
 
     /// Resolves the owning `NSWindow` for a raw GPUI `NSView` pointer on the AppKit main thread.
@@ -3919,5 +3977,12 @@ trailer << /Size 4 /Root 1 0 R >>\nstartxref\n183\n%%EOF\n";
             super::macos_ffi::cg_window_id_from_ns_view(std::ptr::null_mut()),
             None
         );
+    }
+
+    #[test]
+    fn ensure_window_first_responder_from_ns_view_returns_false_for_null_ptr() {
+        assert!(!super::ensure_window_first_responder_from_ns_view(
+            std::ptr::null_mut()
+        ));
     }
 }

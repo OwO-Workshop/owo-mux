@@ -2385,6 +2385,9 @@ impl CockpitShell {
         if text.is_empty() {
             return;
         }
+        if role == TerminalPaneRole::Helper && !self.is_docked_helper_visible() {
+            return;
+        }
         let Some(session_id) = self.pane_session_id(role) else {
             return;
         };

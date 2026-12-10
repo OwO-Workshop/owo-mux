@@ -922,4 +922,67 @@ impl CockpitShell {
         };
         self.schedule_pane_focus(role, cx);
     }
+
+    /// Returns whether the center `TerminalPane` currently has active IME marked text (`#666`).
+    pub fn sim_has_center_ime_marked_text(&self, cx: &App) -> bool {
+        self.center_terminal_pane.read(cx).has_ime_marked_text()
+    }
+
+    /// Focuses `session_id` through the full `focus_session_by_id_with_activation` path including `finish_session_focus_change` (`#666`).
+    pub fn sim_focus_session_with_window(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_session_by_id_with_activation(session_id, false, window, cx);
+    }
+
+    /// Ensures a docked Helper session exists without opening the Helper panel and returns its `SessionId` (`#666`).
+    pub fn sim_ensure_helper_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<SessionId> {
+        self.ensure_docked_helper_session(window, cx)
+    }
+
+    /// Attempts to commit IME text directly into the docked Helper pane (`#666`).
+    pub fn sim_commit_helper_ime_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.commit_pane_ime_text(TerminalPaneRole::Helper, text, cx);
+    }
+
+    /// Seeds stale `sidebar_context_menu` and `buddy_picker` overlays targeting a non-existent session (`#666`).
+    pub fn sim_seed_stale_target_overlays(&mut self, missing_session_id: SessionId) {
+        self.sidebar_context_menu = Some((
+            SidebarContextMenuTarget::Session(missing_session_id),
+            gpui::point(px(16.0), px(16.0)),
+        ));
+        self.buddy_picker = Some(BuddyCharacterPickerState {
+            session_id: missing_session_id,
+            anchor_y_px: 16.0,
+            selected_pack: IconPackId::default(),
+            custom_tab_selected: false,
+            selected_local_pack_id: None,
+        });
+    }
+
+    /// Prunes stale target-bound sidebar overlays in place (`#666`).
+    pub fn sim_prune_stale_target_overlays(&mut self) {
+        self.prune_stale_target_overlays();
+    }
+
+    /// Returns `(sidebar_context_menu_open, buddy_picker_open, has_open_overlay)` (`#666`).
+    pub fn sim_overlay_state(&self, cx: &App) -> (bool, bool, bool) {
+        (
+            self.sidebar_context_menu.is_some(),
+            self.buddy_picker.is_some(),
+            self.has_open_overlay(cx),
+        )
+    }
+
+    /// Calls `macos_window::ensure_window_first_responder(window)` against the live headless window (`#666`).
+    pub fn sim_ensure_window_first_responder(&self, window: &Window) -> bool {
+        macos_window::ensure_window_first_responder(window)
+    }
 }

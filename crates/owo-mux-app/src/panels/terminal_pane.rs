@@ -486,6 +486,12 @@ impl TerminalPane {
         self.snapshot_dirty = true;
     }
 
+    /// Clears any in-flight macOS IME / dead-key composition state.
+    pub(crate) fn clear_ime_marked_text(&mut self) {
+        self.ime_marked_text = None;
+        self.ime_selected_range_utf16 = None;
+    }
+
     /// Resets snapshot, viewport size, scroll remainder, and selection when rebinding or respawning a session.
     pub(crate) fn reset_for_session_change(&mut self) {
         self.cached_snapshot = None;
@@ -494,8 +500,7 @@ impl TerminalPane {
         self.scroll.reset();
         self.hovered_link = None;
         self.drag_autoscroll = None;
-        self.ime_marked_text = None;
-        self.ime_selected_range_utf16 = None;
+        self.clear_ime_marked_text();
     }
 
     /// Returns `true` while an active macOS IME / dead-key / press-and-hold composition owns keystrokes.
