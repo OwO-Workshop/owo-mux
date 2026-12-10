@@ -9,6 +9,8 @@ use crate::theme::{ThemeColors, format_hex_rgb_color, parse_hex_rgb_color};
 
 /// Number of standard ANSI colors (0..=15) in a terminal palette.
 pub const ANSI_PALETTE_LEN: usize = 16;
+/// Total number of indexed colors (0..=255) in an xterm-256 / Ghostty terminal palette.
+pub const FULL_PALETTE_LEN: usize = 256;
 /// Default monospace font family used by the terminal renderer on macOS.
 pub const DEFAULT_TERMINAL_FONT_FAMILY: &str = "Menlo";
 /// Maximum character length accepted for `TerminalSettings::font_family`.
@@ -19,6 +21,12 @@ pub const DEFAULT_TERMINAL_LINE_HEIGHT_PERCENT: u16 = 146;
 pub const MIN_TERMINAL_LINE_HEIGHT_PERCENT: u16 = 100;
 /// Maximum allowed terminal line-height percentage.
 pub const MAX_TERMINAL_LINE_HEIGHT_PERCENT: u16 = 200;
+/// Default additive pixel adjustment applied to terminal cell height (`0 px`).
+pub const DEFAULT_CELL_HEIGHT_ADJUST_PX: i16 = 0;
+/// Minimum allowed additive pixel adjustment applied to terminal cell height (`-32 px`).
+pub const MIN_CELL_HEIGHT_ADJUST_PX: i16 = -32;
+/// Maximum allowed additive pixel adjustment applied to terminal cell height (`+32 px`).
+pub const MAX_CELL_HEIGHT_ADJUST_PX: i16 = 32;
 /// Maximum number of OpenType font feature overrides stored in `TerminalSettings::font_features`.
 pub const MAX_TERMINAL_FONT_FEATURES: usize = 32;
 /// Default minimum contrast ratio in tenths (`10` = `1.0`, disabled).
@@ -55,10 +63,11 @@ pub const MAX_MOUSE_SCROLL_MULTIPLIER: u8 = 10;
 const MIN_TERMINAL_LINE_LEAD_PX: f32 = 2.0;
 
 /// Known JSON field keys accepted inside a `terminal` settings object.
-const KNOWN_TERMINAL_SETTINGS_KEYS: [&str; 28] = [
+const KNOWN_TERMINAL_SETTINGS_KEYS: [&str; 29] = [
     "font_family",
     "font_size_px",
     "line_height_percent",
+    "cell_height_adjust_px",
     "font_ligatures",
     "font_features",
     "ansi_palette_preset",
@@ -507,6 +516,17 @@ pub const fn clamp_line_height_percent(percent: u16) -> u16 {
     }
 }
 
+/// Clamps `px` into `[MIN_CELL_HEIGHT_ADJUST_PX, MAX_CELL_HEIGHT_ADJUST_PX]`.
+pub const fn clamp_cell_height_adjust_px(px: i16) -> i16 {
+    if px < MIN_CELL_HEIGHT_ADJUST_PX {
+        MIN_CELL_HEIGHT_ADJUST_PX
+    } else if px > MAX_CELL_HEIGHT_ADJUST_PX {
+        MAX_CELL_HEIGHT_ADJUST_PX
+    } else {
+        px
+    }
+}
+
 /// Clamps `tenths` into `[MIN_MINIMUM_CONTRAST_TENTHS, MAX_MINIMUM_CONTRAST_TENTHS]` (`1.0..=21.0`).
 pub const fn clamp_minimum_contrast_tenths(tenths: u16) -> u16 {
     if tenths < MIN_MINIMUM_CONTRAST_TENTHS {
@@ -669,6 +689,8 @@ pub struct TerminalSettings {
     pub font_size_px: u8,
     /// Line height as a percentage of `font_size_px` (`100..=200`, default `146`).
     pub line_height_percent: u16,
+    /// Additive pixel adjustment applied to cell height (`-32..=32`, default `0`, preserved across zoom).
+    pub cell_height_adjust_px: i16,
     /// Enables programming font ligatures (`false` by default to keep the ASCII glyph fast-path active).
     pub font_ligatures: bool,
     /// Explicit OpenType feature overrides (`(4-char tag, value)`), bounded to `MAX_TERMINAL_FONT_FEATURES`.
@@ -677,6 +699,8 @@ pub struct TerminalSettings {
     pub ansi_palette_preset: TerminalPalettePreset,
     /// Optional per-index (`0..=15`) `#RRGGBB` overrides layered on top of `ansi_palette_preset`.
     pub ansi_palette_overrides: [Option<u32>; ANSI_PALETTE_LEN],
+    /// Optional per-index (`16..=255`) `#RRGGBB` overrides layered on top of the 256-color palette.
+    pub extended_palette_overrides: BTreeMap<u8, u32>,
     /// Optional `#RRGGBB` terminal canvas background override.
     pub background_color: Option<u32>,
     /// Optional `#RRGGBB` default terminal foreground override.
@@ -727,10 +751,12 @@ impl Default for TerminalSettings {
             font_family: DEFAULT_TERMINAL_FONT_FAMILY.to_string(),
             font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
             line_height_percent: DEFAULT_TERMINAL_LINE_HEIGHT_PERCENT,
+            cell_height_adjust_px: DEFAULT_CELL_HEIGHT_ADJUST_PX,
             font_ligatures: false,
             font_features: Vec::new(),
             ansi_palette_preset: TerminalPalettePreset::ThemeDefault,
             ansi_palette_overrides: [None; ANSI_PALETTE_LEN],
+            extended_palette_overrides: BTreeMap::new(),
             background_color: None,
             foreground_color: None,
             selection_background: None,
@@ -762,13 +788,16 @@ pub struct TerminalSettingsUpdate {
     pub font_family: Option<String>,
     pub font_size_px: Option<u8>,
     pub line_height_percent: Option<u16>,
+    pub cell_height_adjust_px: Option<i16>,
     pub font_ligatures: Option<bool>,
     pub font_features: Option<Vec<(String, u32)>>,
     pub ansi_palette_preset: Option<TerminalPalettePreset>,
-    /// When `true`, clears all 16 `ansi_palette_overrides` before applying slot-level updates below.
+    /// When `true`, clears all `0..=255` palette overrides before applying slot-level updates below.
     pub clear_ansi_palette_overrides: bool,
-    /// Per-slot updates (`None` = unchanged, `Some(None)` = clear slot, `Some(Some(rgb))` = set slot).
+    /// Per-slot updates for `0..=15` (`None` = unchanged, `Some(None)` = clear slot, `Some(Some(rgb))` = set slot).
     pub ansi_palette_overrides: [Option<Option<u32>>; ANSI_PALETTE_LEN],
+    /// Per-slot updates for `16..=255` (`None` = clear slot, `Some(rgb)` = set slot).
+    pub extended_palette_overrides: BTreeMap<u8, Option<u32>>,
     pub background_color: Option<Option<u32>>,
     pub foreground_color: Option<Option<u32>>,
     pub selection_background: Option<Option<u32>>,
@@ -798,11 +827,13 @@ impl TerminalSettingsUpdate {
         self.font_family.is_none()
             && self.font_size_px.is_none()
             && self.line_height_percent.is_none()
+            && self.cell_height_adjust_px.is_none()
             && self.font_ligatures.is_none()
             && self.font_features.is_none()
             && self.ansi_palette_preset.is_none()
             && !self.clear_ansi_palette_overrides
             && self.ansi_palette_overrides.iter().all(Option::is_none)
+            && self.extended_palette_overrides.is_empty()
             && self.background_color.is_none()
             && self.foreground_color.is_none()
             && self.selection_background.is_none()
@@ -825,6 +856,128 @@ impl TerminalSettingsUpdate {
             && self.clipboard_paste_protection.is_none()
             && self.predictive_echo.is_none()
     }
+    /// Merges every present field of `higher` on top of `self` so explicit higher-priority overrides win.
+    pub fn merge_from(&mut self, higher: &Self) {
+        if let Some(ref family) = higher.font_family {
+            self.font_family = Some(family.clone());
+        }
+        if let Some(size_px) = higher.font_size_px {
+            self.font_size_px = Some(size_px);
+        }
+        if let Some(line_height) = higher.line_height_percent {
+            self.line_height_percent = Some(line_height);
+        }
+        if let Some(adjust_px) = higher.cell_height_adjust_px {
+            self.cell_height_adjust_px = Some(adjust_px);
+        }
+        if let Some(ligatures) = higher.font_ligatures {
+            self.font_ligatures = Some(ligatures);
+        }
+        if let Some(ref features) = higher.font_features {
+            self.font_features = Some(features.clone());
+        }
+        if let Some(preset) = higher.ansi_palette_preset {
+            self.ansi_palette_preset = Some(preset);
+        }
+        if higher.clear_ansi_palette_overrides {
+            self.clear_ansi_palette_overrides = true;
+            self.ansi_palette_overrides = [None; ANSI_PALETTE_LEN];
+            self.extended_palette_overrides.clear();
+        }
+        for (dst, src) in self
+            .ansi_palette_overrides
+            .iter_mut()
+            .zip(higher.ansi_palette_overrides.iter())
+        {
+            if let Some(patch) = src {
+                *dst = Some(*patch);
+            }
+        }
+        for (&idx, &patch) in &higher.extended_palette_overrides {
+            if usize::from(idx) >= ANSI_PALETTE_LEN {
+                self.extended_palette_overrides.insert(idx, patch);
+            }
+        }
+        if let Some(bg) = higher.background_color {
+            self.background_color = Some(bg);
+        }
+        if let Some(fg) = higher.foreground_color {
+            self.foreground_color = Some(fg);
+        }
+        if let Some(sel_bg) = higher.selection_background {
+            self.selection_background = Some(sel_bg);
+        }
+        if let Some(sel_fg) = higher.selection_foreground {
+            self.selection_foreground = Some(sel_fg);
+        }
+        if let Some(bold_is_bright) = higher.bold_is_bright {
+            self.bold_is_bright = Some(bold_is_bright);
+        }
+        if let Some(contrast) = higher.minimum_contrast_tenths {
+            self.minimum_contrast_tenths = Some(contrast);
+        }
+        if let Some(style) = higher.cursor_style {
+            self.cursor_style = Some(style);
+        }
+        if let Some(blink) = higher.cursor_blink {
+            self.cursor_blink = Some(blink);
+        }
+        if let Some(opacity) = higher.cursor_opacity_percent {
+            self.cursor_opacity_percent = Some(opacity);
+        }
+        if let Some(color) = higher.cursor_color {
+            self.cursor_color = Some(color);
+        }
+        if let Some(text_color) = higher.cursor_text_color {
+            self.cursor_text_color = Some(text_color);
+        }
+        if let Some(px) = higher.padding_x_px {
+            self.padding_x_px = Some(px);
+        }
+        if let Some(py) = higher.padding_y_px {
+            self.padding_y_px = Some(py);
+        }
+        if let Some(scrollback) = higher.scrollback_limit_bytes {
+            self.scrollback_limit_bytes = Some(scrollback);
+        }
+        if let Some(mult) = higher.mouse_scroll_multiplier {
+            self.mouse_scroll_multiplier = Some(mult);
+        }
+        if let Some(copy_on_select) = higher.copy_on_select {
+            self.copy_on_select = Some(copy_on_select);
+        }
+        if let Some(option_as_alt) = higher.macos_option_as_alt {
+            self.macos_option_as_alt = Some(option_as_alt);
+        }
+        if let Some(hide_mouse) = higher.mouse_hide_while_typing {
+            self.mouse_hide_while_typing = Some(hide_mouse);
+        }
+        if let Some(policy) = higher.clipboard_write_policy {
+            self.clipboard_write_policy = Some(policy);
+        }
+        if let Some(protect) = higher.clipboard_paste_protection {
+            self.clipboard_paste_protection = Some(protect);
+        }
+        if let Some(predict) = higher.predictive_echo {
+            self.predictive_echo = Some(predict);
+        }
+    }
+}
+
+/// Composes the effective `TerminalSettings` across `Defaults < Ghostty overlay < sparse user overrides`.
+///
+/// OwO Theme (`ThemeColors`) applies underneath color overrides in `to_vt_config`, and runtime
+/// TUI OSC 10/11/12 overrides sit above in the live `TerminalBackend`.
+pub fn resolve_effective_terminal_settings(
+    ghostty_overlay: Option<&TerminalSettingsUpdate>,
+    user_overrides: &TerminalSettingsUpdate,
+) -> TerminalSettings {
+    let mut effective = TerminalSettings::default();
+    if let Some(ghostty) = ghostty_overlay {
+        effective.apply_update(ghostty);
+    }
+    effective.apply_update(user_overrides);
+    effective.sanitized()
 }
 
 /// Resolved VT-level terminal configuration pushed live to every `TerminalBackend`.
@@ -832,6 +985,8 @@ impl TerminalSettingsUpdate {
 pub struct TerminalVtConfig {
     /// Resolved 16-color ANSI palette (`preset` overlaid with `ansi_palette_overrides`).
     pub ansi_palette: [u32; ANSI_PALETTE_LEN],
+    /// Sparse per-index (`16..=255`) `#RRGGBB` overrides layered onto the 256-color palette.
+    pub extended_palette_overrides: BTreeMap<u8, u32>,
     /// Resolved default foreground color (`0xRRGGBB`).
     pub default_fg: u32,
     /// Resolved default background color (`0xRRGGBB`).
@@ -873,15 +1028,23 @@ impl TerminalSettings {
         for (dst, src) in overrides.iter_mut().zip(self.ansi_palette_overrides.iter()) {
             *dst = src.map(|rgb| rgb & 0x00FF_FFFF);
         }
+        let extended_palette_overrides = self
+            .extended_palette_overrides
+            .iter()
+            .filter(|&(&idx, _)| usize::from(idx) >= ANSI_PALETTE_LEN)
+            .map(|(&idx, &rgb)| (idx, rgb & 0x00FF_FFFF))
+            .collect();
         Self {
             font_family: validate_font_family(&self.font_family)
                 .unwrap_or_else(|_| DEFAULT_TERMINAL_FONT_FAMILY.to_string()),
             font_size_px: clamp_terminal_font_size_px(self.font_size_px),
             line_height_percent: clamp_line_height_percent(self.line_height_percent),
+            cell_height_adjust_px: clamp_cell_height_adjust_px(self.cell_height_adjust_px),
             font_ligatures: self.font_ligatures,
             font_features: sanitize_font_features(&self.font_features),
             ansi_palette_preset: self.ansi_palette_preset,
             ansi_palette_overrides: overrides,
+            extended_palette_overrides,
             background_color: self.background_color.map(|rgb| rgb & 0x00FF_FFFF),
             foreground_color: self.foreground_color.map(|rgb| rgb & 0x00FF_FFFF),
             selection_background: self.selection_background.map(|rgb| rgb & 0x00FF_FFFF),
@@ -906,11 +1069,112 @@ impl TerminalSettings {
         }
     }
 
-    /// Computes the rendered terminal row height in logical pixels from `font_size_px` and `line_height_percent`.
+    /// Computes the rendered terminal row height in logical pixels from `font_size_px`, `line_height_percent`, and `cell_height_adjust_px`.
     pub fn effective_line_height_px(&self) -> f32 {
         let font = f32::from(clamp_terminal_font_size_px(self.font_size_px));
         let pct = f32::from(clamp_line_height_percent(self.line_height_percent)) / 100.0;
-        (font * pct).round().max(font + MIN_TERMINAL_LINE_LEAD_PX)
+        let adjust_px = f32::from(clamp_cell_height_adjust_px(self.cell_height_adjust_px));
+        ((font * pct).round() + adjust_px).max(font + MIN_TERMINAL_LINE_LEAD_PX)
+    }
+
+    /// Returns a sparse `TerminalSettingsUpdate` containing only fields that differ from `TerminalSettings::default()`.
+    pub fn diff_from_defaults(&self) -> TerminalSettingsUpdate {
+        let clean = self.sanitized();
+        let def = Self::default();
+        let mut diff = TerminalSettingsUpdate::default();
+        if clean.font_family != def.font_family {
+            diff.font_family = Some(clean.font_family);
+        }
+        if clean.font_size_px != def.font_size_px {
+            diff.font_size_px = Some(clean.font_size_px);
+        }
+        if clean.line_height_percent != def.line_height_percent {
+            diff.line_height_percent = Some(clean.line_height_percent);
+        }
+        if clean.cell_height_adjust_px != def.cell_height_adjust_px {
+            diff.cell_height_adjust_px = Some(clean.cell_height_adjust_px);
+        }
+        if clean.font_ligatures != def.font_ligatures {
+            diff.font_ligatures = Some(clean.font_ligatures);
+        }
+        if clean.font_features != def.font_features {
+            diff.font_features = Some(clean.font_features);
+        }
+        if clean.ansi_palette_preset != def.ansi_palette_preset {
+            diff.ansi_palette_preset = Some(clean.ansi_palette_preset);
+        }
+        for (idx, color) in clean.ansi_palette_overrides.into_iter().enumerate() {
+            if color != def.ansi_palette_overrides[idx] {
+                diff.ansi_palette_overrides[idx] = Some(color);
+            }
+        }
+        for (idx, rgb) in clean.extended_palette_overrides {
+            diff.extended_palette_overrides.insert(idx, Some(rgb));
+        }
+        if clean.background_color != def.background_color {
+            diff.background_color = Some(clean.background_color);
+        }
+        if clean.foreground_color != def.foreground_color {
+            diff.foreground_color = Some(clean.foreground_color);
+        }
+        if clean.selection_background != def.selection_background {
+            diff.selection_background = Some(clean.selection_background);
+        }
+        if clean.selection_foreground != def.selection_foreground {
+            diff.selection_foreground = Some(clean.selection_foreground);
+        }
+        if clean.bold_is_bright != def.bold_is_bright {
+            diff.bold_is_bright = Some(clean.bold_is_bright);
+        }
+        if clean.minimum_contrast_tenths != def.minimum_contrast_tenths {
+            diff.minimum_contrast_tenths = Some(clean.minimum_contrast_tenths);
+        }
+        if clean.cursor_style != def.cursor_style {
+            diff.cursor_style = Some(clean.cursor_style);
+        }
+        if clean.cursor_blink != def.cursor_blink {
+            diff.cursor_blink = Some(clean.cursor_blink);
+        }
+        if clean.cursor_opacity_percent != def.cursor_opacity_percent {
+            diff.cursor_opacity_percent = Some(clean.cursor_opacity_percent);
+        }
+        if clean.cursor_color != def.cursor_color {
+            diff.cursor_color = Some(clean.cursor_color);
+        }
+        if clean.cursor_text_color != def.cursor_text_color {
+            diff.cursor_text_color = Some(clean.cursor_text_color);
+        }
+        if clean.padding_x_px != def.padding_x_px {
+            diff.padding_x_px = Some(clean.padding_x_px);
+        }
+        if clean.padding_y_px != def.padding_y_px {
+            diff.padding_y_px = Some(clean.padding_y_px);
+        }
+        if clean.scrollback_limit_bytes != def.scrollback_limit_bytes {
+            diff.scrollback_limit_bytes = Some(clean.scrollback_limit_bytes);
+        }
+        if clean.mouse_scroll_multiplier != def.mouse_scroll_multiplier {
+            diff.mouse_scroll_multiplier = Some(clean.mouse_scroll_multiplier);
+        }
+        if clean.copy_on_select != def.copy_on_select {
+            diff.copy_on_select = Some(clean.copy_on_select);
+        }
+        if clean.macos_option_as_alt != def.macos_option_as_alt {
+            diff.macos_option_as_alt = Some(clean.macos_option_as_alt);
+        }
+        if clean.mouse_hide_while_typing != def.mouse_hide_while_typing {
+            diff.mouse_hide_while_typing = Some(clean.mouse_hide_while_typing);
+        }
+        if clean.clipboard_write_policy != def.clipboard_write_policy {
+            diff.clipboard_write_policy = Some(clean.clipboard_write_policy);
+        }
+        if clean.clipboard_paste_protection != def.clipboard_paste_protection {
+            diff.clipboard_paste_protection = Some(clean.clipboard_paste_protection);
+        }
+        if clean.predictive_echo != def.predictive_echo {
+            diff.predictive_echo = Some(clean.predictive_echo);
+        }
+        diff
     }
 
     /// Applies every present field of `update` in place with strict range clamping and sanitization (`PROG-064`).
@@ -926,6 +1190,9 @@ impl TerminalSettings {
         if let Some(line_height) = update.line_height_percent {
             self.line_height_percent = clamp_line_height_percent(line_height);
         }
+        if let Some(adjust_px) = update.cell_height_adjust_px {
+            self.cell_height_adjust_px = clamp_cell_height_adjust_px(adjust_px);
+        }
         if let Some(ligatures) = update.font_ligatures {
             self.font_ligatures = ligatures;
         }
@@ -937,6 +1204,7 @@ impl TerminalSettings {
         }
         if update.clear_ansi_palette_overrides {
             self.ansi_palette_overrides = [None; ANSI_PALETTE_LEN];
+            self.extended_palette_overrides.clear();
         }
         for (slot, patch) in self
             .ansi_palette_overrides
@@ -945,6 +1213,19 @@ impl TerminalSettings {
         {
             if let Some(next_value) = patch {
                 *slot = next_value.map(|rgb| rgb & 0x00FF_FFFF);
+            }
+        }
+        for (&idx, &patch) in &update.extended_palette_overrides {
+            if usize::from(idx) >= ANSI_PALETTE_LEN {
+                match patch {
+                    Some(rgb) => {
+                        self.extended_palette_overrides
+                            .insert(idx, rgb & 0x00FF_FFFF);
+                    }
+                    None => {
+                        self.extended_palette_overrides.remove(&idx);
+                    }
+                }
             }
         }
         if let Some(bg) = update.background_color {
@@ -1064,8 +1345,16 @@ impl TerminalSettings {
             .or(base_sel_fg);
         let is_light = is_rgb_light(default_bg);
 
+        let extended_palette_overrides = self
+            .extended_palette_overrides
+            .iter()
+            .filter(|&(&idx, _)| usize::from(idx) >= ANSI_PALETTE_LEN)
+            .map(|(&idx, &rgb)| (idx, rgb & 0x00FF_FFFF))
+            .collect();
+
         TerminalVtConfig {
             ansi_palette,
+            extended_palette_overrides,
             default_fg,
             default_bg,
             cursor_color,
@@ -1097,6 +1386,10 @@ pub fn terminal_settings_to_json_map(settings: &TerminalSettings) -> BTreeMap<St
         JsonValue::Integer(i64::from(clean.line_height_percent)),
     );
     obj.insert(
+        "cell_height_adjust_px".into(),
+        JsonValue::Integer(i64::from(clean.cell_height_adjust_px)),
+    );
+    obj.insert(
         "font_ligatures".into(),
         JsonValue::Bool(clean.font_ligatures),
     );
@@ -1122,6 +1415,12 @@ pub fn terminal_settings_to_json_map(settings: &TerminalSettings) -> BTreeMap<St
                 JsonValue::String(format_hex_rgb_color(*rgb)),
             );
         }
+    }
+    for (&idx, &rgb) in &clean.extended_palette_overrides {
+        overrides_map.insert(
+            idx.to_string(),
+            JsonValue::String(format_hex_rgb_color(rgb)),
+        );
     }
     obj.insert(
         "ansi_palette_overrides".into(),
@@ -1318,6 +1617,22 @@ pub fn parse_terminal_settings_update_json_map(
                     i64::from(MAX_TERMINAL_LINE_HEIGHT_PERCENT),
                 )?;
                 update.line_height_percent = Some(raw as u16);
+            }
+        }
+    }
+    if let Some(val) = obj.get("cell_height_adjust_px") {
+        match val {
+            JsonValue::Null => {
+                update.cell_height_adjust_px = Some(DEFAULT_CELL_HEIGHT_ADJUST_PX);
+            }
+            _ => {
+                let raw = parse_clamped_i64(
+                    val,
+                    "terminal.cell_height_adjust_px",
+                    i64::from(MIN_CELL_HEIGHT_ADJUST_PX),
+                    i64::from(MAX_CELL_HEIGHT_ADJUST_PX),
+                )?;
+                update.cell_height_adjust_px = Some(raw as i16);
             }
         }
     }
@@ -1687,7 +2002,7 @@ fn parse_font_features_json(
     Ok(sanitize_font_features(&parsed))
 }
 
-/// Parses `terminal.ansi_palette_overrides` from `null`, a sparse `"0".."15"` object, or a 16-element array.
+/// Parses `terminal.ansi_palette_overrides` from `null`, a sparse `"0".."255"` object, or a 16-element array.
 fn parse_ansi_palette_overrides_json(
     val: &JsonValue,
     update: &mut TerminalSettingsUpdate,
@@ -1696,25 +2011,30 @@ fn parse_ansi_palette_overrides_json(
         JsonValue::Null => {
             update.clear_ansi_palette_overrides = true;
             update.ansi_palette_overrides = [None; ANSI_PALETTE_LEN];
+            update.extended_palette_overrides.clear();
             Ok(())
         }
         JsonValue::Object(map) => {
             for (raw_idx, entry_val) in map {
                 let idx = raw_idx.parse::<usize>().map_err(|_| {
                     SettingsPersistenceError::Parse(format!(
-                        "invalid ANSI palette index `{raw_idx}` (expected 0..=15)"
+                        "invalid palette index `{raw_idx}` (expected 0..=255)"
                     ))
                 })?;
-                if idx >= ANSI_PALETTE_LEN {
+                if idx >= FULL_PALETTE_LEN {
                     return Err(SettingsPersistenceError::Parse(format!(
-                        "ANSI palette index `{idx}` out of range (expected 0..=15)"
+                        "palette index `{idx}` out of range (expected 0..=255)"
                     )));
                 }
                 let color = parse_nullable_hex_json(
                     entry_val,
                     &format!("terminal.ansi_palette_overrides.{idx}"),
                 )?;
-                update.ansi_palette_overrides[idx] = Some(color);
+                if idx < ANSI_PALETTE_LEN {
+                    update.ansi_palette_overrides[idx] = Some(color);
+                } else {
+                    update.extended_palette_overrides.insert(idx as u8, color);
+                }
             }
             Ok(())
         }
@@ -1725,6 +2045,7 @@ fn parse_ansi_palette_overrides_json(
                 )));
             }
             update.clear_ansi_palette_overrides = true;
+            update.extended_palette_overrides.clear();
             for (idx, entry_val) in items.iter().enumerate() {
                 let color = parse_nullable_hex_json(
                     entry_val,

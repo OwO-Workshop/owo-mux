@@ -1024,9 +1024,23 @@ fn ctl_terminal_settings_themes_ghostty_import_and_settings_tab_round_trip_over_
     let symlink_res = client.execute_ctl(ControlCommand::ImportGhosttyConfig {
         path: Some(symlink_path.display().to_string()),
         content: None,
+        dry_run: true,
+    })?;
+    assert_eq!(
+        symlink_res.get("applied").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let dir_symlink_path = dir.path().join("ghostty-dir-link");
+    symlink(dir.path(), &dir_symlink_path)?;
+    let dir_symlink_res = client.execute_ctl(ControlCommand::ImportGhosttyConfig {
+        path: Some(dir_symlink_path.display().to_string()),
+        content: None,
         dry_run: false,
     });
-    assert!(matches!(symlink_res, Err(ControlError::ExecutionFailed(_))));
+    assert!(matches!(
+        dir_symlink_res,
+        Err(ControlError::ExecutionFailed(_))
+    ));
 
     let nav = client.execute_ctl(ControlCommand::NavigateUi {
         target: UiNavigationTarget::Settings {

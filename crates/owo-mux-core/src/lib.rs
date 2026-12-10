@@ -248,8 +248,9 @@ pub use file_logger::{
 };
 pub use ghostty_config::{
     DEFAULT_GHOSTTY_MACOS_RELATIVE_PATH, DEFAULT_GHOSTTY_XDG_RELATIVE_PATH, GhosttyConfigError,
-    GhosttyImportReport, MAX_GHOSTTY_CONFIG_BYTES, default_ghostty_config_paths,
-    load_ghostty_config_file, parse_ghostty_config,
+    GhosttyConfigSnapshot, GhosttyImportReport, MAX_GHOSTTY_CONFIG_BYTES, MAX_INCLUDE_DEPTH,
+    MAX_INCLUDED_FILES, default_ghostty_config_paths, discover_default_ghostty_config_path,
+    load_ghostty_config_file, load_ghostty_config_snapshot, parse_ghostty_config,
 };
 pub use host_config::{
     DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_LOCAL_HOST_ID, DEFAULT_LOCAL_HOST_LABEL,
@@ -530,21 +531,24 @@ pub use terminal_bridge::{
     take_next_sequence, truncate_subtitle_utf8, unpack_wire_frame, validate_hello_response_frame,
 };
 pub use terminal_settings::{
-    ANSI_PALETTE_LEN, DEFAULT_CURSOR_OPACITY_PERCENT, DEFAULT_MINIMUM_CONTRAST_TENTHS,
-    DEFAULT_MOUSE_SCROLL_MULTIPLIER, DEFAULT_SCROLLBACK_LIMIT_BYTES, DEFAULT_TERMINAL_FONT_FAMILY,
+    ANSI_PALETTE_LEN, DEFAULT_CELL_HEIGHT_ADJUST_PX, DEFAULT_CURSOR_OPACITY_PERCENT,
+    DEFAULT_MINIMUM_CONTRAST_TENTHS, DEFAULT_MOUSE_SCROLL_MULTIPLIER,
+    DEFAULT_SCROLLBACK_LIMIT_BYTES, DEFAULT_TERMINAL_FONT_FAMILY,
     DEFAULT_TERMINAL_LINE_HEIGHT_PERCENT, DEFAULT_TERMINAL_PADDING_X_PX,
-    DEFAULT_TERMINAL_PADDING_Y_PX, MAX_CURSOR_OPACITY_PERCENT, MAX_MINIMUM_CONTRAST_TENTHS,
-    MAX_MOUSE_SCROLL_MULTIPLIER, MAX_SCROLLBACK_LIMIT_BYTES, MAX_TERMINAL_FONT_FAMILY_CHARS,
-    MAX_TERMINAL_FONT_FEATURES, MAX_TERMINAL_LINE_HEIGHT_PERCENT, MAX_TERMINAL_PADDING_PX,
+    DEFAULT_TERMINAL_PADDING_Y_PX, FULL_PALETTE_LEN, MAX_CELL_HEIGHT_ADJUST_PX,
+    MAX_CURSOR_OPACITY_PERCENT, MAX_MINIMUM_CONTRAST_TENTHS, MAX_MOUSE_SCROLL_MULTIPLIER,
+    MAX_SCROLLBACK_LIMIT_BYTES, MAX_TERMINAL_FONT_FAMILY_CHARS, MAX_TERMINAL_FONT_FEATURES,
+    MAX_TERMINAL_LINE_HEIGHT_PERCENT, MAX_TERMINAL_PADDING_PX, MIN_CELL_HEIGHT_ADJUST_PX,
     MIN_CURSOR_OPACITY_PERCENT, MIN_MINIMUM_CONTRAST_TENTHS, MIN_MOUSE_SCROLL_MULTIPLIER,
     MIN_TERMINAL_LINE_HEIGHT_PERCENT, MIN_TERMINAL_PADDING_PX, SettingsTab,
     TerminalClipboardWritePolicy, TerminalCursorStyle, TerminalPalettePreset, TerminalPaletteSpec,
-    TerminalSettings, TerminalSettingsUpdate, TerminalVtConfig, clamp_cursor_opacity_percent,
-    clamp_line_height_percent, clamp_minimum_contrast_tenths, clamp_mouse_scroll_multiplier,
-    clamp_scrollback_limit_bytes, clamp_terminal_padding_px, is_rgb_light,
-    is_valid_opentype_feature_tag, parse_font_feature_spec, parse_terminal_settings_json_map,
-    parse_terminal_settings_update_json_map, sanitize_font_features,
-    terminal_palette_preset_to_json, terminal_settings_to_json_map, validate_font_family,
+    TerminalSettings, TerminalSettingsUpdate, TerminalVtConfig, clamp_cell_height_adjust_px,
+    clamp_cursor_opacity_percent, clamp_line_height_percent, clamp_minimum_contrast_tenths,
+    clamp_mouse_scroll_multiplier, clamp_scrollback_limit_bytes, clamp_terminal_padding_px,
+    is_rgb_light, is_valid_opentype_feature_tag, parse_font_feature_spec,
+    parse_terminal_settings_json_map, parse_terminal_settings_update_json_map,
+    resolve_effective_terminal_settings, sanitize_font_features, terminal_palette_preset_to_json,
+    terminal_settings_to_json_map, validate_font_family,
 };
 pub use theme::{
     ThemeColors, ThemeOverrides, ThemePreset, format_hex_rgb_color, load_embedded_shared_themes,

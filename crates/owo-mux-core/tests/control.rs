@@ -6131,27 +6131,35 @@ fn mcp_import_ghostty_config_content_path_dry_run_and_symlink_rejection() -> Tes
         let symlink_resp = call_mcp(
             &mut server,
             &format!(
-                r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"import_ghostty_config","arguments":{{"path":{link_json}}}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"import_ghostty_config","arguments":{{"path":{link_json},"dry_run":true}}}}}}"#
             ),
         )?;
-        assert_eq!(
+        assert_ne!(
             symlink_resp
                 .get("result")
                 .and_then(|r| r.get("isError"))
                 .and_then(JsonValue::as_bool),
-            Some(true)
+            Some(true),
+            "symlinked Ghostty regular file must be accepted read-only: {symlink_resp:?}"
         );
-        let err_text = symlink_resp
-            .get("result")
-            .and_then(|r| r.get("content"))
-            .and_then(JsonValue::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|item| item.get("text"))
-            .and_then(JsonValue::as_str)
-            .ok_or("missing symlink error text")?;
-        assert!(
-            err_text.contains("symlink"),
-            "expected symlink rejection message, got: {err_text}"
+
+        let dir_link_path = fixture.path().join("dir-link");
+        std::os::unix::fs::symlink(fixture.path(), &dir_link_path)?;
+        let dir_link_json =
+            JsonValue::String(dir_link_path.display().to_string()).to_json_string();
+        let dir_link_resp = call_mcp(
+            &mut server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{{"name":"import_ghostty_config","arguments":{{"path":{dir_link_json}}}}}}}"#
+            ),
+        )?;
+        assert_eq!(
+            dir_link_resp
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(true),
+            "symlink to non-regular file must fail closed"
         );
     }
 

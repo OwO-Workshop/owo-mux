@@ -218,6 +218,7 @@ impl CockpitShell {
             sim_epoch_ms,
             artifact_temp_dir,
         } = prepared;
+        let sim_user_terminal_overrides = app_settings.terminal.diff_from_defaults();
         let main_window_id = macos_window::cg_window_id_from_window(window);
 
         let focus_handle = cx.focus_handle();
@@ -405,6 +406,10 @@ impl CockpitShell {
             ecosystem_badges: Vec::new(),
             last_owod_live_state: None,
             _config_watcher: None,
+            ghostty_config: ambient_theme::GhosttyConfigOverlayState {
+                user_overrides: sim_user_terminal_overrides,
+                ..ambient_theme::GhosttyConfigOverlayState::default()
+            },
             helper_session_ids: Arc::new(Mutex::new(HashSet::new())),
             stage_rect_hub: sim_stage_rect_hub,
             _stage_workspace_observer: None,

@@ -385,18 +385,14 @@ pub fn resolve_terminal_surface_palette(
     }
 }
 
-/// Resolves the effective terminal surface palette layering explicit `TerminalRenderConfig` color overrides.
+/// Resolves the effective terminal surface palette using `snapshot_palette` from the live `TerminalBackend`
+/// as the single source of truth so runtime TUI OSC 10/11/12 overrides are never clobbered at paint time.
 pub fn resolve_terminal_surface_palette_with_config(
     snapshot_palette: TerminalPalette,
     theme_colors: ThemeColors,
-    render_config: &TerminalRenderConfig,
+    _render_config: &TerminalRenderConfig,
 ) -> TerminalPalette {
-    let base = resolve_terminal_surface_palette(snapshot_palette, theme_colors);
-    TerminalPalette {
-        default_fg: render_config.foreground_override.unwrap_or(base.default_fg),
-        default_bg: render_config.background_override.unwrap_or(base.default_bg),
-        cursor: render_config.cursor_color.or(base.cursor),
-    }
+    resolve_terminal_surface_palette(snapshot_palette, theme_colors)
 }
 
 /// Adjusts an explicit ANSI foreground `fg` so bright dark-theme ANSI colors meet WCAG AA (`>= 4.5:1`) on light terminal surfaces.
@@ -5916,7 +5912,10 @@ mod tests {
             }],
             graphemes: Vec::new(),
             cursor: TerminalCursor::new(1, 0, true),
-            palette: TerminalPalette::default(),
+            palette: TerminalPalette {
+                cursor: Some(TerminalRgb::from_u32(0xFFAA00)),
+                ..TerminalPalette::default()
+            },
             scrollback: Default::default(),
         };
         let mut cache = ShapedRowCache::<MockShapedLine>::default();

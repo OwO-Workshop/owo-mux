@@ -131,7 +131,9 @@ use crate::artifact_snapshot::{
 };
 use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
 use crate::clipboard_writer::ClipboardWriter;
-use crate::config_watcher::{ConfigDirWatcher, ConfigReloadEvent};
+use crate::config_watcher::{
+    ConfigDirWatcher, ConfigReloadEvent, GHOSTTY_CONFIG_RELOAD_KEY, GhosttyConfigWatcher,
+};
 use crate::control_socket::{self, PtySessionPidProvider, UnixControlListener};
 use crate::file_drop::{
     cleanup_materialized_drop_paths, default_drop_cache_dir, format_staging_status_banner,
@@ -836,6 +838,8 @@ pub struct CockpitShell {
     last_owod_live_state: Option<MuxLiveStateSnapshot>,
     /// Owned Pillar 1 `QOS_CLASS_UTILITY` `kqueue` (`EVFILT_VNODE`) watcher on `~/.config/owo/`.
     _config_watcher: Option<ConfigDirWatcher>,
+    /// Live in-memory Ghostty config overlay, sparse user overrides, and `kqueue` watcher.
+    ghostty_config: ambient_theme::GhosttyConfigOverlayState,
     /// Shared set of active OwO Helper `SessionId`s read by `control.sock` `LOCAL_PEERPID` ancestry verification.
     helper_session_ids: Arc<Mutex<HashSet<SessionId>>>,
     /// Shared zero-polling stage-rect pub/sub hub backing `stage-rect` and `watch-stage`.
@@ -1673,59 +1677,6 @@ impl CockpitShell {
         let mut changed = false;
         for ev in events {
             changed |= self.apply_config_reload_event(&ev, cx);
-        }
-        changed
-    }
-
-    /// Applies one non-echo `owo.toml` or `mux.toml` reload event on the UI thread.
-    fn apply_config_reload_event(
-        &mut self,
-        event: &ConfigReloadEvent,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.sim_mode {
-            return false;
-        }
-        let mut changed = false;
-        if (event.file == OWO_SHARED_CONFIG_FILE_NAME || event.file == MUX_CONFIG_FILE_NAME)
-            && let Some(config_dir) = default_owo_config_dir()
-        {
-            let (preset, err) = load_theme_preset_from_config_dir(&config_dir);
-            if let Some(err) = err {
-                eprintln!(
-                    "owo-mux: config hot-reload theme parse warning ({}): {err}",
-                    event.file
-                );
-            }
-            if let Some(next_preset) = preset
-                && next_preset != self.theme_preset
-            {
-                changed |= self.apply_theme_update(Some(next_preset), None, None, cx);
-            }
-        }
-        if event.file == MUX_CONFIG_FILE_NAME {
-            self.reload_configured_apps(cx);
-            match TerminalBridgeConfig::load_default() {
-                Ok(bridge_cfg) if bridge_cfg.enabled != self.terminal_bridge.is_some() => {
-                    self.terminal_bridge = TerminalBridgeController::start_if_enabled(bridge_cfg);
-                    self.sync_terminal_bridge(self.elapsed_ms());
-                    changed = true;
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    eprintln!("owo-mux: config hot-reload terminal_bridge warning: {err}");
-                }
-            }
-            if let Some(config_path) = self.host_config_path.clone() {
-                match OwoMuxConfig::load_from_path(&config_path) {
-                    Ok(parsed) => {
-                        changed |= self.reconcile_remote_hosts_from_config(parsed.hosts, cx);
-                    }
-                    Err(err) => {
-                        eprintln!("owo-mux: config hot-reload hosts warning: {err}");
-                    }
-                }
-            }
         }
         changed
     }
