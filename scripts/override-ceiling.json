@@ -5,7 +5,7 @@
     "crates/owo-mux-app/src/macos_window.rs"
   ],
   "ghostty_backend_path": "crates/owo-mux-app/src/ghostty_backend.rs",
-  "max_ghostty_backend_unsafe": 1,
+  "max_ghostty_backend_unsafe": 0,
   "cockpit_shell_paths": [
     "crates/owo-mux-app/src/cockpit_shell.rs",
     "crates/owo-mux-app/src/cockpit_shell/mod.rs"

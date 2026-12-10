@@ -13,9 +13,9 @@ use std::sync::Arc;
 use owo_mux_core::{
     BellPlayer, CoreError, EchoLatencySummary, HostId, PowerAssertion, PowerAssertionHandle,
     PowerEnvironment, SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent,
-    SessionProcessLiveness, SessionSpawnConfig, TerminalBackend, TerminalEvent, TerminalMouseEvent,
-    TerminalMouseSurface, TerminalScroll, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot,
-    TerminalVtConfig, ToastKind,
+    SessionProcessLiveness, SessionSpawnConfig, TerminalBackend, TerminalEvent, TerminalKeyEvent,
+    TerminalMouseEvent, TerminalMouseSurface, TerminalScroll, TerminalScrollbackPoint,
+    TerminalSize, TerminalSnapshot, TerminalVtConfig, ToastKind,
 };
 #[cfg(any(test, feature = "sim-harness"))]
 use owo_mux_core::{SimBellPlayer, SimPowerAssertion, SimSessionBackend, SimTerminalBackend};
@@ -585,6 +585,42 @@ impl TerminalBackend for AppTerminalBackend {
         }
     }
 
+    fn kitty_keyboard_flags(&self) -> Result<u8, CoreError> {
+        match self {
+            Self::Live(backend) => backend.kitty_keyboard_flags(),
+            #[cfg(any(test, feature = "sim-harness"))]
+            Self::Sim(backend) => backend.kitty_keyboard_flags(),
+        }
+    }
+
+    fn encode_key_event(
+        &mut self,
+        event: &TerminalKeyEvent,
+        option_as_alt: bool,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        match self {
+            Self::Live(backend) => backend.encode_key_event(event, option_as_alt),
+            #[cfg(any(test, feature = "sim-harness"))]
+            Self::Sim(backend) => backend.encode_key_event(event, option_as_alt),
+        }
+    }
+
+    fn encode_paste(&self, text: &str) -> Result<Vec<u8>, CoreError> {
+        match self {
+            Self::Live(backend) => backend.encode_paste(text),
+            #[cfg(any(test, feature = "sim-harness"))]
+            Self::Sim(backend) => backend.encode_paste(text),
+        }
+    }
+
+    fn encode_focus_event(&self, focused: bool) -> Result<Option<Vec<u8>>, CoreError> {
+        match self {
+            Self::Live(backend) => backend.encode_focus_event(focused),
+            #[cfg(any(test, feature = "sim-harness"))]
+            Self::Sim(backend) => backend.encode_focus_event(focused),
+        }
+    }
+
     fn visible_text(&mut self) -> Result<String, CoreError> {
         match self {
             Self::Live(backend) => backend.visible_text(),
@@ -785,6 +821,26 @@ mod tests {
         let mut terminal = AppTerminalBackend::new_sim(size)?;
         terminal.feed_bytes(b"hello sim terminal")?;
         assert_eq!(terminal.visible_text()?, "hello sim terminal");
+
+        // Forwarded #622 TerminalBackend input methods on AppTerminalBackend.
+        assert_eq!(terminal.kitty_keyboard_flags()?, 0);
+        terminal.feed_bytes(b"\x1b[>1u\x1b[?2004h\x1b[?1004h")?;
+        assert_eq!(terminal.kitty_keyboard_flags()?, 1);
+        let enter = owo_mux_core::TerminalKeyEvent::from_input(owo_mux_core::TerminalKeyInput {
+            key: "enter".to_string(),
+            key_char: None,
+            modifiers: owo_mux_core::KeyModifiers {
+                shift: true,
+                ..owo_mux_core::KeyModifiers::default()
+            },
+        });
+        assert_eq!(
+            terminal.encode_key_event(&enter, false)?,
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        assert_eq!(terminal.encode_paste("hi")?, b"\x1b[200~hi\x1b[201~");
+        assert_eq!(terminal.encode_focus_event(true)?, Some(b"\x1b[I".to_vec()));
+        assert_eq!(terminal.encode_focus_event(false)?, Some(b"\x1b[O".to_vec()));
 
         let expected_env = PowerEnvironment {
             source: PowerSource::Ac,
