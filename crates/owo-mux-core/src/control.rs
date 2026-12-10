@@ -3848,15 +3848,7 @@ impl ControlCommand {
                 };
                 let indicator = match args.get("indicator") {
                     None | Some(JsonValue::Null) => None,
-                    Some(JsonValue::String(raw)) => {
-                        let parsed = parse_session_indicator(raw).map_err(|err| {
-                            ControlError::InvalidParams {
-                                tool: name.into(),
-                                message: err.to_string(),
-                            }
-                        })?;
-                        Some(parsed)
-                    }
+                    Some(JsonValue::String(raw)) => Some(parse_session_indicator(raw)?),
                     Some(_) => {
                         return Err(ControlError::InvalidParams {
                             tool: name.into(),
