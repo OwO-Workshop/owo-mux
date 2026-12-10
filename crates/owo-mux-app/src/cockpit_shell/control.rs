@@ -212,6 +212,8 @@ impl CockpitShell {
                 self.persist_sessions_on_quit();
                 let mut out = BTreeMap::new();
                 out.insert("quitting".into(), JsonValue::Bool(true));
+                out.insert("accepted".into(), JsonValue::Bool(true));
+                out.insert("exiting".into(), JsonValue::Bool(true));
                 let _ = reply.send(Ok(JsonValue::Object(out)));
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
@@ -802,6 +804,79 @@ impl CockpitShell {
                     ),
                     Err(err) => (Err(ControlError::Core(err)), true),
                 }
+            }
+            ControlCommand::CloseUiSurface { surface, all } => {
+                let target_ids: Vec<SessionId> = self
+                    .runtime
+                    .controller()
+                    .sessions()
+                    .iter()
+                    .filter(|session| {
+                        session.webview.as_ref().is_some_and(|target| {
+                            all || surface
+                                .as_deref()
+                                .is_some_and(|slug| target.surface.as_str() == slug)
+                        })
+                    })
+                    .map(|session| session.id)
+                    .collect();
+                let mut closed_count: u64 = 0;
+                for session_id in target_ids {
+                    if let Err(err) = self.close_session_inner(session_id, None, false, cx) {
+                        return (Err(ControlError::Core(err)), closed_count > 0);
+                    }
+                    closed_count += 1;
+                }
+                let mut hidden = false;
+                if all {
+                    let had_artifact_panel = self.artifact_panel.active_artifact().is_some();
+                    let closed_artifact_tabs = self.center_webview.close_artifact_tabs();
+                    self.artifact_panel.close();
+                    self.remote_artifact_fetch.invalidate();
+                    self.sync_artifact_hot_reload_task(cx);
+                    let had_wasm_panel = self.active_wasm_panel_id.take().is_some();
+                    if had_artifact_panel || closed_artifact_tabs || had_wasm_panel {
+                        closed_count += 1;
+                    }
+                    let secondary_windows: Vec<AnyWindowHandle> = cx
+                        .windows()
+                        .into_iter()
+                        .filter(|handle| *handle != self.window_handle)
+                        .collect();
+                    for handle in secondary_windows {
+                        if handle
+                            .update(cx, |_, window, _| window.remove_window())
+                            .is_ok()
+                        {
+                            closed_count += 1;
+                        }
+                    }
+                    // Hide the main GPUI window via native App::hide() instead of remove_window()
+                    // so lib.rs's on_window_closed hook never invokes cx.quit().
+                    if cx.windows().contains(&self.window_handle) {
+                        cx.hide();
+                        closed_count += 1;
+                        hidden = true;
+                    }
+                } else if closed_count > 0 {
+                    self.pending_terminal_focus = true;
+                }
+                let ui_changed = closed_count > 0 || hidden;
+                if ui_changed {
+                    self.notify_panels(
+                        PanelDirtyMask::SIDEBAR
+                            .union(PanelDirtyMask::TERMINAL)
+                            .union(PanelDirtyMask::SHELL_CHROME),
+                        cx,
+                    );
+                }
+                let mut out = BTreeMap::new();
+                out.insert(
+                    "closed_count".into(),
+                    JsonValue::Integer(i64::try_from(closed_count).unwrap_or(i64::MAX)),
+                );
+                out.insert("hidden".into(), JsonValue::Bool(hidden));
+                (Ok(JsonValue::Object(out)), ui_changed)
             }
             ControlCommand::CloseCenterView => {
                 let had_active_view = match self.center_webview.active_view().webview_session_id() {

@@ -1964,3 +1964,283 @@ fn owod_client_degrades_cleanly_to_standalone_on_incompatible_or_malformed_negot
 
     Ok(())
 }
+
+#[test]
+fn lifecycle_capability_advertised_in_hello_and_register() -> TestResult {
+    let dir = TempDirGuard(temp_test_dir("lifecap")?);
+    let sock_path = dir.0.join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let cfg = make_test_config(
+        sock_path,
+        McpPolicy::default(),
+        dir.0.join("approvals"),
+        Arc::new(Mutex::new(Vec::new())),
+        HashSet::new(),
+    );
+    let handle = OwodClientHandle::spawn(cfg)?;
+
+    let (stream, peer) = listener.accept_verified()?;
+    let mut session = CtlServerSession::new(stream, peer);
+    let server_cfg = ServerConfig::default();
+    let snapshot = HelloSnapshot {
+        theme_preset: CtlThemePreset::OwoBrass,
+        config_rev: 1,
+    };
+    let hello = session.accept_hello(&server_cfg, "ses_0123456789abcdef".into(), snapshot)?;
+    assert!(
+        hello.capabilities.iter().any(|cap| cap == "lifecycle"),
+        "hello capabilities must advertise lifecycle: {:?}",
+        hello.capabilities
+    );
+    let mut stream = session.into_inner();
+
+    let reg_env = read_frame(&mut stream, MAX_FRAME_BYTES)?;
+    let (reg_id, reg_params) = match reg_env {
+        Envelope::Req { id, method, params } => {
+            assert_eq!(method, "register");
+            let parsed: RegisterParams = serde_json::from_value(Value::Object(params))?;
+            parsed.validate()?;
+            (id, parsed)
+        }
+        other => return Err(format!("expected register Req, got {other:?}").into()),
+    };
+    assert!(
+        reg_params.capabilities.iter().any(|cap| cap == "lifecycle"),
+        "register capabilities must advertise lifecycle: {:?}",
+        reg_params.capabilities
+    );
+
+    let reg_res = RegisterResult {
+        registered: true,
+        service_id: reg_params.service_id,
+        registry_rev: 1,
+    };
+    let Value::Object(reg_map) = serde_json::to_value(&reg_res)? else {
+        return Err("RegisterResult not object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::ResOk {
+            id: reg_id,
+            result: reg_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    drop(stream);
+    drop(handle);
+    Ok(())
+}
+
+#[test]
+fn lifecycle_close_windows_closes_surfaces_and_keeps_connection_alive() -> TestResult {
+    let dir = TempDirGuard(temp_test_dir("lifecls")?);
+    let sock_path = dir.0.join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = make_test_config(
+        sock_path,
+        McpPolicy::default(),
+        dir.0.join("approvals"),
+        Arc::clone(&recorded),
+        HashSet::new(),
+    );
+    let rec_for_dispatch = Arc::clone(&recorded);
+    cfg.dispatcher = Arc::new(move |cmd: ControlCommand| {
+        if let Ok(mut guard) = rec_for_dispatch.lock() {
+            guard.push(cmd.clone());
+        }
+        match cmd {
+            ControlCommand::CloseUiSurface {
+                surface: Some(_),
+                all: false,
+            } => {
+                let mut out = BTreeMap::new();
+                out.insert("closed_count".into(), JsonValue::Integer(1));
+                out.insert("hidden".into(), JsonValue::Bool(false));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::CloseUiSurface {
+                surface: None,
+                all: true,
+            } => {
+                let mut out = BTreeMap::new();
+                out.insert("closed_count".into(), JsonValue::Integer(3));
+                out.insert("hidden".into(), JsonValue::Bool(true));
+                Ok(JsonValue::Object(out))
+            }
+            _ => Ok(JsonValue::Object(BTreeMap::new())),
+        }
+    });
+
+    let handle = OwodClientHandle::spawn(cfg)?;
+    let (mut stream, _reg, _health) = accept_and_register(&listener)?;
+    if let Ok(mut guard) = recorded.lock() {
+        guard.clear();
+    }
+
+    // Reject invalid params fail-closed without dropping the socket.
+    for (req_id, bad_params) in [
+        (10, json!({})),
+        (11, json!({ "all": false })),
+        (12, json!({ "surface": "speak", "all": true })),
+        (13, json!({ "surface": "INVALID/SURFACE" })),
+        (14, json!({ "all": true, "extra": 1 })),
+    ] {
+        let Value::Object(map) = bad_params else {
+            return Err("expected object".into());
+        };
+        let res = send_req_and_await_res(&mut stream, req_id, "lifecycle.close_windows", map)?;
+        match res {
+            Envelope::ResErr { error, .. } => assert_eq!(error.code, ErrorCode::InvalidParams),
+            other => return Err(format!("expected InvalidParams for id {req_id}, got {other:?}").into()),
+        }
+    }
+
+    // Close specific surface.
+    let Value::Object(surface_map) = json!({ "surface": "speak" }) else {
+        return Err("expected object".into());
+    };
+    let surface_res = send_req_and_await_res(&mut stream, 20, "lifecycle.close_windows", surface_map)?;
+    match surface_res {
+        Envelope::ResOk { result, .. } => {
+            assert_eq!(result.get("closed_count").and_then(Value::as_u64), Some(1));
+            assert_eq!(result.get("hidden").and_then(Value::as_bool), Some(false));
+        }
+        other => return Err(format!("expected ResOk for surface close, got {other:?}").into()),
+    }
+
+    // Close all surfaces + hide GPUI windows while keeping process & owod.sock alive.
+    let Value::Object(all_map) = json!({ "all": true }) else {
+        return Err("expected object".into());
+    };
+    let all_res = send_req_and_await_res(&mut stream, 21, "lifecycle.close_windows", all_map)?;
+    match all_res {
+        Envelope::ResOk { result, .. } => {
+            assert_eq!(result.get("closed_count").and_then(Value::as_u64), Some(3));
+            assert_eq!(result.get("hidden").and_then(Value::as_bool), Some(true));
+        }
+        other => return Err(format!("expected ResOk for all close, got {other:?}").into()),
+    }
+
+    assert_eq!(handle.state(), OwodClientState::Connected);
+
+    // Follow-up RPC proves the owod.sock connection is still alive.
+    let prep_params = UpdatePrepareParams {
+        target_version: "0.2.0".into(),
+        force: None,
+    };
+    let Value::Object(prep_map) = serde_json::to_value(&prep_params)? else {
+        return Err("UpdatePrepareParams not object".into());
+    };
+    let prep_res = send_req_and_await_res(&mut stream, 22, "update.prepare", prep_map)?;
+    assert!(matches!(prep_res, Envelope::ResOk { .. }));
+
+    let cmds = recorded
+        .lock()
+        .map_err(|_| "recorded lock poisoned")?
+        .clone();
+    assert_eq!(
+        cmds,
+        vec![
+            ControlCommand::CloseUiSurface {
+                surface: Some("speak".into()),
+                all: false,
+            },
+            ControlCommand::CloseUiSurface {
+                surface: None,
+                all: true,
+            },
+        ]
+    );
+
+    drop(stream);
+    drop(handle);
+    Ok(())
+}
+
+#[test]
+fn lifecycle_quit_flushes_ack_before_teardown_delay_and_exit() -> TestResult {
+    let dir = TempDirGuard(temp_test_dir("lifequit")?);
+    let sock_path = dir.0.join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let quit_dispatched = Arc::new(AtomicBool::new(false));
+    let teardown_executed = Arc::new(AtomicBool::new(false));
+
+    let mut cfg = make_test_config(
+        sock_path,
+        McpPolicy::default(),
+        dir.0.join("approvals"),
+        Arc::new(Mutex::new(Vec::new())),
+        HashSet::new(),
+    );
+    let dispatched_clone = Arc::clone(&quit_dispatched);
+    let teardown_clone = Arc::clone(&teardown_executed);
+    cfg.dispatcher = Arc::new(move |cmd: ControlCommand| {
+        if cmd == ControlCommand::Quit {
+            dispatched_clone.store(true, Ordering::SeqCst);
+            // Mirror CockpitShell's 50 ms CONTROL_QUIT_FLUSH_DELAY before teardown + cx.quit().
+            let flag = Arc::clone(&teardown_clone);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                flag.store(true, Ordering::SeqCst);
+            });
+            let mut out = BTreeMap::new();
+            out.insert("quitting".into(), JsonValue::Bool(true));
+            out.insert("accepted".into(), JsonValue::Bool(true));
+            out.insert("exiting".into(), JsonValue::Bool(true));
+            return Ok(JsonValue::Object(out));
+        }
+        Ok(JsonValue::Object(BTreeMap::new()))
+    });
+
+    let handle = OwodClientHandle::spawn(cfg)?;
+    let (mut stream, _reg, _health) = accept_and_register(&listener)?;
+
+    // Reject invalid params without quitting.
+    for (req_id, bad_params) in [
+        (30, json!({ "reason": "" })),
+        (31, json!({ "deadline_ms": 100 })),
+        (32, json!({ "unknown": true })),
+    ] {
+        let Value::Object(map) = bad_params else {
+            return Err("expected object".into());
+        };
+        let res = send_req_and_await_res(&mut stream, req_id, "lifecycle.quit", map)?;
+        match res {
+            Envelope::ResErr { error, .. } => assert_eq!(error.code, ErrorCode::InvalidParams),
+            other => return Err(format!("expected InvalidParams for id {req_id}, got {other:?}").into()),
+        }
+    }
+    assert!(!quit_dispatched.load(Ordering::SeqCst));
+
+    // Valid lifecycle.quit must flush { accepted: true, exiting: true } BEFORE the 50 ms teardown fires.
+    let Value::Object(quit_map) = json!({ "reason": "fleet_update", "deadline_ms": 5000 }) else {
+        return Err("expected object".into());
+    };
+    let quit_res = send_req_and_await_res(&mut stream, 40, "lifecycle.quit", quit_map)?;
+    let teardown_at_ack = teardown_executed.load(Ordering::SeqCst);
+    match quit_res {
+        Envelope::ResOk { result, .. } => {
+            assert_eq!(result.get("accepted").and_then(Value::as_bool), Some(true));
+            assert_eq!(result.get("exiting").and_then(Value::as_bool), Some(true));
+        }
+        other => return Err(format!("expected ResOk for lifecycle.quit, got {other:?}").into()),
+    }
+    assert!(quit_dispatched.load(Ordering::SeqCst));
+    assert!(
+        !teardown_at_ack,
+        "ACK-before-exit violated: teardown ran before lifecycle.quit response frame flushed"
+    );
+
+    // After CONTROL_QUIT_FLUSH_DELAY elapses, teardown completes cleanly.
+    thread::sleep(Duration::from_millis(80));
+    assert!(teardown_executed.load(Ordering::SeqCst));
+
+    drop(stream);
+    drop(handle);
+    Ok(())
+}

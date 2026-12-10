@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -24,8 +24,8 @@ use owo_ctl::{
     StateDeltaParams, StateEntry, StatePublishParams, StateWatchParams, StateWatchResult,
     SubsystemHealth, SummaryState, ThemePreset as CtlThemePreset, ThemeSetParams,
     UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
-    UpdateReadinessParams, is_valid_approval_id, read_frame, resolve_socket_path, wait_ready,
-    write_frame,
+    UpdateReadinessParams, is_valid_approval_id, is_valid_surface_id, read_frame,
+    resolve_socket_path, wait_ready, write_frame,
 };
 use owo_mux_core::{
     ApprovalStatus, CANONICAL_DIRECT_SOCKET_DISPLAY, CapabilityTier, ControlCommand, ControlError,
@@ -1400,6 +1400,63 @@ fn handle_inbound_request(
                 },
             }
         }
+        "lifecycle.close_windows" => match parse_lifecycle_close_windows_params(&params) {
+            Ok((surface, all)) => match (config.dispatcher)(ControlCommand::CloseUiSurface {
+                surface,
+                all,
+            }) {
+                Ok(val) => {
+                    let closed_count = val
+                        .get("closed_count")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0);
+                    let mut out = Map::new();
+                    out.insert("closed_count".into(), Value::Number(closed_count.into()));
+                    if let Some(hidden) = val.get("hidden").and_then(JsonValue::as_bool) {
+                        out.insert("hidden".into(), Value::Bool(hidden));
+                    }
+                    Envelope::ResOk { id, result: out }
+                }
+                Err(err) => Envelope::ResErr {
+                    id,
+                    error: ErrorObject::new(ErrorCode::InternalError, err.to_string()),
+                },
+            },
+            Err(msg) => Envelope::ResErr {
+                id,
+                error: ErrorObject::new(ErrorCode::InvalidParams, msg),
+            },
+        },
+        "lifecycle.quit" => match parse_lifecycle_quit_params(&params) {
+            Ok((_reason, _deadline_ms)) => match (config.dispatcher)(ControlCommand::Quit) {
+                Ok(_) => {
+                    set_state(state, OwodClientState::Draining);
+                    let mut out = Map::new();
+                    out.insert("accepted".into(), Value::Bool(true));
+                    out.insert("exiting".into(), Value::Bool(true));
+                    let env = Envelope::ResOk { id, result: out };
+                    if let Err(err) = write_frame(stream, &env, max_frame_bytes) {
+                        owo_mux_core::log_event(
+                            owo_mux_core::LogLevel::Error,
+                            "owod_client",
+                            None,
+                            None,
+                            &format!("owo-mux: owod lifecycle.quit reply failed: {err}"),
+                        );
+                    }
+                    let _ = stream.flush();
+                    return InboundAction::Exit(SessionExit::DrainedForUpdate);
+                }
+                Err(err) => Envelope::ResErr {
+                    id,
+                    error: ErrorObject::new(ErrorCode::InternalError, err.to_string()),
+                },
+            },
+            Err(msg) => Envelope::ResErr {
+                id,
+                error: ErrorObject::new(ErrorCode::InvalidParams, msg),
+            },
+        },
         other => Envelope::ResErr {
             id,
             error: ErrorObject::new(
@@ -1413,6 +1470,78 @@ fn handle_inbound_request(
         return InboundAction::Exit(SessionExit::Disconnected);
     }
     InboundAction::Continue
+}
+
+fn parse_lifecycle_close_windows_params(
+    params: &Map<String, Value>,
+) -> Result<(Option<String>, bool), String> {
+    for key in params.keys() {
+        if key != "surface" && key != "all" {
+            return Err(format!("lifecycle.close_windows: unknown field `{key}`"));
+        }
+    }
+    let surface = match params.get("surface") {
+        None => None,
+        Some(Value::String(s)) => {
+            if !is_valid_surface_id(s) {
+                return Err(format!("lifecycle.close_windows: invalid surface id `{s}`"));
+            }
+            Some(s.clone())
+        }
+        Some(_) => return Err("lifecycle.close_windows: `surface` must be a string".into()),
+    };
+    let all = match params.get("all") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("lifecycle.close_windows: `all` must be a boolean".into()),
+    };
+    match (surface, all) {
+        (Some(surface), None | Some(false)) => Ok((Some(surface), false)),
+        (None, Some(true)) => Ok((None, true)),
+        (Some(_), Some(true)) => {
+            Err("lifecycle.close_windows: cannot specify both `surface` and `all: true`".into())
+        }
+        (None, None | Some(false)) => {
+            Err("lifecycle.close_windows: must specify either `surface` or `all: true`".into())
+        }
+    }
+}
+
+fn parse_lifecycle_quit_params(
+    params: &Map<String, Value>,
+) -> Result<(Option<String>, Option<u64>), String> {
+    for key in params.keys() {
+        if key != "reason" && key != "deadline_ms" {
+            return Err(format!("lifecycle.quit: unknown field `{key}`"));
+        }
+    }
+    let reason = match params.get("reason") {
+        None => None,
+        Some(Value::String(s)) => {
+            let len = s.chars().count();
+            if len == 0 || len > 128 {
+                return Err(format!("lifecycle.quit: reason length {len} outside 1..=128"));
+            }
+            Some(s.clone())
+        }
+        Some(_) => return Err("lifecycle.quit: `reason` must be a string".into()),
+    };
+    let deadline_ms = match params.get("deadline_ms") {
+        None => None,
+        Some(Value::Number(n)) => {
+            let Some(val) = n.as_u64() else {
+                return Err("lifecycle.quit: `deadline_ms` must be an integer".into());
+            };
+            if !(500..=60_000).contains(&val) {
+                return Err(format!(
+                    "lifecycle.quit: deadline_ms {val} outside 500..=60000"
+                ));
+            }
+            Some(val)
+        }
+        Some(_) => return Err("lifecycle.quit: `deadline_ms` must be an integer".into()),
+    };
+    Ok((reason, deadline_ms))
 }
 
 fn apply_theme_set(
