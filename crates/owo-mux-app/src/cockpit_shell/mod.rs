@@ -2088,6 +2088,7 @@ impl Render for CockpitShell {
         if self.main_window_id.is_none() {
             self.main_window_id = macos_window::cg_window_id_from_window(window);
         }
+        self.sync_center_stage_to_active_session(cx);
         if self.pending_helper_focus {
             self.pending_helper_focus = false;
             self.focus_docked_helper_pane(window, cx);
@@ -2100,7 +2101,7 @@ impl Render for CockpitShell {
         if self.sync_last_error_toast(now_ms) {
             self.reschedule_deadline_timer_if_sooner(cx);
         }
-        self.sync_center_stage_to_active_session(cx);
+        self.prune_stale_target_overlays();
         self.sync_modal_webview_occlusion();
         let ambient_visible =
             self.ambient_sliver.is_visible() && self.center_webview.is_terminal();
@@ -2115,23 +2116,8 @@ impl Render for CockpitShell {
         let viewport_width_px = f32::from(viewport_size.width);
         let sidebar_width_px = self.effective_sidebar_width_px(viewport_width_px);
         self.sync_terminal_drop_bridge_acceptance(cx);
-        let sidebar_context_menu =
-            self.sidebar_context_menu
-                .clone()
-                .filter(|(target, _)| match target {
-                    SidebarContextMenuTarget::PanelBackground => true,
-                    SidebarContextMenuTarget::Session(session_id) => {
-                        controller.session(*session_id).is_some()
-                    }
-                    SidebarContextMenuTarget::Folder(folder_id) => {
-                        controller.folder(folder_id).is_some()
-                    }
-                });
-        let active_buddy_picker = self
-            .buddy_picker
-            .as_ref()
-            .filter(|picker| controller.session(picker.session_id).is_some())
-            .cloned();
+        let sidebar_context_menu = self.sidebar_context_menu.clone();
+        let active_buddy_picker = self.buddy_picker.clone();
         let is_resizing_right_drawer = self.right_drawer_resize.is_dragging();
         let resize_drag_capture = is_resizing_right_drawer.then(|| {
             let move_entity = cx.entity().clone();

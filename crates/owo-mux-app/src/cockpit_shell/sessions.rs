@@ -844,6 +844,9 @@ impl CockpitShell {
         }
         if self.runtime.controller().active_session_id() != active_before {
             outcome.active_terminal_dirty = true;
+            if active_before.is_none() && (adopted_any || spawned_fallback_shell) {
+                self.pending_terminal_focus = true;
+            }
         }
 
         self.runtime
@@ -922,6 +925,7 @@ impl CockpitShell {
             pane.last_pointer_position = None;
             pane.snapshot_dirty = true;
             pane.scroll.reset();
+            pane.clear_ime_marked_text();
         });
         self.last_error = None;
         self.last_toasted_error = None;
@@ -1222,10 +1226,36 @@ impl CockpitShell {
             .read(cx)
             .focus_handle()
             .focus(window);
+        let _ = macos_window::ensure_window_first_responder(window);
         self.notify_panels(
             PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::TERMINAL),
             cx,
         );
+    }
+
+    /// Clears target-bound sidebar overlays (`sidebar_context_menu`, `buddy_picker`) whose target
+    /// Session or Folder no longer exists so stale overlays cannot disable terminal IME input.
+    pub(super) fn prune_stale_target_overlays(&mut self) {
+        let controller = self.runtime.controller();
+        if let Some((target, _)) = &self.sidebar_context_menu {
+            let still_valid = match target {
+                SidebarContextMenuTarget::PanelBackground => true,
+                SidebarContextMenuTarget::Session(session_id) => {
+                    controller.session(*session_id).is_some()
+                }
+                SidebarContextMenuTarget::Folder(folder_id) => {
+                    controller.folder(folder_id).is_some()
+                }
+            };
+            if !still_valid {
+                self.sidebar_context_menu = None;
+            }
+        }
+        if let Some(picker) = &self.buddy_picker
+            && controller.session(picker.session_id).is_none()
+        {
+            self.buddy_picker = None;
+        }
     }
 
     /// Returns `true` when the Right Drawer is open and showing the docked `Helper` tile.
@@ -1534,6 +1564,7 @@ impl CockpitShell {
             pane.last_pointer_position = None;
             pane.snapshot_dirty = true;
             pane.scroll.reset();
+            pane.clear_ime_marked_text();
         });
         if let Some(active_id) = self.runtime.controller().active_session_id()
             && self.toasts.dismiss_for_session(active_id)

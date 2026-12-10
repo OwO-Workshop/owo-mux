@@ -120,6 +120,7 @@ impl CockpitShell {
                 .read(cx)
                 .focus_handle()
                 .focus(window);
+            let _ = macos_window::ensure_window_first_responder(window);
         } else {
             self.focus_handle.focus(window);
         }
@@ -736,9 +737,8 @@ impl CockpitShell {
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
                     shell.focus_center_terminal(window, cx);
-                    let _ = shell.dismiss_all_terminal_context_menus(cx);
-                    shell.sidebar_rename = None;
-                    shell.sidebar_context_menu = None;
+                    shell.dismiss_transient_overlays(cx);
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )

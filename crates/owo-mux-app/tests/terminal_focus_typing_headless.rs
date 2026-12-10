@@ -170,6 +170,69 @@ fn main() {
                     })
                     .map_err(|err| format!("scenario 3 update failed: {err}"))??;
 
+                window_handle
+                    .update(cx, |shell, window, cx| {
+                        // Scenario 4 (#666): commit_pane_ime_text ignores Helper commits when Helper is hidden.
+                        let helper_id = shell
+                            .sim_ensure_helper_session(window, cx)
+                            .ok_or_else(|| "Scenario 4: failed to ensure helper session".to_owned())?;
+                        let before_len = shell.sim_written_input(helper_id).len();
+                        shell.sim_commit_helper_ime_text("stray-ime", cx);
+                        let after_len = shell.sim_written_input(helper_id).len();
+                        if after_len != before_len {
+                            return Err(format!(
+                                "Scenario 4: hidden Helper must ignore commit_pane_ime_text (before={before_len}, after={after_len})"
+                            ));
+                        }
+
+                        // Scenario 5 (#666): stale sidebar_context_menu / buddy_picker are cleared in place.
+                        let missing_id = owo_mux_core::SessionId::new(999_999);
+                        shell.sim_seed_stale_target_overlays(missing_id);
+                        if shell.sim_overlay_state(cx) != (true, true, true) {
+                            return Err(format!(
+                                "Scenario 5: expected seeded stale overlays to report open, got {:?}",
+                                shell.sim_overlay_state(cx)
+                            ));
+                        }
+                        shell.sim_prune_stale_target_overlays();
+                        if shell.sim_overlay_state(cx) != (false, false, false) {
+                            return Err(format!(
+                                "Scenario 5: expected stale overlays to be cleared in place, got {:?}",
+                                shell.sim_overlay_state(cx)
+                            ));
+                        }
+
+                        // Scenario 6 (#666): switching sessions clears stale center IME marked text.
+                        let session_ids = shell.sim_session_ids();
+                        if session_ids.len() >= 2 {
+                            let target_id = session_ids[1];
+                            shell.sim_set_center_ime_marked_text(Some("´"), window, cx);
+                            if !shell.sim_has_center_ime_marked_text(cx) {
+                                return Err(
+                                    "Scenario 6: setup failed to set center IME marked text"
+                                        .to_owned(),
+                                );
+                            }
+                            shell.sim_focus_session_with_window(target_id, window, cx);
+                            if shell.sim_has_center_ime_marked_text(cx) {
+                                return Err(
+                                    "Scenario 6: switching sessions must clear center IME marked text"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+
+                        // Scenario 7 (#666): ensure_window_first_responder succeeds on the live headless NSWindow.
+                        if !shell.sim_ensure_window_first_responder(window) {
+                            return Err(
+                                "Scenario 7: ensure_window_first_responder returned false on live headless window"
+                                    .to_owned(),
+                            );
+                        }
+                        Ok::<_, String>(())
+                    })
+                    .map_err(|err| format!("scenarios 4-7 update failed: {err}"))??;
+
                 Ok(())
             })();
 

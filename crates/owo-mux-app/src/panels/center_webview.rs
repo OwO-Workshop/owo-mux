@@ -778,6 +778,13 @@ impl CenterStageWebViewHost {
 
     fn teardown_webview_if_no_tabs_remain(&mut self) {
         if self.open_tabs.is_empty() && self.active_view.is_terminal() {
+            if let Some(webview) = &self.webview
+                && let Err(err) = webview.focus_parent()
+            {
+                self.last_error = Some(format!(
+                    "failed to restore parent focus before center webview teardown: {err}"
+                ));
+            }
             self.webview = None;
             self.webview_hidden = true;
         }
@@ -903,6 +910,9 @@ impl CenterStageWebViewHost {
 
     /// Tears down the native `WKWebView` and clears open sidebar tabs cleanly on app shutdown.
     pub(crate) fn shutdown(&mut self) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.focus_parent();
+        }
         self.webview = None;
         self.open_tabs.clear();
         self.active_view = CenterStageView::Terminal;
@@ -928,7 +938,16 @@ impl CenterStageWebViewHost {
             && self.webview_hidden != should_be_hidden
         {
             match webview.set_visible(visible) {
-                Ok(()) => self.webview_hidden = should_be_hidden,
+                Ok(()) => {
+                    self.webview_hidden = should_be_hidden;
+                    if should_be_hidden
+                        && let Err(err) = webview.focus_parent()
+                    {
+                        self.last_error = Some(format!(
+                            "failed to restore parent focus after hiding center webview: {err}"
+                        ));
+                    }
+                }
                 Err(err) => {
                     self.last_error =
                         Some(format!("failed to toggle center webview visibility: {err}"));
