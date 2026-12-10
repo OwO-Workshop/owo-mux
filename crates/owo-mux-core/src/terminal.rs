@@ -6,14 +6,18 @@ use crate::domain::SessionTelemetry;
 use crate::error::CoreError;
 #[cfg(any(test, feature = "sim"))]
 use crate::input::{
-    TerminalMouseAction, TerminalMouseButton, TerminalMouseFormat, TerminalMouseTrackingMode,
-    encode_mouse_event_pure,
+    KITTY_FLAGS_MASK, TerminalMouseAction, TerminalMouseButton, TerminalMouseFormat,
+    TerminalMouseTrackingMode, encode_mouse_event_pure,
 };
-use crate::input::{TerminalMouseEvent, TerminalMouseSurface};
+use crate::input::{
+    TerminalKeyEvent, TerminalMouseEvent, TerminalMouseSurface, encode_key_event_with_options,
+    encode_paste_bytes,
+};
 #[cfg(any(test, feature = "sim"))]
 use crate::selection::TerminalCellPoint;
 #[cfg(any(test, feature = "sim"))]
 use crate::state_detector::OscSignalScanner;
+use crate::state_detector::{FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE};
 use crate::terminal_settings::{TerminalCursorStyle, TerminalVtConfig};
 
 /// High-bit sentinel tag distinguishing a `TerminalSnapshot::graphemes` table index from an inline Unicode scalar (`<= 0x10FFFF`).
@@ -743,6 +747,47 @@ pub trait TerminalBackend {
         Ok(Vec::new())
     }
 
+    /// Returns the active Kitty Keyboard Protocol progressive-enhancement flags bitmask (`0` when inactive).
+    fn kitty_keyboard_flags(&self) -> Result<u8, CoreError> {
+        Ok(0)
+    }
+
+    /// Encodes a keyboard event into VT escape bytes for this terminal's active keyboard modes
+    /// (`DECCKM`, Kitty Keyboard Protocol), or `Ok(None)` when the event produces no PTY bytes.
+    fn encode_key_event(
+        &mut self,
+        event: &TerminalKeyEvent,
+        option_as_alt: bool,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        let app_cursor = self.application_cursor_keys_enabled()?;
+        let kitty_flags = self.kitty_keyboard_flags()?;
+        Ok(encode_key_event_with_options(
+            event,
+            app_cursor,
+            option_as_alt,
+            kitty_flags,
+        ))
+    }
+
+    /// Encodes clipboard text for pasting into this terminal, honoring `DECSET 2004` bracketed paste.
+    fn encode_paste(&self, text: &str) -> Result<Vec<u8>, CoreError> {
+        let bracketed = self.bracketed_paste_enabled()?;
+        Ok(encode_paste_bytes(text, bracketed))
+    }
+
+    /// Encodes a terminal focus transition when `DECSET 1004` focus reporting is enabled, or `Ok(None)` when disabled.
+    fn encode_focus_event(&self, focused: bool) -> Result<Option<Vec<u8>>, CoreError> {
+        if !self.focus_reporting_enabled()? {
+            return Ok(None);
+        }
+        let seq = if focused {
+            FOCUS_IN_SEQUENCE
+        } else {
+            FOCUS_OUT_SEQUENCE
+        };
+        Ok(Some(seq.to_vec()))
+    }
+
     /// Extracts trimmed visible text lines from the current viewport snapshot.
     fn visible_text(&mut self) -> Result<String, CoreError> {
         let snapshot = self.snapshot_shared()?;
@@ -833,6 +878,7 @@ pub struct SimTerminalBackend {
     bracketed_paste: bool,
     application_cursor_keys: bool,
     focus_reporting: bool,
+    kitty_keyboard_stack: Vec<u8>,
     mouse_tracking_mode: TerminalMouseTrackingMode,
     mouse_format: TerminalMouseFormat,
     alt_scroll: bool,
@@ -872,6 +918,7 @@ impl SimTerminalBackend {
             bracketed_paste: false,
             application_cursor_keys: false,
             focus_reporting: false,
+            kitty_keyboard_stack: Vec::new(),
             mouse_tracking_mode: TerminalMouseTrackingMode::None,
             mouse_format: TerminalMouseFormat::X10,
             alt_scroll: false,
@@ -1062,6 +1109,30 @@ impl SimTerminalBackend {
                 "2004" => self.bracketed_paste = enabled,
                 _ => {}
             }
+        }
+    }
+
+    /// Applies Kitty Keyboard Protocol push (`>flags u`) and pop (`<n u`) sequences.
+    fn apply_kitty_keyboard_mode(&mut self, params: &[u8]) {
+        const MAX_KITTY_STACK_DEPTH: usize = 8;
+        if let Some(rest) = params.strip_prefix(b">") {
+            let flags = (std::str::from_utf8(rest)
+                .ok()
+                .and_then(|raw| raw.parse::<u32>().ok())
+                .unwrap_or(0) as u8)
+                & KITTY_FLAGS_MASK;
+            if self.kitty_keyboard_stack.len() >= MAX_KITTY_STACK_DEPTH {
+                self.kitty_keyboard_stack.remove(0);
+            }
+            self.kitty_keyboard_stack.push(flags);
+        } else if let Some(rest) = params.strip_prefix(b"<") {
+            let count = std::str::from_utf8(rest)
+                .ok()
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(1);
+            let new_len = self.kitty_keyboard_stack.len().saturating_sub(count);
+            self.kitty_keyboard_stack.truncate(new_len);
         }
     }
 
@@ -1293,6 +1364,7 @@ impl TerminalBackend for SimTerminalBackend {
                                 b'm' => self.apply_sgr(params),
                                 b'h' => self.apply_dec_private_modes(params, true),
                                 b'l' => self.apply_dec_private_modes(params, false),
+                                b'u' => self.apply_kitty_keyboard_mode(params),
                                 _ => {}
                             }
                             index = cursor + 1;
@@ -1460,6 +1532,10 @@ impl TerminalBackend for SimTerminalBackend {
 
     fn focus_reporting_enabled(&self) -> Result<bool, CoreError> {
         Ok(self.focus_reporting)
+    }
+
+    fn kitty_keyboard_flags(&self) -> Result<u8, CoreError> {
+        Ok(self.kitty_keyboard_stack.last().copied().unwrap_or(0))
     }
 
     fn mouse_tracking_enabled(&self) -> Result<bool, CoreError> {

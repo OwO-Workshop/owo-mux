@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 
 use owo_mux_core::{
-    DropPathError, KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes,
-    format_dropped_paths, format_shell_path, is_unsafe_paste, shell_single_quote,
+    DropPathError, KITTY_FLAG_DISAMBIGUATE, KITTY_FLAG_REPORT_ALL_KEYS, KITTY_FLAG_REPORT_EVENTS,
+    KeyModifiers, TerminalKeyAction, TerminalKeyEvent, TerminalKeyInput,
+    encode_key_event_with_options, encode_key_input, encode_paste_bytes, format_dropped_paths,
+    format_shell_path, is_unsafe_paste, shell_single_quote,
 };
 
 #[test]
@@ -201,4 +203,205 @@ fn format_dropped_paths_quotes_metacharacters_preserves_safe_paths_and_rejects_n
         );
     }
     Ok(())
+}
+
+#[test]
+fn fallback_encoder_preserves_ctrl_on_enter_tab_backspace_and_escape() {
+    let ctrl = KeyModifiers {
+        control: true,
+        ..KeyModifiers::default()
+    };
+    for (key, expected) in [
+        ("enter", &b"\x1b[13;5u"[..]),
+        ("tab", &b"\x1b[9;5u"[..]),
+        ("backspace", &b"\x1b[127;5u"[..]),
+        ("escape", &b"\x1b[27;5u"[..]),
+    ] {
+        let input = TerminalKeyInput {
+            key: key.into(),
+            key_char: None,
+            modifiers: ctrl,
+        };
+        assert_eq!(
+            encode_key_input(&input, false),
+            Some(expected.to_vec()),
+            "Ctrl+{key} must not silently drop Ctrl"
+        );
+    }
+
+    let ctrl_shift_enter = TerminalKeyInput {
+        key: "enter".into(),
+        key_char: None,
+        modifiers: KeyModifiers {
+            control: true,
+            shift: true,
+            ..KeyModifiers::default()
+        },
+    };
+    assert_eq!(
+        encode_key_input(&ctrl_shift_enter, false),
+        Some(b"\x1b[13;6u".to_vec())
+    );
+}
+
+#[test]
+fn kitty_keyboard_protocol_disambiguates_modifiers_events_and_composition() {
+    let shift_enter = TerminalKeyEvent::from_input(TerminalKeyInput {
+        key: "enter".into(),
+        key_char: None,
+        modifiers: KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        },
+    });
+    assert_eq!(shift_enter.action, TerminalKeyAction::Press);
+    assert_eq!(
+        encode_key_event_with_options(&shift_enter, false, true, 0),
+        Some(b"\n".to_vec())
+    );
+    assert_eq!(
+        encode_key_event_with_options(&shift_enter, false, true, KITTY_FLAG_DISAMBIGUATE),
+        Some(b"\x1b[13;2u".to_vec())
+    );
+
+    let shift_enter_repeat = shift_enter.clone().with_action(TerminalKeyAction::Repeat);
+    let shift_enter_release = shift_enter.clone().with_action(TerminalKeyAction::Release);
+    assert_eq!(
+        encode_key_event_with_options(&shift_enter_release, false, true, KITTY_FLAG_DISAMBIGUATE),
+        None
+    );
+    let flags = KITTY_FLAG_DISAMBIGUATE | KITTY_FLAG_REPORT_EVENTS;
+    assert_eq!(
+        encode_key_event_with_options(&shift_enter_repeat, false, true, flags),
+        Some(b"\x1b[13;2:2u".to_vec())
+    );
+    assert_eq!(
+        encode_key_event_with_options(&shift_enter_release, false, true, flags),
+        Some(b"\x1b[13;2:3u".to_vec())
+    );
+
+    let ctrl_enter = TerminalKeyEvent::from_input(TerminalKeyInput {
+        key: "enter".into(),
+        key_char: None,
+        modifiers: KeyModifiers {
+            control: true,
+            ..KeyModifiers::default()
+        },
+    });
+    assert_eq!(
+        encode_key_event_with_options(&ctrl_enter, false, true, KITTY_FLAG_DISAMBIGUATE),
+        Some(b"\x1b[13;5u".to_vec())
+    );
+
+    let esc = TerminalKeyEvent::from_input(TerminalKeyInput {
+        key: "escape".into(),
+        key_char: None,
+        modifiers: KeyModifiers::default(),
+    });
+    assert_eq!(
+        encode_key_event_with_options(&esc, false, true, KITTY_FLAG_DISAMBIGUATE),
+        Some(b"\x1b[27u".to_vec())
+    );
+
+    let composing_a = TerminalKeyEvent::from_input(TerminalKeyInput {
+        key: "a".into(),
+        key_char: Some("a".into()),
+        modifiers: KeyModifiers::default(),
+    })
+    .with_composing(true);
+    assert_eq!(
+        encode_key_event_with_options(&composing_a, false, true, KITTY_FLAG_REPORT_ALL_KEYS),
+        None
+    );
+
+    let shifted_ctrl = TerminalKeyEvent::from_input(TerminalKeyInput {
+        key: "!".into(),
+        key_char: Some("!".into()),
+        modifiers: KeyModifiers {
+            control: true,
+            shift: true,
+            ..KeyModifiers::default()
+        },
+    })
+    .with_unshifted_codepoint(Some('1'));
+    assert_eq!(
+        encode_key_event_with_options(&shifted_ctrl, false, true, KITTY_FLAG_DISAMBIGUATE),
+        Some(b"\x1b[49;6u".to_vec())
+    );
+
+    let up_release = TerminalKeyEvent::from_input(TerminalKeyInput {
+        key: "up".into(),
+        key_char: None,
+        modifiers: KeyModifiers::default(),
+    })
+    .with_action(TerminalKeyAction::Release);
+    assert_eq!(
+        encode_key_event_with_options(&up_release, false, true, KITTY_FLAG_REPORT_EVENTS),
+        Some(b"\x1b[1;1:3A".to_vec())
+    );
+
+    let plain_a = TerminalKeyEvent::from_input(TerminalKeyInput {
+        key: "a".into(),
+        key_char: Some("a".into()),
+        modifiers: KeyModifiers::default(),
+    });
+    assert_eq!(
+        encode_key_event_with_options(
+            &plain_a.clone().with_action(TerminalKeyAction::Repeat),
+            false,
+            true,
+            flags
+        ),
+        Some(b"a".to_vec())
+    );
+    assert_eq!(
+        encode_key_event_with_options(
+            &plain_a.with_action(TerminalKeyAction::Release),
+            false,
+            true,
+            flags
+        ),
+        None
+    );
+
+    let opt_b = TerminalKeyEvent::from_input(TerminalKeyInput {
+        key: "b".into(),
+        key_char: Some("∫".into()),
+        modifiers: KeyModifiers {
+            alt: true,
+            ..KeyModifiers::default()
+        },
+    });
+    assert_eq!(
+        encode_key_event_with_options(&opt_b, false, false, KITTY_FLAG_REPORT_ALL_KEYS),
+        Some("∫".as_bytes().to_vec())
+    );
+    assert_eq!(
+        encode_key_event_with_options(
+            &opt_b.with_action(TerminalKeyAction::Release),
+            false,
+            false,
+            KITTY_FLAG_REPORT_ALL_KEYS | KITTY_FLAG_REPORT_EVENTS
+        ),
+        None
+    );
+
+    for (key, expected) in [
+        ("tab", &b"\x1b[9;5u"[..]),
+        ("backspace", &b"\x1b[127;5u"[..]),
+        ("escape", &b"\x1b[27;5u"[..]),
+    ] {
+        let ctrl_key = TerminalKeyEvent::from_input(TerminalKeyInput {
+            key: key.into(),
+            key_char: None,
+            modifiers: KeyModifiers {
+                control: true,
+                ..KeyModifiers::default()
+            },
+        });
+        assert_eq!(
+            encode_key_event_with_options(&ctrl_key, false, true, KITTY_FLAG_DISAMBIGUATE),
+            Some(expected.to_vec())
+        );
+    }
 }

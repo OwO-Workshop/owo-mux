@@ -14,9 +14,9 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::input::{
-    ClickCursorContext, ClickCursorTrigger, TerminalKeyInput, TerminalMouseEvent,
-    TerminalMouseSurface, encode_alt_scroll_bytes, encode_key_input_with_options,
-    encode_paste_bytes, encode_primary_screen_cmd_shortcut,
+    ClickCursorContext, ClickCursorTrigger, TerminalKeyAction, TerminalKeyEvent, TerminalKeyInput,
+    TerminalMouseEvent, TerminalMouseSurface, encode_alt_scroll_bytes,
+    encode_key_event_with_options, encode_paste_bytes, encode_primary_screen_cmd_shortcut,
 };
 use crate::owo_ui::{MuxBuiltInSurface, OwOUiWebViewTarget};
 use crate::prompt_edit::{
@@ -26,9 +26,7 @@ use crate::prompt_edit::{
 };
 use crate::selection::{TerminalCellPoint, TerminalSelection};
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
-use crate::state_detector::{
-    FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
-};
+use crate::state_detector::{SessionStateDetector, status_for_exit_code};
 use crate::telemetry::{
     FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, is_builtin_statusline_keyword,
     merge_session_telemetry, parse_footer_telemetry_and_agent_with_keywords,
@@ -963,32 +961,60 @@ where
         Ok(self.send_key_to_session(active_id, input)? > 0)
     }
 
-    /// Encodes a keyboard press for `session_id` (respecting DECCKM application cursor mode and primary-screen Cmd line edits) and writes it to its PTY.
+    /// Encodes a keyboard press for `session_id` (respecting DECCKM application cursor mode, Kitty Keyboard Protocol, and primary-screen Cmd line edits) and writes it to its PTY.
     /// A webview Session writes nothing and returns 0: its WKWebView takes its own keystrokes.
     pub fn send_key_to_session(
         &mut self,
         session_id: SessionId,
         input: &TerminalKeyInput,
     ) -> Result<usize, CoreError> {
+        self.send_key_event_to_session(session_id, &TerminalKeyEvent::from_input(input.clone()))
+    }
+
+    /// Encodes a keyboard event for `session_id` by delegating to `TerminalBackend::encode_key_event`
+    /// while preserving primary-screen `Cmd+Left/Right/Backspace/Delete` readline shortcuts.
+    /// A webview Session writes nothing and returns 0: its WKWebView takes its own keystrokes.
+    pub fn send_key_event_to_session(
+        &mut self,
+        session_id: SessionId,
+        event: &TerminalKeyEvent,
+    ) -> Result<usize, CoreError> {
         match self.controller.session(session_id) {
             None => return Err(CoreError::UnknownSession(session_id)),
             Some(session) if session.is_webview() => return Ok(0),
             Some(_) => {}
         }
-        self.cancel_pending_prompt_edits();
-        let (app_cursor, active_screen_is_alternate) = match self.terminals.get(&session_id) {
-            Some(terminal) => (
-                terminal.application_cursor_keys_enabled()?,
-                terminal.active_screen_is_alternate()?,
-            ),
-            None => (false, false),
+        let is_release = event.action == TerminalKeyAction::Release;
+        if !is_release {
+            self.cancel_pending_prompt_edits();
+        }
+        let option_as_alt = self.option_as_alt;
+        let allow_primary_cmd = !event.composing && !is_release;
+        let encoded = match self.terminals.get_mut(&session_id) {
+            Some(terminal) => {
+                let active_screen_is_alternate = terminal.active_screen_is_alternate()?;
+                match terminal.encode_key_event(event, option_as_alt)? {
+                    Some(bytes) => Some(bytes),
+                    None if allow_primary_cmd => {
+                        encode_primary_screen_cmd_shortcut(&event.input, active_screen_is_alternate)
+                    }
+                    None => None,
+                }
+            }
+            None => encode_key_event_with_options(event, false, option_as_alt, 0).or_else(|| {
+                allow_primary_cmd
+                    .then(|| encode_primary_screen_cmd_shortcut(&event.input, false))
+                    .flatten()
+            }),
         };
-        let Some(bytes) = encode_key_input_with_options(input, app_cursor, self.option_as_alt)
-            .or_else(|| encode_primary_screen_cmd_shortcut(input, active_screen_is_alternate))
-        else {
+        let Some(bytes) = encoded else {
             return Ok(0);
         };
-        self.write_user_input(session_id, &bytes)?;
+        if is_release {
+            self.session_backend.write_input(session_id, &bytes)?;
+        } else {
+            self.write_user_input(session_id, &bytes)?;
+        }
         Ok(bytes.len())
     }
 
@@ -1001,7 +1027,7 @@ where
         Ok(true)
     }
 
-    /// Encodes pasted text for `session_id` (respecting bracketed paste) and writes it to its PTY.
+    /// Encodes pasted text for `session_id` via `TerminalBackend::encode_paste` and writes it to its PTY.
     /// A webview Session writes nothing and returns 0: its WKWebView takes its own keystrokes.
     pub fn send_paste_to_session(
         &mut self,
@@ -1013,11 +1039,10 @@ where
             Some(session) if session.is_webview() => return Ok(0),
             Some(_) => {}
         }
-        let bracketed = match self.terminals.get(&session_id) {
-            Some(terminal) => terminal.bracketed_paste_enabled()?,
-            None => false,
+        let bytes = match self.terminals.get(&session_id) {
+            Some(terminal) => terminal.encode_paste(text)?,
+            None => encode_paste_bytes(text, false),
         };
-        let bytes = encode_paste_bytes(text, bracketed);
         self.write_user_input(session_id, &bytes)?;
         Ok(bytes.len())
     }
@@ -2269,22 +2294,17 @@ where
             return Ok(status_changed);
         }
 
-        let focus_reporting = match self.terminals.get(&session_id) {
-            Some(terminal) => terminal.focus_reporting_enabled()?,
-            None => false,
+        let focus_bytes = match self.terminals.get(&session_id) {
+            Some(terminal) => terminal.encode_focus_event(effective_focus)?,
+            None => None,
         };
 
-        if focus_reporting {
+        if let Some(sequence) = focus_bytes {
             if self.reported_focus.get(&session_id).copied() != Some(effective_focus) {
-                let sequence = if effective_focus {
-                    FOCUS_IN_SEQUENCE
-                } else {
-                    FOCUS_OUT_SEQUENCE
-                };
                 if let Some(detector) = self.detectors.get_mut(&session_id) {
                     detector.on_terminal_redraw(now_ms);
                 }
-                ignore_unknown_session(self.session_backend.write_input(session_id, sequence))?;
+                ignore_unknown_session(self.session_backend.write_input(session_id, &sequence))?;
                 self.reported_focus.insert(session_id, effective_focus);
             }
         } else {
