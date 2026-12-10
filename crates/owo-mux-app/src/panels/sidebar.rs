@@ -1,11 +1,12 @@
 use std::cell::RefCell;
+use std::f32::consts::TAU;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, FontWeight, ImageSource,
-    MouseButton, SharedString, Window, canvas, div, img, point, prelude::*, pulsating_between, px,
-    relative, rgb, rgba,
+    MouseButton, PathBuilder, SharedString, Window, canvas, div, img, point, prelude::*,
+    pulsating_between, px, relative, rgb, rgba,
 };
 use owo_mux_core::{
     CockpitController, ContextUsageLevel, EcosystemStatusBadge, HostId, HostKind, PanelSlot,
@@ -39,29 +40,32 @@ const SIDEBAR_META_SEPARATOR: &str = "·";
 const SIDEBAR_TITLE_FONT_PX: f32 = 13.0;
 /// Line height in logical pixels for Expanded Sidebar Session row titles (17 px avoids GPUI's oversized 24 px `text_sm` default that pushed titles into the top border).
 const SIDEBAR_TITLE_LINE_HEIGHT_PX: f32 = 17.0;
-/// Outer logical size in pixels of the inline Sidebar Buddy button, reserving `SIDEBAR_BUDDY_BORDER_PX` per edge so hover accent borders never shift or shrink the 32×32 Retina sprite.
-const SIDEBAR_BUDDY_BUTTON_SIZE_PX: f32 =
-    BUDDY_SPRITE_LOGICAL_PX + 2.0 * theme::SIDEBAR_BUDDY_BORDER_PX;
-/// Transparent RGBA hex value used for the reserved idle border on inline Sidebar Buddy buttons.
+/// Outer logical size in pixels of the bare borderless inline Sidebar Buddy slot (`24×24 px`, `#678`).
+const SIDEBAR_BUDDY_BUTTON_SIZE_PX: f32 = BUDDY_SPRITE_LOGICAL_PX;
+/// Transparent RGBA hex value used for idle transparent borders on Sidebar rows and headers.
 const TRANSPARENT_RGBA: u32 = 0x0000_0000;
 /// Hover tooltip copy explaining that clicking a Session's Buddy sprite opens the character picker.
 const BUDDY_SPRITE_TOOLTIP: &str = "Click to change icon";
 /// Minimum vertical pointer travel in logical pixels before a Sidebar Session or Folder press promotes into a reorder drag (`PROG-051`).
 pub(crate) const SESSION_DRAG_THRESHOLD_PX: f32 = 5.0;
-/// Logical height in pixels of the horizontal accent drop-insertion bar rendered between Sidebar items while dragging.
-const DROP_INDICATOR_HEIGHT_PX: f32 = 4.0;
-/// Vertical outset in logical pixels centering the `4 px` drop bar inside inter-item gaps without shifting row layout.
-const DROP_INDICATOR_OUTSET_PX: f32 = 4.0;
-/// Diameter in logical pixels of the circular end-cap dots flanking the drop-insertion bar.
-const DROP_INDICATOR_CAP_SIZE_PX: f32 = 8.0;
+/// Hover duration (`400 ms`) over a collapsed Sidebar folder during drag before it auto-expands (`#678`).
+pub(crate) const FOLDER_DRAG_AUTO_EXPAND_DURATION: Duration = Duration::from_millis(400);
+/// Logical height in pixels of the `2 px` brass horizontal drop-insertion rail (`●───`, `#678`).
+const DROP_INDICATOR_HEIGHT_PX: f32 = 2.0;
+/// Vertical outset in logical pixels centering the `2 px` brass insertion rail inside inter-item gaps without shifting row layout.
+const DROP_INDICATOR_OUTSET_PX: f32 = 3.0;
+/// Diameter in logical pixels of the leading `●` brass end-cap dot on the insertion rail (`●───`).
+const DROP_INDICATOR_CAP_SIZE_PX: f32 = 6.0;
 /// Alpha channel byte (~45%) for the soft accent glow around the drop-insertion bar.
 const DROP_INDICATOR_HALO_ALPHA: u8 = 0x73;
 /// Blur radius in logical pixels of the soft accent glow around the drop-insertion bar.
 const DROP_INDICATOR_HALO_BLUR_PX: f32 = 8.0;
 /// Spread radius in logical pixels of the soft accent glow around the drop-insertion bar.
 const DROP_INDICATOR_HALO_SPREAD_PX: f32 = 1.0;
-/// Border width in logical pixels applied to active `GroupWithSession` and `IntoFolder` drop targets.
-const DROP_TARGET_BORDER_PX: f32 = 3.0;
+/// Border width in logical pixels applied to active dashed-brass `GroupWithSession` and `IntoFolder` drop targets (`#678`).
+const DROP_TARGET_BORDER_PX: f32 = 1.5;
+/// Border width in logical pixels of the floating brass-bordered drag ghost card (`#678`).
+const DRAG_GHOST_BORDER_PX: f32 = 1.5;
 /// Blend factor (22%) of `colors.accent_primary` over `colors.bg_surface_active` for active drop-target backgrounds.
 const DROP_TARGET_BG_TINT_ALPHA: f32 = 0.22;
 /// Dimmed opacity applied to the dragged Session row, Folder header, or Condensed tile while drag-reordering is active.
@@ -76,30 +80,34 @@ const FOLDER_STATUS_DOT_PX: f32 = 7.0;
 const CONDENSED_FOLDER_TILE_HEIGHT_PX: f32 = 30.0;
 /// Shared logical height in pixels for the `SESSIONS` header action buttons (`Manage` and `+`).
 const SESSIONS_HEADER_BUTTON_HEIGHT_PX: f32 = 24.0;
-/// Logical width and height in pixels of the framed icon badge inside an Expanded Sidebar menu/app card.
-const SIDEBAR_MENU_ICON_BADGE_PX: f32 = 26.0;
-/// Logical width and height in pixels of the crisp geometric icon centered inside Sidebar menu/app badges.
-const SIDEBAR_MENU_ICON_SIZE_PX: f32 = 14.0;
-/// Logical width in pixels of the centered subtle horizontal divider above menu buttons in the Condensed rail.
+/// Logical width and height in pixels of the centered subtle horizontal divider above menu buttons in the Condensed rail.
 const CONDENSED_MENU_DIVIDER_WIDTH_PX: f32 = 22.0;
-/// Logical width and height in pixels of each framed menu/app icon button inside the Condensed rail list.
+/// Logical width and height in pixels of each menu/app icon button inside the Condensed rail list.
 const CONDENSED_MENU_BUTTON_SIZE_PX: f32 = 30.0;
-/// Logical width and height in pixels of the Treatment 07 corner kind micro-badge in Expanded Sidebar rows.
-const SESSION_CORNER_MICRO_BADGE_EXPANDED_PX: f32 = 13.0;
-/// Logical width and height in pixels of the Treatment 07 corner kind micro-badge in Condensed Sidebar tiles.
-const SESSION_CORNER_MICRO_BADGE_CONDENSED_PX: f32 = 14.0;
-/// Corner radius in logical pixels of the Treatment 07 kind micro-badge container.
-const SESSION_CORNER_MICRO_BADGE_RADIUS_PX: f32 = 4.0;
-/// Top-right inset in logical pixels for the Treatment 07 kind micro-badge inside a 44×44 Condensed Sidebar tile.
-const SESSION_CORNER_MICRO_BADGE_CONDENSED_INSET_PX: f32 = 2.0;
-/// OwO Brass gold fill for OwO Control (`owo-ui://`) corner micro-badges (Treatment 07).
-const MICRO_BADGE_CONTROL_HEX: u32 = 0x00C8_A86B;
-/// Cyan fill for Kanban / built-in (`owo-mux://`) corner micro-badges (Treatment 07).
-const MICRO_BADGE_KANBAN_HEX: u32 = 0x0039_C5CF;
-/// Rose pink fill for Artifact (`HTML`/doc preview) corner micro-badges (Treatment 07).
-const MICRO_BADGE_ARTIFACT_HEX: u32 = 0x00E8_79A9;
-/// Warm amber fill for External App (e.g. OSRS) corner micro-badges (Treatment 07).
-const MICRO_BADGE_EXTERNAL_APP_HEX: u32 = 0x00E0_8B55;
+/// Logical width and height in pixels of the crisp geometric icon centered inside Sidebar menu/app items.
+const SIDEBAR_MENU_ICON_SIZE_PX: f32 = 14.0;
+/// Top-left inset in logical pixels for the pulsing recording indicator dot inside a 44×44 Condensed Sidebar tile.
+const RECORDING_DOT_CONDENSED_INSET_PX: f32 = 2.0;
+/// Diameter in logical pixels of the centered crimson radial hold-to-close button & ring (`#678`).
+const CLOSE_HOLD_RING_SIZE_PX: f32 = 20.0;
+/// Stroke width in logical pixels of the centered crimson radial progress ring around `×` (`#678`).
+const CLOSE_HOLD_RING_STROKE_PX: f32 = 2.0;
+/// Number of polyline segments approximating a full `360°` radial hold ring arc.
+const CLOSE_HOLD_RING_SEGMENTS: usize = 32;
+/// Font size in logical pixels for collapsible folder header chevrons (`▾` / `▸`).
+const FOLDER_CHEVRON_FONT_PX: f32 = 10.0;
+/// Font size in logical pixels for collapsible folder header labels (`11.5 px` semibold `--text-secondary`).
+const FOLDER_HEADER_FONT_PX: f32 = 11.5;
+/// Font size in logical pixels for right-aligned monospace folder counts (`10 px` `--text-muted`).
+const FOLDER_COUNT_FONT_PX: f32 = 10.0;
+/// Left margin in logical pixels aligning the `1 px` vertical tree rail directly under the folder chevron.
+const TREE_RAIL_MARGIN_LEFT_PX: f32 = 11.0;
+/// Left padding in logical pixels separating folder child rows from the `1 px` vertical tree rail.
+const TREE_RAIL_PADDING_LEFT_PX: f32 = 9.0;
+/// Vertical gap in logical pixels between folder child rows along the vertical tree rail.
+const TREE_RAIL_ROW_GAP_PX: f32 = 3.0;
+/// Vertical drag grip glyph revealed on Sidebar row hover (`#678`).
+const DRAG_GRIP_GLYPH: &str = "⋮⋮";
 /// Compact overlay badge copy shown on a root Session row while hovering its center drop zone to create a folder.
 const GROUP_INTO_FOLDER_BADGE_LABEL: &str = "Group into folder";
 /// Compact overlay badge copy shown on an Expanded Folder header while hovering it as an `IntoFolder` drop target.
@@ -205,6 +213,10 @@ pub(crate) struct SessionDragReorderState {
     pub is_dragging: bool,
     /// Computed drop target (`InsertBefore`, `GroupWithSession`, `IntoFolder`, or `InsertFolderBefore`) while dragging.
     pub drop_target: Option<SidebarDropTarget>,
+    /// Collapsed folder currently hovered as an `IntoFolder` drag target with its hover start timestamp and timer generation.
+    pub hovered_collapsed_folder: Option<(String, Instant, u64)>,
+    /// Monotonic generation counter invalidating stale `400 ms` collapsed-folder auto-expand timers.
+    pub auto_expand_generation: u64,
 }
 
 impl SessionDragReorderState {
@@ -221,6 +233,8 @@ impl SessionDragReorderState {
             current_y_px: press_y_px,
             is_dragging: false,
             drop_target: None,
+            hovered_collapsed_folder: None,
+            auto_expand_generation: 0,
         })
     }
 
@@ -243,6 +257,8 @@ impl SessionDragReorderState {
             current_y_px: press_y_px,
             is_dragging: false,
             drop_target: None,
+            hovered_collapsed_folder: None,
+            auto_expand_generation: 0,
         })
     }
 
@@ -302,6 +318,66 @@ impl SessionDragReorderState {
     pub fn is_dragging_folder(&self, folder_id: &str) -> bool {
         self.is_dragging
             && matches!(&self.source, SidebarDragSource::Folder(dragged_id) if dragged_id == folder_id)
+    }
+
+    /// Updates collapsed-folder hover tracking for the current `drop_target` and returns
+    /// `Some((folder_id, generation))` only when a new `400 ms` auto-expand timer must be armed.
+    pub fn sync_collapsed_folder_hover(
+        &mut self,
+        is_collapsed: impl Fn(&str) -> bool,
+        now: Instant,
+    ) -> Option<(String, u64)> {
+        let hovered_id = match self.active_drop_target() {
+            Some(SidebarDropTarget::IntoFolder(folder_id)) if is_collapsed(folder_id) => {
+                Some(folder_id.clone())
+            }
+            _ => None,
+        };
+        match hovered_id {
+            Some(owned_id) => {
+                if self
+                    .hovered_collapsed_folder
+                    .as_ref()
+                    .is_some_and(|(current_id, _, _)| current_id == &owned_id)
+                {
+                    return None;
+                }
+                self.auto_expand_generation = self.auto_expand_generation.wrapping_add(1);
+                let generation = self.auto_expand_generation;
+                self.hovered_collapsed_folder = Some((owned_id.clone(), now, generation));
+                Some((owned_id, generation))
+            }
+            None => {
+                self.hovered_collapsed_folder = None;
+                None
+            }
+        }
+    }
+
+    /// Consumes and returns the hovered collapsed folder identifier when `generation` matches
+    /// and the drag has remained over that collapsed folder for at least `FOLDER_DRAG_AUTO_EXPAND_DURATION` (`400 ms`).
+    pub fn take_ready_auto_expand_folder(
+        &mut self,
+        generation: u64,
+        is_collapsed: impl Fn(&str) -> bool,
+        now: Instant,
+    ) -> Option<String> {
+        let (hovered_id, started_at, current_gen) = self.hovered_collapsed_folder.as_ref()?;
+        if *current_gen != generation {
+            return None;
+        }
+        let still_hovered = matches!(
+            self.active_drop_target(),
+            Some(SidebarDropTarget::IntoFolder(target_id)) if target_id == hovered_id
+        );
+        if !still_hovered || !is_collapsed(hovered_id) {
+            self.hovered_collapsed_folder = None;
+            return None;
+        }
+        if now.saturating_duration_since(*started_at) < FOLDER_DRAG_AUTO_EXPAND_DURATION {
+            return None;
+        }
+        self.hovered_collapsed_folder.take().map(|(id, _, _)| id)
     }
 }
 
@@ -812,7 +888,7 @@ fn drop_insertion_bar_halo(accent_primary: u32) -> Vec<BoxShadow> {
     }]
 }
 
-/// Renders one `8×8 px` circular accent end-cap dot for the drop-insertion bar.
+/// Renders the leading `6×6 px` circular brass dot (`●`) of the `2 px` insertion rail (`●───`).
 fn render_drop_insertion_cap(accent_primary: u32) -> AnyElement {
     div()
         .flex_shrink_0()
@@ -823,27 +899,153 @@ fn render_drop_insertion_cap(accent_primary: u32) -> AnyElement {
         .into_any_element()
 }
 
-/// Renders a non-layout-shifting `4 px` accent drop-insertion bar with end-cap markers anchored to `edge` (`RULE-027`).
+/// Renders a non-layout-shifting `2 px` brass insertion rail (`●───`) anchored to `edge` (`#678`).
 fn render_drop_insertion_bar(edge: DropBarEdge, colors: ThemeColors) -> AnyElement {
     let base = div()
         .absolute()
         .left_0()
         .right_0()
-        .h(px(DROP_INDICATOR_HEIGHT_PX))
-        .rounded_full()
-        .bg(rgb(colors.accent_primary))
-        .shadow(drop_insertion_bar_halo(colors.accent_primary))
+        .h(px(DROP_INDICATOR_CAP_SIZE_PX))
         .flex()
         .items_center()
-        .justify_between()
         .child(render_drop_insertion_cap(colors.accent_primary))
-        .child(render_drop_insertion_cap(colors.accent_primary));
+        .child(
+            div()
+                .flex_1()
+                .h(px(DROP_INDICATOR_HEIGHT_PX))
+                .rounded_full()
+                .bg(rgb(colors.accent_primary))
+                .shadow(drop_insertion_bar_halo(colors.accent_primary)),
+        );
     match edge {
         DropBarEdge::Top => base.top(px(-DROP_INDICATOR_OUTSET_PX)).into_any_element(),
         DropBarEdge::Bottom => base
             .bottom(px(-DROP_INDICATOR_OUTSET_PX))
             .into_any_element(),
     }
+}
+
+/// Renders a centered crimson radial progress ring around `×` during active `600 ms` Hold-to-Close (`#678`).
+fn render_close_hold_radial_ring(fill_fraction: f32, stroke_color: u32) -> AnyElement {
+    let clamped = fill_fraction.clamp(0.0, 1.0);
+    canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds, (), window, _cx| {
+            let center_x = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+            let center_y = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+            let radius =
+                (f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.5 - 1.5)
+                    .max(2.0);
+            let mut track_builder = PathBuilder::stroke(px(CLOSE_HOLD_RING_STROKE_PX));
+            for step in 0..=CLOSE_HOLD_RING_SEGMENTS {
+                let angle = -TAU * 0.25 + TAU * (step as f32 / CLOSE_HOLD_RING_SEGMENTS as f32);
+                let pt = point(
+                    px(center_x + radius * angle.cos()),
+                    px(center_y + radius * angle.sin()),
+                );
+                if step == 0 {
+                    track_builder.move_to(pt);
+                } else {
+                    track_builder.line_to(pt);
+                }
+            }
+            if let Ok(track_path) = track_builder.build() {
+                window.paint_path(track_path, rgba((stroke_color << 8) | 0x38));
+            }
+            if clamped > 0.001 {
+                let arc_steps = ((CLOSE_HOLD_RING_SEGMENTS as f32 * clamped).ceil() as usize).max(2);
+                let mut arc_builder = PathBuilder::stroke(px(CLOSE_HOLD_RING_STROKE_PX));
+                for step in 0..=arc_steps {
+                    let frac = (step as f32 / arc_steps as f32) * clamped;
+                    let angle = -TAU * 0.25 + TAU * frac;
+                    let pt = point(
+                        px(center_x + radius * angle.cos()),
+                        px(center_y + radius * angle.sin()),
+                    );
+                    if step == 0 {
+                        arc_builder.move_to(pt);
+                    } else {
+                        arc_builder.line_to(pt);
+                    }
+                }
+                if let Ok(arc_path) = arc_builder.build() {
+                    window.paint_path(arc_path, rgb(stroke_color));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+/// Renders the lifted `1.5 px` brass-bordered ghost card tracking the pointer during Sidebar drag-to-reorder (`#678`).
+fn render_drag_ghost_card(
+    label: SharedString,
+    sprite_source: Option<ImageSource>,
+    top_y_px: f32,
+    colors: ThemeColors,
+) -> AnyElement {
+    let leading: AnyElement = match sprite_source {
+        Some(source) => img(source)
+            .size(px(BUDDY_SPRITE_LOGICAL_PX))
+            .flex_shrink_0()
+            .into_any_element(),
+        None => div()
+            .flex_shrink_0()
+            .text_size(px(FOLDER_CHEVRON_FONT_PX))
+            .text_color(rgb(colors.accent_primary))
+            .child("▸")
+            .into_any_element(),
+    };
+    div()
+        .id("sidebar-drag-ghost-card")
+        .absolute()
+        .left_2()
+        .right_2()
+        .top(px(top_y_px.max(0.0)))
+        .px_2()
+        .py_1p5()
+        .rounded(px(8.0))
+        .border(px(DRAG_GHOST_BORDER_PX))
+        .border_color(rgb(colors.accent_primary))
+        .bg(rgb(colors.bg_surface_active))
+        .shadow_md()
+        .opacity(0.95)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(leading)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(SIDEBAR_TITLE_FONT_PX))
+                        .line_height(px(SIDEBAR_TITLE_LINE_HEIGHT_PX))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.0))
+                .text_color(rgb(colors.accent_primary))
+                .child(DRAG_GRIP_GLYPH),
+        )
+        .into_any_element()
 }
 
 /// Renders a high-contrast accent pill badge in the top-right corner of an Expanded drop target.
@@ -1529,7 +1731,7 @@ fn render_status_ring(
     )
 }
 
-/// Renders the compact corner status dot anchored to an inline Sidebar Buddy sprite.
+/// Renders the `9×9 px` semantic status dot with a `2 px` panel-colored cutout anchored at the Buddy's bottom-right corner (`#678`).
 fn render_buddy_status_dot(
     session_id: SessionId,
     status: SessionStatus,
@@ -1537,25 +1739,14 @@ fn render_buddy_status_dot(
     colors: ThemeColors,
 ) -> AnyElement {
     let dot_color = status_color(status, colors);
-    let base_dot = div()
+    let filled_dot = div()
         .absolute()
-        .bottom_0()
-        .right_0()
+        .bottom(px(-1.0))
+        .right(px(-1.0))
         .size(px(theme::SIDEBAR_BUDDY_STATUS_DOT_PX))
-        .rounded_full();
-
-    if status == SessionStatus::Stopped {
-        return base_dot
-            .bg(rgb(row_bg_hex))
-            .border_2()
-            .border_color(rgb(dot_color))
-            .opacity(theme::STOPPED_RING_OPACITY)
-            .into_any_element();
-    }
-
-    let filled_dot = base_dot
+        .rounded_full()
         .bg(rgb(dot_color))
-        .border_1()
+        .border_2()
         .border_color(rgb(row_bg_hex));
 
     apply_attention_pulse(
@@ -1563,241 +1754,6 @@ fn render_buddy_status_dot(
         format!("buddy-attention-dot-pulse-{}", session_id.raw()),
         status,
     )
-}
-
-/// Non-terminal Sidebar Session kind rendered as a Treatment 07 top-right corner glyph micro-badge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionCornerMicroBadgeKind {
-    /// OwO Control (`owo-ui://`) webview Session.
-    Control,
-    /// Built-in `owo-mux://` surface Session (Kanban, System Monitor, Session Tracker, Ambient).
-    Kanban,
-    /// Active HTML / Markdown / document Artifact preview.
-    Artifact,
-    /// External desktop app Session or launcher (e.g. OSRS / RuneLite).
-    ExternalApp,
-}
-
-/// Visual specification for one Treatment 07 corner glyph micro-badge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SessionCornerMicroBadgeSpec {
-    /// Non-terminal Session kind selecting the geometric micro-glyph.
-    kind: SessionCornerMicroBadgeKind,
-    /// Accent background RGB hex fill for the rounded micro-badge container.
-    bg_hex: u32,
-    /// High-contrast foreground RGB hex for the geometric micro-glyph.
-    glyph_ink_hex: u32,
-}
-
-impl SessionCornerMicroBadgeSpec {
-    /// Builds the canonical Treatment 07 color and ink specification for `kind`.
-    fn for_kind(kind: SessionCornerMicroBadgeKind) -> Self {
-        let bg_hex = match kind {
-            SessionCornerMicroBadgeKind::Control => MICRO_BADGE_CONTROL_HEX,
-            SessionCornerMicroBadgeKind::Kanban => MICRO_BADGE_KANBAN_HEX,
-            SessionCornerMicroBadgeKind::Artifact => MICRO_BADGE_ARTIFACT_HEX,
-            SessionCornerMicroBadgeKind::ExternalApp => MICRO_BADGE_EXTERNAL_APP_HEX,
-        };
-        Self {
-            kind,
-            bg_hex,
-            glyph_ink_hex: theme::contrasting_foreground_for_bg(bg_hex),
-        }
-    }
-}
-
-/// Maps a `Session` to its Treatment 07 corner micro-badge specification, returning `None` for Terminal / Coding Agent Sessions.
-fn session_corner_micro_badge(session: &Session) -> Option<SessionCornerMicroBadgeSpec> {
-    if session.webview.is_some()
-        || session
-            .external_app
-            .as_ref()
-            .is_some_and(|target| target.surface.is_some())
-    {
-        Some(SessionCornerMicroBadgeSpec::for_kind(
-            SessionCornerMicroBadgeKind::Control,
-        ))
-    } else if session.built_in_webview.is_some() {
-        Some(SessionCornerMicroBadgeSpec::for_kind(
-            SessionCornerMicroBadgeKind::Kanban,
-        ))
-    } else if session.external_app.is_some() {
-        Some(SessionCornerMicroBadgeSpec::for_kind(
-            SessionCornerMicroBadgeKind::ExternalApp,
-        ))
-    } else {
-        None
-    }
-}
-
-/// Maps a `SidebarMenuTarget` (active Artifact or configured External App) to its Treatment 07 corner micro-badge specification.
-fn sidebar_menu_corner_micro_badge(target: &SidebarMenuTarget) -> SessionCornerMicroBadgeSpec {
-    let kind = match target {
-        SidebarMenuTarget::ActiveArtifact { .. } => SessionCornerMicroBadgeKind::Artifact,
-        SidebarMenuTarget::ConfiguredApp { .. } => SessionCornerMicroBadgeKind::ExternalApp,
-    };
-    SessionCornerMicroBadgeSpec::for_kind(kind)
-}
-
-/// Renders one crisp 8×8 px pure-GPUI geometric micro-glyph inside a Treatment 07 corner micro-badge.
-fn render_corner_micro_glyph(kind: SessionCornerMicroBadgeKind, ink_hex: u32) -> AnyElement {
-    match kind {
-        SessionCornerMicroBadgeKind::Control => div()
-            .size(px(8.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .relative()
-                    .w(px(7.0))
-                    .h(px(2.0))
-                    .flex()
-                    .items_center()
-                    .child(div().w_full().h(px(1.0)).bg(rgb(ink_hex)))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(1.5))
-                            .size(px(2.0))
-                            .rounded(px(0.5))
-                            .bg(rgb(ink_hex)),
-                    ),
-            )
-            .child(
-                div()
-                    .relative()
-                    .w(px(7.0))
-                    .h(px(2.0))
-                    .flex()
-                    .items_center()
-                    .child(div().w_full().h(px(1.0)).bg(rgb(ink_hex)))
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(1.5))
-                            .size(px(2.0))
-                            .rounded(px(0.5))
-                            .bg(rgb(ink_hex)),
-                    ),
-            )
-            .into_any_element(),
-        SessionCornerMicroBadgeKind::Kanban => div()
-            .size(px(8.0))
-            .flex()
-            .flex_row()
-            .items_start()
-            .justify_center()
-            .pt(px(1.0))
-            .gap(px(1.0))
-            .child(
-                div()
-                    .w(px(1.5))
-                    .h(px(6.0))
-                    .rounded(px(0.5))
-                    .bg(rgb(ink_hex)),
-            )
-            .child(
-                div()
-                    .w(px(1.5))
-                    .h(px(4.0))
-                    .rounded(px(0.5))
-                    .bg(rgb(ink_hex)),
-            )
-            .child(
-                div()
-                    .w(px(1.5))
-                    .h(px(5.0))
-                    .rounded(px(0.5))
-                    .bg(rgb(ink_hex)),
-            )
-            .into_any_element(),
-        SessionCornerMicroBadgeKind::Artifact => div()
-            .size(px(8.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .relative()
-                    .w(px(6.0))
-                    .h(px(7.0))
-                    .rounded(px(1.0))
-                    .border_1()
-                    .border_color(rgb(ink_hex))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .size(px(2.5))
-                            .border_l_1()
-                            .border_b_1()
-                            .border_color(rgb(ink_hex)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(1.0))
-                            .left(px(1.0))
-                            .w(px(3.0))
-                            .h(px(1.0))
-                            .bg(rgb(ink_hex)),
-                    ),
-            )
-            .into_any_element(),
-        SessionCornerMicroBadgeKind::ExternalApp => div()
-            .size(px(8.0))
-            .relative()
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(0.5))
-                    .left(px(0.5))
-                    .size(px(5.5))
-                    .rounded(px(1.0))
-                    .border_1()
-                    .border_color(rgb(ink_hex)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(0.5))
-                    .right(px(0.5))
-                    .size(px(3.5))
-                    .border_t_1()
-                    .border_r_1()
-                    .border_color(rgb(ink_hex)),
-            )
-            .into_any_element(),
-    }
-}
-
-/// Renders one Treatment 07 top-right corner glyph micro-badge pinned opposite the bottom-right status dot.
-fn render_session_corner_micro_badge(
-    spec: SessionCornerMicroBadgeSpec,
-    row_bg_hex: u32,
-    size_px: f32,
-    inset_px: f32,
-) -> AnyElement {
-    div()
-        .absolute()
-        .top(px(inset_px))
-        .right(px(inset_px))
-        .size(px(size_px))
-        .rounded(px(SESSION_CORNER_MICRO_BADGE_RADIUS_PX))
-        .bg(rgb(spec.bg_hex))
-        .border_1()
-        .border_color(rgb(row_bg_hex))
-        .flex()
-        .items_center()
-        .justify_center()
-        .overflow_hidden()
-        .child(render_corner_micro_glyph(spec.kind, spec.glyph_ink_hex))
-        .into_any_element()
 }
 
 /// Computes the pulsing opacity (`0.35..=1.0`) for a Session's recording corner dot at `now_ms` (`RULE-024`).
@@ -1863,17 +1819,15 @@ fn render_recording_indicator_dot(
         .into_any_element()
 }
 
-/// Renders an animated OwO Buddy sprite at exact 1:1 Retina pixel scale with a corner status dot,
-/// optional Treatment 07 top-right kind micro-badge, optional pulsing red top-left recording dot,
-/// a distinct accent hover affordance + `"Click to change icon"` tooltip,
-/// and click handler opening or toggling the floating Buddy character picker.
+/// Renders a bare borderless `24×24 px` Vector Buddy with a `9×9 px` bottom-right status dot
+/// (`2 px` panel-colored cutout), optional pulsing red top-left recording dot, and click handler
+/// opening or toggling the floating Buddy character picker (`#678`).
 #[allow(clippy::too_many_arguments)]
 fn render_inline_buddy_sprite(
     session_id: SessionId,
     status: SessionStatus,
     indicator: SessionIndicator,
     sprite_source: Option<ImageSource>,
-    micro_badge: Option<SessionCornerMicroBadgeSpec>,
     row_bg_hex: u32,
     is_picker_target: bool,
     now_ms: u64,
@@ -1900,18 +1854,10 @@ fn render_inline_buddy_sprite(
         .size(px(SIDEBAR_BUDDY_BUTTON_SIZE_PX))
         .rounded_md()
         .cursor_pointer()
-        .border(px(theme::SIDEBAR_BUDDY_BORDER_PX))
-        .border_color(if is_picker_target {
-            rgb(colors.border_accent)
-        } else {
-            rgba(TRANSPARENT_RGBA)
+        .when(is_picker_target, |el| {
+            el.bg(rgb(colors.bg_surface_active))
         })
-        .when(is_picker_target, |el| el.bg(rgb(colors.bg_surface_active)))
-        .hover(|style| {
-            style
-                .border_color(rgb(colors.border_accent))
-                .bg(rgb(colors.bg_surface_active))
-        })
+        .hover(|style| style.opacity(0.88))
         .tooltip(simple_tooltip_builder(BUDDY_SPRITE_TOOLTIP, colors))
         .on_mouse_down(
             MouseButton::Left,
@@ -1926,14 +1872,6 @@ fn render_inline_buddy_sprite(
             }),
         )
         .child(sprite_element)
-        .when_some(micro_badge, |el, spec| {
-            el.child(render_session_corner_micro_badge(
-                spec,
-                row_bg_hex,
-                SESSION_CORNER_MICRO_BADGE_EXPANDED_PX,
-                0.0,
-            ))
-        })
         .when(indicator == SessionIndicator::Recording, |el| {
             el.child(render_recording_indicator_dot(
                 row_bg_hex, 0.0, now_ms, colors,
@@ -2267,37 +2205,7 @@ fn render_expanded_sidebar_menu_card(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(SIDEBAR_MENU_ICON_BADGE_PX))
-                                .rounded_md()
-                                .bg(rgb(if active {
-                                    colors.bg_window
-                                } else {
-                                    colors.bg_surface
-                                }))
-                                .border_1()
-                                .border_color(rgb(if active {
-                                    colors.border_accent
-                                } else {
-                                    colors.border_subtle
-                                }))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(render_sidebar_menu_icon(&item.target, icon_color)),
-                        )
-                        .child(render_session_corner_micro_badge(
-                            sidebar_menu_corner_micro_badge(&item.target),
-                            if active {
-                                colors.bg_surface_active
-                            } else {
-                                colors.bg_panel
-                            },
-                            SESSION_CORNER_MICRO_BADGE_EXPANDED_PX,
-                            0.0,
-                        )),
+                        .child(render_sidebar_menu_icon(&item.target, icon_color)),
                 )
                 .child(
                     div()
@@ -2394,12 +2302,6 @@ fn render_condensed_sidebar_menu_button(
             }),
         )
         .child(render_sidebar_menu_icon(&item.target, icon_color))
-        .child(render_session_corner_micro_badge(
-            sidebar_menu_corner_micro_badge(&item.target),
-            button_bg_hex,
-            SESSION_CORNER_MICRO_BADGE_EXPANDED_PX,
-            0.0,
-        ))
         .into_any_element()
 }
 
@@ -2558,8 +2460,6 @@ fn render_condensed_sidebar_panel(
             colors,
         );
 
-        let micro_badge = session_corner_micro_badge(session);
-
         let mut tile = div()
             .id(SharedString::from(format!(
                 "sidebar-session-{}",
@@ -2573,7 +2473,9 @@ fn render_condensed_sidebar_panel(
             .flex()
             .items_center()
             .justify_center()
-            .when(is_group_target, |el| el.border(px(DROP_TARGET_BORDER_PX)))
+            .when(is_group_target, |el| {
+                el.border(px(DROP_TARGET_BORDER_PX)).border_dashed()
+            })
             .when(!is_group_target, |el| el.border_2())
             .bg(rgb(effective_bg))
             .when(session.is_helper && !is_group_target, |el| {
@@ -2619,18 +2521,10 @@ fn render_condensed_sidebar_panel(
                 Rc::clone(item_spans),
             ))
             .child(tile_content)
-            .when_some(micro_badge, |el, spec| {
-                el.child(render_session_corner_micro_badge(
-                    spec,
-                    effective_bg,
-                    SESSION_CORNER_MICRO_BADGE_CONDENSED_PX,
-                    SESSION_CORNER_MICRO_BADGE_CONDENSED_INSET_PX,
-                ))
-            })
             .when(session.indicator == SessionIndicator::Recording, |el| {
                 el.child(render_recording_indicator_dot(
                     effective_bg,
-                    SESSION_CORNER_MICRO_BADGE_CONDENSED_INSET_PX,
+                    RECORDING_DOT_CONDENSED_INSET_PX,
                     now_ms,
                     colors,
                 ))
@@ -3122,6 +3016,12 @@ pub(crate) fn render_sidebar_panel(
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
     let display_items = build_sidebar_display_items(controller);
+    let previous_list_origin_y = item_spans
+        .borrow()
+        .first()
+        .map(|span| span.top_y_px - 8.0)
+        .filter(|y| y.is_finite() && *y > 0.0)
+        .unwrap_or(104.0);
     {
         let mut spans = item_spans.borrow_mut();
         spans.clear();
@@ -3271,7 +3171,6 @@ pub(crate) fn render_sidebar_panel(
             .get(session_index)
             .filter(|buddy| buddy.session_id == session_id);
 
-        let micro_badge = session_corner_micro_badge(session);
         let is_recording = session.indicator == SessionIndicator::Recording;
         let leading_indicator = if let Some(buddy) = matching_buddy {
             let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
@@ -3280,14 +3179,13 @@ pub(crate) fn render_sidebar_panel(
                 session.status,
                 session.indicator,
                 sprite_source,
-                micro_badge,
                 row_bg_hex,
                 active_picker_session_id == Some(session_id),
                 now_ms,
                 colors,
                 cx,
             )
-        } else if micro_badge.is_some() || is_recording {
+        } else if is_recording {
             div()
                 .relative()
                 .flex_shrink_0()
@@ -3296,19 +3194,9 @@ pub(crate) fn render_sidebar_panel(
                 .items_center()
                 .justify_center()
                 .child(render_status_ring(session_id, session.status, colors))
-                .when_some(micro_badge, |el, spec| {
-                    el.child(render_session_corner_micro_badge(
-                        spec,
-                        row_bg_hex,
-                        SESSION_CORNER_MICRO_BADGE_EXPANDED_PX,
-                        0.0,
-                    ))
-                })
-                .when(is_recording, |el| {
-                    el.child(render_recording_indicator_dot(
-                        row_bg_hex, 0.0, now_ms, colors,
-                    ))
-                })
+                .child(render_recording_indicator_dot(
+                    row_bg_hex, 0.0, now_ms, colors,
+                ))
                 .into_any_element()
         } else {
             render_status_ring(session_id, session.status, colors)
@@ -3379,11 +3267,13 @@ pub(crate) fn render_sidebar_panel(
             None => colors.text_muted,
         };
 
+        let row_group = SharedString::from(format!("sidebar-row-group-{}", session_id.raw()));
         let row = div()
             .id(SharedString::from(format!(
                 "sidebar-session-{}",
                 session_id.raw()
             )))
+            .group(row_group.clone())
             .relative()
             .w_full()
             .flex_shrink_0()
@@ -3393,9 +3283,11 @@ pub(crate) fn render_sidebar_panel(
             .gap_1p5()
             .px_2()
             .py_1p5()
-            .rounded_md()
+            .rounded(px(8.0))
             .cursor_pointer()
-            .when(is_group_target, |el| el.border(px(DROP_TARGET_BORDER_PX)))
+            .when(is_group_target, |el| {
+                el.border(px(DROP_TARGET_BORDER_PX)).border_dashed()
+            })
             .when(!is_group_target, |el| el.border_1())
             .border_color(rgb(row_border_color))
             .bg(rgb(row_bg_hex))
@@ -3453,12 +3345,12 @@ pub(crate) fn render_sidebar_panel(
                         .absolute()
                         .inset_0()
                         .overflow_hidden()
-                        .rounded_md()
+                        .rounded(px(8.0))
                         .child(
                             div()
                                 .h_full()
                                 .w(relative(tile_fill))
-                                .bg(rgb(colors.status_error)),
+                                .bg(rgba((colors.status_error << 8) | 0x42)),
                         ),
                 )
             })
@@ -3467,7 +3359,7 @@ pub(crate) fn render_sidebar_panel(
                     .relative()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(9.0))
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
@@ -3516,21 +3408,40 @@ pub(crate) fn render_sidebar_panel(
                     .child(
                         div()
                             .id(SharedString::from(format!(
+                                "drag-grip-session-{}",
+                                session_id.raw()
+                            )))
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .text_color(rgb(colors.text_muted))
+                            .when(!is_dragged_item, |el| {
+                                el.opacity(0.0)
+                                    .group_hover(row_group.clone(), |style| style.opacity(0.75))
+                            })
+                            .child(DRAG_GRIP_GLYPH),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
                                 "close-session-{}",
                                 session_id.raw()
                             )))
                             .relative()
-                            .overflow_hidden()
-                            .px_1()
+                            .size(px(CLOSE_HOLD_RING_SIZE_PX))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .rounded_md()
                             .text_xs()
                             .text_color(rgb(close_glyph_color))
                             .when(close_hold_progress.is_none(), |el| {
-                                el.hover(|style| {
-                                    style
-                                        .bg(rgb(colors.bg_surface))
-                                        .text_color(rgb(colors.text_primary))
-                                })
+                                el.opacity(0.0)
+                                    .group_hover(row_group.clone(), |style| style.opacity(1.0))
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgb(colors.bg_surface))
+                                            .text_color(rgb(colors.text_primary))
+                                    })
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -3572,6 +3483,12 @@ pub(crate) fn render_sidebar_panel(
                                     );
                                 }
                             }))
+                            .when_some(close_hold_tile_fill, |el, tile_fill| {
+                                el.child(render_close_hold_radial_ring(
+                                    tile_fill,
+                                    colors.status_error,
+                                ))
+                            })
                             .child(div().relative().child("×")),
                     ),
             )
@@ -3625,16 +3542,16 @@ pub(crate) fn render_sidebar_panel(
                 let is_renaming_folder = folder_rename.is_some();
                 let chevron = if *collapsed { "▸" } else { "▾" };
                 let header_border_color = if is_drop_into_folder {
-                    colors.accent_primary
+                    Some(colors.accent_primary)
                 } else if *collapsed && *has_unread_attention {
-                    colors.status_attention
+                    Some(colors.status_attention)
                 } else {
-                    colors.border_subtle
+                    None
                 };
                 let header_bg_color = if is_drop_into_folder {
                     drop_target_bg_color(colors)
                 } else {
-                    colors.bg_surface
+                    colors.bg_panel
                 };
                 let click_folder_id = folder_id.clone();
                 let menu_folder_id = folder_id.clone();
@@ -3647,8 +3564,10 @@ pub(crate) fn render_sidebar_panel(
                         matches!(target, CloseHoldTarget::Folder(held_id) if held_id == folder_id)
                             .then_some(*progress)
                     });
-                let folder_close_glyph_color = match folder_close_hold_progress {
-                    Some(progress) if progress >= 0.5 => {
+                let folder_close_hold_fill =
+                    folder_close_hold_progress.map(normalize_session_close_hold_fill);
+                let folder_close_glyph_color = match folder_close_hold_fill {
+                    Some(fill) if fill >= 0.85 => {
                         theme::contrasting_foreground_for_bg(colors.status_error)
                     }
                     Some(_) => colors.text_primary,
@@ -3666,34 +3585,39 @@ pub(crate) fn render_sidebar_panel(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_xs()
-                        .line_height(px(16.0))
+                        .text_size(px(FOLDER_HEADER_FONT_PX))
+                        .line_height(px(15.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.text_primary))
+                        .text_color(rgb(colors.text_secondary))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .child(name.clone())
                         .into_any_element()
                 };
 
+                let folder_group = SharedString::from(format!("sidebar-folder-group-{folder_id}"));
                 let folder_header = div()
                     .id(SharedString::from(format!("sidebar-folder-{folder_id}")))
+                    .group(folder_group.clone())
                     .relative()
                     .w_full()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_1p5()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .gap(px(6.0))
+                    .px(px(7.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
                     .cursor_pointer()
                     .when(is_drop_into_folder, |el| {
-                        el.border(px(DROP_TARGET_BORDER_PX))
+                        el.border(px(DROP_TARGET_BORDER_PX)).border_dashed()
                     })
                     .when(!is_drop_into_folder, |el| el.border_1())
-                    .border_color(rgb(header_border_color))
+                    .border_color(match header_border_color {
+                        Some(hex) => rgb(hex),
+                        None => rgba(TRANSPARENT_RGBA),
+                    })
                     .bg(rgb(header_bg_color))
                     .when(is_dragged_folder, |el| el.opacity(DRAGGED_SESSION_OPACITY))
                     .when(!is_drop_into_folder, |el| {
@@ -3736,18 +3660,34 @@ pub(crate) fn render_sidebar_panel(
                         },
                         Rc::clone(item_spans),
                     ))
+                    .when_some(folder_close_hold_fill, |el, fill| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .overflow_hidden()
+                                .rounded(px(6.0))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fill))
+                                        .bg(rgba((colors.status_error << 8) | 0x42)),
+                                ),
+                        )
+                    })
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(6.0))
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_xs()
+                                    .text_size(px(FOLDER_CHEVRON_FONT_PX))
                                     .text_color(rgb(colors.text_secondary))
                                     .child(chevron),
                             )
@@ -3761,6 +3701,7 @@ pub(crate) fn render_sidebar_panel(
                     )
                     .child(
                         div()
+                            .relative()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -3772,32 +3713,32 @@ pub(crate) fn render_sidebar_panel(
                             })
                             .child(
                                 div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(colors.bg_window))
-                                    .text_xs()
-                                    .text_color(rgb(colors.text_secondary))
+                                    .font_family("Menlo")
+                                    .text_size(px(FOLDER_COUNT_FONT_PX))
+                                    .text_color(rgb(colors.text_muted))
                                     .child(format!("{child_count}")),
                             )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("close-folder-{folder_id}")))
                                     .relative()
-                                    .overflow_hidden()
-                                    .px_1()
+                                    .size(px(CLOSE_HOLD_RING_SIZE_PX))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .rounded_md()
                                     .text_xs()
                                     .text_color(rgb(folder_close_glyph_color))
-                                    .when(folder_close_hold_progress.is_some(), |el| {
-                                        el.bg(rgb(colors.bg_window))
-                                    })
                                     .when(folder_close_hold_progress.is_none(), |el| {
-                                        el.hover(|style| {
-                                            style
-                                                .bg(rgb(colors.bg_window))
-                                                .text_color(rgb(colors.text_primary))
-                                        })
+                                        el.opacity(0.0)
+                                            .group_hover(folder_group.clone(), |style| {
+                                                style.opacity(1.0)
+                                            })
+                                            .hover(|style| {
+                                                style
+                                                    .bg(rgb(colors.bg_surface))
+                                                    .text_color(rgb(colors.text_primary))
+                                            })
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -3849,17 +3790,11 @@ pub(crate) fn render_sidebar_panel(
                                             }
                                         },
                                     ))
-                                    .when_some(folder_close_hold_progress, |el, progress| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .right_0()
-                                                .bottom_0()
-                                                .h(relative(progress))
-                                                .rounded_md()
-                                                .bg(rgb(colors.status_error)),
-                                        )
+                                    .when_some(folder_close_hold_fill, |el, fill| {
+                                        el.child(render_close_hold_radial_ring(
+                                            fill,
+                                            colors.status_error,
+                                        ))
                                     })
                                     .child(div().relative().child("×")),
                             ),
@@ -3925,21 +3860,14 @@ pub(crate) fn render_sidebar_panel(
                         div()
                             .flex()
                             .flex_col()
+                            .gap(px(TREE_RAIL_ROW_GAP_PX))
                             .w_full()
                             .flex_shrink_0()
-                            .pl_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .pl_1p5()
-                                    .border_l_1()
-                                    .border_color(rgb(colors.border_subtle))
-                                    .children(folder_child_rows),
-                            ),
+                            .ml(px(TREE_RAIL_MARGIN_LEFT_PX))
+                            .pl(px(TREE_RAIL_PADDING_LEFT_PX))
+                            .border_l_1()
+                            .border_color(rgb(colors.border_subtle))
+                            .children(folder_child_rows),
                     );
                 }
             }
@@ -4139,6 +4067,34 @@ pub(crate) fn render_sidebar_panel(
                 ),
         );
 
+    let drag_ghost_card = active_visual_drag.and_then(|drag| {
+        let top_y_px = drag.current_y_px - previous_list_origin_y - 18.0;
+        match &drag.source {
+            SidebarDragSource::Session(session_id) => {
+                let session = controller.session(*session_id)?;
+                let sprite_source = projected_buddies
+                    .iter()
+                    .find(|buddy| buddy.session_id == *session_id)
+                    .and_then(|buddy| resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites));
+                Some(render_drag_ghost_card(
+                    SharedString::from(session.title.clone()),
+                    sprite_source,
+                    top_y_px,
+                    colors,
+                ))
+            }
+            SidebarDragSource::Folder(folder_id) => {
+                let folder = controller.folder(folder_id)?;
+                Some(render_drag_ghost_card(
+                    SharedString::from(folder.name.clone()),
+                    None,
+                    top_y_px,
+                    colors,
+                ))
+            }
+        }
+    });
+
     let sessions_card = div()
         .id("sidebar-sessions-card")
         .flex_1()
@@ -4161,7 +4117,18 @@ pub(crate) fn render_sidebar_panel(
                 .flex()
                 .flex_col()
                 .child(sessions_sub_bar)
-                .child(session_list)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(session_list)
+                        .when_some(drag_ghost_card, |el, ghost| el.child(ghost)),
+                )
                 .when(!ecosystem_badges.is_empty(), |el| {
                     el.child(render_expanded_ecosystem_status_strip(
                         ecosystem_badges,
@@ -4498,16 +4465,15 @@ mod tests {
     }
 
     #[test]
-    fn buddy_sprite_hover_container_reserves_border_without_shrinking_retina_sprite() {
+    fn buddy_sprite_slot_renders_bare_24px_without_icon_box() {
         assert_eq!(BUDDY_SPRITE_TOOLTIP, "Click to change icon");
-        assert_eq!(
-            SIDEBAR_BUDDY_BUTTON_SIZE_PX,
-            BUDDY_SPRITE_LOGICAL_PX + 2.0 * theme::SIDEBAR_BUDDY_BORDER_PX
-        );
+        assert_eq!(SIDEBAR_BUDDY_BUTTON_SIZE_PX, BUDDY_SPRITE_LOGICAL_PX);
+        assert_eq!(BUDDY_SPRITE_LOGICAL_PX, 24.0);
         const {
             assert!(theme::SIDEBAR_META_FONT_PX == 11.0);
             assert!(theme::SIDEBAR_META_LINE_HEIGHT_PX == 14.0);
             assert!(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX == 44.0);
+            assert!(theme::SIDEBAR_BUDDY_STATUS_DOT_PX == 9.0);
         }
     }
 
@@ -5661,6 +5627,7 @@ mod tests {
         })?;
         let close_window: String = sidebar_prod[close_idx..].chars().take(6000).collect();
         assert!(close_window.contains(".rounded_md()"));
+        assert!(close_window.contains("render_close_hold_radial_ring("));
         assert!(close_window.contains("cx.stop_propagation()"));
         assert!(close_window.contains("shell.begin_close_button_press"));
         assert!(close_window.contains("CloseHoldTarget::Folder("));
@@ -5861,7 +5828,7 @@ mod tests {
         );
 
         const {
-            assert!(super::SIDEBAR_MENU_ICON_BADGE_PX == 26.0);
+            assert!(super::SIDEBAR_BUDDY_BUTTON_SIZE_PX == 24.0);
             assert!(super::CONDENSED_MENU_DIVIDER_WIDTH_PX == 22.0);
             assert!(super::CONDENSED_MENU_BUTTON_SIZE_PX == 30.0);
         }
@@ -5906,16 +5873,18 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_reorder_visual_feedback_uses_chunky_insertion_bar_and_accent_drop_highlights()
+    fn sidebar_reorder_visual_feedback_uses_brass_insertion_rail_dashed_folder_and_ghost_card()
     -> Result<(), owo_mux_core::CoreError> {
         const {
-            assert!(super::DROP_INDICATOR_HEIGHT_PX == 4.0);
-            assert!(super::DROP_INDICATOR_OUTSET_PX == 4.0);
-            assert!(super::DROP_INDICATOR_CAP_SIZE_PX == 8.0);
-            assert!(super::DROP_TARGET_BORDER_PX == 3.0);
+            assert!(super::DROP_INDICATOR_HEIGHT_PX == 2.0);
+            assert!(super::DROP_INDICATOR_OUTSET_PX == 3.0);
+            assert!(super::DROP_INDICATOR_CAP_SIZE_PX == 6.0);
+            assert!(super::DROP_TARGET_BORDER_PX == 1.5);
+            assert!(super::DRAG_GHOST_BORDER_PX == 1.5);
             assert!(super::DROP_TARGET_BG_TINT_ALPHA >= 0.20);
             assert!(super::DROP_TARGET_BG_TINT_ALPHA <= 0.25);
             assert!(super::DRAGGED_SESSION_OPACITY == 0.40);
+            assert!(super::FOLDER_DRAG_AUTO_EXPAND_DURATION.as_millis() == 400);
         }
         assert_eq!(super::GROUP_INTO_FOLDER_BADGE_LABEL, "Group into folder");
         assert_eq!(super::MOVE_INTO_FOLDER_BADGE_LABEL, "Move into folder");
@@ -5948,8 +5917,12 @@ mod tests {
             "Expanded folder header must render Move into folder badge on IntoFolder drop target"
         );
         assert!(
-            sidebar_prod.contains("border(px(DROP_TARGET_BORDER_PX))"),
-            "Drop targets must use a 3 px accent_primary border"
+            sidebar_prod.contains("border(px(DROP_TARGET_BORDER_PX)).border_dashed()"),
+            "Drop targets must use a 1.5 px dashed brass accent_primary border"
+        );
+        assert!(
+            sidebar_prod.contains("render_drag_ghost_card"),
+            "Active drags must render a floating 1.5 px brass-bordered ghost card"
         );
         Ok(())
     }
@@ -6149,192 +6122,125 @@ mod tests {
         Ok(())
     }
 
-    fn make_test_session(id: u64) -> owo_mux_core::Session {
-        owo_mux_core::Session {
-            id: SessionId::new(id),
-            title: format!("session-{id}"),
-            host_id: HostId::new("local"),
-            working_directory: None,
-            status: SessionStatus::Running,
-            indicator: owo_mux_core::SessionIndicator::None,
-            share_mode: owo_mux_core::SessionShareMode::None,
-            error_message: None,
-            buddy_id: owo_mux_core::BuddyId::new(id),
-            linked_ticket_id: None,
-            unread_attention: false,
-            telemetry: owo_mux_core::SessionTelemetry::default(),
-            detected_agent: owo_mux_core::DetectedAgentKind::default(),
-            agent_session_id: None,
-            agent_profile: None,
-            folder_id: None,
-            external_app: None,
-            adopted_prior_title: None,
-            user_named: false,
-            webview: None,
-            built_in_webview: None,
-            is_helper: false,
-            pty_exited: false,
-        }
-    }
-
     #[test]
-    fn session_corner_micro_badge_maps_kinds_and_keeps_terminal_clean()
-    -> Result<(), owo_mux_core::CoreError> {
-        use owo_mux_core::{
-            ExternalAppTarget, MuxBuiltInSurface, OwOUiSurface, OwOUiWebViewTarget,
-            SidebarMenuTarget,
-        };
-        use std::collections::HashSet;
-
-        let terminal = make_test_session(1);
-        assert_eq!(super::session_corner_micro_badge(&terminal), None);
-
-        let mut helper_terminal = make_test_session(2);
-        helper_terminal.is_helper = true;
-        assert_eq!(super::session_corner_micro_badge(&helper_terminal), None);
-
-        let mut control = make_test_session(3);
-        control.webview = Some(OwOUiWebViewTarget::new(OwOUiSurface::Config, None)?);
-        let control_spec = super::session_corner_micro_badge(&control).ok_or_else(|| {
-            owo_mux_core::CoreError::backend("test", "control session must map to a micro-badge")
-        })?;
-        assert_eq!(
-            control_spec.kind,
-            super::SessionCornerMicroBadgeKind::Control
-        );
-
-        let mut kanban = make_test_session(4);
-        kanban.built_in_webview = Some(MuxBuiltInSurface::Kanban);
-        let kanban_spec = super::session_corner_micro_badge(&kanban).ok_or_else(|| {
-            owo_mux_core::CoreError::backend("test", "kanban session must map to a micro-badge")
-        })?;
-        assert_eq!(kanban_spec.kind, super::SessionCornerMicroBadgeKind::Kanban);
-
-        let mut external = make_test_session(5);
-        external.external_app = Some(ExternalAppTarget {
-            bundle_id: Some("com.runelite.client".into()),
-            app_name: Some("RuneLite".into()),
-            pid: None,
-            surface: None,
-            subtitle: Some("external · app".into()),
-            window_key: None,
-        });
-        let external_spec = super::session_corner_micro_badge(&external).ok_or_else(|| {
-            owo_mux_core::CoreError::backend("test", "external app session must map to micro-badge")
-        })?;
-        assert_eq!(
-            external_spec.kind,
-            super::SessionCornerMicroBadgeKind::ExternalApp
-        );
-
-        let mut external_surface = make_test_session(6);
-        external_surface.external_app = Some(ExternalAppTarget {
-            bundle_id: None,
-            app_name: None,
-            pid: None,
-            surface: Some(OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?),
-            subtitle: None,
-            window_key: None,
-        });
-        assert_eq!(
-            super::session_corner_micro_badge(&external_surface).map(|spec| spec.kind),
-            Some(super::SessionCornerMicroBadgeKind::Control)
-        );
-
-        let artifact_spec =
-            super::sidebar_menu_corner_micro_badge(&SidebarMenuTarget::ActiveArtifact {
-                path: "/tmp/arch.html".into(),
-                title: "Architecture.html".into(),
-            });
-        assert_eq!(
-            artifact_spec.kind,
-            super::SessionCornerMicroBadgeKind::Artifact
-        );
-
-        let configured_app_spec =
-            super::sidebar_menu_corner_micro_badge(&SidebarMenuTarget::ConfiguredApp {
-                app_id: "osrs".into(),
-            });
-        assert_eq!(
-            configured_app_spec.kind,
-            super::SessionCornerMicroBadgeKind::ExternalApp
-        );
-
-        let all_specs = [control_spec, kanban_spec, artifact_spec, external_spec];
-        let unique_bgs: HashSet<u32> = all_specs.iter().map(|spec| spec.bg_hex).collect();
-        assert_eq!(
-            unique_bgs.len(),
-            4,
-            "all four non-terminal kinds must have distinct Treatment 07 accent fills"
-        );
-        for spec in all_specs {
-            assert_ne!(
-                spec.glyph_ink_hex, spec.bg_hex,
-                "micro-badge glyph ink must contrast with its accent fill"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn session_corner_micro_badge_renders_in_expanded_and_condensed_without_status_dot_collision()
+    fn sidebar_renders_borderless_buddies_status_cutout_radial_hold_and_tree_rail()
     -> Result<(), owo_mux_core::CoreError> {
         let sidebar_prod = include_str!("sidebar.rs")
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
 
-        let badge_fn_idx = sidebar_prod
-            .find("fn render_session_corner_micro_badge(")
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend(
-                    "test",
-                    "missing render_session_corner_micro_badge",
-                )
-            })?;
-        let badge_fn = &sidebar_prod[badge_fn_idx..(badge_fn_idx + 700).min(sidebar_prod.len())];
         assert!(
-            badge_fn.contains(".top(px(") && badge_fn.contains(".right(px("),
-            "Treatment 07 corner micro-badge must anchor at top-right so bottom-right status dot stays unobstructed"
+            !sidebar_prod.contains("session_corner_micro_badge")
+                && !sidebar_prod.contains("render_session_corner_micro_badge"),
+            "Borderless Buddy sidebar must not render corner kind pips"
+        );
+        assert!(
+            !sidebar_prod.contains("\"Surfaces\""),
+            "Unified Sessions tree must not render a separate Surfaces section"
         );
 
-        let expanded_idx = sidebar_prod
-            .find("fn render_inline_buddy_sprite(")
+        let dot_fn_idx = sidebar_prod
+            .find("fn render_buddy_status_dot(")
             .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing render_inline_buddy_sprite")
+                owo_mux_core::CoreError::backend("test", "missing render_buddy_status_dot")
             })?;
-        let expanded_end = sidebar_prod[expanded_idx..]
-            .find("fn render_sidebar_row_subtitle(")
-            .map(|offset| expanded_idx + offset)
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing render_sidebar_row_subtitle")
-            })?;
+        let dot_fn = &sidebar_prod[dot_fn_idx..(dot_fn_idx + 600).min(sidebar_prod.len())];
         assert!(
-            sidebar_prod[expanded_idx..expanded_end].contains("render_session_corner_micro_badge"),
-            "Expanded sidebar inline buddy slot must render the Treatment 07 corner micro-badge"
+            dot_fn.contains("SIDEBAR_BUDDY_STATUS_DOT_PX") && dot_fn.contains(".border_2()"),
+            "9x9px status dot must use a 2px panel-colored cutout"
+        );
+        assert!(
+            sidebar_prod.contains("render_close_hold_radial_ring("),
+            "600ms Hold-to-Close must render a centered crimson radial progress ring"
+        );
+        assert!(
+            sidebar_prod.contains("TREE_RAIL_MARGIN_LEFT_PX")
+                && sidebar_prod.contains("TREE_RAIL_PADDING_LEFT_PX")
+                && sidebar_prod.contains("FOLDER_HEADER_FONT_PX")
+                && sidebar_prod.contains("FOLDER_COUNT_FONT_PX"),
+            "Collapsible folders must use 11.5px headers, 10px monospace counts, and aligned 1px tree rails"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drag_collapsed_folder_auto_expand_triggers_after_400ms_and_cancels_on_leave()
+    -> Result<(), owo_mux_core::CoreError> {
+        use std::time::{Duration, Instant};
+
+        let spans = vec![
+            SidebarItemSpan {
+                kind: SidebarSpanKind::FolderHeader {
+                    folder_id: "folder-a".into(),
+                },
+                top_y_px: 100.0,
+                bottom_y_px: 130.0,
+            },
+            SidebarItemSpan {
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(1),
+                    session_index: 0,
+                    folder_id: None,
+                },
+                top_y_px: 134.0,
+                bottom_y_px: 174.0,
+            },
+        ];
+        let mut drag = SessionDragReorderState::begin(SessionId::new(1), 0, 154.0)
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "begin drag failed"))?;
+        let t0 = Instant::now();
+        assert!(drag.update_pointer(115.0, &spans, 1));
+        assert_eq!(
+            drag.active_drop_target(),
+            Some(&SidebarDropTarget::IntoFolder("folder-a".into()))
         );
 
-        let condensed_idx = sidebar_prod
-            .find("let build_condensed_session_tile =")
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing build_condensed_session_tile")
-            })?;
-        let condensed_end = sidebar_prod[condensed_idx..]
-            .find("let tooltip = format_condensed_session_tooltip(")
-            .map(|offset| condensed_idx + offset)
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing condensed tooltip builder")
-            })?;
-        let condensed_tile_end = sidebar_prod[condensed_end..]
-            .find("tile = match effective_border")
-            .map(|offset| condensed_end + offset)
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing condensed tile border match")
-            })?;
-        assert!(
-            sidebar_prod[condensed_idx..condensed_tile_end]
-                .contains("render_session_corner_micro_badge"),
-            "Condensed sidebar session tile must render the Treatment 07 corner micro-badge"
+        let armed = drag.sync_collapsed_folder_hover(|id| id == "folder-a", t0);
+        let Some((armed_id, gen1)) = armed else {
+            return Err(owo_mux_core::CoreError::backend(
+                "test",
+                "expected collapsed folder hover to arm timer",
+            ));
+        };
+        assert_eq!(armed_id, "folder-a");
+        assert_eq!(
+            drag.sync_collapsed_folder_hover(|id| id == "folder-a", t0 + Duration::from_millis(100)),
+            None
+        );
+        assert_eq!(
+            drag.take_ready_auto_expand_folder(
+                gen1,
+                |id| id == "folder-a",
+                t0 + Duration::from_millis(399),
+            ),
+            None
+        );
+        assert_eq!(
+            drag.take_ready_auto_expand_folder(
+                gen1,
+                |id| id == "folder-a",
+                t0 + Duration::from_millis(400),
+            ),
+            Some("folder-a".into())
+        );
+
+        let armed2 = drag.sync_collapsed_folder_hover(|id| id == "folder-a", t0);
+        let Some((_, gen2)) = armed2 else {
+            return Err(owo_mux_core::CoreError::backend(
+                "test",
+                "expected re-arm after consumption",
+            ));
+        };
+        drag.drop_target = None;
+        assert_eq!(drag.sync_collapsed_folder_hover(|id| id == "folder-a", t0), None);
+        assert_eq!(
+            drag.take_ready_auto_expand_folder(
+                gen2,
+                |id| id == "folder-a",
+                t0 + Duration::from_millis(500),
+            ),
+            None
         );
         Ok(())
     }

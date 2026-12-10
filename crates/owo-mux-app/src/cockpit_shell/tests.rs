@@ -3755,13 +3755,13 @@ fn close_button_hold_progress_tick_release_and_cancel_transitions() {
     let start = Instant::now();
     let hold = CloseButtonHoldState::new(target_id.clone(), start, 1);
 
-    assert_eq!(CLOSE_BUTTON_HOLD_DURATION, Duration::from_millis(400));
+    assert_eq!(CLOSE_BUTTON_HOLD_DURATION, Duration::from_millis(600));
     assert!((hold.progress_at(start) - 0.5).abs() < f32::EPSILON);
-    assert!((hold.progress_at(start + Duration::from_millis(200)) - 0.75).abs() < 0.001);
-    assert!((hold.progress_at(start + Duration::from_millis(400)) - 1.0).abs() < f32::EPSILON);
-    assert!((hold.progress_at(start + Duration::from_millis(650)) - 1.0).abs() < f32::EPSILON);
-    assert!(!hold.is_complete_at(start + Duration::from_millis(399)));
-    assert!(hold.is_complete_at(start + Duration::from_millis(400)));
+    assert!((hold.progress_at(start + Duration::from_millis(300)) - 0.75).abs() < 0.001);
+    assert!((hold.progress_at(start + Duration::from_millis(600)) - 1.0).abs() < f32::EPSILON);
+    assert!((hold.progress_at(start + Duration::from_millis(850)) - 1.0).abs() < f32::EPSILON);
+    assert!(!hold.is_complete_at(start + Duration::from_millis(599)));
+    assert!(hold.is_complete_at(start + Duration::from_millis(600)));
 
     // Double-click detection on short clicks triggers "Hold to close" toast once and resets.
     let mut last_short = None;
@@ -3855,13 +3855,13 @@ fn close_button_hold_progress_tick_release_and_cancel_transitions() {
             1,
             true,
             |target| *target == target_id,
-            start + Duration::from_millis(400)
+            start + Duration::from_millis(600)
         ),
         CloseButtonHoldTick::Complete(target_id.clone())
     );
     assert!(active.is_none());
 
-    // Release transitions: ignored when empty/mismatched, short click < 400ms, completed >= 400ms.
+    // Release transitions: ignored when empty/mismatched, short click < 600ms, completed >= 600ms.
     assert_eq!(
         release_close_button_hold(&mut active, &target_id, start),
         CloseButtonHoldRelease::Ignored
@@ -3882,7 +3882,7 @@ fn close_button_hold_progress_tick_release_and_cancel_transitions() {
 
     active = Some(hold.clone());
     assert_eq!(
-        release_close_button_hold(&mut active, &target_id, start + Duration::from_millis(400)),
+        release_close_button_hold(&mut active, &target_id, start + Duration::from_millis(600)),
         CloseButtonHoldRelease::Completed(target_id.clone())
     );
     assert!(active.is_none());
@@ -3965,7 +3965,7 @@ fn close_button_hold_folder_target_transitions_and_double_click() {
             3,
             true,
             |target| *target == folder_a,
-            start + Duration::from_millis(400)
+            start + Duration::from_millis(600)
         ),
         CloseButtonHoldTick::Complete(folder_a.clone())
     );
