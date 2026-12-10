@@ -38,7 +38,7 @@ use owo_mux_core::{
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS,
     MUX_CONFIG_FILE_NAME, McpConfig, McpPolicy, McpPolicyLoadOutcome, MuxBuiltInSurface,
     MuxLiveStateSnapshot, NotificationSettingsUpdate, OWO_SHARED_CONFIG_FILE_NAME, OwOAddonId,
-    OwOUiSurface, OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction,
+    OwOUiSurface, OwOUiWebViewTarget, OwoMuxConfig, OwoSharedDefaultsConfig, PaletteActionKind, PaletteArtifactAction,
     PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter,
     PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource,
     PtyThroughputTracker, PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig,
@@ -163,7 +163,7 @@ use crate::panels::{
     AddonLifecycleState, AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps,
     ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState,
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CenterStageWebViewHost,
-    CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HelperPanelProps, HoverLeaveOutcome,
+    CommandPaletteState, CoupledBrowserDriverProps, DEFAULT_NEW_FOLDER_NAME, HelperPanelProps, HoverLeaveOutcome,
     PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
     RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
     SessionSectionCollapseState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
@@ -786,6 +786,8 @@ pub struct CockpitShell {
     active_wasm_panel_id: Option<String>,
     /// Selected non-tab Context Drawer tile (`Helper` or `Wasm`), or `None` when a `RightDrawerTab` is active.
     active_context_override: Option<ContextPluginId>,
+    /// Canonical `[defaults]` agent and model configuration loaded from `owo.toml`.
+    shared_defaults: OwoSharedDefaultsConfig,
     /// Tickets currently undergoing background worktree creation to block duplicate concurrent dispatches.
     in_flight_dispatches: HashSet<TicketId>,
     /// Active Sessions with a coordinated Ticket dispatch paste awaiting its delayed `\r` submit.
@@ -2012,6 +2014,7 @@ impl CockpitShell {
                 dictation_visible,
                 helper_panel: HelperPanelProps {
                     pane: self.helper_terminal_pane.clone(),
+                    coupled_driver: self.active_coupled_browser_driver_props(),
                 },
                 addons: &self.addons_state,
                 width_px: drawer_width_px,

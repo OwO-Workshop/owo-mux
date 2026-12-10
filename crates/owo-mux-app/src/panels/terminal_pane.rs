@@ -673,6 +673,7 @@ impl Render for TerminalPane {
         };
         let role = self.role;
         let is_focused = self.focus_handle.is_focused(window);
+        self.is_focused = is_focused;
         let props = shell_entity
             .read(cx)
             .terminal_pane_render_props(role, self.cursor_blink_visible);

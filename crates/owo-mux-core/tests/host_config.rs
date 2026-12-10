@@ -1461,3 +1461,66 @@ logging.services.mux = "error"
     );
     Ok(())
 }
+
+#[test]
+fn shared_defaults_config_parses_validates_and_loads_from_owo_toml()
+-> Result<(), Box<dyn std::error::Error>> {
+    let parsed = owo_mux_core::parse_shared_defaults_config_toml(
+        r#"
+[theme]
+preset = "owo_brass"
+
+[defaults]
+default_coding_agent = "claude"
+default_model = "claude-sonnet-4-6"
+unknown_key = "ignored"
+"#,
+    )?;
+    assert_eq!(parsed.default_coding_agent.as_deref(), Some("claude"));
+    assert_eq!(parsed.default_model.as_deref(), Some("claude-sonnet-4-6"));
+
+    let dotted = owo_mux_core::parse_shared_defaults_config_toml(
+        r#"
+defaults.default_coding_agent = "agy"
+defaults.default_model = "gemini-4-neon-low"
+"#,
+    )?;
+    assert_eq!(dotted.default_coding_agent.as_deref(), Some("agy"));
+    assert_eq!(dotted.default_model.as_deref(), Some("gemini-4-neon-low"));
+
+    for bad in [
+        "[defaults]\ndefault_coding_agent = \"\"\n",
+        "[defaults]\ndefault_coding_agent = \"claude --model opus\"\n",
+        "[defaults]\ndefault_model = \"\"\n",
+        "[defaults]\ndefault_model = \"--model\"\n",
+        "[defaults]\ndefault_model = \"bad model\"\n",
+    ] {
+        assert!(
+            owo_mux_core::parse_shared_defaults_config_toml(bad).is_err(),
+            "expected error for `{bad}`"
+        );
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "owo-mux-shared-defaults-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir)?;
+    let (empty_cfg, empty_err) =
+        owo_mux_core::load_shared_defaults_config_from_config_dir(&tmp_dir);
+    assert_eq!(empty_cfg, owo_mux_core::OwoSharedDefaultsConfig::default());
+    assert!(empty_err.is_none());
+
+    fs::write(
+        tmp_dir.join("owo.toml"),
+        "[defaults]\ndefault_coding_agent = \"codex\"\ndefault_model = \"gpt-5-codex\"\n",
+    )?;
+    let (loaded, load_err) = owo_mux_core::load_shared_defaults_config_from_config_dir(&tmp_dir);
+    assert!(load_err.is_none());
+    assert_eq!(loaded.default_coding_agent.as_deref(), Some("codex"));
+    assert_eq!(loaded.default_model.as_deref(), Some("gpt-5-codex"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}

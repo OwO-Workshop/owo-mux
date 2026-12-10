@@ -34,7 +34,10 @@ use crate::theme;
 pub(crate) use addons::{
     AddonLifecycleState, render_speak_install_card, sanitize_lifecycle_error_output,
 };
-pub(crate) use helper::{HelperPanelProps, render_helper_context_panel};
+pub(crate) use helper::{
+    CoupledBrowserDriverProps, HelperPanelProps, render_coupled_driver_top_card,
+    render_helper_context_panel, right_column_card_border_rgba,
+};
 
 pub(crate) use ambient_sliver::{AmbientSliverHost, render_ambient_sliver};
 #[cfg(any(test, feature = "sim-harness"))]
@@ -455,100 +458,125 @@ pub(crate) fn render_right_drawer(
     let helper_session = controller
         .helper_session_id()
         .and_then(|id| controller.session(id));
+    let helper_status = helper_session.map(|session| session.status);
     let helper_running = helper_session.is_some();
     let helper_has_error =
         helper_session.is_some_and(|session| session.status == SessionStatus::Error);
+    let coupled_driver = props.helper_panel.coupled_driver.clone();
+    let is_coupled_browser = coupled_driver.is_some();
 
-    let tiles = build_context_plugin_tiles(&ContextDrawerTileInputs {
-        active_plugin: &props.active_plugin,
-        tickets_count,
-        tickets_syncing,
-        tickets_has_error,
-        tickets_subtitle: props.tickets_subtitle,
-        artifacts_count: global_discovered_count,
-        artifacts_loading,
-        dictation_visible: props.dictation_visible,
-        dictation_installed,
-        dictation_count: transcripts_count,
-        dictation_connected,
-        dictation_loading: transcripts_loading,
-        dictation_has_error,
-        dictation_busy_label: props.addons.busy_label(OwOAddonId::Speak),
-        helper_running,
-        helper_has_error,
-        wasm_plugins: props.wasm_plugins,
-    });
-
-    let total_slots = tiles.len();
-    let cols = if total_slots <= 4 {
-        total_slots.max(1)
+    let top_card: gpui::AnyElement = if let Some(driver) = coupled_driver.as_ref() {
+        render_coupled_driver_top_card(driver, helper_status, colors).into_any_element()
     } else {
-        context_tile_grid_columns(total_slots, props.width_px)
+        let tiles = build_context_plugin_tiles(&ContextDrawerTileInputs {
+            active_plugin: &props.active_plugin,
+            tickets_count,
+            tickets_syncing,
+            tickets_has_error,
+            tickets_subtitle: props.tickets_subtitle,
+            artifacts_count: global_discovered_count,
+            artifacts_loading,
+            dictation_visible: props.dictation_visible,
+            dictation_installed,
+            dictation_count: transcripts_count,
+            dictation_connected,
+            dictation_loading: transcripts_loading,
+            dictation_has_error,
+            dictation_busy_label: props.addons.busy_label(OwOAddonId::Speak),
+            helper_running,
+            helper_has_error,
+            wasm_plugins: props.wasm_plugins,
+        });
+
+        let total_slots = tiles.len();
+        let cols = if total_slots <= 4 {
+            total_slots.max(1)
+        } else {
+            context_tile_grid_columns(total_slots, props.width_px)
+        };
+        let row_ranges = context_tile_row_ranges(total_slots, cols);
+
+        let mut tile_grid = div()
+            .id("context-drawer-plugin-tile-grid")
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .h(px(theme::PANEL_HEADER_HEIGHT_PX))
+            .px(px(10.0))
+            .rounded(px(theme::INSET_CARD_RADIUS_PX))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .bg(rgb(colors.bg_panel))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(6.0));
+
+        for range in row_ranges {
+            let mut row = div().w_full().min_w_0().flex().flex_row().gap(px(6.0));
+            let slot_count = range.len();
+            for slot_index in range {
+                if let Some(tile) = tiles.get(slot_index) {
+                    row = row.child(render_context_plugin_tile(tile, colors, cx));
+                }
+            }
+            for _ in slot_count..cols {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            tile_grid = tile_grid.child(row);
+        }
+        tile_grid.into_any_element()
     };
-    let row_ranges = context_tile_row_ranges(total_slots, cols);
 
-    let mut tile_grid = div()
-        .id("context-drawer-plugin-tile-grid")
-        .flex_shrink_0()
-        .w_full()
-        .min_w_0()
-        .h(px(theme::PANEL_HEADER_HEIGHT_PX))
-        .px(px(10.0))
-        .rounded(px(theme::INSET_CARD_RADIUS_PX))
-        .border_1()
-        .border_color(rgb(colors.border_subtle))
-        .bg(rgb(colors.bg_panel))
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .justify_center()
-        .gap(px(6.0));
-
-    for range in row_ranges {
-        let mut row = div().w_full().min_w_0().flex().flex_row().gap(px(6.0));
-        let slot_count = range.len();
-        for slot_index in range {
-            if let Some(tile) = tiles.get(slot_index) {
-                row = row.child(render_context_plugin_tile(tile, colors, cx));
+    let body = if is_coupled_browser {
+        render_helper_context_panel(controller, props.helper_panel, colors, cx).into_any_element()
+    } else {
+        match &props.active_plugin {
+            ContextPluginId::Tickets => {
+                render_tickets_tab_content(controller, props.tickets, props.now_ms, colors, cx)
+                    .into_any_element()
+            }
+            ContextPluginId::Artifacts => {
+                render_artifact_tab_content(controller, props.artifact_list, colors, cx)
+                    .into_any_element()
+            }
+            ContextPluginId::Dictation => {
+                render_transcripts_tab_content(props.transcripts, props.addons, colors, cx)
+                    .into_any_element()
+            }
+            ContextPluginId::Helper => {
+                render_helper_context_panel(controller, props.helper_panel, colors, cx)
+                    .into_any_element()
+            }
+            ContextPluginId::Wasm(panel_id) => {
+                render_wasm_plugin_context_panel(panel_id, props.wasm_plugins, colors, cx)
+                    .into_any_element()
             }
         }
-        for _ in slot_count..cols {
-            row = row.child(div().flex_1().min_w_0());
-        }
-        tile_grid = tile_grid.child(row);
-    }
-
-    let body = match &props.active_plugin {
-        ContextPluginId::Tickets => {
-            render_tickets_tab_content(controller, props.tickets, props.now_ms, colors, cx)
-                .into_any_element()
-        }
-        ContextPluginId::Artifacts => {
-            render_artifact_tab_content(controller, props.artifact_list, colors, cx)
-                .into_any_element()
-        }
-        ContextPluginId::Dictation => {
-            render_transcripts_tab_content(props.transcripts, props.addons, colors, cx)
-                .into_any_element()
-        }
-        ContextPluginId::Helper => {
-            render_helper_context_panel(controller, props.helper_panel, colors, cx)
-                .into_any_element()
-        }
-        ContextPluginId::Wasm(panel_id) => {
-            render_wasm_plugin_context_panel(panel_id, props.wasm_plugins, colors, cx)
-                .into_any_element()
-        }
     };
 
-    let footer_status = match &props.active_plugin {
-        ContextPluginId::Helper if helper_running => "OwO Helper · ready",
-        ContextPluginId::Helper => "OwO Helper · idle",
-        ContextPluginId::Tickets => "Tickets · synced",
-        ContextPluginId::Artifacts => "Artifacts · local",
-        ContextPluginId::Dictation => "Dictation · ⌘O",
-        ContextPluginId::Wasm(_) => "WASM · sandbox",
-    };
+    let (footer_left, footer_right): (String, &'static str) =
+        if let Some(driver) = coupled_driver.as_ref() {
+            let driver_name = driver.driver_label.trim();
+            let left = if driver_name.is_empty() {
+                "⇄ coupled".to_string()
+            } else {
+                format!("⇄ coupled: {driver_name}")
+            };
+            (left, if helper_running { "ready" } else { "idle" })
+        } else {
+            match &props.active_plugin {
+                ContextPluginId::Helper => (
+                    "global helper".to_string(),
+                    if helper_running { "ready" } else { "idle" },
+                ),
+                ContextPluginId::Tickets => ("Tickets · synced".to_string(), "⌘B"),
+                ContextPluginId::Artifacts => ("Artifacts · local".to_string(), "⌘B"),
+                ContextPluginId::Dictation => ("Dictation · ⌘O".to_string(), "⌘B"),
+                ContextPluginId::Wasm(_) => ("WASM · sandbox".to_string(), "⌘B"),
+            }
+        };
     let right_footer = div()
         .id("right-drawer-footer")
         .flex_shrink_0()
@@ -561,8 +589,8 @@ pub(crate) fn render_right_drawer(
         .justify_between()
         .text_size(px(10.5))
         .text_color(rgb(colors.text_muted))
-        .child(div().overflow_hidden().whitespace_nowrap().child(footer_status))
-        .child(div().flex_shrink_0().whitespace_nowrap().child("⌘B"));
+        .child(div().overflow_hidden().whitespace_nowrap().child(footer_left))
+        .child(div().flex_shrink_0().whitespace_nowrap().child(footer_right));
 
     let resize_handle = div()
         .id("right-drawer-resize-handle")
@@ -608,7 +636,7 @@ pub(crate) fn render_right_drawer(
                 .gap(px(theme::INSET_CANVAS_GAP_PX))
                 .flex()
                 .flex_col()
-                .child(tile_grid)
+                .child(top_card)
                 .child(
                     div()
                         .id("right-drawer-body-card")
@@ -618,7 +646,10 @@ pub(crate) fn render_right_drawer(
                         .min_w_0()
                         .rounded(px(theme::INSET_CARD_RADIUS_PX))
                         .border_1()
-                        .border_color(gpui::rgba(theme::helper_card_border_rgba(colors)))
+                        .border_color(gpui::rgba(right_column_card_border_rgba(
+                            is_coupled_browser,
+                            colors,
+                        )))
                         .bg(rgb(colors.bg_panel))
                         .flex()
                         .flex_col()
@@ -858,11 +889,10 @@ fn render_context_plugin_tile(
     let dot_color = tile
         .status_dot
         .map(|dot| plugin_status_dot_color(dot, colors));
-    let is_active_helper = selected && tile.id == ContextPluginId::Helper;
-    let (icon_color, count_color) = if is_active_helper {
+    let (icon_color, count_color) = if selected {
         (colors.helper_text, colors.helper_text)
     } else {
-        context_plugin_tile_colors(selected, colors)
+        context_plugin_tile_colors(false, colors)
     };
 
     div()
@@ -879,27 +909,20 @@ fn render_context_plugin_tile(
         .items_center()
         .justify_center()
         .gap_1p5()
-        .bg(if is_active_helper {
+        .bg(if selected {
             gpui::rgba(theme::helper_soft_rgba(colors))
-        } else if selected {
-            rgb(colors.bg_surface_active)
         } else {
             rgb(colors.bg_surface)
         })
-        .border_color(if is_active_helper {
+        .border_color(if selected {
             gpui::rgba(theme::helper_card_border_rgba(colors))
-        } else if selected {
-            rgb(theme::contrasting_accent_ui(
-                colors,
-                colors.bg_surface_active,
-            ))
         } else {
             rgb(colors.border_subtle)
         })
         .hover(|style| {
             style
                 .bg(rgb(colors.bg_surface_hover))
-                .border_color(rgb(colors.border_accent))
+                .border_color(rgb(colors.helper_accent))
         })
         .tooltip(simple_tooltip_builder(tile.tooltip.clone(), colors))
         .on_mouse_down(

@@ -1192,6 +1192,15 @@ impl CockpitShell {
         if initial_ambient_state.custom_ambient_id().is_some() && startup_custom_ambient.is_none() {
             initial_ambient_state.set_custom_ambient_id(None);
         }
+        let shared_defaults = default_owo_config_dir()
+            .map(|dir| {
+                let (cfg, err) = owo_mux_core::load_shared_defaults_config_from_config_dir(&dir);
+                if let Some(err) = err {
+                    eprintln!("owo-mux: startup [defaults] parse warning (owo.toml): {err}");
+                }
+                cfg
+            })
+            .unwrap_or_default();
         let RestoredStartupSessions {
             pending_remote_sessions,
             live_saved_session_slots,
@@ -1210,7 +1219,10 @@ impl CockpitShell {
                 default_sidebar_mode: app_settings.default_sidebar_mode.to_sidebar_mode(),
                 agents: &tickets.config.agents,
                 dangerously_skip_permissions: app_settings.dangerously_skip_permissions,
-                helper_model: tickets.config.helper_model.as_deref(),
+                helper_model: shared_defaults
+                    .default_model
+                    .as_deref()
+                    .or(tickets.config.helper_model.as_deref()),
                 helper_effort: tickets.config.helper_effort.as_deref(),
             },
             &mut last_error,
@@ -1733,6 +1745,7 @@ impl CockpitShell {
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             active_context_override: None,
+            shared_defaults,
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
             in_flight_audit_nudges: HashSet::new(),

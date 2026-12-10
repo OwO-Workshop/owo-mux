@@ -1102,17 +1102,22 @@ impl CockpitShell {
             });
         };
         let helper_agent = self
-            .tickets
-            .config
-            .helper_agent
+            .shared_defaults
+            .default_coding_agent
             .clone()
+            .or_else(|| self.tickets.config.helper_agent.clone())
             .unwrap_or_else(|| self.tickets.resolved_default_agent());
+        let helper_model = self
+            .shared_defaults
+            .default_model
+            .as_deref()
+            .or(self.tickets.config.helper_model.as_deref());
         let login_shell = LocalPtySessionBackend::default_login_shell();
         let owo_cli_binary = resolve_owo_cli_binary();
         let (profile_id, spawn_command) = resolve_helper_session_spawn_command(
             &self.tickets.config.agents,
             &helper_agent,
-            self.tickets.config.helper_model.as_deref(),
+            helper_model,
             self.tickets.config.helper_effort.as_deref(),
             owo_cli_binary.as_deref(),
             self.app_settings.dangerously_skip_permissions,
@@ -1258,13 +1263,15 @@ impl CockpitShell {
         }
     }
 
-    /// Returns `true` when the Right Drawer is open and showing the docked `Helper` tile.
+    /// Returns `true` when the Right Drawer is open and showing either the Global `OwO Helper`
+    /// tile (Native PTY mode) or the Brass+Brass Coupled Browser Driver terminal (`#679`).
     pub(super) fn is_docked_helper_visible(&self) -> bool {
         self.runtime
             .controller()
             .active_right_drawer_tab()
             .is_some()
-            && self.active_context_override == Some(ContextPluginId::Helper)
+            && (self.active_context_override == Some(ContextPluginId::Helper)
+                || !self.center_webview.is_terminal())
     }
 
     /// Synchronizes the shared `helper_session_ids` set read by `control.sock` `LOCAL_PEERPID` peer classification.

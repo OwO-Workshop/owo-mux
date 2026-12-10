@@ -2783,7 +2783,8 @@ impl CockpitShell {
 
     /// Executes `Edit -> Paste` from the macOS menu bar when a terminal target is active.
     pub fn menu_edit_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.should_route_edit_shortcut_to_webview(cx) {
+        if !self.center_webview.is_terminal() && !self.is_docked_helper_focused_in_window(window, cx)
+        {
             return;
         }
         self.paste_clipboard_to_active(window, cx);
@@ -2930,7 +2931,9 @@ impl CockpitShell {
                 platform: true,
             },
         ) {
-            if !self.center_webview.is_terminal() && !self.is_docked_helper_focused(cx) {
+            if !self.center_webview.is_terminal()
+                && !self.is_docked_helper_focused_in_window(window, cx)
+            {
                 return false;
             }
             let role = self.focused_terminal_role(cx);
@@ -2991,7 +2994,7 @@ impl CockpitShell {
             if should_defer_plain_command_shortcut_to_webview(
                 shortcut,
                 self.center_webview.is_terminal(),
-                self.is_docked_helper_focused(cx),
+                self.is_docked_helper_focused_in_window(window, cx),
             ) {
                 return false;
             }

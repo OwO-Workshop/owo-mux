@@ -98,6 +98,19 @@ impl CockpitShell {
             && self.runtime.controller().helper_session_id().is_some()
     }
 
+    /// Returns `true` when the right-column pure terminal (Global Helper or Coupled Browser Driver)
+    /// holds GPUI window focus, consulting the live `FocusHandle` directly (`#679`).
+    pub(crate) fn is_docked_helper_focused_in_window(&self, window: &Window, cx: &App) -> bool {
+        self.is_docked_helper_visible()
+            && self.runtime.controller().helper_session_id().is_some()
+            && (self.helper_terminal_pane.read(cx).is_focused()
+                || self
+                    .helper_terminal_pane
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window))
+    }
+
     /// Returns which `TerminalPaneRole` currently owns keyboard input (`Helper` when docked Helper is focused, else `Center`).
     pub(super) fn focused_terminal_role(&self, cx: &App) -> TerminalPaneRole {
         if self.is_docked_helper_focused(cx) {

@@ -66,21 +66,39 @@ impl CockpitShell {
         Ok((session_id, created))
     }
 
+    /// Builds Brass+Brass Coupled Browser Driver props when a Unified Browser (`WKWebView`) session is active.
+    pub(super) fn active_coupled_browser_driver_props(&self) -> Option<CoupledBrowserDriverProps> {
+        if self.center_webview.is_terminal() {
+            return None;
+        }
+        let controller = self.runtime.controller();
+        let session_title = controller
+            .active_session_id()
+            .and_then(|id| controller.session(id))
+            .map(|session| session.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "Browser".to_string());
+        let driver_label = self
+            .shared_defaults
+            .default_coding_agent
+            .clone()
+            .or_else(|| self.tickets.config.helper_agent.clone())
+            .unwrap_or_else(|| self.tickets.resolved_default_agent());
+        Some(CoupledBrowserDriverProps {
+            session_title,
+            driver_label,
+        })
+    }
+
     /// Couples the right-hand Agent Driver terminal when a unified Browser (`WKWebView`) session is active
-    /// and restores workspace utility drawers when returning to a Terminal session.
+    /// without clobbering the user's selected Purple utility drawer for Native PTY sessions.
     pub(super) fn sync_coupled_agent_driver_for_browser_session(&mut self, cx: &mut Context<Self>) {
         let is_browser = !self.center_webview.is_terminal();
         let drawer_open = self.runtime.controller().active_right_drawer_tab().is_some();
-        if is_browser {
-            if drawer_open && self.active_context_override != Some(ContextPluginId::Helper) {
-                self.active_context_override = Some(ContextPluginId::Helper);
-                if self.runtime.controller().helper_session_id().is_none() {
-                    let _ = self.ensure_docked_helper_session_inner(None, cx);
-                }
-                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
-            }
-        } else if self.active_context_override == Some(ContextPluginId::Helper) {
-            self.active_context_override = None;
+        if is_browser && drawer_open && self.runtime.controller().helper_session_id().is_none() {
+            let _ = self.ensure_docked_helper_session_inner(None, cx);
+        }
+        if drawer_open {
             self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
         }
     }
