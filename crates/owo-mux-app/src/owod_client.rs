@@ -586,11 +586,13 @@ pub fn contains_secret_in_json(value: &Value) -> bool {
     }
 }
 
-/// Returns `true` when `action` (unprefixed Mux action name) violates `SPEC.md` §7 by returning
-/// raw PTY scrollback/streams that must never traverse `owod.sock`.
+/// Returns `true` when `action` (unprefixed Mux action name) is forbidden over `owod.sock`.
+///
+/// `mux.read_terminal` is permitted over `owod.sock` (gated by `McpPolicy` orchestrate tier)
+/// so `owo mcp --service mux` can read terminal output when `owod` is active.
 #[must_use]
-pub fn is_data_plane_forbidden_action(action: &str) -> bool {
-    matches!(action, "read_terminal")
+pub fn is_data_plane_forbidden_action(_action: &str) -> bool {
+    false
 }
 
 /// Maps a canonical `owo-ctl/v1` [`CtlThemePreset`] into OwO Mux's [`ThemePreset`].

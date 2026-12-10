@@ -594,6 +594,15 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_terminal_keep_center_tabs_inner(Some(window), cx);
+    }
+
+    /// Shared center-stage terminal switch usable with or without a live GPUI `Window`.
+    pub(super) fn show_terminal_keep_center_tabs_inner(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if self.center_webview.show_terminal() {
             self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
             self.notify_panels(
@@ -603,7 +612,9 @@ impl CockpitShell {
                 cx,
             );
         }
-        self.focus_center_terminal(window, cx);
+        if let Some(window) = window {
+            self.focus_center_terminal(window, cx);
+        }
         cx.notify();
     }
 

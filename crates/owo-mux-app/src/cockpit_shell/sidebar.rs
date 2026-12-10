@@ -1846,6 +1846,15 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cycle_panel_layout_panels_inner(Some(window), cx);
+    }
+
+    /// Shared panel-layout cycler usable with or without a live GPUI `Window`.
+    pub(super) fn cycle_panel_layout_panels_inner(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let currently_open = self
             .runtime
             .controller()
@@ -1863,9 +1872,11 @@ impl CockpitShell {
             return;
         }
         if currently_open != next_right_open {
-            self.toggle_right_drawer(window, cx);
+            self.toggle_right_drawer_inner(window, cx);
         } else {
-            self.focus_center_terminal(window, cx);
+            if let Some(window) = window {
+                self.focus_center_terminal(window, cx);
+            }
             cx.notify();
         }
     }
@@ -1915,12 +1926,23 @@ impl CockpitShell {
 
     /// Hides the unified right drawer completely (`0 px`) or reopens it on its last active tab.
     pub(crate) fn toggle_right_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_right_drawer_inner(Some(window), cx);
+    }
+
+    /// Shared right-drawer toggle usable with or without a live GPUI `Window`.
+    pub(super) fn toggle_right_drawer_inner(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.effective_speak_transcripts_enabled() {
             self.runtime.reset_last_right_drawer_tab_if_transcripts();
         }
         match self.runtime.toggle_right_drawer() {
             Ok(active_tab) => {
-                if active_tab.is_none() {
+                if active_tab.is_none()
+                    && let Some(window) = window.as_deref_mut()
+                {
                     self.focus_center_terminal(window, cx);
                 }
                 self.last_error = None;
@@ -1931,7 +1953,9 @@ impl CockpitShell {
                     self.refresh_speak_transcripts_inner(false, false, cx);
                     self.reschedule_deadline_timer_if_sooner(cx);
                 }
-                if active_tab != Some(RightDrawerTab::Artifact) {
+                if active_tab != Some(RightDrawerTab::Artifact)
+                    && let Some(window) = window
+                {
                     self.focus_center_terminal(window, cx);
                 }
             }

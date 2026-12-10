@@ -2273,6 +2273,21 @@ where
         }
     }
 
+    /// Extracts bounded recent plain-text lines (scrollback + viewport) for `session_id`.
+    pub fn session_recent_text_lines(
+        &mut self,
+        session_id: SessionId,
+        max_lines: usize,
+    ) -> Result<Vec<String>, CoreError> {
+        if self.controller.session(session_id).is_none() {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        match self.terminals.get_mut(&session_id) {
+            Some(terminal) => terminal.recent_text_lines(max_lines),
+            None => Err(CoreError::UnknownSession(session_id)),
+        }
+    }
+
     /// Captures bounded recent plain-text lines (scrollback + viewport) for every open Session in Sidebar order.
     ///
     /// Isolates per-Session terminal backend failures into `deferred_errors` so one degraded Session never

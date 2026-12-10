@@ -192,8 +192,8 @@ args = ["mcp", "--service", "mux"]
 
 ### Capability Tiers (Fail-Closed by Default)
 
-- **`customize` + `read` (default, 25 tools):** `get_state`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
-- **`orchestrate` (disabled fail-closed by default, 11 tools):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `quit`.
+- **`customize` + `read` (default, 86 tools):** Full read/customize parity covering cockpit state, settings, folders, session history/tmux discovery, themes, palettes, ambients, buddies, panels, artifacts, tickets, Keep Alive, OwO Speak transcripts, and refresh triggers (see [docs/cli-control.md](docs/cli-control.md) for the complete catalog).
+- **`orchestrate` (opt-in, 29 tools — disabled fail-closed by default):** `create_session`, `close_session`, `close_folder`, `attach_tmux_pane`, `reopen_closed_session`, `clear_all_sessions`, `clear_scrollback`, `copy_terminal_screen`, `share_artifact_gist`, `ensure_helper_session`, `restart_helper_session`, `insert_speak_transcript`, `nudge_daily_audit`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `capture_screenshot`, `launch_configured_app`, `launch_preset`, `add_remote_host`, `remove_remote_host`, `manage_addon`, `request_orchestrate`, `quit`.
 
 ### Unified Control CLI (`owo mux`)
 

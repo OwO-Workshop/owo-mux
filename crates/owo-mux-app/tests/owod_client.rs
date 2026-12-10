@@ -521,16 +521,49 @@ fn command_invoke_policy_approvals_secrets_and_data_plane() -> TestResult {
         other => return Err(format!("expected SecretRejected, got {other:?}").into()),
     }
 
-    let dp_res = send_req_and_await_res(
+    let read_approval_res = send_req_and_await_res(
         &mut stream,
         18,
         "command.invoke",
         invoke_params("mux.read_terminal", Map::new(), None)?,
     )?;
-    match dp_res {
-        Envelope::ResErr { error, .. } => assert_eq!(error.code, ErrorCode::PolicyDenied),
+    match read_approval_res {
+        Envelope::ResErr { error, .. } => {
+            assert_eq!(error.code, ErrorCode::ApprovalRequired);
+        }
         other => {
-            return Err(format!("expected PolicyDenied for read_terminal, got {other:?}").into());
+            return Err(
+                format!("expected ApprovalRequired for mux.read_terminal under PromptUser, got {other:?}")
+                    .into(),
+            );
+        }
+    }
+
+    let read_token = "apr_fedcba9876543210";
+    let read_approval_path = approvals_dir.join(format!("{read_token}.json"));
+    let read_approval_doc = json!({
+        "id": read_token,
+        "status": "approved",
+        "command": "mux.read_terminal",
+        "expires_at_epoch_ms": current_epoch_ms().saturating_add(600_000),
+    });
+    fs::write(&read_approval_path, read_approval_doc.to_string())?;
+    fs::set_permissions(&read_approval_path, Permissions::from_mode(0o600))?;
+    let read_res = send_req_and_await_res(
+        &mut stream,
+        19,
+        "command.invoke",
+        invoke_params("mux.read_terminal", Map::new(), Some(read_token))?,
+    )?;
+    match read_res {
+        Envelope::ResOk { result, .. } => {
+            assert_eq!(
+                result.get("command").and_then(Value::as_str),
+                Some("mux.read_terminal")
+            );
+        }
+        other => {
+            return Err(format!("expected ResOk for approved mux.read_terminal, got {other:?}").into());
         }
     }
 
@@ -811,7 +844,7 @@ fn security_halted_on_symlink_owod_sock_and_standalone_when_absent() -> TestResu
     assert!(!contains_secret_in_json(
         &json!({"title": "normal session"})
     ));
-    assert!(is_data_plane_forbidden_action("read_terminal"));
+    assert!(!is_data_plane_forbidden_action("read_terminal"));
     assert!(!is_data_plane_forbidden_action("get_state"));
 
     let mut sup = EchoSuppressor::new();
@@ -1612,7 +1645,8 @@ fn owod_client_handshake_register_health_and_version_emit_semver_2_0_0() -> Test
     let sock_path = dir.0.join("owod.sock");
     let listener = CtlUnixListener::bind(&sock_path)?;
 
-    let server_thread = thread::spawn(move || -> Result<(), String> {
+    let server_thread =
+        thread::spawn(move || -> Result<std::os::unix::net::UnixStream, String> {
         let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
         let mut session = CtlServerSession::new(stream, peer);
         let server_cfg = ServerConfig::default();
@@ -1788,7 +1822,7 @@ fn owod_client_handshake_register_health_and_version_emit_semver_2_0_0() -> Test
             }
         }
 
-        Ok(())
+        Ok(stream)
     });
 
     let config = make_test_config(
@@ -1801,7 +1835,7 @@ fn owod_client_handshake_register_health_and_version_emit_semver_2_0_0() -> Test
 
     let handle = OwodClientHandle::spawn(config)?;
     let server_res = server_thread.join().map_err(|_| "server panicked")?;
-    server_res.map_err(std::io::Error::other)?;
+    let _stream = server_res.map_err(std::io::Error::other)?;
     assert_eq!(handle.state(), OwodClientState::Connected);
     drop(handle);
     Ok(())

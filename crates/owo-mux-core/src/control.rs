@@ -391,6 +391,11 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "get_session_stage_rect"
         | "list_configured_apps"
         | "list_presets"
+        | "list_agent_profiles"
+        | "list_unattached_tmux_panes"
+        | "list_session_history"
+        | "list_local_buddy_packs"
+        | "refresh_speak_transcripts"
         | "focus_session"
         | "cycle_session"
         | "focus_next_attention"
@@ -410,6 +415,9 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "reset_layout"
         | "open_artifact"
         | "close_artifact"
+        | "open_artifact_in_browser"
+        | "show_terminal_keep_tabs"
+        | "open_sample_artifact"
         | "open_ui_surface"
         | "close_center_view"
         | "register_wasm_panel"
@@ -417,12 +425,36 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "set_layout"
         | "set_theme"
         | "toggle_keep_alive"
-        | "set_keep_alive_popover"
+        | "request_lid_sleep_approval"
         | "set_ticket_filter"
         | "set_buddy_species"
         | "set_buddy_sprite"
         | "set_buddy_note"
         | "rename_session"
+        | "create_folder"
+        | "rename_folder"
+        | "set_folder_collapsed"
+        | "move_session_to_folder"
+        | "ungroup_folder"
+        | "reorder_sidebar_items"
+        | "delete_session_history_entry"
+        | "clear_session_history"
+        | "delete_preset"
+        | "refresh_all"
+        | "refresh_tickets"
+        | "refresh_artifacts"
+        | "refresh_system_monitor"
+        | "launch_speak"
+        | "select_speak_tab"
+        | "open_speak_transcript"
+        | "close_speak_transcript"
+        | "select_system_monitor_host"
+        | "preview_ambient"
+        | "clear_ambient_preview"
+        | "next_ambient_preset"
+        | "cycle_panel_layout"
+        | "toggle_drawer_section"
+        | "dismiss_ticket_dispatch_notice"
         | "register_external_app_session"
         | "release_external_app_session"
         | "set_session_status"
@@ -437,6 +469,17 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "run_debug_benchmark" => Some(CapabilityTier::Customize),
         "create_session"
         | "close_session"
+        | "close_folder"
+        | "attach_tmux_pane"
+        | "reopen_closed_session"
+        | "clear_all_sessions"
+        | "clear_scrollback"
+        | "copy_terminal_screen"
+        | "share_artifact_gist"
+        | "ensure_helper_session"
+        | "restart_helper_session"
+        | "insert_speak_transcript"
+        | "nudge_daily_audit"
         | "dispatch_ticket"
         | "open_ticket_launcher"
         | "select_launcher_host"
@@ -1057,39 +1100,178 @@ impl HostConnectionStatus {
     }
 }
 
-/// Requested state transition for the Keep Alive clamshell status popover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PopoverAction {
-    /// Open the Keep Alive popover and refresh live power/display telemetry.
-    Open,
-    /// Close the Keep Alive popover.
-    Close,
-    /// Toggle the Keep Alive popover open or closed.
-    Toggle,
+/// Maximum number of recent scrollback + viewport lines requested in a single `read_terminal` call.
+pub const MAX_READ_TERMINAL_SCROLLBACK_LINES: usize = 5_000;
+
+/// Maximum tail line offset accepted by `read_terminal`.
+pub const MAX_READ_TERMINAL_OFFSET: usize = 50_000;
+
+/// Output text format for `read_terminal` and `copy_terminal_screen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminalOutputFormat {
+    /// Raw trimmed plain text lines.
+    #[default]
+    Plain,
+    /// Terminal output converted to GFM markdown via `markdown_copy::render_to_markdown`.
+    Markdown,
 }
 
-impl PopoverAction {
-    /// Parses a case-insensitive `"open"`, `"close"`, or `"toggle"` popover action string.
-    pub fn parse(raw: &str) -> Result<Self, ControlError> {
+impl TerminalOutputFormat {
+    /// Parses a case-insensitive `"plain"` or `"markdown"` format string.
+    pub fn parse(tool: &str, raw: &str) -> Result<Self, ControlError> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "open" => Ok(Self::Open),
-            "close" => Ok(Self::Close),
-            "toggle" => Ok(Self::Toggle),
+            "plain" => Ok(Self::Plain),
+            "markdown" | "md" => Ok(Self::Markdown),
             _ => Err(ControlError::InvalidParams {
-                tool: "set_keep_alive_popover".into(),
+                tool: tool.into(),
+                message: format!("unknown format `{raw}` (expected `plain` or `markdown`)"),
+            }),
+        }
+    }
+
+    /// Lowercase wire identifier (`"plain"` or `"markdown"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Markdown => "markdown",
+        }
+    }
+}
+
+/// Target terminal pane role for scrollback clear and screen copy controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminalRoleTarget {
+    /// Main center-stage terminal pane.
+    #[default]
+    Center,
+    /// Docked OwO Helper terminal pane.
+    Helper,
+}
+
+impl TerminalRoleTarget {
+    /// Parses a case-insensitive `"center"` or `"helper"` terminal role string.
+    pub fn parse(tool: &str, raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "center" => Ok(Self::Center),
+            "helper" => Ok(Self::Helper),
+            _ => Err(ControlError::InvalidParams {
+                tool: tool.into(),
+                message: format!("unknown terminal role `{raw}` (expected `center` or `helper`)"),
+            }),
+        }
+    }
+
+    /// Lowercase wire identifier (`"center"` or `"helper"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Center => "center",
+            Self::Helper => "helper",
+        }
+    }
+}
+
+/// Kind of built-in sample artifact to materialize and open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SampleArtifactKind {
+    /// Bundled sample Rust -> WASM artifact.
+    #[default]
+    Wasm,
+    /// Bundled sample HTML artifact.
+    Html,
+}
+
+impl SampleArtifactKind {
+    /// Parses a case-insensitive `"wasm"` or `"html"` sample artifact kind.
+    pub fn parse(tool: &str, raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "wasm" => Ok(Self::Wasm),
+            "html" => Ok(Self::Html),
+            _ => Err(ControlError::InvalidParams {
+                tool: tool.into(),
+                message: format!("unknown sample artifact kind `{raw}` (expected `wasm` or `html`)"),
+            }),
+        }
+    }
+
+    /// Lowercase wire identifier (`"wasm"` or `"html"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wasm => "wasm",
+            Self::Html => "html",
+        }
+    }
+}
+
+/// Filter tab identifier for the OwO Speak transcripts drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakTabTarget {
+    /// All dictations and meetings.
+    All,
+    /// Push-to-talk / hands-free dictations only.
+    Dictations,
+    /// Dual-stream meeting transcripts only.
+    Meetings,
+    /// Sentinel snippets only.
+    Snippets,
+}
+
+impl SpeakTabTarget {
+    /// Parses a case-insensitive Speak filter tab identifier.
+    pub fn parse(tool: &str, raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "dictations" | "dictation" => Ok(Self::Dictations),
+            "meetings" | "meeting" => Ok(Self::Meetings),
+            "snippets" | "snippet" => Ok(Self::Snippets),
+            _ => Err(ControlError::InvalidParams {
+                tool: tool.into(),
                 message: format!(
-                    "unknown popover action `{raw}` (expected `open`, `close`, or `toggle`)"
+                    "unknown speak tab `{raw}` (expected `all`, `dictations`, `meetings`, or `snippets`)"
                 ),
             }),
         }
     }
 
-    /// Lowercase wire identifier (`"open"`, `"close"`, or `"toggle"`).
+    /// Lowercase wire identifier.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Open => "open",
-            Self::Close => "close",
-            Self::Toggle => "toggle",
+            Self::All => "all",
+            Self::Dictations => "dictations",
+            Self::Meetings => "meetings",
+            Self::Snippets => "snippets",
+        }
+    }
+}
+
+/// Right-drawer section target for `toggle_drawer_section`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerSectionTarget {
+    /// Per-session section in the Tickets drawer.
+    Tickets,
+    /// Per-session section in the Artifacts drawer.
+    Artifacts,
+}
+
+impl DrawerSectionTarget {
+    /// Parses a case-insensitive `"tickets"` or `"artifacts"` drawer section target.
+    pub fn parse(tool: &str, raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tickets" | "ticket" => Ok(Self::Tickets),
+            "artifacts" | "artifact" => Ok(Self::Artifacts),
+            _ => Err(ControlError::InvalidParams {
+                tool: tool.into(),
+                message: format!(
+                    "unknown drawer `{raw}` (expected `tickets` or `artifacts`)"
+                ),
+            }),
+        }
+    }
+
+    /// Lowercase wire identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tickets => "tickets",
+            Self::Artifacts => "artifacts",
         }
     }
 }
@@ -1893,7 +2075,7 @@ impl ScreenshotWindow {
     }
 }
 
-/// Strongly-typed control command covering all 40 OwO Mux control/MCP tools.
+/// Strongly-typed control command covering all 115 OwO Mux control/MCP tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCommand {
     /// Reads the complete live cockpit state snapshot (Hosts, Sessions, Panels, Layout, Theme, Settings, UI overlays, Windows, Keep Alive, Artifacts, Tickets, Dispatch Launcher, and `last_error`).
@@ -2136,11 +2318,8 @@ pub enum ControlCommand {
     GetKeepAliveStatus,
     /// Toggles the unprivileged macOS Keep Alive idle-sleep assertion on or off and refreshes power telemetry.
     ToggleKeepAlive,
-    /// Opens, closes, or toggles the Keep Alive clamshell status popover.
-    SetKeepAlivePopover {
-        /// Popover transition (`open`, `close`, or `toggle`).
-        action: PopoverAction,
-    },
+    /// Stages a human-gated lid-sleep override approval card when the Keep Alive state allows it.
+    RequestLidSleepApproval,
     /// Sets or clears a Session's Buddy species or custom RGBA sprite.
     SetBuddySprite {
         /// Target Session whose Buddy sprite is updated.
@@ -2299,6 +2478,10 @@ pub enum ControlCommand {
         program: Option<String>,
         /// Command-line arguments forwarded to `program` or the login shell.
         args: Vec<String>,
+        /// Optional `[agents.<id>]` profile identifier to launch with profile command/args/scrub_env/skip-perms.
+        agent_profile: Option<String>,
+        /// Optional Sidebar folder ID to place the newly spawned Session into.
+        folder_id: Option<String>,
         /// Whether to bring the macOS OwO Mux window to the foreground (defaults to `true`).
         activate: bool,
     },
@@ -2336,11 +2519,203 @@ pub enum ControlCommand {
         /// When `true`, encodes `text` using DECSET 2004 bracketed paste framing when enabled.
         bracketed_paste: bool,
     },
-    /// Reads the visible viewport text and terminal grid dimensions for a target or active Session.
+    /// Reads the visible viewport or scrollback text and terminal grid dimensions for a target or active Session.
     ReadTerminal {
-        /// Target Session ID, or `None` to read the currently active Session's visible viewport.
+        /// Target Session ID, or `None` to read the currently active Session.
+        session_id: Option<SessionId>,
+        /// Optional number of recent scrollback + viewport lines to capture (`1..=5000`).
+        scrollback_lines: Option<usize>,
+        /// Optional 0-based line offset back from the most recent line (`0..=50000`).
+        offset: Option<usize>,
+        /// Output text format (`Plain` or `Markdown`).
+        format: TerminalOutputFormat,
+        /// When `true`, also copies the formatted output text to the system clipboard.
+        copy_to_clipboard: bool,
+    },
+    /// Creates a new Sidebar Session folder, optionally wrapping an existing Session.
+    CreateFolder {
+        /// Optional folder display name (defaults to `"New Folder"`).
+        name: Option<String>,
+        /// Optional existing Session ID to move into the new folder immediately.
         session_id: Option<SessionId>,
     },
+    /// Renames an existing Sidebar Session folder.
+    RenameFolder {
+        /// Target folder identifier.
+        folder_id: String,
+        /// New non-empty folder name.
+        name: String,
+    },
+    /// Collapses or expands an existing Sidebar Session folder.
+    SetFolderCollapsed {
+        /// Target folder identifier.
+        folder_id: String,
+        /// Desired collapsed state (`true` to collapse, `false` to expand).
+        collapsed: bool,
+    },
+    /// Moves a Session into a Sidebar folder or back to root (`folder_id: None`).
+    MoveSessionToFolder {
+        /// Target Session identifier.
+        session_id: SessionId,
+        /// Destination folder identifier, or `None` to ungroup back to root.
+        folder_id: Option<String>,
+    },
+    /// Deletes a Sidebar folder while keeping all member Sessions open at root.
+    UngroupFolder {
+        /// Target folder identifier to ungroup.
+        folder_id: String,
+    },
+    /// Closes every Session assigned to a Sidebar folder and removes the folder.
+    CloseFolder {
+        /// Target folder identifier to close.
+        folder_id: String,
+    },
+    /// Reorders Sidebar Sessions and/or folders into an explicit sequence.
+    ReorderSidebarItems {
+        /// Optional ordered list of Session IDs to arrange in Sidebar order.
+        session_ids: Option<Vec<SessionId>>,
+        /// Optional ordered list of folder IDs to arrange in Sidebar order.
+        folder_ids: Option<Vec<String>>,
+    },
+    /// Enumerates configured `[agents.<id>]` coding-agent profiles.
+    ListAgentProfiles,
+    /// Lists live unattached `tmux` panes discovered across Hosts.
+    ListUnattachedTmuxPanes,
+    /// Attaches a live unattached `tmux` pane into the Sidebar as a Session.
+    AttachTmuxPane {
+        /// Host identifier owning the `tmux` pane.
+        host_id: HostId,
+        /// Target `tmux` pane identifier (for example `%3`).
+        tmux_pane_id: String,
+    },
+    /// Lists closed Session history entries persisted in `session-history.json`.
+    ListSessionHistory,
+    /// Reopens a closed Session history entry (or focuses/re-attaches a matching live pane).
+    ReopenClosedSession {
+        /// Optional 0-based index into `list_session_history`.
+        index: Option<usize>,
+        /// Optional `tmux` pane identifier to match.
+        tmux_pane_id: Option<String>,
+        /// Optional closed Session title to match.
+        title: Option<String>,
+    },
+    /// Deletes a single entry from `session-history.json`.
+    DeleteSessionHistoryEntry {
+        /// Optional 0-based index into `list_session_history`.
+        index: Option<usize>,
+        /// Optional `tmux` pane identifier to match.
+        tmux_pane_id: Option<String>,
+        /// Optional closed Session title to match.
+        title: Option<String>,
+    },
+    /// Clears all closed Session history entries from `session-history.json`.
+    ClearSessionHistory,
+    /// Closes all clearable user Sessions (excluding docked Helper and Session Tracker).
+    ClearAllSessions,
+    /// Deletes a saved workspace preset from `~/.config/owo/workspaces/<slug>.toml`.
+    DeletePreset {
+        /// Validated workspace preset slug.
+        slug: String,
+    },
+    /// Triggers a full cockpit refresh (`Cmd+R`) and terminal redraw.
+    RefreshAll,
+    /// Triggers a Tickets panel refresh from GitHub / local sources.
+    RefreshTickets,
+    /// Triggers a discovered Artifacts panel refresh.
+    RefreshArtifacts,
+    /// Triggers an immediate System Monitor telemetry refresh.
+    RefreshSystemMonitor,
+    /// Clears scrollback and redraws the prompt on the center or docked helper terminal (`Cmd+K`).
+    ClearScrollback {
+        /// Target terminal pane role (`Center` or `Helper`).
+        role: TerminalRoleTarget,
+    },
+    /// Captures visible terminal text in plain or markdown format and copies it to the clipboard.
+    CopyTerminalScreen {
+        /// Optional target Session ID (defaults to the active Session for `role`).
+        session_id: Option<SessionId>,
+        /// Target terminal pane role (`Center` or `Helper`).
+        role: TerminalRoleTarget,
+        /// Output format (`Plain` or `Markdown`).
+        format: TerminalOutputFormat,
+    },
+    /// Shares the active center-stage or specified local HTML artifact as a GitHub Gist.
+    ShareArtifactGist {
+        /// Optional artifact file path (defaults to the active center-stage artifact).
+        path: Option<String>,
+        /// Optional share title override.
+        title: Option<String>,
+    },
+    /// Opens the active center-stage or specified artifact in the default external browser.
+    OpenArtifactInBrowser {
+        /// Optional artifact file path (defaults to the active center-stage artifact).
+        path: Option<String>,
+    },
+    /// Switches the center stage back to the terminal while keeping open artifact tabs.
+    ShowTerminalKeepTabs,
+    /// Materializes and opens a bundled sample WASM or HTML artifact.
+    OpenSampleArtifact {
+        /// Sample artifact kind (`Wasm` or `Html`).
+        kind: SampleArtifactKind,
+    },
+    /// Ensures the docked OwO Helper terminal Session is running.
+    EnsureHelperSession,
+    /// Restarts the docked OwO Helper terminal Session cleanly.
+    RestartHelperSession,
+    /// Launches OwO Speak and triggers a transcript repoll.
+    LaunchSpeak,
+    /// Refreshes OwO Speak transcripts and snippets.
+    RefreshSpeakTranscripts,
+    /// Selects the active filter tab inside the OwO Speak transcripts drawer.
+    SelectSpeakTab {
+        /// Target OwO Speak filter tab.
+        tab: SpeakTabTarget,
+    },
+    /// Opens a specific OwO Speak transcript detail view by ID.
+    OpenSpeakTranscript {
+        /// Transcript identifier to open.
+        id: String,
+    },
+    /// Closes the currently open OwO Speak transcript detail view.
+    CloseSpeakTranscript,
+    /// Inserts OwO Speak transcript text into the active terminal pane.
+    InsertSpeakTranscript {
+        /// Optional explicit text to insert (defaults to the currently open transcript detail text).
+        text: Option<String>,
+        /// Optional transcript ID to resolve text from if `text` is omitted.
+        id: Option<String>,
+    },
+    /// Selects the target Host displayed in the built-in System Monitor WebView.
+    SelectSystemMonitorHost {
+        /// Registered Host identifier to monitor.
+        host_id: HostId,
+    },
+    /// Nudges the active Session's daily audit prompt when an audit pill is pending.
+    NudgeDailyAudit,
+    /// Lists unlocked local Buddy character packs discovered on disk.
+    ListLocalBuddyPacks,
+    /// Previews a built-in or saved custom ambient theme without persisting it.
+    PreviewAmbient {
+        /// Built-in ambient preset to preview (mutually exclusive with `custom_ambient_id`).
+        preset: Option<AmbientPreset>,
+        /// Saved custom ambient ID to preview (mutually exclusive with `preset`).
+        custom_ambient_id: Option<String>,
+    },
+    /// Clears any active live ambient preview.
+    ClearAmbientPreview,
+    /// Cycles to the next built-in ambient preset.
+    NextAmbientPreset,
+    /// Cycles the cockpit panel layout state.
+    CyclePanelLayout,
+    /// Toggles a per-Session collapsible section inside the Tickets or Artifacts drawer.
+    ToggleDrawerSection {
+        /// Target drawer (`Tickets` or `Artifacts`).
+        drawer: DrawerSectionTarget,
+        /// Target Session ID whose drawer section should toggle.
+        session_id: SessionId,
+    },
+    /// Dismisses the active ticket dispatch notice banner in the Tickets drawer.
+    DismissTicketDispatchNotice,
     /// Stages a `prompt-user` Micro-Approval Card requesting to enable `allow_orchestrate`.
     RequestOrchestrate {
         /// Optional human-readable justification displayed in the Micro-Approval Card.
@@ -2369,6 +2744,11 @@ impl ControlCommand {
             | Self::GetSessionStageRect { .. }
             | Self::ListConfiguredApps
             | Self::ListPresets
+            | Self::ListAgentProfiles
+            | Self::ListUnattachedTmuxPanes
+            | Self::ListSessionHistory
+            | Self::ListLocalBuddyPacks
+            | Self::RefreshSpeakTranscripts
             | Self::FocusSession { .. }
             | Self::CycleSession { .. }
             | Self::FocusNextAttention { .. }
@@ -2395,6 +2775,9 @@ impl ControlCommand {
             | Self::ResetLayout
             | Self::OpenArtifact { .. }
             | Self::CloseArtifact
+            | Self::OpenArtifactInBrowser { .. }
+            | Self::ShowTerminalKeepTabs
+            | Self::OpenSampleArtifact { .. }
             | Self::OpenUiSurface { .. }
             | Self::CloseCenterView
             | Self::RegisterWasmPanel { .. }
@@ -2402,11 +2785,35 @@ impl ControlCommand {
             | Self::SetLayout { .. }
             | Self::SetTheme { .. }
             | Self::ToggleKeepAlive
-            | Self::SetKeepAlivePopover { .. }
+            | Self::RequestLidSleepApproval
             | Self::SetTicketFilter { .. }
             | Self::SetBuddySprite { .. }
             | Self::SetBuddyNote { .. }
             | Self::RenameSession { .. }
+            | Self::CreateFolder { .. }
+            | Self::RenameFolder { .. }
+            | Self::SetFolderCollapsed { .. }
+            | Self::MoveSessionToFolder { .. }
+            | Self::UngroupFolder { .. }
+            | Self::ReorderSidebarItems { .. }
+            | Self::DeleteSessionHistoryEntry { .. }
+            | Self::ClearSessionHistory
+            | Self::DeletePreset { .. }
+            | Self::RefreshAll
+            | Self::RefreshTickets
+            | Self::RefreshArtifacts
+            | Self::RefreshSystemMonitor
+            | Self::LaunchSpeak
+            | Self::SelectSpeakTab { .. }
+            | Self::OpenSpeakTranscript { .. }
+            | Self::CloseSpeakTranscript
+            | Self::SelectSystemMonitorHost { .. }
+            | Self::PreviewAmbient { .. }
+            | Self::ClearAmbientPreview
+            | Self::NextAmbientPreset
+            | Self::CyclePanelLayout
+            | Self::ToggleDrawerSection { .. }
+            | Self::DismissTicketDispatchNotice
             | Self::RegisterExternalAppSession { .. }
             | Self::ReleaseExternalAppSession { .. }
             | Self::SetSessionStatus { .. }
@@ -2421,6 +2828,17 @@ impl ControlCommand {
             | Self::RunDebugBenchmark => CapabilityTier::Customize,
             Self::CreateSession { .. }
             | Self::CloseSession { .. }
+            | Self::CloseFolder { .. }
+            | Self::AttachTmuxPane { .. }
+            | Self::ReopenClosedSession { .. }
+            | Self::ClearAllSessions
+            | Self::ClearScrollback { .. }
+            | Self::CopyTerminalScreen { .. }
+            | Self::ShareArtifactGist { .. }
+            | Self::EnsureHelperSession
+            | Self::RestartHelperSession
+            | Self::InsertSpeakTranscript { .. }
+            | Self::NudgeDailyAudit
             | Self::DispatchTicket { .. }
             | Self::OpenTicketLauncher { .. }
             | Self::SelectLauncherHost { .. }
@@ -2470,7 +2888,7 @@ impl ControlCommand {
             Self::SetTheme { .. } => "set_theme",
             Self::GetKeepAliveStatus => "get_keep_alive_status",
             Self::ToggleKeepAlive => "toggle_keep_alive",
-            Self::SetKeepAlivePopover { .. } => "set_keep_alive_popover",
+            Self::RequestLidSleepApproval => "request_lid_sleep_approval",
             Self::SetBuddySprite { .. } => "set_buddy_sprite",
             Self::SetBuddyNote { .. } => "set_buddy_note",
             Self::RenameSession { .. } => "rename_session",
@@ -2511,6 +2929,49 @@ impl ControlCommand {
             Self::DispatchTicket { .. } => "dispatch_ticket",
             Self::SendKeys { .. } => "send_keys",
             Self::ReadTerminal { .. } => "read_terminal",
+            Self::CreateFolder { .. } => "create_folder",
+            Self::RenameFolder { .. } => "rename_folder",
+            Self::SetFolderCollapsed { .. } => "set_folder_collapsed",
+            Self::MoveSessionToFolder { .. } => "move_session_to_folder",
+            Self::UngroupFolder { .. } => "ungroup_folder",
+            Self::CloseFolder { .. } => "close_folder",
+            Self::ReorderSidebarItems { .. } => "reorder_sidebar_items",
+            Self::ListAgentProfiles => "list_agent_profiles",
+            Self::ListUnattachedTmuxPanes => "list_unattached_tmux_panes",
+            Self::AttachTmuxPane { .. } => "attach_tmux_pane",
+            Self::ListSessionHistory => "list_session_history",
+            Self::ReopenClosedSession { .. } => "reopen_closed_session",
+            Self::DeleteSessionHistoryEntry { .. } => "delete_session_history_entry",
+            Self::ClearSessionHistory => "clear_session_history",
+            Self::ClearAllSessions => "clear_all_sessions",
+            Self::DeletePreset { .. } => "delete_preset",
+            Self::RefreshAll => "refresh_all",
+            Self::RefreshTickets => "refresh_tickets",
+            Self::RefreshArtifacts => "refresh_artifacts",
+            Self::RefreshSystemMonitor => "refresh_system_monitor",
+            Self::ClearScrollback { .. } => "clear_scrollback",
+            Self::CopyTerminalScreen { .. } => "copy_terminal_screen",
+            Self::ShareArtifactGist { .. } => "share_artifact_gist",
+            Self::OpenArtifactInBrowser { .. } => "open_artifact_in_browser",
+            Self::ShowTerminalKeepTabs => "show_terminal_keep_tabs",
+            Self::OpenSampleArtifact { .. } => "open_sample_artifact",
+            Self::EnsureHelperSession => "ensure_helper_session",
+            Self::RestartHelperSession => "restart_helper_session",
+            Self::LaunchSpeak => "launch_speak",
+            Self::RefreshSpeakTranscripts => "refresh_speak_transcripts",
+            Self::SelectSpeakTab { .. } => "select_speak_tab",
+            Self::OpenSpeakTranscript { .. } => "open_speak_transcript",
+            Self::CloseSpeakTranscript => "close_speak_transcript",
+            Self::InsertSpeakTranscript { .. } => "insert_speak_transcript",
+            Self::SelectSystemMonitorHost { .. } => "select_system_monitor_host",
+            Self::NudgeDailyAudit => "nudge_daily_audit",
+            Self::ListLocalBuddyPacks => "list_local_buddy_packs",
+            Self::PreviewAmbient { .. } => "preview_ambient",
+            Self::ClearAmbientPreview => "clear_ambient_preview",
+            Self::NextAmbientPreset => "next_ambient_preset",
+            Self::CyclePanelLayout => "cycle_panel_layout",
+            Self::ToggleDrawerSection { .. } => "toggle_drawer_section",
+            Self::DismissTicketDispatchNotice => "dismiss_ticket_dispatch_notice",
             Self::RequestOrchestrate { .. } => "request_orchestrate",
             Self::GetApproval { .. } => "get_approval",
             Self::Quit => "quit",
@@ -3563,11 +4024,9 @@ impl ControlCommand {
                 reject_unknown_keys(name, args, &[])?;
                 Ok(Self::ToggleKeepAlive)
             }
-            "set_keep_alive_popover" => {
-                reject_unknown_keys(name, args, &["action"])?;
-                let raw_action = require_non_empty_string(name, args, "action")?;
-                let action = PopoverAction::parse(&raw_action)?;
-                Ok(Self::SetKeepAlivePopover { action })
+            "request_lid_sleep_approval" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::RequestLidSleepApproval)
             }
             "set_buddy_species" => {
                 reject_unknown_keys(name, args, &["session_id", "species"])?;
@@ -4027,6 +4486,8 @@ impl ControlCommand {
                         "working_directory",
                         "program",
                         "args",
+                        "agent_profile",
+                        "folder_id",
                         "activate",
                     ],
                 )?;
@@ -4035,13 +4496,24 @@ impl ControlCommand {
                 let working_directory = optional_non_empty_string(name, args, "working_directory")?;
                 let program = optional_non_empty_string(name, args, "program")?;
                 let cmd_args = optional_string_array(name, args, "args")?;
+                let agent_profile = optional_non_empty_string(name, args, "agent_profile")?;
+                let folder_id = optional_non_empty_string(name, args, "folder_id")?;
                 let activate = optional_bool(name, args, "activate")?.unwrap_or(true);
+                if agent_profile.is_some() && (program.is_some() || !cmd_args.is_empty()) {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "`agent_profile` cannot be combined with `program` or `args`"
+                            .into(),
+                    });
+                }
                 Ok(Self::CreateSession {
                     host_id,
                     title,
                     working_directory,
                     program,
                     args: cmd_args,
+                    agent_profile,
+                    folder_id,
                     activate,
                 })
             }
@@ -4143,9 +4615,342 @@ impl ControlCommand {
                 })
             }
             "read_terminal" => {
-                reject_unknown_keys(name, args, &["session_id"])?;
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &[
+                        "session_id",
+                        "scrollback_lines",
+                        "offset",
+                        "format",
+                        "copy_to_clipboard",
+                    ],
+                )?;
                 let session_id = optional_session_id(name, args)?;
-                Ok(Self::ReadTerminal { session_id })
+                let scrollback_lines = optional_usize_in_range(
+                    name,
+                    args,
+                    "scrollback_lines",
+                    1,
+                    MAX_READ_TERMINAL_SCROLLBACK_LINES,
+                )?;
+                let offset =
+                    optional_usize_in_range(name, args, "offset", 0, MAX_READ_TERMINAL_OFFSET)?;
+                let format = match optional_non_empty_string(name, args, "format")? {
+                    Some(raw) => TerminalOutputFormat::parse(name, &raw)?,
+                    None => TerminalOutputFormat::Plain,
+                };
+                let copy_to_clipboard =
+                    optional_bool(name, args, "copy_to_clipboard")?.unwrap_or(false);
+                Ok(Self::ReadTerminal {
+                    session_id,
+                    scrollback_lines,
+                    offset,
+                    format,
+                    copy_to_clipboard,
+                })
+            }
+            "create_folder" => {
+                reject_unknown_keys(name, args, &["name", "session_id"])?;
+                let folder_name = optional_non_empty_string(name, args, "name")?;
+                let session_id = optional_session_id(name, args)?;
+                Ok(Self::CreateFolder {
+                    name: folder_name,
+                    session_id,
+                })
+            }
+            "rename_folder" => {
+                reject_unknown_keys(name, args, &["folder_id", "name"])?;
+                let folder_id = require_non_empty_string(name, args, "folder_id")?;
+                let folder_name = require_non_empty_string(name, args, "name")?;
+                Ok(Self::RenameFolder {
+                    folder_id,
+                    name: folder_name,
+                })
+            }
+            "set_folder_collapsed" => {
+                reject_unknown_keys(name, args, &["folder_id", "collapsed"])?;
+                let folder_id = require_non_empty_string(name, args, "folder_id")?;
+                let collapsed = require_bool(name, args, "collapsed")?;
+                Ok(Self::SetFolderCollapsed {
+                    folder_id,
+                    collapsed,
+                })
+            }
+            "move_session_to_folder" => {
+                reject_unknown_keys(name, args, &["session_id", "folder_id"])?;
+                let session_id = require_session_id(name, args)?;
+                let folder_id = optional_non_empty_string(name, args, "folder_id")?;
+                Ok(Self::MoveSessionToFolder {
+                    session_id,
+                    folder_id,
+                })
+            }
+            "ungroup_folder" => {
+                reject_unknown_keys(name, args, &["folder_id"])?;
+                let folder_id = require_non_empty_string(name, args, "folder_id")?;
+                Ok(Self::UngroupFolder { folder_id })
+            }
+            "close_folder" => {
+                reject_unknown_keys(name, args, &["folder_id"])?;
+                let folder_id = require_non_empty_string(name, args, "folder_id")?;
+                Ok(Self::CloseFolder { folder_id })
+            }
+            "reorder_sidebar_items" => {
+                reject_unknown_keys(name, args, &["session_ids", "folder_ids"])?;
+                let session_ids = optional_session_id_array(name, args, "session_ids")?;
+                let folder_ids = optional_non_empty_string_array(name, args, "folder_ids")?;
+                if session_ids.as_ref().is_none_or(Vec::is_empty)
+                    && folder_ids.as_ref().is_none_or(Vec::is_empty)
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "specify at least one non-empty `session_ids` or `folder_ids` array".into(),
+                    });
+                }
+                Ok(Self::ReorderSidebarItems {
+                    session_ids,
+                    folder_ids,
+                })
+            }
+            "list_agent_profiles" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ListAgentProfiles)
+            }
+            "list_unattached_tmux_panes" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ListUnattachedTmuxPanes)
+            }
+            "attach_tmux_pane" => {
+                reject_unknown_keys(name, args, &["host_id", "tmux_pane_id"])?;
+                let host_id = HostId::new(require_non_empty_string(name, args, "host_id")?);
+                let tmux_pane_id = require_non_empty_string(name, args, "tmux_pane_id")?;
+                Ok(Self::AttachTmuxPane {
+                    host_id,
+                    tmux_pane_id,
+                })
+            }
+            "list_session_history" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ListSessionHistory)
+            }
+            "reopen_closed_session" => {
+                reject_unknown_keys(name, args, &["index", "tmux_pane_id", "title"])?;
+                let index = optional_usize_in_range(name, args, "index", 0, 10_000)?;
+                let tmux_pane_id = optional_non_empty_string(name, args, "tmux_pane_id")?;
+                let title = optional_non_empty_string(name, args, "title")?;
+                if index.is_none() && tmux_pane_id.is_none() && title.is_none() {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "specify at least one selector: `index`, `tmux_pane_id`, or `title`".into(),
+                    });
+                }
+                Ok(Self::ReopenClosedSession {
+                    index,
+                    tmux_pane_id,
+                    title,
+                })
+            }
+            "delete_session_history_entry" => {
+                reject_unknown_keys(name, args, &["index", "tmux_pane_id", "title"])?;
+                let index = optional_usize_in_range(name, args, "index", 0, 10_000)?;
+                let tmux_pane_id = optional_non_empty_string(name, args, "tmux_pane_id")?;
+                let title = optional_non_empty_string(name, args, "title")?;
+                if index.is_none() && tmux_pane_id.is_none() && title.is_none() {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "specify at least one selector: `index`, `tmux_pane_id`, or `title`".into(),
+                    });
+                }
+                Ok(Self::DeleteSessionHistoryEntry {
+                    index,
+                    tmux_pane_id,
+                    title,
+                })
+            }
+            "clear_session_history" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ClearSessionHistory)
+            }
+            "clear_all_sessions" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ClearAllSessions)
+            }
+            "delete_preset" => {
+                reject_unknown_keys(name, args, &["slug"])?;
+                let slug = require_non_empty_string(name, args, "slug")?;
+                crate::presets::validate_workspace_preset_slug(&slug).map_err(|err| {
+                    ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: err.to_string(),
+                    }
+                })?;
+                Ok(Self::DeletePreset { slug })
+            }
+            "refresh_all" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::RefreshAll)
+            }
+            "refresh_tickets" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::RefreshTickets)
+            }
+            "refresh_artifacts" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::RefreshArtifacts)
+            }
+            "refresh_system_monitor" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::RefreshSystemMonitor)
+            }
+            "clear_scrollback" => {
+                reject_unknown_keys(name, args, &["role"])?;
+                let role = match optional_non_empty_string(name, args, "role")? {
+                    Some(raw) => TerminalRoleTarget::parse(name, &raw)?,
+                    None => TerminalRoleTarget::Center,
+                };
+                Ok(Self::ClearScrollback { role })
+            }
+            "copy_terminal_screen" => {
+                reject_unknown_keys(name, args, &["session_id", "role", "format"])?;
+                let session_id = optional_session_id(name, args)?;
+                let role = match optional_non_empty_string(name, args, "role")? {
+                    Some(raw) => TerminalRoleTarget::parse(name, &raw)?,
+                    None => TerminalRoleTarget::Center,
+                };
+                let format = match optional_non_empty_string(name, args, "format")? {
+                    Some(raw) => TerminalOutputFormat::parse(name, &raw)?,
+                    None => TerminalOutputFormat::Plain,
+                };
+                Ok(Self::CopyTerminalScreen {
+                    session_id,
+                    role,
+                    format,
+                })
+            }
+            "share_artifact_gist" => {
+                reject_unknown_keys(name, args, &["path", "title"])?;
+                let path = optional_non_empty_string(name, args, "path")?;
+                let title = optional_non_empty_string(name, args, "title")?;
+                Ok(Self::ShareArtifactGist { path, title })
+            }
+            "open_artifact_in_browser" => {
+                reject_unknown_keys(name, args, &["path"])?;
+                let path = optional_non_empty_string(name, args, "path")?;
+                Ok(Self::OpenArtifactInBrowser { path })
+            }
+            "show_terminal_keep_tabs" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ShowTerminalKeepTabs)
+            }
+            "open_sample_artifact" => {
+                reject_unknown_keys(name, args, &["kind"])?;
+                let kind = match optional_non_empty_string(name, args, "kind")? {
+                    Some(raw) => SampleArtifactKind::parse(name, &raw)?,
+                    None => SampleArtifactKind::Wasm,
+                };
+                Ok(Self::OpenSampleArtifact { kind })
+            }
+            "ensure_helper_session" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::EnsureHelperSession)
+            }
+            "restart_helper_session" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::RestartHelperSession)
+            }
+            "launch_speak" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::LaunchSpeak)
+            }
+            "refresh_speak_transcripts" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::RefreshSpeakTranscripts)
+            }
+            "select_speak_tab" => {
+                reject_unknown_keys(name, args, &["tab"])?;
+                let raw_tab = require_non_empty_string(name, args, "tab")?;
+                let tab = SpeakTabTarget::parse(name, &raw_tab)?;
+                Ok(Self::SelectSpeakTab { tab })
+            }
+            "open_speak_transcript" => {
+                reject_unknown_keys(name, args, &["id"])?;
+                let id = require_non_empty_string(name, args, "id")?;
+                Ok(Self::OpenSpeakTranscript { id })
+            }
+            "close_speak_transcript" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::CloseSpeakTranscript)
+            }
+            "insert_speak_transcript" => {
+                reject_unknown_keys(name, args, &["text", "id"])?;
+                let text = optional_non_empty_string(name, args, "text")?;
+                let id = optional_non_empty_string(name, args, "id")?;
+                Ok(Self::InsertSpeakTranscript { text, id })
+            }
+            "select_system_monitor_host" => {
+                reject_unknown_keys(name, args, &["host_id"])?;
+                let host_id = HostId::new(require_non_empty_string(name, args, "host_id")?);
+                Ok(Self::SelectSystemMonitorHost { host_id })
+            }
+            "nudge_daily_audit" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::NudgeDailyAudit)
+            }
+            "list_local_buddy_packs" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ListLocalBuddyPacks)
+            }
+            "preview_ambient" => {
+                reject_unknown_keys(name, args, &["preset", "custom_ambient_id"])?;
+                let preset = optional_non_empty_string(name, args, "preset")?
+                    .map(|raw| {
+                        AmbientPreset::from_slug(&raw).ok_or_else(|| ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: format!("unknown ambient preset `{raw}`"),
+                        })
+                    })
+                    .transpose()?;
+                let custom_ambient_id =
+                    optional_non_empty_string(name, args, "custom_ambient_id")?
+                        .map(|raw| validate_asset_id(&raw))
+                        .transpose()?;
+                match (&preset, &custom_ambient_id) {
+                    (Some(_), Some(_)) | (None, None) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "specify exactly one of `preset` or `custom_ambient_id`".into(),
+                        });
+                    }
+                    _ => {}
+                }
+                Ok(Self::PreviewAmbient {
+                    preset,
+                    custom_ambient_id,
+                })
+            }
+            "clear_ambient_preview" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ClearAmbientPreview)
+            }
+            "next_ambient_preset" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::NextAmbientPreset)
+            }
+            "cycle_panel_layout" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::CyclePanelLayout)
+            }
+            "toggle_drawer_section" => {
+                reject_unknown_keys(name, args, &["drawer", "session_id"])?;
+                let raw_drawer = require_non_empty_string(name, args, "drawer")?;
+                let drawer = DrawerSectionTarget::parse(name, &raw_drawer)?;
+                let session_id = require_session_id(name, args)?;
+                Ok(Self::ToggleDrawerSection { drawer, session_id })
+            }
+            "dismiss_ticket_dispatch_notice" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::DismissTicketDispatchNotice)
             }
             "request_orchestrate" => {
                 reject_unknown_keys(name, args, &["reason"])?;
@@ -4539,9 +5344,7 @@ impl ControlCommand {
             Self::TogglePanel { slot } => {
                 map.insert("slot".into(), JsonValue::String(slot.as_str().into()));
             }
-            Self::SetKeepAlivePopover { action } => {
-                map.insert("action".into(), JsonValue::String(action.as_str().into()));
-            }
+            Self::RequestLidSleepApproval => {}
             Self::SetTicketFilter { filter } => {
                 map.insert("filter".into(), JsonValue::String(filter.as_str().into()));
             }
@@ -4865,6 +5668,8 @@ impl ControlCommand {
                 working_directory,
                 program,
                 args,
+                agent_profile,
+                folder_id,
                 activate,
             } => {
                 if let Some(host_id) = host_id {
@@ -4884,6 +5689,15 @@ impl ControlCommand {
                         "args".into(),
                         JsonValue::Array(args.iter().cloned().map(JsonValue::String).collect()),
                     );
+                }
+                if let Some(agent_profile) = agent_profile {
+                    map.insert(
+                        "agent_profile".into(),
+                        JsonValue::String(agent_profile.clone()),
+                    );
+                }
+                if let Some(folder_id) = folder_id {
+                    map.insert("folder_id".into(), JsonValue::String(folder_id.clone()));
                 }
                 // Omit default `activate: true` on the wire so newer CLI clients remain compatible with older listeners.
                 if !*activate {
@@ -4933,11 +5747,209 @@ impl ControlCommand {
                 map.insert("enter".into(), JsonValue::Bool(*enter));
                 map.insert("bracketed_paste".into(), JsonValue::Bool(*bracketed_paste));
             }
-            Self::ReadTerminal { session_id } => {
+            Self::ReadTerminal {
+                session_id,
+                scrollback_lines,
+                offset,
+                format,
+                copy_to_clipboard,
+            } => {
+                if let Some(session_id) = session_id {
+                    map.insert("session_id".into(), session_id_to_json(*session_id));
+                }
+                if let Some(lines) = scrollback_lines {
+                    map.insert(
+                        "scrollback_lines".into(),
+                        JsonValue::Integer(i64::try_from(*lines).unwrap_or(i64::MAX)),
+                    );
+                }
+                if let Some(off) = offset {
+                    map.insert(
+                        "offset".into(),
+                        JsonValue::Integer(i64::try_from(*off).unwrap_or(i64::MAX)),
+                    );
+                }
+                if *format != TerminalOutputFormat::Plain {
+                    map.insert("format".into(), JsonValue::String(format.as_str().into()));
+                }
+                if *copy_to_clipboard {
+                    map.insert("copy_to_clipboard".into(), JsonValue::Bool(true));
+                }
+            }
+            Self::CreateFolder { name, session_id } => {
+                if let Some(name) = name {
+                    map.insert("name".into(), JsonValue::String(name.clone()));
+                }
                 if let Some(session_id) = session_id {
                     map.insert("session_id".into(), session_id_to_json(*session_id));
                 }
             }
+            Self::RenameFolder { folder_id, name } => {
+                map.insert("folder_id".into(), JsonValue::String(folder_id.clone()));
+                map.insert("name".into(), JsonValue::String(name.clone()));
+            }
+            Self::SetFolderCollapsed {
+                folder_id,
+                collapsed,
+            } => {
+                map.insert("folder_id".into(), JsonValue::String(folder_id.clone()));
+                map.insert("collapsed".into(), JsonValue::Bool(*collapsed));
+            }
+            Self::MoveSessionToFolder {
+                session_id,
+                folder_id,
+            } => {
+                map.insert("session_id".into(), session_id_to_json(*session_id));
+                map.insert(
+                    "folder_id".into(),
+                    optional_str_to_json(folder_id.as_deref()),
+                );
+            }
+            Self::UngroupFolder { folder_id } | Self::CloseFolder { folder_id } => {
+                map.insert("folder_id".into(), JsonValue::String(folder_id.clone()));
+            }
+            Self::ReorderSidebarItems {
+                session_ids,
+                folder_ids,
+            } => {
+                if let Some(ids) = session_ids {
+                    map.insert(
+                        "session_ids".into(),
+                        JsonValue::Array(ids.iter().copied().map(session_id_to_json).collect()),
+                    );
+                }
+                if let Some(ids) = folder_ids {
+                    map.insert(
+                        "folder_ids".into(),
+                        JsonValue::Array(ids.iter().cloned().map(JsonValue::String).collect()),
+                    );
+                }
+            }
+            Self::AttachTmuxPane {
+                host_id,
+                tmux_pane_id,
+            } => {
+                map.insert("host_id".into(), JsonValue::String(host_id.to_string()));
+                map.insert(
+                    "tmux_pane_id".into(),
+                    JsonValue::String(tmux_pane_id.clone()),
+                );
+            }
+            Self::ReopenClosedSession {
+                index,
+                tmux_pane_id,
+                title,
+            }
+            | Self::DeleteSessionHistoryEntry {
+                index,
+                tmux_pane_id,
+                title,
+            } => {
+                if let Some(idx) = index {
+                    map.insert(
+                        "index".into(),
+                        JsonValue::Integer(i64::try_from(*idx).unwrap_or(i64::MAX)),
+                    );
+                }
+                if let Some(pane) = tmux_pane_id {
+                    map.insert("tmux_pane_id".into(), JsonValue::String(pane.clone()));
+                }
+                if let Some(title) = title {
+                    map.insert("title".into(), JsonValue::String(title.clone()));
+                }
+            }
+            Self::DeletePreset { slug } => {
+                map.insert("slug".into(), JsonValue::String(slug.clone()));
+            }
+            Self::ClearScrollback { role } => {
+                if *role != TerminalRoleTarget::Center {
+                    map.insert("role".into(), JsonValue::String(role.as_str().into()));
+                }
+            }
+            Self::CopyTerminalScreen {
+                session_id,
+                role,
+                format,
+            } => {
+                if let Some(session_id) = session_id {
+                    map.insert("session_id".into(), session_id_to_json(*session_id));
+                }
+                if *role != TerminalRoleTarget::Center {
+                    map.insert("role".into(), JsonValue::String(role.as_str().into()));
+                }
+                if *format != TerminalOutputFormat::Plain {
+                    map.insert("format".into(), JsonValue::String(format.as_str().into()));
+                }
+            }
+            Self::ShareArtifactGist { path, title } => {
+                if let Some(path) = path {
+                    map.insert("path".into(), JsonValue::String(path.clone()));
+                }
+                if let Some(title) = title {
+                    map.insert("title".into(), JsonValue::String(title.clone()));
+                }
+            }
+            Self::OpenArtifactInBrowser { path } => {
+                if let Some(path) = path {
+                    map.insert("path".into(), JsonValue::String(path.clone()));
+                }
+            }
+            Self::OpenSampleArtifact { kind } => {
+                map.insert("kind".into(), JsonValue::String(kind.as_str().into()));
+            }
+            Self::SelectSpeakTab { tab } => {
+                map.insert("tab".into(), JsonValue::String(tab.as_str().into()));
+            }
+            Self::OpenSpeakTranscript { id } => {
+                map.insert("id".into(), JsonValue::String(id.clone()));
+            }
+            Self::InsertSpeakTranscript { text, id } => {
+                if let Some(text) = text {
+                    map.insert("text".into(), JsonValue::String(text.clone()));
+                }
+                if let Some(id) = id {
+                    map.insert("id".into(), JsonValue::String(id.clone()));
+                }
+            }
+            Self::SelectSystemMonitorHost { host_id } => {
+                map.insert("host_id".into(), JsonValue::String(host_id.to_string()));
+            }
+            Self::PreviewAmbient {
+                preset,
+                custom_ambient_id,
+            } => {
+                if let Some(preset) = preset {
+                    map.insert("preset".into(), JsonValue::String(preset.slug().into()));
+                }
+                if let Some(id) = custom_ambient_id {
+                    map.insert("custom_ambient_id".into(), JsonValue::String(id.clone()));
+                }
+            }
+            Self::ToggleDrawerSection { drawer, session_id } => {
+                map.insert("drawer".into(), JsonValue::String(drawer.as_str().into()));
+                map.insert("session_id".into(), session_id_to_json(*session_id));
+            }
+            Self::ListAgentProfiles
+            | Self::ListUnattachedTmuxPanes
+            | Self::ListSessionHistory
+            | Self::ClearSessionHistory
+            | Self::ClearAllSessions
+            | Self::RefreshAll
+            | Self::RefreshTickets
+            | Self::RefreshArtifacts
+            | Self::RefreshSystemMonitor
+            | Self::ShowTerminalKeepTabs
+            | Self::EnsureHelperSession
+            | Self::RestartHelperSession
+            | Self::LaunchSpeak
+            | Self::RefreshSpeakTranscripts
+            | Self::CloseSpeakTranscript
+            | Self::NudgeDailyAudit
+            | Self::ListLocalBuddyPacks
+            | Self::ClearAmbientPreview
+            | Self::NextAmbientPreset
+            | Self::CyclePanelLayout
+            | Self::DismissTicketDispatchNotice => {}
             Self::RequestOrchestrate { reason } => {
                 if let Some(reason) = reason {
                     map.insert("reason".into(), JsonValue::String(reason.clone()));
@@ -5101,6 +6113,135 @@ fn build_rpc_remote_host_config(
     config.default_working_directory = default_working_directory.map(str::to_string);
     config.validate().map_err(|err| err.to_string())?;
     Ok(config)
+}
+
+/// Extracts a required boolean field `key`, failing with `InvalidParams` when absent or non-boolean.
+fn require_bool(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<bool, ControlError> {
+    match args.get(key) {
+        Some(JsonValue::Bool(flag)) => Ok(*flag),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be a boolean"),
+        }),
+    }
+}
+
+/// Extracts an optional bounded non-negative integer field `key` in `[min, max]`.
+fn optional_usize_in_range(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+    min: usize,
+    max: usize,
+) -> Result<Option<usize>, ControlError> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Integer(raw)) => {
+            if *raw < 0 {
+                return Err(ControlError::InvalidParams {
+                    tool: tool.into(),
+                    message: format!("field `{key}` must be between {min} and {max} (got {raw})"),
+                });
+            }
+            let parsed = usize::try_from(*raw).map_err(|_| ControlError::InvalidParams {
+                tool: tool.into(),
+                message: format!("field `{key}` must be between {min} and {max} (got {raw})"),
+            })?;
+            if parsed < min || parsed > max {
+                return Err(ControlError::InvalidParams {
+                    tool: tool.into(),
+                    message: format!("field `{key}` must be between {min} and {max} (got {parsed})"),
+                });
+            }
+            Ok(Some(parsed))
+        }
+        Some(_) => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be an integer between {min} and {max}"),
+        }),
+    }
+}
+
+/// Extracts an optional array of unique positive `SessionId` integers.
+fn optional_session_id_array(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<Vec<SessionId>>, ControlError> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item.as_u64().ok_or_else(|| ControlError::InvalidParams {
+                    tool: tool.into(),
+                    message: format!("field `{key}` must be an array of positive integer session IDs"),
+                })?;
+                if raw == 0 {
+                    return Err(ControlError::InvalidParams {
+                        tool: tool.into(),
+                        message: format!("field `{key}` cannot contain session_id 0"),
+                    });
+                }
+                let id = SessionId::new(raw);
+                if out.contains(&id) {
+                    return Err(ControlError::InvalidParams {
+                        tool: tool.into(),
+                        message: format!("field `{key}` contains duplicate session_id {raw}"),
+                    });
+                }
+                out.push(id);
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be an array of session IDs"),
+        }),
+    }
+}
+
+/// Extracts an optional array of unique non-empty strings.
+fn optional_non_empty_string_array(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<Vec<String>>, ControlError> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item.as_str().ok_or_else(|| ControlError::InvalidParams {
+                    tool: tool.into(),
+                    message: format!("field `{key}` must be an array of non-empty strings"),
+                })?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ControlError::InvalidParams {
+                        tool: tool.into(),
+                        message: format!("field `{key}` cannot contain empty strings"),
+                    });
+                }
+                if out.iter().any(|existing: &String| existing == trimmed) {
+                    return Err(ControlError::InvalidParams {
+                        tool: tool.into(),
+                        message: format!("field `{key}` contains duplicate id `{trimmed}`"),
+                    });
+                }
+                out.push(trimmed.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be an array of strings"),
+        }),
+    }
 }
 
 /// Extracts an optional boolean field `key` (`None`/`null` -> `Ok(None)`), failing with `InvalidParams` on other types.
@@ -5854,23 +6995,6 @@ pub fn apply_layout_to_runtime<S: SessionBackend, T: TerminalBackend>(
     }
 
     Ok(serialize_layout_payload(runtime.controller()))
-}
-
-/// Shared handler for `ControlCommand::SetKeepAlivePopover` after removal of the Keep Alive popover UI (`RULE-027`).
-///
-/// Accepts idempotent `PopoverAction::Close` with `popover_open: false` and rejects `Open` / `Toggle`.
-pub fn handle_removed_keep_alive_popover(
-    action: PopoverAction,
-    summary: &KeepAliveSummary,
-    error: Option<&str>,
-) -> Result<JsonValue, ControlError> {
-    match action {
-        PopoverAction::Close => Ok(serialize_keep_alive_payload(summary, false, error)),
-        PopoverAction::Open | PopoverAction::Toggle => Err(ControlError::ExecutionFailed(
-            "Keep Alive popover UI has been removed; lid-safe Keep Alive is always on by default"
-                .into(),
-        )),
-    }
 }
 
 /// Derives the active named `LayoutPreset` from current panel visibilities, or `None` when custom.
@@ -7036,8 +8160,17 @@ pub fn serialize_cockpit_state(snapshot: &CockpitStateSnapshot<'_>) -> JsonValue
     );
     theme.insert("colors".into(), snapshot.theme_colors.to_json());
 
+    let folders: Vec<JsonValue> = snapshot
+        .controller
+        .folders()
+        .iter()
+        .enumerate()
+        .map(|(order, folder)| serialize_folder_payload(folder, order))
+        .collect();
+
     let mut out = BTreeMap::new();
     out.insert("hosts".into(), JsonValue::Array(hosts));
+    out.insert("folders".into(), JsonValue::Array(folders));
     out.insert("sessions".into(), sessions_array);
     out.insert("active_session_id".into(), active_session_id);
     out.insert("panels".into(), panels_array);
@@ -7240,17 +8373,157 @@ pub fn execute_send_keys<S: SessionBackend, T: TerminalBackend>(
     Ok(JsonValue::Object(out))
 }
 
+/// Shared serializer for a single Sidebar SessionFolder (`RULE-027`).
+pub fn serialize_folder_payload(folder: &crate::domain::SessionFolder, order: usize) -> JsonValue {
+    let mut obj = BTreeMap::new();
+    obj.insert("id".into(), JsonValue::String(folder.id.clone()));
+    obj.insert("name".into(), JsonValue::String(folder.name.clone()));
+    obj.insert("collapsed".into(), JsonValue::Bool(folder.collapsed));
+    obj.insert(
+        "order".into(),
+        JsonValue::Integer(i64::try_from(order).unwrap_or(i64::MAX)),
+    );
+    JsonValue::Object(obj)
+}
+
+/// Shared serializer for `list_agent_profiles` responses (`RULE-027`).
+pub fn serialize_agent_profiles_payload(
+    registry: &crate::agents::AgentRegistry,
+    default_agent_id: &str,
+) -> JsonValue {
+    let profiles: Vec<JsonValue> = registry
+        .profiles()
+        .iter()
+        .map(|profile| {
+            let mut obj = BTreeMap::new();
+            obj.insert("id".into(), JsonValue::String(profile.id.clone()));
+            obj.insert("command".into(), JsonValue::String(profile.command.clone()));
+            obj.insert(
+                "prompt_args".into(),
+                JsonValue::Array(
+                    profile
+                        .prompt_args
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
+            );
+            obj.insert(
+                "skip_permissions_flag".into(),
+                optional_str_to_json(profile.skip_permissions_flag.as_deref()),
+            );
+            obj.insert(
+                "scrub_env".into(),
+                JsonValue::Array(
+                    profile
+                        .scrub_env
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
+            );
+            obj.insert(
+                "is_custom".into(),
+                JsonValue::Bool(registry.is_custom(&profile.id)),
+            );
+            obj.insert(
+                "is_default".into(),
+                JsonValue::Bool(profile.id.eq_ignore_ascii_case(default_agent_id)),
+            );
+            JsonValue::Object(obj)
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    out.insert("profiles".into(), JsonValue::Array(profiles));
+    out.insert(
+        "default_agent_id".into(),
+        JsonValue::String(default_agent_id.to_string()),
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared executor for `reorder_sidebar_items`, validating all target IDs before mutating (`PROG-064`).
+pub fn execute_reorder_sidebar_items<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    session_ids: Option<&[SessionId]>,
+    folder_ids: Option<&[String]>,
+) -> Result<JsonValue, ControlError> {
+    if let Some(ids) = session_ids {
+        for &sid in ids {
+            if runtime.controller().session(sid).is_none() {
+                return Err(ControlError::Core(CoreError::UnknownSession(sid)));
+            }
+        }
+    }
+    if let Some(ids) = folder_ids {
+        for fid in ids {
+            if runtime.controller().folder(fid).is_none() {
+                return Err(ControlError::Core(CoreError::UnknownFolder(fid.clone())));
+            }
+        }
+    }
+    if let Some(ids) = session_ids {
+        for (target_idx, &sid) in ids.iter().enumerate() {
+            runtime.reorder_session(sid, target_idx)?;
+        }
+    }
+    if let Some(ids) = folder_ids {
+        for (target_idx, fid) in ids.iter().enumerate() {
+            runtime.reorder_folder(fid, target_idx)?;
+        }
+    }
+    let current_session_ids: Vec<JsonValue> = runtime
+        .controller()
+        .sessions()
+        .iter()
+        .map(|s| session_id_to_json(s.id))
+        .collect();
+    let current_folder_ids: Vec<JsonValue> = runtime
+        .controller()
+        .folders()
+        .iter()
+        .map(|f| JsonValue::String(f.id.clone()))
+        .collect();
+    let mut out = BTreeMap::new();
+    out.insert("session_ids".into(), JsonValue::Array(current_session_ids));
+    out.insert("folder_ids".into(), JsonValue::Array(current_folder_ids));
+    Ok(JsonValue::Object(out))
+}
+
 /// Shared `read_terminal` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
 pub fn execute_read_terminal<S: SessionBackend, T: TerminalBackend>(
     runtime: &mut CockpitRuntime<S, T>,
     session_id: Option<SessionId>,
+    scrollback_lines: Option<usize>,
+    offset: Option<usize>,
+    format: TerminalOutputFormat,
 ) -> Result<JsonValue, ControlError> {
     let target_id = resolve_target_session_id(
         runtime.controller(),
         session_id,
         "no active session to read",
     )?;
-    let text = runtime.session_visible_text(target_id)?;
+    let (raw_text, scrollback_meta) = if scrollback_lines.is_some() || offset.is_some() {
+        let requested_lines = scrollback_lines.unwrap_or(200);
+        let tail_offset = offset.unwrap_or(0);
+        let max_fetch = requested_lines
+            .saturating_add(tail_offset)
+            .min(MAX_READ_TERMINAL_SCROLLBACK_LINES + MAX_READ_TERMINAL_OFFSET);
+        let lines = runtime.session_recent_text_lines(target_id, max_fetch)?;
+        let total = lines.len();
+        let end = total.saturating_sub(tail_offset);
+        let start = end.saturating_sub(requested_lines);
+        let slice = &lines[start..end];
+        (slice.join("\n"), Some((total, slice.len(), tail_offset, requested_lines)))
+    } else {
+        (runtime.session_visible_text(target_id)?, None)
+    };
+    let text = match format {
+        TerminalOutputFormat::Plain => raw_text,
+        TerminalOutputFormat::Markdown => crate::markdown_copy::render_to_markdown(&raw_text),
+    };
     let size = runtime.session_terminal_size(target_id)?;
     let session = runtime
         .controller()
@@ -7277,6 +8550,25 @@ pub fn execute_read_terminal<S: SessionBackend, T: TerminalBackend>(
     );
     out.insert("cols".into(), JsonValue::Integer(i64::from(size.cols())));
     out.insert("rows".into(), JsonValue::Integer(i64::from(size.rows())));
+    out.insert("format".into(), JsonValue::String(format.as_str().into()));
+    if let Some((total_lines, returned_lines, tail_offset, requested_lines)) = scrollback_meta {
+        out.insert(
+            "total_lines".into(),
+            JsonValue::Integer(i64::try_from(total_lines).unwrap_or(i64::MAX)),
+        );
+        out.insert(
+            "returned_lines".into(),
+            JsonValue::Integer(i64::try_from(returned_lines).unwrap_or(i64::MAX)),
+        );
+        out.insert(
+            "offset".into(),
+            JsonValue::Integer(i64::try_from(tail_offset).unwrap_or(i64::MAX)),
+        );
+        out.insert(
+            "scrollback_lines".into(),
+            JsonValue::Integer(i64::try_from(requested_lines).unwrap_or(i64::MAX)),
+        );
+    }
     out.insert("text".into(), JsonValue::String(text));
     Ok(JsonValue::Object(out))
 }
@@ -7456,6 +8748,10 @@ pub fn serialize_session_payload(
         JsonValue::Bool(session.unread_attention),
     );
     obj.insert("is_helper".into(), JsonValue::Bool(session.is_helper));
+    obj.insert(
+        "folder_id".into(),
+        optional_str_to_json(session.folder_id.as_deref()),
+    );
     obj.insert(
         "active".into(),
         JsonValue::Bool(active_session_id == Some(session.id)),
@@ -8141,81 +9437,7 @@ fn parse_and_evaluate_tool_call(
 
 /// Returns `true` for the cockpit CLI commands exposed on the native `owo-mux ctl` (`ctl/call`) channel.
 fn is_ctl_tool_name(tool_name: &str) -> bool {
-    matches!(
-        strip_mcp_tool_prefix(tool_name),
-        "get_state"
-            | "get_settings"
-            | "update_settings"
-            | "add_remote_host"
-            | "remove_remote_host"
-            | "manage_addon"
-            | "list_terminal_themes"
-            | "import_ghostty_config"
-            | "send_toast"
-            | "dismiss_toasts"
-            | "navigate_ui"
-            | "toggle_debug_hud"
-            | "run_debug_benchmark"
-            | "activate"
-            | "quit"
-            | "list_sessions"
-            | "get_session_status"
-            | "register_external_app_session"
-            | "release_external_app_session"
-            | "set_session_status"
-            | "get_session_stage_rect"
-            | "list_configured_apps"
-            | "launch_configured_app"
-            | "list_presets"
-            | "launch_preset"
-            | "save_preset"
-            | "focus_session"
-            | "cycle_session"
-            | "focus_next_attention"
-            | "create_session"
-            | "close_session"
-            | "rename_session"
-            | "send_keys"
-            | "read_terminal"
-            | "list_panels"
-            | "toggle_panel"
-            | "set_layout"
-            | "reset_layout"
-            | "set_theme"
-            | "create_palette"
-            | "list_palettes"
-            | "delete_palette"
-            | "create_ambient"
-            | "list_ambients"
-            | "delete_ambient"
-            | "create_buddy_sprite"
-            | "list_buddy_sprites"
-            | "delete_buddy_sprite"
-            | "set_buddy_species"
-            | "set_buddy_sprite"
-            | "set_buddy_note"
-            | "capture_screenshot"
-            | "get_approval"
-            | "request_orchestrate"
-            | "get_keep_alive_status"
-            | "toggle_keep_alive"
-            | "set_keep_alive_popover"
-            | "open_artifact"
-            | "reload_panel"
-            | "close_artifact"
-            | "open_ui_surface"
-            | "close_center_view"
-            | "register_wasm_panel"
-            | "list_tickets"
-            | "set_ticket_filter"
-            | "focus_ticket"
-            | "dispatch_ticket"
-            | "open_ticket_launcher"
-            | "select_launcher_host"
-            | "select_launcher_agent"
-            | "confirm_ticket_launcher"
-            | "cancel_ticket_launcher"
-    )
+    tool_tier_by_name(tool_name).is_some()
 }
 
 /// Classification of a `control.sock` peer's process ancestry relative to OwO Mux's own PTY sessions.
@@ -10725,16 +11947,239 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
-            "set_keep_alive_popover",
-            "Close the removed Keep Alive clamshell popover (idempotent no-op returning popover_open: false; open and toggle return an error because lid-safe Keep Alive is always on by default).",
+            "request_lid_sleep_approval",
+            "Stage a human-gated lid-sleep override approval request when the Keep Alive state is awaiting approval.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "create_folder",
+            "Create a new collapsible Sidebar Session folder, optionally wrapping an existing Session.",
             json_object_schema(
-                &[(
-                    "action",
-                    SchemaType::Scalar("string"),
-                    "Popover action: close (open and toggle are rejected because the popover UI was removed)",
-                )],
-                &["action"],
+                &[
+                    ("name", SchemaType::Scalar("string"), "Optional display name for the folder (defaults to New Folder)"),
+                    ("session_id", SchemaType::Scalar("integer"), "Optional existing Session id to move into the new folder"),
+                ],
+                &[],
             ),
+        ),
+        tool_descriptor(
+            "rename_folder",
+            "Rename an existing collapsible Sidebar Session folder.",
+            json_object_schema(
+                &[
+                    ("folder_id", SchemaType::Scalar("string"), "Target folder id"),
+                    ("name", SchemaType::Scalar("string"), "New non-empty folder name"),
+                ],
+                &["folder_id", "name"],
+            ),
+        ),
+        tool_descriptor(
+            "set_folder_collapsed",
+            "Collapse or expand an existing Sidebar Session folder.",
+            json_object_schema(
+                &[
+                    ("folder_id", SchemaType::Scalar("string"), "Target folder id"),
+                    ("collapsed", SchemaType::Scalar("boolean"), "True to collapse, false to expand"),
+                ],
+                &["folder_id", "collapsed"],
+            ),
+        ),
+        tool_descriptor(
+            "move_session_to_folder",
+            "Move a Session into a Sidebar folder or pass null to ungroup it back to root.",
+            json_object_schema(
+                &[
+                    ("session_id", SchemaType::Scalar("integer"), "Target Session numeric id"),
+                    ("folder_id", SchemaType::NullableString, "Destination folder id, or null to ungroup to root"),
+                ],
+                &["session_id"],
+            ),
+        ),
+        tool_descriptor(
+            "ungroup_folder",
+            "Delete a Sidebar folder while keeping all member Sessions open at root.",
+            json_object_schema(
+                &[("folder_id", SchemaType::Scalar("string"), "Target folder id to ungroup")],
+                &["folder_id"],
+            ),
+        ),
+        tool_descriptor(
+            "reorder_sidebar_items",
+            "Reorder Sidebar Sessions and/or folders into an explicit sequence.",
+            json_object_schema(
+                &[
+                    ("session_ids", SchemaType::Scalar("array"), "Optional ordered array of Session numeric ids"),
+                    ("folder_ids", SchemaType::StringArray, "Optional ordered array of folder ids"),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "list_agent_profiles",
+            "List configured [agents.<id>] coding-agent profiles with command, prompt args, skip-permissions flag, and scrub_env.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "list_unattached_tmux_panes",
+            "List live unattached tmux panes discovered across configured Hosts.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "list_session_history",
+            "List closed Session history entries persisted in session-history.json.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "delete_session_history_entry",
+            "Delete a single closed Session history entry by 0-based index, tmux_pane_id, or title.",
+            json_object_schema(
+                &[
+                    ("index", SchemaType::Scalar("integer"), "Optional 0-based index from list_session_history"),
+                    ("tmux_pane_id", SchemaType::Scalar("string"), "Optional tmux pane id to match"),
+                    ("title", SchemaType::Scalar("string"), "Optional closed Session title to match"),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "clear_session_history",
+            "Clear all closed Session history entries from session-history.json.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "delete_preset",
+            "Delete a saved workspace preset file from ~/.config/owo/workspaces/<slug>.toml.",
+            json_object_schema(
+                &[("slug", SchemaType::Scalar("string"), "Validated workspace preset slug to delete")],
+                &["slug"],
+            ),
+        ),
+        tool_descriptor(
+            "refresh_all",
+            "Trigger a full cockpit refresh (Cmd+R equivalent) and terminal redraw.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "refresh_tickets",
+            "Trigger a Tickets panel refresh from configured GitHub/local sources.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "refresh_artifacts",
+            "Trigger a discovered Artifacts panel refresh.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "refresh_system_monitor",
+            "Trigger an immediate System Monitor telemetry refresh.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "open_artifact_in_browser",
+            "Open the active center-stage artifact or a specified artifact path in the default external browser.",
+            json_object_schema(
+                &[("path", SchemaType::Scalar("string"), "Optional artifact path (defaults to active center-stage artifact)")],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "show_terminal_keep_tabs",
+            "Return center stage to the active terminal while keeping open artifact tabs.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "open_sample_artifact",
+            "Materialize and open a bundled sample WASM or HTML artifact.",
+            json_object_schema(
+                &[("kind", SchemaType::StringEnum(&["wasm", "html"]), "Sample artifact kind: wasm (default) or html")],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "launch_speak",
+            "Launch OwO Speak and trigger a transcript repoll.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "refresh_speak_transcripts",
+            "Refresh OwO Speak transcripts and snippets.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "select_speak_tab",
+            "Select the active filter tab inside the OwO Speak transcripts drawer.",
+            json_object_schema(
+                &[("tab", SchemaType::StringEnum(&["all", "dictations", "meetings", "snippets"]), "Target OwO Speak filter tab")],
+                &["tab"],
+            ),
+        ),
+        tool_descriptor(
+            "open_speak_transcript",
+            "Open an OwO Speak transcript detail view by id.",
+            json_object_schema(
+                &[("id", SchemaType::Scalar("string"), "Transcript id to open")],
+                &["id"],
+            ),
+        ),
+        tool_descriptor(
+            "close_speak_transcript",
+            "Close the currently open OwO Speak transcript detail view.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "select_system_monitor_host",
+            "Select a registered Host to display in the built-in System Monitor WebView.",
+            json_object_schema(
+                &[("host_id", SchemaType::Scalar("string"), "Registered Host id")],
+                &["host_id"],
+            ),
+        ),
+        tool_descriptor(
+            "list_local_buddy_packs",
+            "List unlocked local Buddy character packs discovered on disk.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "preview_ambient",
+            "Preview a built-in ambient preset or saved custom ambient without persisting it.",
+            json_object_schema(
+                &[
+                    ("preset", SchemaType::Scalar("string"), "Built-in ambient preset id (mutually exclusive with custom_ambient_id)"),
+                    ("custom_ambient_id", SchemaType::Scalar("string"), "Saved custom ambient id (mutually exclusive with preset)"),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "clear_ambient_preview",
+            "Clear any active live ambient preview.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "next_ambient_preset",
+            "Cycle to the next built-in ambient preset.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "cycle_panel_layout",
+            "Cycle the cockpit panel layout state.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "toggle_drawer_section",
+            "Toggle a per-Session collapsible section inside the Tickets or Artifacts drawer.",
+            json_object_schema(
+                &[
+                    ("drawer", SchemaType::StringEnum(&["tickets", "artifacts"]), "Target drawer: tickets or artifacts"),
+                    ("session_id", SchemaType::Scalar("integer"), "Target Session numeric id"),
+                ],
+                &["drawer", "session_id"],
+            ),
+        ),
+        tool_descriptor(
+            "dismiss_ticket_dispatch_notice",
+            "Dismiss the active ticket dispatch notice banner in the Tickets drawer.",
+            json_object_schema(&[], &[]),
         ),
         tool_descriptor(
             "set_buddy_species",
@@ -11326,6 +12771,16 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "Optional argument list for program",
                     ),
                     (
+                        "agent_profile",
+                        SchemaType::Scalar("string"),
+                        "Optional [agents.<id>] profile id to launch with profile command/args/scrub_env/skip-perms",
+                    ),
+                    (
+                        "folder_id",
+                        SchemaType::Scalar("string"),
+                        "Optional Sidebar folder id to place the newly spawned Session into",
+                    ),
+                    (
                         "activate",
                         SchemaType::Scalar("boolean"),
                         "Bring the OwO Mux window to the foreground and focus the terminal (default true)",
@@ -11445,15 +12900,130 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ));
         tools.push(tool_descriptor(
             "read_terminal",
-            "[orchestrate] Capture the visible terminal text snapshot and grid dimensions for a Session (defaults to active Session).",
+            "[orchestrate] Capture visible viewport or scrollback terminal text (plain or markdown) and grid dimensions for a Session (defaults to active Session).",
             json_object_schema(
-                &[(
-                    "session_id",
-                    SchemaType::Scalar("integer"),
-                    "Optional target Session numeric id (defaults to active Session)",
-                )],
+                &[
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Optional target Session numeric id (defaults to active Session)",
+                    ),
+                    (
+                        "scrollback_lines",
+                        SchemaType::Scalar("integer"),
+                        "Optional number of recent scrollback + viewport lines to read (1..=5000)",
+                    ),
+                    (
+                        "offset",
+                        SchemaType::Scalar("integer"),
+                        "Optional 0-based tail line offset back from the most recent line (0..=50000)",
+                    ),
+                    (
+                        "format",
+                        SchemaType::StringEnum(&["plain", "markdown"]),
+                        "Optional output format: plain (default) or markdown",
+                    ),
+                    (
+                        "copy_to_clipboard",
+                        SchemaType::Scalar("boolean"),
+                        "When true, also copy the formatted terminal text to the system clipboard (default false)",
+                    ),
+                ],
                 &[],
             ),
+        ));
+        tools.push(tool_descriptor(
+            "close_folder",
+            "[orchestrate] Close every Session assigned to a Sidebar folder and remove the folder.",
+            json_object_schema(
+                &[("folder_id", SchemaType::Scalar("string"), "Target folder id to close")],
+                &["folder_id"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "attach_tmux_pane",
+            "[orchestrate] Attach a live unattached tmux pane into the Sidebar as a Session.",
+            json_object_schema(
+                &[
+                    ("host_id", SchemaType::Scalar("string"), "Host id owning the tmux pane"),
+                    ("tmux_pane_id", SchemaType::Scalar("string"), "Target tmux pane id (e.g. %3)"),
+                ],
+                &["host_id", "tmux_pane_id"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "reopen_closed_session",
+            "[orchestrate] Reopen a closed Session from session-history.json by 0-based index, tmux_pane_id, or title.",
+            json_object_schema(
+                &[
+                    ("index", SchemaType::Scalar("integer"), "Optional 0-based index from list_session_history"),
+                    ("tmux_pane_id", SchemaType::Scalar("string"), "Optional tmux pane id to match"),
+                    ("title", SchemaType::Scalar("string"), "Optional closed Session title to match"),
+                ],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "clear_all_sessions",
+            "[orchestrate] Close all clearable user Sessions (excluding docked Helper and Session Tracker).",
+            json_object_schema(&[], &[]),
+        ));
+        tools.push(tool_descriptor(
+            "clear_scrollback",
+            "[orchestrate] Clear scrollback and redraw the prompt on the center or docked helper terminal (Cmd+K).",
+            json_object_schema(
+                &[("role", SchemaType::StringEnum(&["center", "helper"]), "Target terminal pane role: center (default) or helper")],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "copy_terminal_screen",
+            "[orchestrate] Capture visible terminal text in plain or markdown format and copy it to the system clipboard.",
+            json_object_schema(
+                &[
+                    ("session_id", SchemaType::Scalar("integer"), "Optional target Session numeric id"),
+                    ("role", SchemaType::StringEnum(&["center", "helper"]), "Target terminal pane role: center (default) or helper"),
+                    ("format", SchemaType::StringEnum(&["plain", "markdown"]), "Output format: plain (default) or markdown"),
+                ],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "share_artifact_gist",
+            "[orchestrate] Share the active center-stage or specified local HTML artifact as a GitHub Gist.",
+            json_object_schema(
+                &[
+                    ("path", SchemaType::Scalar("string"), "Optional artifact path (defaults to active center-stage artifact)"),
+                    ("title", SchemaType::Scalar("string"), "Optional gist share title override"),
+                ],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "ensure_helper_session",
+            "[orchestrate] Ensure the docked OwO Helper terminal Session is running and return its session_id.",
+            json_object_schema(&[], &[]),
+        ));
+        tools.push(tool_descriptor(
+            "restart_helper_session",
+            "[orchestrate] Restart the docked OwO Helper terminal Session cleanly and return its session_id.",
+            json_object_schema(&[], &[]),
+        ));
+        tools.push(tool_descriptor(
+            "insert_speak_transcript",
+            "[orchestrate] Insert OwO Speak transcript text (explicit text, transcript id, or active detail) into the active terminal pane.",
+            json_object_schema(
+                &[
+                    ("text", SchemaType::Scalar("string"), "Optional explicit text to insert"),
+                    ("id", SchemaType::Scalar("string"), "Optional transcript id to resolve text from"),
+                ],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "nudge_daily_audit",
+            "[orchestrate] Nudge the active Session's daily audit prompt when an audit pill is pending.",
+            json_object_schema(&[], &[]),
         ));
         tools.push(tool_descriptor(
             "capture_screenshot",
@@ -13634,17 +15204,7 @@ impl ControlServer for SimControlServer {
                     self.keep_alive_error.as_deref(),
                 ))
             }
-            ControlCommand::SetKeepAlivePopover { action } => {
-                let controller = self.runtime.controller();
-                let summary = self
-                    .keep_alive
-                    .summary(controller.hosts(), controller.sessions());
-                handle_removed_keep_alive_popover(
-                    action,
-                    &summary,
-                    self.keep_alive_error.as_deref(),
-                )
-            }
+            ControlCommand::RequestLidSleepApproval => Ok(sim_ok_payload("state", "requested")),
             ControlCommand::SetBuddySprite { session_id, sprite } => match sprite {
                 BuddySpriteCommand::CustomBuddy { id } => {
                     if self.runtime.controller().session(session_id).is_none() {
@@ -14111,32 +15671,74 @@ impl ControlServer for SimControlServer {
                 working_directory,
                 program,
                 args,
+                agent_profile,
+                folder_id,
                 activate,
             } => {
+                if let Some(ref fid) = folder_id
+                    && self.runtime.controller().folder(fid).is_none()
+                {
+                    return Err(ControlError::Core(CoreError::UnknownFolder(fid.clone())));
+                }
                 let target_host = host_id
                     .unwrap_or_else(|| HostId::new(crate::host_config::DEFAULT_LOCAL_HOST_ID));
+                let (resolved_program, resolved_args, canonical_profile) =
+                    if let Some(ref profile_id) = agent_profile {
+                        let profile = self
+                            .agent_registry
+                            .resolve_profile(profile_id)
+                            .ok_or_else(|| ControlError::InvalidParams {
+                                tool: "create_session".into(),
+                                message: format!("unknown agent_profile `{profile_id}`"),
+                            })?;
+                        let mut profile_args = args;
+                        profile_args = self.agent_registry.apply_skip_permissions_flag(
+                            &profile.command,
+                            profile_args,
+                            self.app_settings.dangerously_skip_permissions,
+                        );
+                        (
+                            Some(profile.command.clone()),
+                            profile_args,
+                            Some(profile.id.clone()),
+                        )
+                    } else {
+                        let effective_args = match program.as_deref() {
+                            Some(cmd) => self.agent_registry.apply_skip_permissions_flag(
+                                cmd,
+                                args,
+                                self.app_settings.dangerously_skip_permissions,
+                            ),
+                            None => args,
+                        };
+                        (program, effective_args, None)
+                    };
+                let default_label = match canonical_profile.as_deref() {
+                    Some(id) => format!("{id} session"),
+                    None => format!("{target_host} session"),
+                };
                 let (session_title, has_explicit_title) = resolve_created_session_title(
                     title.as_deref(),
                     working_directory.as_deref(),
-                    format!("{target_host} session"),
+                    default_label,
                 );
-                let effective_args = match program.as_deref() {
-                    Some(cmd) => self.agent_registry.apply_skip_permissions_flag(
-                        cmd,
-                        args,
-                        self.app_settings.dangerously_skip_permissions,
-                    ),
-                    None => args,
-                };
                 let session_id = self.runtime.spawn_session(
                     &target_host,
                     session_title.clone(),
-                    program,
-                    effective_args,
+                    resolved_program,
+                    resolved_args,
                     working_directory.clone(),
                 )?;
                 if has_explicit_title {
                     self.runtime.set_session_user_named(session_id, true)?;
+                }
+                if let Some(ref profile_id) = canonical_profile {
+                    self.runtime
+                        .set_session_agent_profile(session_id, Some(profile_id.clone()))?;
+                }
+                if let Some(ref fid) = folder_id {
+                    self.runtime.set_session_folder(session_id, Some(fid))?;
+                    self.runtime.set_folder_collapsed(fid, false)?;
                 }
                 if activate {
                     // saturating_add - clamp sim activation telemetry counter at u64::MAX (`PROG-072`).
@@ -14152,6 +15754,14 @@ impl ControlServer for SimControlServer {
                         Some(dir) => JsonValue::String(dir),
                         None => JsonValue::Null,
                     },
+                );
+                out.insert(
+                    "agent_profile".into(),
+                    optional_str_to_json(canonical_profile.as_deref()),
+                );
+                out.insert(
+                    "folder_id".into(),
+                    optional_str_to_json(folder_id.as_deref()),
                 );
                 out.insert("activated".into(), JsonValue::Bool(activate));
                 Ok(JsonValue::Object(out))
@@ -14228,8 +15838,395 @@ impl ControlServer for SimControlServer {
                 enter,
                 bracketed_paste,
             ),
-            ControlCommand::ReadTerminal { session_id } => {
-                execute_read_terminal(&mut self.runtime, session_id)
+            ControlCommand::ReadTerminal {
+                session_id,
+                scrollback_lines,
+                offset,
+                format,
+                copy_to_clipboard,
+            } => {
+                let mut payload = execute_read_terminal(
+                    &mut self.runtime,
+                    session_id,
+                    scrollback_lines,
+                    offset,
+                    format,
+                )?;
+                if copy_to_clipboard && let JsonValue::Object(ref mut map) = payload {
+                    map.insert("copied".into(), JsonValue::Bool(true));
+                }
+                Ok(payload)
+            }
+            ControlCommand::CreateFolder { name, session_id } => {
+                if let Some(sid) = session_id
+                    && self.runtime.controller().session(sid).is_none()
+                {
+                    return Err(ControlError::Core(CoreError::UnknownSession(sid)));
+                }
+                let folder_name = name.as_deref().unwrap_or("New Folder");
+                let folder = self.runtime.create_folder(folder_name)?;
+                if let Some(sid) = session_id {
+                    self.runtime.set_session_folder(sid, Some(&folder.id))?;
+                }
+                let order = self
+                    .runtime
+                    .controller()
+                    .folders()
+                    .iter()
+                    .position(|f| f.id == folder.id)
+                    .unwrap_or(0);
+                let mut out = BTreeMap::new();
+                out.insert("folder".into(), serialize_folder_payload(&folder, order));
+                out.insert(
+                    "session_id".into(),
+                    session_id.map_or(JsonValue::Null, session_id_to_json),
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::RenameFolder { folder_id, name } => {
+                self.runtime.rename_folder(&folder_id, name)?;
+                let order = self
+                    .runtime
+                    .controller()
+                    .folders()
+                    .iter()
+                    .position(|f| f.id == folder_id)
+                    .unwrap_or(0);
+                let folder = self
+                    .runtime
+                    .controller()
+                    .folder(&folder_id)
+                    .ok_or_else(|| CoreError::UnknownFolder(folder_id.clone()))?;
+                let mut out = BTreeMap::new();
+                out.insert("folder".into(), serialize_folder_payload(folder, order));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::SetFolderCollapsed {
+                folder_id,
+                collapsed,
+            } => {
+                let changed = self.runtime.set_folder_collapsed(&folder_id, collapsed)?;
+                let order = self
+                    .runtime
+                    .controller()
+                    .folders()
+                    .iter()
+                    .position(|f| f.id == folder_id)
+                    .unwrap_or(0);
+                let folder = self
+                    .runtime
+                    .controller()
+                    .folder(&folder_id)
+                    .ok_or_else(|| CoreError::UnknownFolder(folder_id.clone()))?;
+                let mut out = BTreeMap::new();
+                out.insert("folder".into(), serialize_folder_payload(folder, order));
+                out.insert("changed".into(), JsonValue::Bool(changed));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::MoveSessionToFolder {
+                session_id,
+                folder_id,
+            } => {
+                let changed = self
+                    .runtime
+                    .set_session_folder(session_id, folder_id.as_deref())?;
+                if let Some(ref fid) = folder_id {
+                    let _ = self.runtime.set_folder_collapsed(fid, false);
+                }
+                let mut out = BTreeMap::new();
+                out.insert("session_id".into(), session_id_to_json(session_id));
+                out.insert(
+                    "folder_id".into(),
+                    optional_str_to_json(folder_id.as_deref()),
+                );
+                out.insert("changed".into(), JsonValue::Bool(changed));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::UngroupFolder { folder_id } => {
+                self.runtime.delete_folder(&folder_id)?;
+                let mut out = BTreeMap::new();
+                out.insert("folder_id".into(), JsonValue::String(folder_id));
+                out.insert("ungrouped".into(), JsonValue::Bool(true));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::CloseFolder { folder_id } => {
+                if self.runtime.controller().folder(&folder_id).is_none() {
+                    return Err(ControlError::Core(CoreError::UnknownFolder(folder_id)));
+                }
+                let member_ids: Vec<SessionId> = self
+                    .runtime
+                    .controller()
+                    .sessions()
+                    .iter()
+                    .filter(|session| session.folder_id.as_deref() == Some(folder_id.as_str()))
+                    .map(|session| session.id)
+                    .collect();
+                for sid in &member_ids {
+                    self.runtime.close_session(*sid)?;
+                }
+                if self.runtime.controller().folder(&folder_id).is_some() {
+                    self.runtime.delete_folder(&folder_id)?;
+                }
+                self.buddies
+                    .prune_closed_sessions(self.runtime.controller().sessions());
+                self.sync_tickets();
+                let mut out = BTreeMap::new();
+                out.insert("folder_id".into(), JsonValue::String(folder_id));
+                out.insert(
+                    "closed_session_ids".into(),
+                    JsonValue::Array(member_ids.into_iter().map(session_id_to_json).collect()),
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ReorderSidebarItems {
+                session_ids,
+                folder_ids,
+            } => execute_reorder_sidebar_items(
+                &mut self.runtime,
+                session_ids.as_deref(),
+                folder_ids.as_deref(),
+            ),
+            ControlCommand::ListAgentProfiles => Ok(serialize_agent_profiles_payload(
+                &self.agent_registry,
+                DEFAULT_DISPATCH_AGENT,
+            )),
+            ControlCommand::ListUnattachedTmuxPanes => {
+                let mut out = BTreeMap::new();
+                out.insert("panes".into(), JsonValue::Array(Vec::new()));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::AttachTmuxPane {
+                host_id,
+                tmux_pane_id,
+            } => Err(ControlError::ExecutionFailed(format!(
+                "no unattached tmux pane `{tmux_pane_id}` on host `{host_id}`"
+            ))),
+            ControlCommand::ListSessionHistory => {
+                let mut out = BTreeMap::new();
+                out.insert("entries".into(), JsonValue::Array(Vec::new()));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ReopenClosedSession { .. }
+            | ControlCommand::DeleteSessionHistoryEntry { .. } => {
+                Err(ControlError::ExecutionFailed(
+                    "no matching closed session history entry found".into(),
+                ))
+            }
+            ControlCommand::ClearSessionHistory => {
+                let mut out = BTreeMap::new();
+                out.insert("cleared".into(), JsonValue::Bool(true));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ClearAllSessions => {
+                let user_ids: Vec<SessionId> = self
+                    .runtime
+                    .controller()
+                    .sessions()
+                    .iter()
+                    .filter(|s| !s.is_helper)
+                    .map(|s| s.id)
+                    .collect();
+                let closed_count = user_ids.len();
+                for sid in user_ids {
+                    self.runtime.close_session(sid)?;
+                }
+                self.buddies
+                    .prune_closed_sessions(self.runtime.controller().sessions());
+                self.sync_tickets();
+                let mut out = BTreeMap::new();
+                out.insert(
+                    "closed_count".into(),
+                    JsonValue::Integer(i64::try_from(closed_count).unwrap_or(i64::MAX)),
+                );
+                out.insert(
+                    "remaining_sessions".into(),
+                    JsonValue::Integer(
+                        i64::try_from(self.runtime.controller().sessions().len())
+                            .unwrap_or(i64::MAX),
+                    ),
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::DeletePreset { slug } => {
+                if self.workspace_presets.remove(&slug).is_some() {
+                    let mut out = BTreeMap::new();
+                    out.insert("deleted".into(), JsonValue::Bool(true));
+                    out.insert("slug".into(), JsonValue::String(slug));
+                    out.insert("path".into(), JsonValue::Null);
+                    Ok(JsonValue::Object(out))
+                } else {
+                    Err(ControlError::ExecutionFailed(format!(
+                        "workspace preset `{slug}` not found"
+                    )))
+                }
+            }
+            ControlCommand::RefreshAll => Ok(sim_ok_payload("refreshed", "all")),
+            ControlCommand::RefreshTickets => Ok(sim_ok_payload("refreshed", "tickets")),
+            ControlCommand::RefreshArtifacts => Ok(sim_ok_payload("refreshed", "artifacts")),
+            ControlCommand::RefreshSystemMonitor => {
+                Ok(sim_ok_payload("refreshed", "system_monitor"))
+            }
+            ControlCommand::ClearScrollback { role } => Ok(sim_ok_payload("role", role.as_str())),
+            ControlCommand::CopyTerminalScreen {
+                session_id,
+                role,
+                format,
+            } => {
+                let target_id = if let Some(sid) = session_id {
+                    Some(sid)
+                } else if role == TerminalRoleTarget::Helper {
+                    let helper_id = self
+                        .runtime
+                        .controller()
+                        .helper_session_id()
+                        .ok_or_else(|| {
+                            ControlError::ExecutionFailed("no active helper session to copy".into())
+                        })?;
+                    Some(helper_id)
+                } else {
+                    None
+                };
+                let mut payload =
+                    execute_read_terminal(&mut self.runtime, target_id, None, None, format)?;
+                if let JsonValue::Object(ref mut map) = payload {
+                    map.insert("role".into(), JsonValue::String(role.as_str().into()));
+                    map.insert("copied".into(), JsonValue::Bool(true));
+                }
+                Ok(payload)
+            }
+            ControlCommand::ShareArtifactGist { path, title } => {
+                let target_path = path
+                    .or_else(|| self.active_artifact.as_ref().map(|a| a.url.clone()))
+                    .ok_or_else(|| {
+                        ControlError::ExecutionFailed(
+                            "no active artifact to share; pass `path` explicitly".into(),
+                        )
+                    })?;
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("path".into(), JsonValue::String(target_path));
+                out.insert("title".into(), optional_str_to_json(title.as_deref()));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::OpenArtifactInBrowser { path } => {
+                let target_path = path
+                    .or_else(|| self.active_artifact.as_ref().map(|a| a.url.clone()))
+                    .ok_or_else(|| {
+                        ControlError::ExecutionFailed(
+                            "no active artifact to open in browser; pass `path` explicitly".into(),
+                        )
+                    })?;
+                Ok(sim_ok_payload("path", &target_path))
+            }
+            ControlCommand::ShowTerminalKeepTabs => {
+                self.center_view = CenterStageView::Terminal;
+                Ok(sim_ok_payload("center_view", "terminal"))
+            }
+            ControlCommand::OpenSampleArtifact { kind } => {
+                Ok(sim_ok_payload("kind", kind.as_str()))
+            }
+            ControlCommand::EnsureHelperSession | ControlCommand::RestartHelperSession => {
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("session_id".into(), JsonValue::Null);
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::LaunchSpeak => {
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("launched".into(), JsonValue::Bool(true));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::RefreshSpeakTranscripts => Ok(sim_ok_payload("refreshed", "speak")),
+            ControlCommand::SelectSpeakTab { tab } => Ok(sim_ok_payload("tab", tab.as_str())),
+            ControlCommand::OpenSpeakTranscript { id } => Ok(sim_ok_payload("id", &id)),
+            ControlCommand::CloseSpeakTranscript => Ok(sim_ok_payload("closed", "transcript")),
+            ControlCommand::InsertSpeakTranscript { text, id } => {
+                let content = text.or(id).ok_or_else(|| {
+                    ControlError::ExecutionFailed(
+                        "no transcript text available to insert; pass `text` or `id`".into(),
+                    )
+                })?;
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert(
+                    "bytes".into(),
+                    JsonValue::Integer(i64::try_from(content.len()).unwrap_or(i64::MAX)),
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::SelectSystemMonitorHost { host_id } => {
+                if !self
+                    .runtime
+                    .controller()
+                    .hosts()
+                    .iter()
+                    .any(|host| host.id == host_id)
+                {
+                    return Err(ControlError::Core(CoreError::UnknownHost(host_id)));
+                }
+                Ok(sim_ok_payload("host_id", host_id.as_str()))
+            }
+            ControlCommand::NudgeDailyAudit => {
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("nudged".into(), JsonValue::Bool(false));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ListLocalBuddyPacks => {
+                let mut out = BTreeMap::new();
+                out.insert("packs".into(), JsonValue::Array(Vec::new()));
+                out.insert("active_pack_id".into(), JsonValue::Null);
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::PreviewAmbient {
+                preset,
+                custom_ambient_id,
+            } => {
+                if let Some(ref id) = custom_ambient_id
+                    && self.assets.ambient(id).is_none()
+                {
+                    return Err(ControlError::ExecutionFailed(format!(
+                        "unknown custom ambient `{id}`"
+                    )));
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert(
+                    "preset".into(),
+                    preset.map_or(JsonValue::Null, |p| JsonValue::String(p.slug().into())),
+                );
+                out.insert(
+                    "custom_ambient_id".into(),
+                    optional_str_to_json(custom_ambient_id.as_deref()),
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ClearAmbientPreview => {
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("cleared".into(), JsonValue::Bool(true));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::NextAmbientPreset => {
+                let next = self.ambient.next_preset();
+                Ok(sim_ok_payload("preset", next.slug()))
+            }
+            ControlCommand::CyclePanelLayout => {
+                Ok(serialize_layout_payload(self.runtime.controller()))
+            }
+            ControlCommand::ToggleDrawerSection { drawer, session_id } => {
+                if self.runtime.controller().session(session_id).is_none() {
+                    return Err(ControlError::Core(CoreError::UnknownSession(session_id)));
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("drawer".into(), JsonValue::String(drawer.as_str().into()));
+                out.insert("session_id".into(), session_id_to_json(session_id));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::DismissTicketDispatchNotice => {
+                Ok(sim_ok_payload("dismissed", "ticket_dispatch_notice"))
             }
             ControlCommand::RequestOrchestrate { .. } => Err(ControlError::CapabilityDenied {
                 tool: canonical_mcp_tool_name("request_orchestrate"),

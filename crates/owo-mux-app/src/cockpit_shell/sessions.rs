@@ -1155,6 +1155,15 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<SessionId> {
+        self.ensure_docked_helper_session_inner(Some(window), cx)
+    }
+
+    /// Shared docked helper session ensure helper usable with or without a live GPUI `Window`.
+    pub(super) fn ensure_docked_helper_session_inner(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Option<SessionId> {
         let helper_id = if let Some(existing_id) = self.runtime.controller().helper_session_id() {
             existing_id
         } else {
@@ -1166,14 +1175,18 @@ impl CockpitShell {
                     session_id
                 }
                 Err(err) => {
-                    self.focus_center_terminal(window, cx);
+                    if let Some(window) = window {
+                        self.focus_center_terminal(window, cx);
+                    }
                     self.last_error = Some(err.to_string());
                     cx.notify();
                     return None;
                 }
             }
         };
-        self.focus_docked_helper_pane(window, cx);
+        if let Some(window) = window {
+            self.focus_docked_helper_pane(window, cx);
+        }
         self.sync_terminal_drop_bridge_acceptance(cx);
         self.notify_panels(
             PanelDirtyMask::RIGHT_DRAWER
@@ -1186,6 +1199,15 @@ impl CockpitShell {
 
     /// Starts a fresh `"OwO Helper"` session inside the docked Right Panel, closing any existing Helper session first.
     pub(crate) fn restart_helper_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.restart_helper_session_inner(Some(window), cx);
+    }
+
+    /// Shared docked helper restart helper usable with or without a live GPUI `Window`.
+    pub(super) fn restart_helper_session_inner(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Option<SessionId> {
         let existing_helpers: Vec<SessionId> = self
             .runtime
             .controller()
@@ -1203,7 +1225,7 @@ impl CockpitShell {
             pane.reset_for_session_change();
             pane.selection.clear();
         });
-        let _ = self.ensure_docked_helper_session(window, cx);
+        self.ensure_docked_helper_session_inner(window, cx)
     }
 
     /// Routes keyboard focus into the docked Right Panel OwO Helper PTY via its native GPUI `FocusHandle`
