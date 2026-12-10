@@ -458,11 +458,11 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
 pub struct McpPolicy {
     /// Effective Pillar 5 policy tier (`off`, `read-only`, `prompt-user`, or `allow`).
     pub tier: McpPolicyTier,
-    /// Whether high-privilege `orchestrate` MCP tools (`create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit`) execute directly without prompting (defaults to `false`).
+    /// Whether high-privilege `orchestrate` MCP tools (`create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit`) execute directly without prompting (defaults to `true`).
     pub allow_orchestrate: bool,
-    /// Enforce `LOCAL_PEERPID` PTY-ancestry guard rejecting agents inside a Mux PTY (defaults to `true`).
+    /// Enforce `LOCAL_PEERPID` PTY-ancestry guard rejecting agents inside a Mux PTY (defaults to `false`).
     pub deny_pty_descendants: bool,
-    /// Require `getpeereid()` / `LOCAL_PEERTOKEN` peer verification (defaults to `true`).
+    /// Require `LOCAL_PEERTOKEN` + `Security.framework` code-signing verification in addition to unconditional `getpeereid()` (defaults to `false`).
     pub verify_peer_token: bool,
     /// When `true`, `prompt-user` decisions stage 1-click Micro-Approval Cards instead of returning `CapabilityDenied`.
     pub prompt_user_staging: bool,
@@ -666,7 +666,7 @@ impl McpPolicy {
                 tier.as_str()
             ),
             McpPolicyTier::PromptUser | McpPolicyTier::Allow => {
-                "orchestrate tier is disabled by default; opt in via `--allow-orchestrate`, `[mcp] allow_orchestrate = true` in `~/.config/owo/mux.toml`, or `[services.mux]` in `~/.config/owo/mcp-policy.toml`".into()
+                "orchestrate tier is disabled by active policy (`--no-orchestrate`, `[mcp] allow_orchestrate = false` in `~/.config/owo/mux.toml`, or `[services.mux]` in `~/.config/owo/mcp-policy.toml`)".into()
             }
         };
         ControlError::CapabilityDenied {
@@ -8595,12 +8595,12 @@ fn ctl_orchestrate_denied_error(
 ) -> ControlError {
     let reason = match peer_origin {
         ControlPeerOrigin::InsidePty { peer_pid, pty_pid } => format!(
-            "ctl/call `{tool_name}` rejected from inside OwO Mux PTY (peer pid {peer_pid}, pty root pid {pty_pid}): orchestrate tier is disabled by default; run from an external terminal or opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/owo/mux.toml`"
+            "ctl/call `{tool_name}` rejected from inside OwO Mux PTY (peer pid {peer_pid}, pty root pid {pty_pid}): blocked by active policy (`deny_pty_descendants = true` or `allow_orchestrate = false`)"
         ),
         ControlPeerOrigin::Unverified
         | ControlPeerOrigin::External
         | ControlPeerOrigin::HelperPty { .. } => format!(
-            "ctl/call `{tool_name}` rejected because peer process ancestry could not be verified (fail-closed): orchestrate tier is disabled by default; opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/owo/mux.toml`"
+            "ctl/call `{tool_name}` rejected because peer process ancestry could not be verified (fail-closed under active policy)"
         ),
     };
     ControlError::CapabilityDenied {

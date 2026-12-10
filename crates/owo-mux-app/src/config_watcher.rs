@@ -305,6 +305,23 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
+fn mcp_policy_file_has_safe_mode(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+                && (meta.permissions().mode() & 0o077) == 0
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        fs::symlink_metadata(path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+    }
+}
+
 fn seed_initial_hashes(config_dir: &Path, echo_suppressor: &Arc<Mutex<EchoSuppressor>>) {
     if !is_real_dir(config_dir) {
         return;
@@ -313,8 +330,15 @@ fn seed_initial_hashes(config_dir: &Path, echo_suppressor: &Arc<Mutex<EchoSuppre
         let path = config_dir.join(file_name);
         match read_config_file_blake3_bounded(&path) {
             Ok(Some(digest)) => {
+                let effective = if file_name == MCP_POLICY_FILENAME
+                    && !mcp_policy_file_has_safe_mode(&path)
+                {
+                    "invalid"
+                } else {
+                    digest.as_str()
+                };
                 if let Ok(mut sup) = echo_suppressor.lock() {
-                    sup.record_local_hash(file_name, &digest);
+                    sup.record_local_hash(file_name, effective);
                 }
             }
             Ok(None) if file_name == MCP_POLICY_FILENAME => {
@@ -344,14 +368,21 @@ fn scan_config_dir(
         let path = config_dir.join(file_name);
         match read_config_file_blake3_bounded(&path) {
             Ok(Some(digest)) => {
+                let effective = if file_name == MCP_POLICY_FILENAME
+                    && !mcp_policy_file_has_safe_mode(&path)
+                {
+                    "invalid".to_string()
+                } else {
+                    digest
+                };
                 let should_reload = echo_suppressor
                     .lock()
-                    .map(|mut sup| sup.should_apply(file_name, &digest))
+                    .map(|mut sup| sup.should_apply(file_name, &effective))
                     .unwrap_or(false);
                 if should_reload {
                     on_reload(ConfigReloadEvent {
                         file: file_name.into(),
-                        blake3: digest,
+                        blake3: effective,
                     });
                 }
             }

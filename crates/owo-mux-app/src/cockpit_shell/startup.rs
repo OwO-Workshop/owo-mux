@@ -573,8 +573,6 @@ pub(super) fn restore_startup_sessions(
     }
 }
 
-/// Loads `[mcp]` config, resolves `control.sock`, and binds `UnixControlListener` forwarding requests into an `mpsc` channel.
-/// Returns `(receiver, listener, startup_error)`; if another live instance already owns the socket, returns `(None, None, None)`.
 /// Reloads `~/.config/owo/mcp-policy.toml` (and `mux.toml` fallback) into the shared live policy.
 fn reload_shared_mcp_policy(
     shared_policy: &std::sync::RwLock<McpPolicy>,
@@ -588,7 +586,7 @@ fn reload_shared_mcp_policy(
         Ok(cfg) => cfg.allow_orchestrate,
         Err(err) => {
             eprintln!("owo-mux mcp policy reload failed reading mux.toml: {err}");
-            None
+            Some(false)
         }
     };
     let next = McpPolicy::from_policy_file(
@@ -601,6 +599,8 @@ fn reload_shared_mcp_policy(
     }
 }
 
+/// Loads `[mcp]` config, resolves `control.sock`, and binds `UnixControlListener` forwarding requests into an `mpsc` channel.
+/// Returns `(receiver, listener, startup_error)`; if another live instance already owns the socket, returns `(None, None, None)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_control_socket_listener(
     options: &LaunchOptions,

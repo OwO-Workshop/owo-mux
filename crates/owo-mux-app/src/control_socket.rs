@@ -277,8 +277,6 @@ pub struct UnixControlListener {
     stage_hub: Option<Arc<StageRectHub>>,
     /// Shared queue of staged Pillar 5 `prompt-user` Micro-Approval Cards.
     approvals: Arc<Mutex<McpApprovalQueue>>,
-    /// Live hot-reloadable `McpPolicy` shared across `control.sock` and `owod_client`.
-    policy: Arc<RwLock<McpPolicy>>,
     /// Optional background `QOS_CLASS_UTILITY` `owod.sock` client (Pillar 1 standalone-first).
     owod_client: Option<OwodClientHandle>,
     /// Background thread running the blocking `UnixListener::accept` loop until `Drop`.
@@ -591,15 +589,9 @@ impl UnixControlListener {
             shutdown,
             stage_hub,
             approvals,
-            policy,
             owod_client,
             accept_thread: Some(accept_thread),
         })
-    }
-
-    /// Returns a shared handle to the listener's live `McpPolicy`.
-    pub fn policy(&self) -> Arc<RwLock<McpPolicy>> {
-        Arc::clone(&self.policy)
     }
 
     /// Returns a shared handle to the listener's Pillar 5 `McpApprovalQueue`.
@@ -834,6 +826,7 @@ fn accept_loop(
                     let client_approvals = Arc::clone(&approvals);
                     let client_on_card_staged = on_card_staged.clone();
                     let client_shutdown = Arc::clone(&shutdown);
+                    let peer_token_verified = current_policy.verify_peer_token;
                     let spawn_result = thread::Builder::new()
                         .name("owo-mux-control-client".into())
                         .spawn(move || {
@@ -842,6 +835,7 @@ fn accept_loop(
                             handle_client_stream(
                                 stream,
                                 client_policy,
+                                peer_token_verified,
                                 peer_origin,
                                 peer_session_id,
                                 client_socket_path,
@@ -1456,6 +1450,7 @@ fn lookup_parent_pid(_pid: u32) -> Option<u32> {
 fn handle_client_stream(
     stream: UnixStream,
     policy: Arc<RwLock<McpPolicy>>,
+    mut peer_token_verified: bool,
     peer_origin: ControlPeerOrigin,
     peer_session_id: Option<SessionId>,
     socket_path: Arc<PathBuf>,
@@ -1510,6 +1505,13 @@ fn handle_client_stream(
                     break;
                 }
                 let current_policy = read_policy_or_fail_closed(&policy);
+                if current_policy.verify_peer_token && !peer_token_verified {
+                    if let Err(err) = verify_peer_for_policy(reader.get_ref(), true) {
+                        eprintln!("owo-mux control socket rejected peer on policy reload: {err}");
+                        break;
+                    }
+                    peer_token_verified = true;
+                }
                 let response = handle_control_socket_line_with_approvals_and_targets(
                     &line,
                     current_policy,

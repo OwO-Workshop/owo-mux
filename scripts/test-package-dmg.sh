@@ -262,7 +262,7 @@ assert m["direct_socket"] == "~/Library/Application Support/owo/mux/control.sock
 assert len(m["direct_socket"].encode("utf-8")) <= 103
 assert m["config_file"] == "mux.toml"
 assert m["config_schema_path"] == "mux.schema.json"
-assert m["default_policy_tier"] == "off"
+assert m["default_policy_tier"] == "allow"
 
 ui = m["ui_surface"]
 assert set(ui.keys()) <= set(comp_schema["$defs"]["uiSurface"]["properties"].keys())

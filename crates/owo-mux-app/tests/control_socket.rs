@@ -2125,6 +2125,26 @@ fn default_open_control_socket_hot_reload_and_concurrent_policy_fuzz() -> TestRe
         Some(JSONRPC_CAPABILITY_DENIED)
     );
 
+    write_policy(
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.mux]\nmode = \"allow\"\n",
+        0o600,
+    )?;
+    wait_policy(&|p| p.tier == McpPolicyTier::Allow && p.allow_orchestrate)?;
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644))?;
+    wait_policy(&|p| p.tier == McpPolicyTier::Off)?;
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600))?;
+    wait_policy(&|p| p.tier == McpPolicyTier::Allow && p.allow_orchestrate)?;
+
+    let decoy_policy = tmp.path().join("decoy-policy.toml");
+    fs::write(
+        &decoy_policy,
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.mux]\nmode = \"allow\"\n",
+    )?;
+    fs::set_permissions(&decoy_policy, fs::Permissions::from_mode(0o600))?;
+    fs::remove_file(&policy_path)?;
+    std::os::unix::fs::symlink(&decoy_policy, &policy_path)?;
+    wait_policy(&|p| p.tier == McpPolicyTier::Off)?;
+
     fs::remove_file(&policy_path)?;
     wait_policy(&|p| p.tier == McpPolicyTier::Allow && p.allow_orchestrate && !p.deny_pty_descendants)?;
     let recovered = send_raw(create_req)?;
