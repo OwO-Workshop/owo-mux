@@ -9834,3 +9834,79 @@ verify_peer_token = false
 
     Ok(())
 }
+
+#[test]
+fn owo_ctl_semver_2_0_0_advertised_in_health_manifest_and_service_describe() -> TestResult {
+    use owo_mux_core::{
+        OWO_CTL_MIN_PROTOCOL_SEMVER, OWO_CTL_PROTOCOL_SEMVER, build_ability_manifest_json,
+        build_service_describe_result,
+    };
+
+    assert_eq!(OWO_CTL_PROTOCOL_SEMVER, "2.0.0");
+    assert_eq!(OWO_CTL_MIN_PROTOCOL_SEMVER, "2.0.0");
+
+    let manifest = build_ability_manifest_json();
+    assert_eq!(
+        manifest.get("ctl_protocol_version").and_then(JsonValue::as_str),
+        Some(OWO_CTL_PROTOCOL_SEMVER)
+    );
+
+    let describe = build_service_describe_result("0.1.0", 4242, "~/Library/Application Support/owo/mux/control.sock");
+    assert_eq!(
+        describe.get("ctl_protocol_version").and_then(JsonValue::as_str),
+        Some(OWO_CTL_PROTOCOL_SEMVER)
+    );
+    assert_eq!(
+        describe
+            .get("abilities")
+            .and_then(|v| v.get("ctl_protocol_version"))
+            .and_then(JsonValue::as_str),
+        Some(OWO_CTL_PROTOCOL_SEMVER)
+    );
+
+    let detail_report = HealthReport::with_detail(
+        HealthStatus::NotRunning,
+        "/tmp/mux.sock".into(),
+        "offline".into(),
+    );
+    assert_eq!(
+        detail_report.ctl_protocol_version.as_deref(),
+        Some(OWO_CTL_PROTOCOL_SEMVER)
+    );
+    let round_tripped = HealthReport::from_json(&detail_report.to_json())?;
+    assert_eq!(round_tripped, detail_report);
+
+    let heartbeat = UiHeartbeat::new(Some(10_000), DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS);
+    let snap = heartbeat.snapshot_at(10_050, 777, std::path::Path::new("/tmp/mux.sock"), true);
+    assert_eq!(
+        snap.ctl_protocol_version.as_deref(),
+        Some(OWO_CTL_PROTOCOL_SEMVER)
+    );
+    let snap_json = snap.to_json();
+    assert_eq!(
+        snap_json.get("ctl_protocol_version").and_then(JsonValue::as_str),
+        Some(OWO_CTL_PROTOCOL_SEMVER)
+    );
+    assert_eq!(HealthReport::from_json(&snap_json)?, snap);
+
+    let legacy_without_ctl = parse_json(
+        r#"{"status":"ok","socket_path":"/tmp/mux.sock","version":"0.1.0","unknown_extra":123}"#,
+    )?;
+    let parsed_legacy = HealthReport::from_json(&legacy_without_ctl)?;
+    assert_eq!(parsed_legacy.ctl_protocol_version, None);
+
+    for bad_payload in [
+        r#"{"status":"ok","socket_path":"/tmp/mux.sock","version":"0.1.0","ctl_protocol_version":2}"#,
+        r#"{"status":"ok","socket_path":"/tmp/mux.sock","version":"0.1.0","ctl_protocol_version":true}"#,
+        r#"{"status":"ok","socket_path":"/tmp/mux.sock","version":"0.1.0","ctl_protocol_version":[]}"#,
+        r#"{"status":"ok","socket_path":"/tmp/mux.sock","version":"0.1.0","ctl_protocol_version":{}}"#,
+    ] {
+        let parsed = parse_json(bad_payload)?;
+        assert!(
+            HealthReport::from_json(&parsed).is_err(),
+            "non-string ctl_protocol_version must fail cleanly: {bad_payload}"
+        );
+    }
+
+    Ok(())
+}

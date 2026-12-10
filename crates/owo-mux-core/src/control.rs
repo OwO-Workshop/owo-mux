@@ -109,6 +109,10 @@ use crate::tickets::{
 
 /// Supported MCP JSON-RPC protocol revision advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Canonical `owo-ctl` SemVer 2.0.0 wire protocol version advertised by OwO Mux.
+pub const OWO_CTL_PROTOCOL_SEMVER: &str = "2.0.0";
+/// Minimum `owo-ctl` SemVer 2.0.0 wire protocol version accepted by OwO Mux.
+pub const OWO_CTL_MIN_PROTOCOL_SEMVER: &str = "2.0.0";
 /// Canonical MCP server name advertised in `initialize.result.serverInfo.name`.
 pub const MCP_SERVER_NAME: &str = "owo-mux";
 /// Relative path under `$HOME` for the user-only `0o600` macOS control Unix domain socket.
@@ -8914,6 +8918,8 @@ pub struct HealthReport {
     pub allow_orchestrate: Option<bool>,
     /// OwO Mux crate version string.
     pub version: String,
+    /// Advertised `owo-ctl` SemVer 2.0.0 wire protocol version when known.
+    pub ctl_protocol_version: Option<String>,
     /// Optional human-readable diagnostic detail for non-`ok` states.
     pub detail: Option<String>,
     /// Main-thread passes the hang detector saw run past its threshold since launch, when known.
@@ -8931,6 +8937,7 @@ impl HealthReport {
             heartbeat_age_ms: None,
             allow_orchestrate: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            ctl_protocol_version: Some(OWO_CTL_PROTOCOL_SEMVER.to_string()),
             detail: Some(detail),
             ui_hang_count: None,
         }
@@ -8964,6 +8971,12 @@ impl HealthReport {
             );
         }
         obj.insert("version".into(), JsonValue::String(self.version.clone()));
+        if let Some(ctl_protocol_version) = &self.ctl_protocol_version {
+            obj.insert(
+                "ctl_protocol_version".into(),
+                JsonValue::String(ctl_protocol_version.clone()),
+            );
+        }
         if let Some(detail) = &self.detail {
             obj.insert("detail".into(), JsonValue::String(detail.clone()));
         }
@@ -9049,6 +9062,15 @@ impl HealthReport {
                 ));
             }
         };
+        let ctl_protocol_version = match obj.get("ctl_protocol_version") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(text)) => Some(text.clone()),
+            Some(_) => {
+                return Err(ControlError::ParseError(
+                    "health result `ctl_protocol_version` must be a string".into(),
+                ));
+            }
+        };
         let ui_hang_count = match obj.get("ui_hang_count") {
             None | Some(JsonValue::Null) => None,
             Some(val) => Some(val.as_u64().ok_or_else(|| {
@@ -9064,6 +9086,7 @@ impl HealthReport {
             heartbeat_age_ms,
             allow_orchestrate,
             version,
+            ctl_protocol_version,
             detail,
             ui_hang_count,
         })
@@ -9190,6 +9213,7 @@ impl UiHeartbeat {
             heartbeat_age_ms,
             allow_orchestrate: Some(allow_orchestrate),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            ctl_protocol_version: Some(OWO_CTL_PROTOCOL_SEMVER.to_string()),
             detail: None,
             ui_hang_count: Some(self.ui_hang_count.load(Ordering::Relaxed)),
         }
@@ -11661,6 +11685,10 @@ pub fn build_ability_manifest_json() -> JsonValue {
     );
 
     let mut manifest = BTreeMap::new();
+    manifest.insert(
+        "ctl_protocol_version".into(),
+        JsonValue::String(OWO_CTL_PROTOCOL_SEMVER.into()),
+    );
     manifest.insert("commands".into(), JsonValue::Array(commands));
     manifest.insert(
         "events".into(),
@@ -11698,6 +11726,10 @@ pub fn build_service_describe_result(
     let mut result = BTreeMap::new();
     result.insert("service_id".into(), JsonValue::String("mux".into()));
     result.insert("version".into(), JsonValue::String(version.into()));
+    result.insert(
+        "ctl_protocol_version".into(),
+        JsonValue::String(OWO_CTL_PROTOCOL_SEMVER.into()),
+    );
     result.insert("pid".into(), JsonValue::Integer(i64::from(pid)));
     result.insert(
         "direct_socket_path".into(),

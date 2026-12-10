@@ -1562,3 +1562,371 @@ fn pillar1_standalone_without_owod_keeps_direct_speak_socket_fallback_intact() -
     drop(handle);
     Ok(())
 }
+
+#[test]
+fn owo_ctl_semver_constants_and_compat_helper_match_upstream() {
+    use owo_ctl::{
+        MIN_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION_STR, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    };
+    use owo_mux_app::owod_client::is_compatible_protocol_semver;
+    use owo_mux_core::{OWO_CTL_MIN_PROTOCOL_SEMVER, OWO_CTL_PROTOCOL_SEMVER};
+
+    assert_eq!(OWO_CTL_PROTOCOL_SEMVER, PROTOCOL_VERSION_STR);
+    assert_eq!(OWO_CTL_MIN_PROTOCOL_SEMVER, MIN_PROTOCOL_VERSION_STR);
+    assert_eq!(OWO_CTL_PROTOCOL_SEMVER, PROTOCOL_VERSION.to_string());
+    assert_eq!(OWO_CTL_MIN_PROTOCOL_SEMVER, MIN_PROTOCOL_VERSION.to_string());
+
+    for valid in ["2.0.0", "2.0.1", "2.3.1", "2.99.0"] {
+        assert!(
+            is_compatible_protocol_semver(valid),
+            "expected {valid} to be compatible"
+        );
+    }
+    for invalid in [
+        "1.0.0",
+        "1.9.9",
+        "3.0.0",
+        "0.0.0",
+        "bad",
+        "",
+        "02.0.0",
+        "2.0",
+        "2.0.0-alpha",
+        "2.0.0+build",
+    ] {
+        assert!(
+            !is_compatible_protocol_semver(invalid),
+            "expected {invalid} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn owod_client_handshake_register_health_and_version_emit_semver_2_0_0() -> TestResult {
+    use owo_ctl::{
+        AbilitiesGetResult, CommandInvokeResult, HelloParams, PROTOCOL_VERSION_STR,
+        ProtocolTransport,
+    };
+
+    let dir = TempDirGuard(temp_test_dir("semver2")?);
+    let sock_path = dir.0.join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let server_thread = thread::spawn(move || -> Result<(), String> {
+        let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+        let mut session = CtlServerSession::new(stream, peer);
+        let server_cfg = ServerConfig::default();
+        let snapshot = HelloSnapshot {
+            theme_preset: CtlThemePreset::OwoBrass,
+            config_rev: 1,
+        };
+        let hello: HelloParams = session
+            .accept_hello(&server_cfg, "ses_0123456789abcdef".into(), snapshot)
+            .map_err(|e| e.to_string())?;
+        if hello.protocol_version.to_string() != PROTOCOL_VERSION_STR
+            || hello.min_protocol_version.to_string() != PROTOCOL_VERSION_STR
+        {
+            return Err(format!(
+                "unexpected hello versions: {} / {}",
+                hello.protocol_version, hello.min_protocol_version
+            ));
+        }
+        let mut stream = session.into_inner();
+
+        let reg_env = read_frame(&mut stream, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+        let (reg_id, reg_params) = match reg_env {
+            Envelope::Req { id, method, params } if method == "register" => {
+                let parsed: RegisterParams =
+                    serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
+                parsed.abilities.validate().map_err(|e| e.to_string())?;
+                (id, parsed)
+            }
+            other => return Err(format!("expected register Req, got {other:?}")),
+        };
+        let reg_res = RegisterResult {
+            registered: true,
+            service_id: reg_params.service_id,
+            registry_rev: 1,
+        };
+        let Value::Object(res_map) = serde_json::to_value(&reg_res).map_err(|e| e.to_string())?
+        else {
+            return Err("RegisterResult not object".into());
+        };
+        write_frame(
+            &mut stream,
+            &Envelope::ResOk {
+                id: reg_id,
+                result: res_map,
+            },
+            MAX_FRAME_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let sub_env = read_frame(&mut stream, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+        let (sub_id, sub_params) = match sub_env {
+            Envelope::Req { id, method, params } if method == "event.subscribe" => {
+                let parsed: EventSubscribeParams =
+                    serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
+                (id, parsed)
+            }
+            other => return Err(format!("expected event.subscribe, got {other:?}")),
+        };
+        let Value::Object(sub_map) = serde_json::to_value(EventSubscribeResult {
+            subscribed: sub_params.topics,
+        })
+        .map_err(|e| e.to_string())?
+        else {
+            return Err("EventSubscribeResult not object".into());
+        };
+        write_frame(
+            &mut stream,
+            &Envelope::ResOk {
+                id: sub_id,
+                result: sub_map,
+            },
+            MAX_FRAME_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let watch_env = read_frame(&mut stream, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+        let watch_id = match watch_env {
+            Envelope::Req { id, method, .. } if method == "state.watch" => id,
+            other => return Err(format!("expected state.watch, got {other:?}")),
+        };
+        let Value::Object(watch_map) = serde_json::to_value(StateWatchResult {
+            subscribed: true,
+            snapshot: Vec::new(),
+        })
+        .map_err(|e| e.to_string())?
+        else {
+            return Err("StateWatchResult not object".into());
+        };
+        write_frame(
+            &mut stream,
+            &Envelope::ResOk {
+                id: watch_id,
+                result: watch_map,
+            },
+            MAX_FRAME_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let health_env = read_frame(&mut stream, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+        match health_env {
+            Envelope::Notify { method, params, .. } if method == "health.report" => {
+                if params.get("ctl_protocol_version").and_then(Value::as_str)
+                    != Some(PROTOCOL_VERSION_STR)
+                {
+                    return Err(format!(
+                        "health.report missing ctl_protocol_version 2.0.0: {params:?}"
+                    ));
+                }
+                let _: HealthReportParams =
+                    serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
+            }
+            other => return Err(format!("expected health.report, got {other:?}")),
+        }
+
+        let ab_res = send_req_and_await_res(&mut stream, 2, "abilities.get", Map::new())
+            .map_err(|e| e.to_string())?;
+        let Envelope::ResOk { result, .. } = ab_res else {
+            return Err(format!("expected abilities.get ResOk, got {ab_res:?}"));
+        };
+        let abilities_res: AbilitiesGetResult =
+            serde_json::from_value(Value::Object(result)).map_err(|e| e.to_string())?;
+        let mux_rec = abilities_res
+            .products
+            .first()
+            .ok_or("missing mux record in abilities.get")?;
+        if mux_rec.protocol_version.as_deref() != Some(PROTOCOL_VERSION_STR)
+            || mux_rec.negotiated_protocol_version.as_deref() != Some(PROTOCOL_VERSION_STR)
+            || mux_rec.transport != Some(ProtocolTransport::Owod)
+        {
+            return Err(format!("unexpected ProductAbilitiesRecord: {mux_rec:?}"));
+        }
+
+        for (req_id, cmd, check_protocol_version) in
+            [(4, "mux.health", false), (6, "mux.version", true)]
+        {
+            let invoke = CommandInvokeParams {
+                command: cmd.into(),
+                arguments: Map::new(),
+                approval_token: None,
+                timeout_ms: None,
+            };
+            let Value::Object(inv_map) =
+                serde_json::to_value(&invoke).map_err(|e| e.to_string())?
+            else {
+                return Err("invoke not object".into());
+            };
+            let res = send_req_and_await_res(&mut stream, req_id, "command.invoke", inv_map)
+                .map_err(|e| e.to_string())?;
+            let Envelope::ResOk { result, .. } = res else {
+                return Err(format!("expected {cmd} ResOk, got {res:?}"));
+            };
+            let parsed: CommandInvokeResult =
+                serde_json::from_value(Value::Object(result)).map_err(|e| e.to_string())?;
+            if parsed
+                .output
+                .get("ctl_protocol_version")
+                .and_then(Value::as_str)
+                != Some(PROTOCOL_VERSION_STR)
+            {
+                return Err(format!(
+                    "{cmd} missing ctl_protocol_version 2.0.0: {:?}",
+                    parsed.output
+                ));
+            }
+            if check_protocol_version
+                && parsed.output.get("protocol_version").and_then(Value::as_str)
+                    != Some(PROTOCOL_VERSION_STR)
+            {
+                return Err(format!(
+                    "{cmd} missing protocol_version 2.0.0: {:?}",
+                    parsed.output
+                ));
+            }
+        }
+
+        Ok(())
+    });
+
+    let config = make_test_config(
+        sock_path,
+        McpPolicy::default(),
+        dir.0.join("approvals"),
+        Arc::new(Mutex::new(Vec::new())),
+        HashSet::new(),
+    );
+
+    let handle = OwodClientHandle::spawn(config)?;
+    let server_res = server_thread.join().map_err(|_| "server panicked")?;
+    server_res.map_err(std::io::Error::other)?;
+    assert_eq!(handle.state(), OwodClientState::Connected);
+    drop(handle);
+    Ok(())
+}
+
+#[test]
+fn owod_client_degrades_cleanly_to_standalone_on_incompatible_or_malformed_negotiated_semver()
+-> TestResult {
+    for (label, raw_reply) in [
+        (
+            "major1",
+            json!({
+                "protocol": "owo-ctl",
+                "negotiated_protocol_version": "1.0.0",
+                "server_protocol_version": "1.0.0",
+                "server_min_protocol_version": "1.0.0",
+                "daemon_version": "0.1.0",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 15000,
+                "idle_timeout_ms": 60000,
+                "capabilities": [],
+                "snapshot": { "theme_preset": "owo_brass", "config_rev": 1 }
+            }),
+        ),
+        (
+            "major3",
+            json!({
+                "protocol": "owo-ctl",
+                "negotiated_protocol_version": "3.0.0",
+                "server_protocol_version": "3.0.0",
+                "server_min_protocol_version": "3.0.0",
+                "daemon_version": "0.3.0",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 15000,
+                "idle_timeout_ms": 60000,
+                "capabilities": [],
+                "snapshot": { "theme_preset": "owo_brass", "config_rev": 1 }
+            }),
+        ),
+        (
+            "malform",
+            json!({
+                "protocol": "owo-ctl",
+                "negotiated_protocol_version": "not-semver",
+                "server_protocol_version": "2.0.0",
+                "server_min_protocol_version": "2.0.0",
+                "daemon_version": "0.2.0",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 15000,
+                "idle_timeout_ms": 60000,
+                "capabilities": [],
+                "snapshot": { "theme_preset": "owo_brass", "config_rev": 1 }
+            }),
+        ),
+        (
+            "missing",
+            json!({
+                "protocol": "owo-ctl",
+                "server_protocol_version": "2.0.0",
+                "server_min_protocol_version": "2.0.0",
+                "daemon_version": "0.2.0",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 15000,
+                "idle_timeout_ms": 60000,
+                "capabilities": [],
+                "snapshot": { "theme_preset": "owo_brass", "config_rev": 1 }
+            }),
+        ),
+    ] {
+        let dir = TempDirGuard(temp_test_dir(label)?);
+        let sock_path = dir.0.join("owod.sock");
+        let listener = CtlUnixListener::bind(&sock_path)?;
+
+        let server = thread::spawn(move || -> Result<(), String> {
+            let (mut stream, _peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+            let env = read_frame(&mut stream, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+            let hello_id = match env {
+                Envelope::Req { id, method, .. } if method == "hello" => id,
+                other => return Err(format!("expected hello Req, got {other:?}")),
+            };
+            let Value::Object(res_map) = raw_reply else {
+                return Err("reply must be object".into());
+            };
+            write_frame(
+                &mut stream,
+                &Envelope::ResOk {
+                    id: hello_id,
+                    result: res_map,
+                },
+                MAX_FRAME_BYTES,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        });
+
+        let mut config = make_test_config(
+            sock_path,
+            McpPolicy::default(),
+            dir.0.join("approvals"),
+            Arc::new(Mutex::new(Vec::new())),
+            HashSet::new(),
+        );
+        config.backoff_config = BackoffConfig {
+            initial_ms: 500,
+            max_ms: 1_000,
+            jitter_pct: 5,
+        };
+
+        let handle = OwodClientHandle::spawn(config)?;
+        server
+            .join()
+            .map_err(|_| "server panicked")?
+            .map_err(std::io::Error::other)?;
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            handle.state(),
+            OwodClientState::Standalone,
+            "case {label} must degrade cleanly to Standalone"
+        );
+        drop(handle);
+    }
+
+    Ok(())
+}
