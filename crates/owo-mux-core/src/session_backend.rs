@@ -98,6 +98,20 @@ pub trait SessionBackend {
     /// Writes raw user or terminal response bytes into the Session's PTY input stream.
     fn write_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError>;
 
+    /// Writes a terminal emulator protocol reply (such as DA1, DSR, OSC 10/11, or OSC 7501)
+    /// back to the Session.
+    ///
+    /// Defaults to `write_input` for direct PTY backends. Multiplexed backends (`tmux -C`)
+    /// override this to suppress standard VT replies that `tmux` itself already answers,
+    /// forwarding only host-specific passthrough replies such as `OSC_7501_CAPABILITY_RESPONSE`.
+    fn write_terminal_reply(
+        &mut self,
+        session_id: SessionId,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        self.write_input(session_id, bytes)
+    }
+
     /// Updates the Session PTY dimensions after a viewport resize.
     fn resize_session(
         &mut self,

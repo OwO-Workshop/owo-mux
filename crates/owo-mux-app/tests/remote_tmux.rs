@@ -12,9 +12,9 @@ use owo_mux_app::{
     TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
 use owo_mux_core::{
-    CockpitRuntime, CoreError, Host, HostId, LocalHostConfig, RemoteHostConfig,
-    SILENCE_DEBOUNCE_MS, SessionBackend, SessionId, SessionOutputEvent, SessionProcessLiveness,
-    SessionStatus, TerminalSize,
+    CockpitRuntime, CoreError, Host, HostId, LocalHostConfig, OSC_7501_CAPABILITY_RESPONSE,
+    RemoteHostConfig, SILENCE_DEBOUNCE_MS, SessionBackend, SessionId, SessionOutputEvent,
+    SessionProcessLiveness, SessionStatus, TerminalSize, encode_pane_modes_query,
 };
 
 /// Channel-backed `Read` adapter simulating remote `tmux -C` stdout bytes; an empty chunk signals EOF.
@@ -157,13 +157,11 @@ impl TmuxTransport for ScriptedTransport {
     }
 }
 
-/// Receives the post-`capture-pane` `bracket_paste_flag` query for `pane_id` and answers it with an empty block.
-fn ack_bracket_paste_query(conn: &FakeConnectionHandle, pane_id: &str) -> Result<(), CoreError> {
+/// Receives the pre-`capture-pane` `TmuxPaneModes` query for `pane_id` and answers it with an empty block.
+fn ack_pane_modes_query(conn: &FakeConnectionHandle, pane_id: &str) -> Result<(), CoreError> {
     let cmd = conn.recv_command(Duration::from_secs(2))?;
-    assert_eq!(
-        cmd,
-        format!("display-message -p -t {pane_id} '#{{bracket_paste_flag}}'\n")
-    );
+    let expected = encode_pane_modes_query(pane_id).map_err(CoreError::from)?;
+    assert_eq!(cmd, expected);
     conn.send_wire("%begin 1 0 1\n%end 1 0 1\n");
     Ok(())
 }
@@ -221,14 +219,15 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     assert_eq!(cmd_resize, "refresh-client -C @0:100x30\n");
     conn1.send_wire("%begin 101 4 1\n%end 101 4 1\n");
 
+    ack_pane_modes_query(&conn1, "%0")?;
     let cmd_capture = conn1.recv_command(Duration::from_secs(2))?;
     assert_eq!(cmd_capture, "capture-pane -t %0 -p -e -J -S -\n");
     conn1.send_wire("%begin 101 5 1\nprior history line\n%end 101 5 1\n");
-    ack_bracket_paste_query(&conn1, "%0")?;
 
     conn1.send_wire("%extended-output %0 0 : \\033]7501;needs_attention\\007prompt\n");
     conn1.send_wire("%pause %0\n");
 
+    ack_pane_modes_query(&conn1, "%0")?;
     let cmd_pause_capture = conn1.recv_command(Duration::from_secs(2))?;
     assert_eq!(cmd_pause_capture, "capture-pane -t %0 -p -e -J -S -\n");
     conn1.send_wire("%begin 102 6 1\nsnapshot after pause\n%end 102 6 1\n");
@@ -236,7 +235,6 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     let cmd_continue = conn1.recv_command(Duration::from_secs(2))?;
     assert_eq!(cmd_continue, "refresh-client -A '%0:continue'\n");
     conn1.send_wire("%begin 102 7 1\n%end 102 7 1\n%continue %0\n");
-    ack_bracket_paste_query(&conn1, "%0")?;
 
     backend.write_input(session_id, b"hi\r")?;
     let cmd_keys = conn1.recv_command(Duration::from_secs(2))?;
@@ -268,10 +266,10 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     assert_eq!(recon_resize, "refresh-client -C @0:100x30\n");
     conn2.send_wire("%begin 200 4 1\n%end 200 4 1\n");
 
+    ack_pane_modes_query(&conn2, "%0")?;
     let recon_capture = conn2.recv_command(Duration::from_secs(2))?;
     assert_eq!(recon_capture, "capture-pane -t %0 -p -e -J -S -\n");
     conn2.send_wire("%begin 200 5 1\nresynced after reconnect\n%end 200 5 1\n");
-    ack_bracket_paste_query(&conn2, "%0")?;
 
     conn2.send_wire("%window-renamed @0 claude[dead]\n");
     let dead_list = conn2.recv_command(Duration::from_secs(2))?;
@@ -710,9 +708,9 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
         remote_session_id.ok_or_else(|| CoreError::backend("test", "pane not discovered"))?;
     let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 11 4 1\n%end 11 4 1\n");
+    ack_pane_modes_query(&conn, "%0")?;
     let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 11 5 1\nhello remote\n%end 11 5 1\n");
-    ack_bracket_paste_query(&conn, "%0")?;
 
     runtime.pump_events_at(100)?;
     assert_eq!(
@@ -1118,9 +1116,9 @@ fn remote_and_multi_host_backends_expose_session_tmux_pane_id_for_adopted_and_sp
 
     let _resize_cmd = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 101 4 1\n%end 101 4 1\n");
+    ack_pane_modes_query(&conn, "%3")?;
     let _capture_cmd = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 101 5 1\n%end 101 5 1\n");
-    ack_bracket_paste_query(&conn, "%3")?;
 
     let spawned_id = SessionId::new(11);
     let spawn_conn_out = conn.server_out_tx.clone();
@@ -1345,10 +1343,10 @@ fn sim_local_tmux_configures_isolated_server_tracks_liveness_kills_adopted_on_cl
     let resize_cmd = conn.recv_command(Duration::from_secs(2))?;
     assert_eq!(resize_cmd, "refresh-client -C @0:100x30\n");
     conn.send_wire("%begin 101 11 1\n%end 101 11 1\n");
+    ack_pane_modes_query(&conn, "%0")?;
     let capture_cmd = conn.recv_command(Duration::from_secs(2))?;
     assert_eq!(capture_cmd, "capture-pane -t %0 -p -e -J -S -\n");
     conn.send_wire("%begin 101 12 1\n%end 101 12 1\n");
-    ack_bracket_paste_query(&conn, "%0")?;
 
     assert_eq!(
         multi.session_liveness(session_id),
@@ -1468,9 +1466,9 @@ fn sim_local_tmux_adopts_dead_panes_on_startup_and_avoids_phantom_resurrection_a
     conn1.send_wire("%begin 101 10 1\n%end 101 10 1\n");
     let _resize = conn1.recv_command(Duration::from_secs(2))?;
     conn1.send_wire("%begin 101 11 1\n%end 101 11 1\n");
+    ack_pane_modes_query(&conn1, "%0")?;
     let _capture = conn1.recv_command(Duration::from_secs(2))?;
     conn1.send_wire("%begin 101 12 1\n%end 101 12 1\n");
-    ack_bracket_paste_query(&conn1, "%0")?;
 
     multi.close_session(session0)?;
     let kill_cmd = conn1.recv_command(Duration::from_secs(2))?;
@@ -2170,10 +2168,10 @@ fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadat
     assert_eq!(adopt_resize, "refresh-client -C @2:100x32\n");
     conn.send_wire("%begin 300 3 1\n%end 300 3 1\n");
 
+    ack_pane_modes_query(&conn, "%7")?;
     let adopt_capture = conn.recv_command(Duration::from_secs(2))?;
     assert!(adopt_capture.starts_with("capture-pane -t %7 "));
     conn.send_wire("%begin 300 4 1\ninitial line\n%end 300 4 1\n");
-    ack_bracket_paste_query(&conn, "%7")?;
 
     let init_deadline = Instant::now() + Duration::from_secs(2);
     let mut initial_text = String::new();
@@ -2208,10 +2206,10 @@ fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadat
     assert_eq!(restore_cmd, "refresh-client -C @2:100x32\n");
     conn.send_wire("%begin 300 6 1\n%end 300 6 1\n");
 
+    ack_pane_modes_query(&conn, "%7")?;
     let resync_capture = conn.recv_command(Duration::from_secs(2))?;
     assert!(resync_capture.starts_with("capture-pane -t %7 "));
     conn.send_wire("%begin 300 7 1\nclean repainted row\n%end 300 7 1\n");
-    ack_bracket_paste_query(&conn, "%7")?;
 
     let replay_deadline = Instant::now() + Duration::from_secs(2);
     let mut replayed = Vec::new();
@@ -2314,10 +2312,10 @@ fn remote_tmux_resize_cancels_pending_redraw_and_overlapping_captures_stay_suppr
     assert_eq!(adopt_resize, "refresh-client -C @4:100x32\n");
     conn.send_wire("%begin 310 3 1\n%end 310 3 1\n");
 
+    ack_pane_modes_query(&conn, "%9")?;
     let adopt_capture = conn.recv_command(Duration::from_secs(2))?;
     assert!(adopt_capture.starts_with("capture-pane -t %9 "));
     conn.send_wire("%begin 310 4 1\ninitial\n%end 310 4 1\n");
-    ack_bracket_paste_query(&conn, "%9")?;
     let init_deadline = Instant::now() + Duration::from_secs(2);
     let mut init_text = String::new();
     while Instant::now() < init_deadline && !init_text.contains("initial") {
@@ -2361,18 +2359,24 @@ fn remote_tmux_resize_cancels_pending_redraw_and_overlapping_captures_stay_suppr
 
     let first_resize = conn.recv_command(Duration::from_secs(2))?;
     assert_eq!(first_resize, "refresh-client -C @4:2x2\n");
+    let first_modes = conn.recv_command(Duration::from_secs(2))?;
+    assert_eq!(first_modes, encode_pane_modes_query("%9")?);
     let first_capture = conn.recv_command(Duration::from_secs(2))?;
     assert!(first_capture.starts_with("capture-pane -t %9 "));
     let second_resize = conn.recv_command(Duration::from_secs(2))?;
     assert_eq!(second_resize, "refresh-client -C @4:2x2\n");
+    let second_modes = conn.recv_command(Duration::from_secs(2))?;
+    assert_eq!(second_modes, encode_pane_modes_query("%9")?);
     let second_capture = conn.recv_command(Duration::from_secs(2))?;
     assert!(second_capture.starts_with("capture-pane -t %9 "));
 
     conn.send_wire("%begin 310 7 1\n%end 310 7 1\n");
-    conn.send_wire("%begin 310 8 1\nfirst capture\n%end 310 8 1\n");
+    conn.send_wire("%begin 310 8 1\n%end 310 8 1\n");
+    conn.send_wire("%begin 310 9 1\nfirst capture\n%end 310 9 1\n");
     conn.send_wire("%output %9 between-overlapping-captures\n");
-    conn.send_wire("%begin 310 9 1\n%end 310 9 1\n");
-    conn.send_wire("%begin 310 10 1\nsecond capture\n%end 310 10 1\n");
+    conn.send_wire("%begin 310 10 1\n%end 310 10 1\n");
+    conn.send_wire("%begin 310 11 1\n%end 310 11 1\n");
+    conn.send_wire("%begin 310 12 1\nsecond capture\n%end 310 12 1\n");
     conn.send_wire("%output %9 live-after-second\n");
 
     let collect_deadline = Instant::now() + Duration::from_secs(2);
@@ -2456,9 +2460,9 @@ fn remote_tmux_tracks_unattached_live_panes_and_restores_adopted_pane_to_unattac
 
     let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 401 4 1\n%end 401 4 1\n");
+    ack_pane_modes_query(&conn, "%1")?;
     let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 401 5 1\n%end 401 5 1\n");
-    ack_bracket_paste_query(&conn, "%1")?;
 
     backend.close_session(session_id)?;
     assert_eq!(backend.session_pane_info(session_id), None);
@@ -2574,9 +2578,9 @@ fn remote_tmux_coalesces_500_line_single_read_burst_without_dropping_or_capture_
     backend.adopt_pane(session_id, &discovered[0], size)?;
     let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 500 4 1\n%end 500 4 1\n");
+    ack_pane_modes_query(&conn, "%0")?;
     let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 500 5 1\n%end 500 5 1\n");
-    ack_bracket_paste_query(&conn, "%0")?;
 
     let mut burst_wire = String::with_capacity(500 * 32);
     let mut expected = String::with_capacity(500 * 18);
@@ -2650,10 +2654,10 @@ fn collect_output_until(
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// `capture-pane` carries no DECSET 2004 state, so reattach must re-read it or the paste prompt fires wrongly (#354).
+/// `capture-pane` carries no terminal mode or alt-screen state, so resync pipelines `TmuxPaneModes`
+/// atomically before `capture-pane` and restores alt-screen, modes, and cursor position (#354, #624).
 #[test]
-fn sim_transport_restores_bracketed_paste_mode_after_adopt_and_reconnect() -> Result<(), CoreError>
-{
+fn sim_transport_restores_full_pane_modes_after_adopt_and_reconnect() -> Result<(), CoreError> {
     let (transport, _) = ScriptedTransport::new();
     let conn1 = transport.push_connection()?;
     let conn2 = transport.push_connection()?;
@@ -2664,7 +2668,7 @@ fn sim_transport_restores_bracketed_paste_mode_after_adopt_and_reconnect() -> Re
         Duration::from_secs(30),
     )?;
     let pane_row = "$0\texisting\t@0\tclaude\t%0\t/workspace\t0\t\t\t4242\tclaude\n";
-    let query = "display-message -p -t %0 '#{bracket_paste_flag}'\n";
+    let query = encode_pane_modes_query("%0").map_err(CoreError::from)?;
 
     conn1.send_wire("%begin 100 1 0\n%end 100 1 0\n");
     assert_eq!(
@@ -2696,17 +2700,23 @@ fn sim_transport_restores_bracketed_paste_mode_after_adopt_and_reconnect() -> Re
         "refresh-client -C @0:100x30\n"
     );
     conn1.send_wire("%begin 101 4 1\n%end 101 4 1\n");
+    assert_eq!(conn1.recv_command(Duration::from_secs(2))?, query);
     assert_eq!(
         conn1.recv_command(Duration::from_secs(2))?,
         "capture-pane -t %0 -p -e -J -S -\n"
     );
-    conn1.send_wire("%begin 101 5 1\nadopted screen\n%end 101 5 1\n");
-    assert_eq!(conn1.recv_command(Duration::from_secs(2))?, query);
-    conn1.send_wire("%begin 101 6 1\n1\n%end 101 6 1\n");
-    let adopted = collect_output_until(&mut backend, session_id, "\x1b[?2004h");
+    conn1.send_wire("%begin 101 5 1\n1\t4\t2\t0\t1\t1\t1\t0\t1\t0\t1\t0\t1\t0\t30\n%end 101 5 1\n");
+    conn1.send_wire("%begin 101 6 1\nadopted screen\n%end 101 6 1\n");
+    let adopted = collect_output_until(&mut backend, session_id, "\x1b[3;5H");
     assert!(
-        adopted.contains("adopted screen\x1b[?2004h"),
-        "adopt replay must end by restoring bracketed paste: {adopted:?}"
+        adopted.starts_with("\x1b[?1049h")
+            && adopted.contains("adopted screen")
+            && adopted.contains("\x1b[?2004h")
+            && adopted.contains("\x1b[?1002h")
+            && adopted.contains("\x1b[?1006h")
+            && adopted.contains("\x1b[?25l")
+            && adopted.ends_with("\x1b[3;5H"),
+        "adopt replay must enter alt-screen and restore modes + cursor: {adopted:?}"
     );
 
     conn1.send_wire("%exit\n");
@@ -2728,17 +2738,21 @@ fn sim_transport_restores_bracketed_paste_mode_after_adopt_and_reconnect() -> Re
         "refresh-client -C @0:100x30\n"
     );
     conn2.send_wire("%begin 200 4 1\n%end 200 4 1\n");
+    assert_eq!(conn2.recv_command(Duration::from_secs(2))?, query);
     assert_eq!(
         conn2.recv_command(Duration::from_secs(2))?,
         "capture-pane -t %0 -p -e -J -S -\n"
     );
-    conn2.send_wire("%begin 200 5 1\nreconnected screen\n%end 200 5 1\n");
-    assert_eq!(conn2.recv_command(Duration::from_secs(2))?, query);
-    conn2.send_wire("%begin 200 6 1\n0\n%end 200 6 1\n");
-    let reconnected = collect_output_until(&mut backend, session_id, "\x1b[?2004l");
+    conn2.send_wire("%begin 200 5 1\n0\t0\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\t1\t0\t30\n%end 200 5 1\n");
+    conn2.send_wire("%begin 200 6 1\nreconnected screen\n%end 200 6 1\n");
+    let reconnected = collect_output_until(&mut backend, session_id, "\x1b[2;1H");
     assert!(
-        reconnected.contains("reconnected screen\x1b[?2004l"),
-        "reconnect replay must end by re-reading bracketed paste: {reconnected:?}"
+        reconnected.starts_with("\x1b[?1049l")
+            && reconnected.contains("reconnected screen")
+            && reconnected.contains("\x1b[?2004l")
+            && reconnected.contains("\x1b[?25h")
+            && reconnected.ends_with("\x1b[2;1H"),
+        "reconnect replay must leave alt-screen and restore normal modes + cursor: {reconnected:?}"
     );
     drop(backend);
     Ok(())
@@ -3647,9 +3661,9 @@ fn send_keys_tmux_error_emits_session_output_error_instead_of_ignoring() -> Resu
     backend.adopt_pane(session_id, &discovered[0], TerminalSize::new(80, 24, 8, 16)?)?;
     let _resize = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 101 4 1\n%end 101 4 1\n");
+    ack_pane_modes_query(&conn, "%0")?;
     let _capture = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 101 5 1\n%end 101 5 1\n");
-    ack_bracket_paste_query(&conn, "%0")?;
 
     backend.write_input(session_id, b"/tmp/drop.png")?;
     let cmd_keys = conn.recv_command(Duration::from_secs(2))?;
@@ -3690,24 +3704,25 @@ fn send_keys_tmux_error_emits_session_output_error_instead_of_ignoring() -> Resu
 }
 
 #[test]
-fn write_input_while_disconnected_emits_session_output_error_instead_of_silently_dropping()
+fn write_input_while_disconnected_queues_fifo_flushes_on_live_reconcile_and_errors_on_overflow()
 -> Result<(), CoreError> {
     let (transport, _connect_count) = ScriptedTransport::new();
-    let conn = transport.push_connection()?;
+    let conn1 = transport.push_connection()?;
+    let conn2 = transport.push_connection()?;
     let config = RemoteHostConfig::new(HostId::new("mini"), "Mac mini", "mini")
         .map_err(CoreError::from)?;
     let mut backend = RemoteTmuxSessionBackend::with_transport(
         config,
         transport,
-        Duration::from_secs(30),
+        Duration::from_millis(40),
         Duration::from_secs(30),
     )?;
 
-    conn.send_wire("%begin 100 1 0\n%end 100 1 0\n");
-    let _pause = conn.recv_command(Duration::from_secs(2))?;
-    conn.send_wire("%begin 100 2 1\n%end 100 2 1\n");
-    let _list = conn.recv_command(Duration::from_secs(2))?;
-    conn.send_wire(concat!(
+    conn1.send_wire("%begin 100 1 0\n%end 100 1 0\n");
+    let _pause = conn1.recv_command(Duration::from_secs(2))?;
+    conn1.send_wire("%begin 100 2 1\n%end 100 2 1\n");
+    let _list = conn1.recv_command(Duration::from_secs(2))?;
+    conn1.send_wire(concat!(
         "%begin 100 3 1\n",
         "$0\texisting\t@0\tzsh\t%0\t/workspace\t0\t\t\t4242\tzsh\n",
         "%end 100 3 1\n",
@@ -3723,23 +3738,144 @@ fn write_input_while_disconnected_emits_session_output_error_instead_of_silently
 
     let session_id = SessionId::new(6162);
     backend.adopt_pane(session_id, &discovered[0], TerminalSize::new(80, 24, 8, 16)?)?;
-    let _resize = conn.recv_command(Duration::from_secs(2))?;
-    conn.send_wire("%begin 101 4 1\n%end 101 4 1\n");
-    let _capture = conn.recv_command(Duration::from_secs(2))?;
-    conn.send_wire("%begin 101 5 1\n%end 101 5 1\n");
-    ack_bracket_paste_query(&conn, "%0")?;
+    let _resize = conn1.recv_command(Duration::from_secs(2))?;
+    conn1.send_wire("%begin 101 4 1\n%end 101 4 1\n");
+    ack_pane_modes_query(&conn1, "%0")?;
+    let _capture = conn1.recv_command(Duration::from_secs(2))?;
+    conn1.send_wire("%begin 101 5 1\n%end 101 5 1\n");
 
-    conn.send_wire("%exit\n");
-    drop(conn);
+    conn1.send_wire("%exit\n");
+    drop(conn1);
     let disc_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < disc_deadline
         && backend.connection_status() == RemoteConnectionStatus::Connected
     {
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(5));
     }
     assert_ne!(backend.connection_status(), RemoteConnectionStatus::Connected);
 
-    backend.write_input(session_id, b"/tmp/drop.png")?;
+    backend.write_input(session_id, b"ab")?;
+    backend.write_input(session_id, b"cd\r")?;
+    assert_eq!(
+        backend.echo_latency(session_id),
+        None,
+        "queued reconnect input must not stamp echo_latency before Connected"
+    );
+
+    backend.write_input(session_id, &vec![b'z'; 64 * 1024])?;
+    let mut observed_overflow = None;
+    let err_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < err_deadline && observed_overflow.is_none() {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Error {
+                session_id: err_sid,
+                message,
+            } = event
+                && err_sid == session_id
+            {
+                observed_overflow = Some(message);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let overflow_msg = observed_overflow.ok_or_else(|| {
+        CoreError::backend(
+            "test",
+            "expected SessionOutputEvent::Error when reconnect input queue overflows 64 KiB",
+        )
+    })?;
+    assert!(
+        overflow_msg.contains("mini") && overflow_msg.contains("65536"),
+        "expected host id and 64 KiB limit in overflow error, got {overflow_msg:?}"
+    );
+
+    conn2.send_wire("%begin 200 1 0\n%end 200 1 0\n");
+    let _recon_pause = conn2.recv_command(Duration::from_secs(2))?;
+    conn2.send_wire("%begin 200 2 1\n%end 200 2 1\n");
+    let _recon_list = conn2.recv_command(Duration::from_secs(2))?;
+    let _recon_resize = conn2.recv_command(Duration::from_secs(2))?;
+    let _recon_modes = conn2.recv_command(Duration::from_secs(2))?;
+    let _recon_capture = conn2.recv_command(Duration::from_secs(2))?;
+    conn2.send_wire(concat!(
+        "%begin 200 3 1\n",
+        "$0\texisting\t@0\tzsh\t%0\t/workspace\t0\t\t\t4242\tzsh\n",
+        "%end 200 3 1\n",
+    ));
+    conn2.send_wire("%begin 200 4 1\n%end 200 4 1\n");
+    conn2.send_wire("%begin 200 5 1\n%end 200 5 1\n");
+    conn2.send_wire("%begin 200 6 1\n%end 200 6 1\n");
+
+    let first_keys = conn2.recv_command(Duration::from_secs(2))?;
+    assert_eq!(first_keys, "send-keys -t %0 -H 61 62\n");
+    let second_keys = conn2.recv_command(Duration::from_secs(2))?;
+    assert_eq!(second_keys, "send-keys -t %0 -H 63 64 0d\n");
+    Ok(())
+}
+
+#[test]
+fn write_input_queued_during_reconnect_errors_and_discards_when_pane_died() -> Result<(), CoreError>
+{
+    let (transport, _) = ScriptedTransport::new();
+    let conn1 = transport.push_connection()?;
+    let conn2 = transport.push_connection()?;
+    let config = RemoteHostConfig::new(HostId::new("mini"), "Mac mini", "mini")
+        .map_err(CoreError::from)?;
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        config,
+        transport,
+        Duration::from_millis(40),
+        Duration::from_secs(30),
+    )?;
+
+    conn1.send_wire("%begin 100 1 0\n%end 100 1 0\n");
+    let _ = conn1.recv_command(Duration::from_secs(2))?;
+    conn1.send_wire("%begin 100 2 1\n%end 100 2 1\n");
+    let _ = conn1.recv_command(Duration::from_secs(2))?;
+    conn1.send_wire(concat!(
+        "%begin 100 3 1\n",
+        "$0\texisting\t@0\tzsh\t%0\t/workspace\t0\t\t\t4242\tzsh\n",
+        "%end 100 3 1\n",
+    ));
+    let mut discovered = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && discovered.is_empty() {
+        discovered = backend.drain_discovered_panes();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let session_id = SessionId::new(6163);
+    backend.adopt_pane(session_id, &discovered[0], TerminalSize::new(80, 24, 8, 16)?)?;
+    let _ = conn1.recv_command(Duration::from_secs(2))?;
+    conn1.send_wire("%begin 101 4 1\n%end 101 4 1\n");
+    ack_pane_modes_query(&conn1, "%0")?;
+    let _ = conn1.recv_command(Duration::from_secs(2))?;
+    conn1.send_wire("%begin 101 5 1\n%end 101 5 1\n");
+
+    conn1.send_wire("%exit\n");
+    drop(conn1);
+    let disc_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < disc_deadline
+        && backend.connection_status() == RemoteConnectionStatus::Connected
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    backend.write_input(session_id, b"lost\r")?;
+
+    conn2.send_wire("%begin 200 1 0\n%end 200 1 0\n");
+    let _ = conn2.recv_command(Duration::from_secs(2))?;
+    conn2.send_wire("%begin 200 2 1\n%end 200 2 1\n");
+    let _ = conn2.recv_command(Duration::from_secs(2))?;
+    let _ = conn2.recv_command(Duration::from_secs(2))?;
+    let _ = conn2.recv_command(Duration::from_secs(2))?;
+    let _ = conn2.recv_command(Duration::from_secs(2))?;
+    conn2.send_wire(concat!(
+        "%begin 200 3 1\n",
+        "$0\texisting\t@0\tzsh\t%0\t/workspace\t1\t1\t\t4242\tzsh\n",
+        "%end 200 3 1\n",
+    ));
+    conn2.send_wire("%begin 200 4 1\n%end 200 4 1\n");
+    conn2.send_wire("%begin 200 5 1\n%end 200 5 1\n");
+    conn2.send_wire("%begin 200 6 1\n%end 200 6 1\n");
 
     let mut observed_error = None;
     let err_deadline = Instant::now() + Duration::from_secs(2);
@@ -3757,16 +3893,72 @@ fn write_input_while_disconnected_emits_session_output_error_instead_of_silently
         }
         thread::sleep(Duration::from_millis(10));
     }
-
     let message = observed_error.ok_or_else(|| {
         CoreError::backend(
             "test",
-            "expected SessionOutputEvent::Error when write_input runs while disconnected",
+            "expected SessionOutputEvent::Error when queued reconnect input targets a dead pane",
         )
     })?;
     assert!(
-        message.contains("mini"),
-        "expected host id in disconnected write_input error, got {message:?}"
+        message.contains("%0") && message.contains("mini"),
+        "expected pane id and host id in dead-pane discard error, got {message:?}"
+    );
+    assert!(
+        conn2.recv_command(Duration::from_millis(100)).is_err(),
+        "dead pane must never receive flushed send-keys"
+    );
+    Ok(())
+}
+
+#[test]
+fn write_terminal_reply_forwards_only_osc7501_and_suppresses_standard_vt_replies()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+    let config = make_test_host_config()?;
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        config,
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    conn.send_wire("%begin 100 1 0\n%end 100 1 0\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 100 2 1\n%end 100 2 1\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire(concat!(
+        "%begin 100 3 1\n",
+        "$0\texisting\t@0\tclaude\t%0\t/workspace\t0\t\t\t4242\tclaude\n",
+        "%end 100 3 1\n",
+    ));
+    let mut discovered = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && discovered.is_empty() {
+        discovered = backend.drain_discovered_panes();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let session_id = SessionId::new(6240);
+    backend.adopt_pane(session_id, &discovered[0], TerminalSize::new(80, 24, 8, 16)?)?;
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 101 4 1\n%end 101 4 1\n");
+    ack_pane_modes_query(&conn, "%0")?;
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 101 5 1\n%end 101 5 1\n");
+
+    backend.write_terminal_reply(session_id, b"\x1b[?62;22c")?;
+    backend.write_terminal_reply(session_id, b"\x1b[1;1R")?;
+    backend.write_terminal_reply(session_id, b"\x1b]11;rgb:0000/0000/0000\x1b\\")?;
+    assert!(
+        conn.recv_command(Duration::from_millis(100)).is_err(),
+        "standard VT replies must be suppressed on RemoteTmuxSessionBackend"
+    );
+
+    backend.write_terminal_reply(session_id, OSC_7501_CAPABILITY_RESPONSE)?;
+    let cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert!(
+        cmd.starts_with("send-keys -t %0 -H "),
+        "OSC 7501 capability response must forward over send-keys -H, got {cmd:?}"
     );
     Ok(())
 }

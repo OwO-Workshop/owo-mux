@@ -12,16 +12,17 @@ use std::time::{Duration, Instant};
 
 use owo_mux_core::{
     ActivePtyPidSnapshot, CoreError, EchoLatencyEstimator, EchoLatencySummary, HostId,
-    LocalHostConfig, OWO_MUX_SESSION_ID_ENV, RemoteHostConfig, SessionBackend, SessionId,
-    SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
-    TerminalSize, TmuxCommandBlock, TmuxControlEvent, TmuxControlParser, TmuxFlowController,
-    TmuxPaneInfo, TmuxPassthroughUnwrapper, build_remote_tmux_command, build_ssh_control_args,
-    compute_redraw_bounce_size, default_control_socket_path_checked, encode_bracket_paste_query,
-    encode_capture_pane, encode_detach_client, encode_kill_pane, encode_list_panes,
-    encode_new_window, encode_new_window_with_env, encode_refresh_client_pause_after,
-    encode_refresh_client_size, encode_send_keys_hex, encode_set_remain_on_exit,
-    is_echo_probe_input, is_idle_shell_command, parse_pane_list, parse_pane_row,
-    prepare_ssh_control_socket_dir, validate_pane_id, validate_window_id,
+    LocalHostConfig, OSC_7501_CAPABILITY_RESPONSE, OWO_MUX_SESSION_ID_ENV, RemoteHostConfig,
+    SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent,
+    SessionProcessLiveness, SessionSpawnConfig, TerminalSize, TmuxCommandBlock, TmuxControlEvent,
+    TmuxControlParser, TmuxFlowController, TmuxPaneInfo, TmuxPaneModes, TmuxPassthroughUnwrapper,
+    build_remote_tmux_command, build_ssh_control_args, compute_redraw_bounce_size,
+    default_control_socket_path_checked, encode_capture_pane, encode_detach_client,
+    encode_kill_pane, encode_list_panes, encode_new_window, encode_new_window_with_env,
+    encode_pane_modes_query, encode_refresh_client_pause_after, encode_refresh_client_size,
+    encode_send_keys_hex, encode_set_remain_on_exit, is_echo_probe_input, is_idle_shell_command,
+    parse_pane_list, parse_pane_modes, parse_pane_row, prepare_ssh_control_socket_dir,
+    validate_pane_id, validate_window_id,
 };
 
 use crate::agent_shim::zsh_shim_env;
@@ -79,8 +80,15 @@ const SSH_DETACH_POLL_SLICE: Duration = Duration::from_millis(20);
 const MAX_STDERR_DIAGNOSTIC_BYTES: usize = 1024;
 /// Chunk size read per iteration when draining bounded diagnostic stderr from transport children (`PROG-051`).
 const STDERR_READ_CHUNK_BYTES: usize = 256;
+/// Bounded per-pane input queue cap (64 KiB) held during SSH disconnect/reconnect before erroring.
+const MAX_PENDING_RECONNECT_INPUT_BYTES: usize = 64 * 1024;
 /// ANSI sequence resetting SGR, clearing scrollback + visible screen, and homing cursor before full resync.
 const TERMINAL_FULL_RESYNC_PREFIX: &[u8] = b"\x1b[0m\x1b[3J\x1b[2J\x1b[H";
+/// ANSI sequence entering alt-screen, resetting SGR/insert/wrap, clearing alt-screen, and homing cursor.
+const TERMINAL_ALT_SCREEN_RESYNC_PREFIX: &[u8] = b"\x1b[?1049h\x1b[0m\x1b[4l\x1b[?7h\x1b[2J\x1b[H";
+/// ANSI sequence leaving alt-screen, resetting SGR/insert/wrap, clearing scrollback + screen, and homing cursor.
+const TERMINAL_NORMAL_SCREEN_RESYNC_PREFIX: &[u8] =
+    b"\x1b[?1049l\x1b[0m\x1b[4l\x1b[?7h\x1b[3J\x1b[2J\x1b[H";
 /// Ordered `tmux` binary candidates checked explicitly so macOS `.app` bundles work under minimal `launchd` `PATH`.
 const LOCAL_TMUX_BINARY_CANDIDATES: [&str; 3] =
     ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "tmux"];
@@ -909,16 +917,15 @@ enum PendingCommand {
     Ignore,
     /// `list-panes -s` poll whose output reconciles liveness, working directories, and pane discovery.
     ListPanes,
+    /// `display-message` reply pipelined atomically before `CapturePane` to snapshot `TmuxPaneModes`.
+    PaneModes { session_id: SessionId },
     /// `capture-pane` replay targeting `session_id` (optionally prefixed with screen clear).
-    /// A clearing replay drops parked output unparsed, since it carries the full history; the reply then queues a
-    /// `BracketPasteMode` read, as `capture-pane` carries no DECSET 2004 and output is dropped while it is pending.
+    /// A clearing replay drops parked output unparsed, since it carries the full history, and applies
+    /// the preceding `PaneModes` snapshot (when present) to restore alt-screen, modes, and cursor.
     CapturePane {
         session_id: SessionId,
         clear_first: bool,
     },
-    /// `display-message` reply (`1`/`0`) restoring `session_id`'s bracketed paste mode after a `capture-pane` replay.
-    /// An empty or error reply (tmux without `bracket_paste_flag`) leaves the replayed state alone.
-    BracketPasteMode { session_id: SessionId },
     /// `send-keys -H` input chunk targeting `session_id`; `%error` logs and emits `SessionOutputEvent::Error`.
     SendKeys { session_id: SessionId },
     /// `new-window` response binding the returned pane id to `session_id`, then replaying its deferred commands.
@@ -964,6 +971,7 @@ struct BoundPane {
     adopted: bool,
     exited: bool,
     pending_capture_syncs: usize,
+    pending_resync_modes: Option<TmuxPaneModes>,
     pending_redraw: Option<PendingRedrawStage>,
     needs_resync: bool,
     passthrough: TmuxPassthroughUnwrapper,
@@ -971,6 +979,9 @@ struct BoundPane {
     /// Chunks waiting, in order, for room in `output_tx`.
     backlog: VecDeque<Vec<u8>>,
     backlog_bytes: usize,
+    /// User input chunks queued in FIFO order while disconnected/reconnecting (capped at 64 KiB).
+    pending_input: VecDeque<Vec<u8>>,
+    pending_input_bytes: usize,
 }
 
 impl BoundPane {
@@ -1785,13 +1796,27 @@ impl SessionBackend for RemoteTmuxSessionBackend {
                 bytes: bytes.to_vec(),
             },
         )?;
-        if is_echo_probe_input(bytes) {
+        if is_echo_probe_input(bytes)
+            && self.connection_status() == RemoteConnectionStatus::Connected
+        {
             self.echo_latency
                 .entry(session_id)
                 .or_default()
                 .record_input(Instant::now());
         }
         Ok(())
+    }
+
+    fn write_terminal_reply(
+        &mut self,
+        session_id: SessionId,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        if bytes == OSC_7501_CAPABILITY_RESPONSE {
+            self.write_input(session_id, bytes)
+        } else {
+            Ok(())
+        }
     }
 
     fn resize_session(
@@ -2429,21 +2454,13 @@ impl<T: TmuxTransport> RemoteWorker<T> {
 
         for session_id in bound_ids {
             if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
-                bound.passthrough.clear();
                 bound.pending_redraw = None;
-                bound.pending_capture_syncs = 1;
                 bound.needs_resync = false;
+                bound.pending_resync_modes = None;
                 let resize_cmd = encode_refresh_client_size(Some(&bound.window_id), bound.size)
                     .map_err(CoreError::from)?;
                 active.write_command(&resize_cmd, PendingCommand::Ignore)?;
-                let capture_cmd = encode_capture_pane(&bound.pane_id).map_err(CoreError::from)?;
-                active.write_command(
-                    &capture_cmd,
-                    PendingCommand::CapturePane {
-                        session_id,
-                        clear_first: true,
-                    },
-                )?;
+                queue_pane_resync(&mut active, bound, session_id, true)?;
             }
         }
 
@@ -2548,6 +2565,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         self.pending_liveness_refresh = false;
         for bound in self.sessions_by_id.values_mut() {
             bound.pending_capture_syncs = 0;
+            bound.pending_resync_modes = None;
             bound.pending_redraw = None;
         }
         if let Some(mut conn) = self.connection.take() {
@@ -2623,12 +2641,15 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 adopted,
                 exited: pane.is_dead,
                 pending_capture_syncs,
+                pending_resync_modes: None,
                 pending_redraw: None,
                 needs_resync: false,
                 passthrough: TmuxPassthroughUnwrapper::new(),
                 output_tx,
                 backlog: VecDeque::new(),
                 backlog_bytes: 0,
+                pending_input: VecDeque::new(),
+                pending_input_bytes: 0,
             },
         );
         if let Ok(mut sessions) = self.known_sessions.lock() {
@@ -2834,17 +2855,12 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 }
                 let pane_id = pane.pane_id.clone();
                 let window_id = pane.window_id.clone();
-                let initial_capture_syncs = usize::from(self.connection.is_some());
-                self.bind_pane(
-                    session_id,
-                    &pane,
-                    size,
-                    true,
-                    initial_capture_syncs,
-                    output_tx,
-                );
+                self.bind_pane(session_id, &pane, size, true, 0, output_tx);
 
-                let write_err = if let Some(conn) = self.connection.as_mut() {
+                let write_err = if let (Some(conn), Some(bound)) = (
+                    self.connection.as_mut(),
+                    self.sessions_by_id.get_mut(&session_id),
+                ) {
                     let initial_step = if self.options.configure_isolated_server {
                         encode_set_remain_on_exit(&pane_id, true)
                             .map_err(CoreError::from)
@@ -2858,16 +2874,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                                 .map_err(CoreError::from)
                         })
                         .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
-                        .and_then(|()| encode_capture_pane(&pane_id).map_err(CoreError::from))
-                        .and_then(|cmd| {
-                            conn.write_command(
-                                &cmd,
-                                PendingCommand::CapturePane {
-                                    session_id,
-                                    clear_first: false,
-                                },
-                            )
-                        })
+                        .and_then(|()| queue_pane_resync(conn, bound, session_id, false))
                         .err()
                 } else {
                     None
@@ -2885,9 +2892,60 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 }
             }
             WorkerCommand::WriteInput { session_id, bytes } => {
-                let Some(bound) = self.sessions_by_id.get(&session_id) else {
+                let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
                     return;
                 };
+                if bound.exited {
+                    let message = format!(
+                        "cannot send input to exited pane {} on host {}",
+                        bound.pane_id, self.host_config.id
+                    );
+                    owo_mux_core::log_session_error(
+                        "remote_tmux::write_input",
+                        Some(session_id),
+                        Some(self.host_config.id.as_str()),
+                        &message,
+                    );
+                    self.emit_lifecycle(SessionOutputEvent::Error {
+                        session_id,
+                        message,
+                    });
+                    return;
+                }
+                let should_queue = self
+                    .connection
+                    .as_ref()
+                    .is_none_or(|conn| !conn.handshake_confirmed)
+                    || !bound.pending_input.is_empty();
+                if should_queue {
+                    match bound
+                        .pending_input_bytes
+                        .checked_add(bytes.len())
+                        .filter(|&total| total <= MAX_PENDING_RECONNECT_INPUT_BYTES)
+                    {
+                        Some(total) => {
+                            bound.pending_input.push_back(bytes);
+                            bound.pending_input_bytes = total;
+                        }
+                        None => {
+                            let message = format!(
+                                "reconnect input queue for host {} exceeded {} byte limit",
+                                self.host_config.id, MAX_PENDING_RECONNECT_INPUT_BYTES
+                            );
+                            owo_mux_core::log_session_error(
+                                "remote_tmux::write_input",
+                                Some(session_id),
+                                Some(self.host_config.id.as_str()),
+                                &message,
+                            );
+                            self.emit_lifecycle(SessionOutputEvent::Error {
+                                session_id,
+                                message,
+                            });
+                        }
+                    }
+                    return;
+                }
                 let commands = match encode_send_keys_hex(&bound.pane_id, &bytes) {
                     Ok(commands) => commands,
                     Err(err) => {
@@ -2906,24 +2964,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     }
                 };
                 let Some(conn) = self.connection.as_mut() else {
-                    let reason = self
-                        .pending_reconnect_reason
-                        .as_deref()
-                        .unwrap_or("remote tmux transport is disconnected");
-                    let message = format!(
-                        "cannot send input to remote host {}: {reason}",
-                        self.host_config.id
-                    );
-                    owo_mux_core::log_session_error(
-                        "remote_tmux::write_input",
-                        Some(session_id),
-                        Some(self.host_config.id.as_str()),
-                        &message,
-                    );
-                    self.emit_lifecycle(SessionOutputEvent::Error {
-                        session_id,
-                        message,
-                    });
                     return;
                 };
                 if let Err(err) = conn.write_send_keys_commands(session_id, &commands) {
@@ -2978,7 +3018,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     return;
                 }
                 let window_id = bound.window_id.clone();
-                let pane_id = bound.pane_id.clone();
                 let bounce_size = compute_redraw_bounce_size(size);
                 let restore_at =
                     bounce_size.and_then(|_| Instant::now().checked_add(TMUX_REDRAW_RESTORE_DELAY));
@@ -2997,21 +3036,11 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     }
                 } else {
                     bound.pending_redraw = None;
-                    bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
                     let write_err = if let Some(conn) = self.connection.as_mut() {
                         encode_refresh_client_size(Some(&window_id), size)
                             .map_err(CoreError::from)
                             .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
-                            .and_then(|()| encode_capture_pane(&pane_id).map_err(CoreError::from))
-                            .and_then(|cmd| {
-                                conn.write_command(
-                                    &cmd,
-                                    PendingCommand::CapturePane {
-                                        session_id,
-                                        clear_first: true,
-                                    },
-                                )
-                            })
+                            .and_then(|()| queue_pane_resync(conn, bound, session_id, true))
                             .err()
                     } else {
                         None
@@ -3204,22 +3233,18 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             TmuxControlEvent::Pause { pane_id } => {
                 if let Ok(Some(recovery)) = self.flow.on_pause(&pane_id) {
                     let target_session = self.session_by_pane.get(&pane_id).copied();
-                    if self.connection.is_some()
-                        && let Some(session_id) = target_session
-                        && let Some(bound) = self.sessions_by_id.get_mut(&session_id)
-                    {
-                        bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
-                        bound.passthrough.clear();
-                    }
-                    let capture_pending = match target_session {
-                        Some(session_id) => PendingCommand::CapturePane {
-                            session_id,
-                            clear_first: true,
-                        },
-                        None => PendingCommand::Ignore,
-                    };
                     let write_err = if let Some(conn) = self.connection.as_mut() {
-                        conn.write_command(&recovery.capture_command, capture_pending)
+                        let capture_step = match target_session.and_then(|session_id| {
+                            self.sessions_by_id
+                                .get_mut(&session_id)
+                                .map(|bound| (session_id, bound))
+                        }) {
+                            Some((session_id, bound)) => {
+                                queue_pane_resync(conn, bound, session_id, true)
+                            }
+                            None => conn.write_command(&recovery.capture_command, PendingCommand::Ignore),
+                        };
+                        capture_step
                             .and_then(|()| {
                                 conn.write_command(
                                     &recovery.continue_command,
@@ -3300,17 +3325,30 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 self.schedule_pending_resyncs();
                 self.flush_pending_liveness_refresh();
             }
+            Some(PendingCommand::PaneModes { session_id }) => {
+                if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
+                    bound.pending_resync_modes = if block.is_error {
+                        None
+                    } else {
+                        block
+                            .lines
+                            .first()
+                            .and_then(|line| parse_pane_modes(line))
+                    };
+                }
+            }
             Some(PendingCommand::CapturePane {
                 session_id,
                 clear_first,
             }) => {
-                if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
+                let modes = self.sessions_by_id.get_mut(&session_id).and_then(|bound| {
                     bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_sub(1);
                     if clear_first && !block.is_error {
                         bound.backlog.clear();
                         bound.backlog_bytes = 0;
                     }
-                }
+                    bound.pending_resync_modes.take()
+                });
                 if block.is_error {
                     self.emit_lifecycle(SessionOutputEvent::Error {
                         session_id,
@@ -3318,30 +3356,9 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     });
                     return;
                 }
-                let replay = format_capture_pane_replay(&block.lines, clear_first);
+                let replay = format_capture_pane_replay(&block.lines, clear_first, modes);
                 if !replay.is_empty() {
                     self.emit_output(session_id, replay);
-                }
-                let Some(pane_id) = self
-                    .sessions_by_id
-                    .get(&session_id)
-                    .map(|b| b.pane_id.clone())
-                else {
-                    return;
-                };
-                let write_err = self.connection.as_mut().and_then(|conn| {
-                    encode_bracket_paste_query(&pane_id)
-                        .map_err(CoreError::from)
-                        .and_then(|cmd| {
-                            conn.write_command(
-                                &cmd,
-                                PendingCommand::BracketPasteMode { session_id },
-                            )
-                        })
-                        .err()
-                });
-                if let Some(err) = write_err {
-                    self.mark_disconnected(err.to_string());
                 }
             }
             Some(PendingCommand::SpawnWindow {
@@ -3433,14 +3450,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     self.on_spawning_drained();
                 }
             }
-            Some(PendingCommand::BracketPasteMode { session_id }) => {
-                let mode: &[u8] = match block.lines.first().map(String::as_str) {
-                    Some("1") if !block.is_error => b"\x1b[?2004h",
-                    Some("0") if !block.is_error => b"\x1b[?2004l",
-                    _ => return,
-                };
-                self.emit_output(session_id, mode.to_vec());
-            }
             Some(PendingCommand::SendKeys { session_id }) => {
                 if block.is_error {
                     let detail = block.lines.join(" ");
@@ -3474,6 +3483,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             self.kill_bootstrap_pane_on_next_list = false;
         }
         let mut bootstrap_panes_to_kill = Vec::new();
+        let mut panes_to_flush_input = Vec::new();
         let mut any_pane_active_or_changed = false;
 
         for pane in panes {
@@ -3481,6 +3491,8 @@ impl<T: TmuxTransport> RemoteWorker<T> {
 
             if let Some(&session_id) = self.session_by_pane.get(&pane.pane_id) {
                 let mut bound_adopted = false;
+                let mut newly_exited: Option<Option<i32>> = None;
+                let mut dropped_dead_input_pane: Option<String> = None;
                 if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
                     bound.window_id = pane.window_id.clone();
                     bound.last_pane_info = pane.clone();
@@ -3488,16 +3500,43 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     if pane.is_dead && !bound.exited {
                         bound.exited = true;
                         any_pane_active_or_changed = true;
-                        let exit_code = pane.effective_exit_code();
-                        self.emit_lifecycle(SessionOutputEvent::Exited {
-                            session_id,
-                            exit_code,
-                        });
+                        newly_exited = Some(pane.effective_exit_code());
                     } else if !bound.exited
                         && liveness_from_pane(&pane).is_some_and(|live| live.foreground_job_active)
                     {
                         any_pane_active_or_changed = true;
                     }
+                    if !bound.pending_input.is_empty() {
+                        if pane.is_dead || bound.exited {
+                            bound.pending_input.clear();
+                            bound.pending_input_bytes = 0;
+                            dropped_dead_input_pane = Some(bound.pane_id.clone());
+                        } else {
+                            panes_to_flush_input.push(session_id);
+                        }
+                    }
+                }
+                if let Some(exit_code) = newly_exited {
+                    self.emit_lifecycle(SessionOutputEvent::Exited {
+                        session_id,
+                        exit_code,
+                    });
+                }
+                if let Some(dead_pane_id) = dropped_dead_input_pane {
+                    let message = format!(
+                        "discarded queued reconnect input for exited pane {dead_pane_id} on host {}",
+                        self.host_config.id
+                    );
+                    owo_mux_core::log_session_error(
+                        "remote_tmux::reconcile_panes",
+                        Some(session_id),
+                        Some(self.host_config.id.as_str()),
+                        &message,
+                    );
+                    self.emit_lifecycle(SessionOutputEvent::Error {
+                        session_id,
+                        message,
+                    });
                 }
                 if let Ok(mut infos) = self.session_pane_infos.lock() {
                     infos.insert(
@@ -3593,8 +3632,30 @@ impl<T: TmuxTransport> RemoteWorker<T> {
 
         for session_id in disappeared {
             any_pane_active_or_changed = true;
+            let mut dropped_pane_id = None;
             if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
                 bound.exited = true;
+                if !bound.pending_input.is_empty() {
+                    bound.pending_input.clear();
+                    bound.pending_input_bytes = 0;
+                    dropped_pane_id = Some(bound.pane_id.clone());
+                }
+            }
+            if let Some(pane_id) = dropped_pane_id {
+                let message = format!(
+                    "discarded queued reconnect input for vanished pane {pane_id} on host {}",
+                    self.host_config.id
+                );
+                owo_mux_core::log_session_error(
+                    "remote_tmux::reconcile_panes",
+                    Some(session_id),
+                    Some(self.host_config.id.as_str()),
+                    &message,
+                );
+                self.emit_lifecycle(SessionOutputEvent::Error {
+                    session_id,
+                    message,
+                });
             }
             self.emit_lifecycle(SessionOutputEvent::Exited {
                 session_id,
@@ -3602,15 +3663,70 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             });
         }
 
+        self.flush_pending_reconnect_input(panes_to_flush_input);
+
         self.liveness_backoff
             .on_poll_completed(any_pane_active_or_changed);
+    }
+
+    /// Flushes queued reconnect input in FIFO order for panes confirmed live by `reconcile_panes`.
+    fn flush_pending_reconnect_input(&mut self, mut session_ids: Vec<SessionId>) {
+        if session_ids.is_empty() || self.connection.is_none() {
+            return;
+        }
+        session_ids.sort();
+        for session_id in session_ids {
+            loop {
+                let (pane_id, chunk) = match self.sessions_by_id.get_mut(&session_id) {
+                    Some(bound) if !bound.exited => match bound.pending_input.pop_front() {
+                        Some(chunk) => {
+                            bound.pending_input_bytes =
+                                bound.pending_input_bytes.saturating_sub(chunk.len());
+                            (bound.pane_id.clone(), chunk)
+                        }
+                        None => break,
+                    },
+                    _ => break,
+                };
+                let commands = match encode_send_keys_hex(&pane_id, &chunk) {
+                    Ok(commands) => commands,
+                    Err(err) => {
+                        let message = format!("failed to encode queued tmux send-keys: {err}");
+                        owo_mux_core::log_session_error(
+                            "remote_tmux::flush_pending_input",
+                            Some(session_id),
+                            Some(self.host_config.id.as_str()),
+                            &message,
+                        );
+                        self.emit_lifecycle(SessionOutputEvent::Error {
+                            session_id,
+                            message,
+                        });
+                        continue;
+                    }
+                };
+                let write_err = self
+                    .connection
+                    .as_mut()
+                    .and_then(|conn| conn.write_send_keys_commands(session_id, &commands).err());
+                if let Some(err) = write_err {
+                    if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
+                        bound.pending_input_bytes =
+                            bound.pending_input_bytes.saturating_add(chunk.len());
+                        bound.pending_input.push_front(chunk);
+                    }
+                    self.mark_disconnected(err.to_string());
+                    return;
+                }
+            }
+        }
     }
 
     fn schedule_pending_resyncs(&mut self) {
         if self.connection.is_none() {
             return;
         }
-        let mut to_resync: Vec<(SessionId, String)> = self
+        let mut to_resync: Vec<SessionId> = self
             .sessions_by_id
             .iter()
             .filter(|(_, bound)| {
@@ -3619,29 +3735,17 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     && bound.pending_redraw.is_none()
                     && !bound.exited
             })
-            .map(|(&session_id, bound)| (session_id, bound.pane_id.clone()))
+            .map(|(&session_id, _)| session_id)
             .collect();
-        to_resync.sort_by_key(|(session_id, _)| *session_id);
+        to_resync.sort();
 
-        for (session_id, pane_id) in to_resync {
-            if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
+        for session_id in to_resync {
+            let write_err = if let (Some(conn), Some(bound)) = (
+                self.connection.as_mut(),
+                self.sessions_by_id.get_mut(&session_id),
+            ) {
                 bound.needs_resync = false;
-                bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
-                bound.passthrough.clear();
-            }
-            let write_err = if let Some(conn) = self.connection.as_mut() {
-                encode_capture_pane(&pane_id)
-                    .map_err(CoreError::from)
-                    .and_then(|cmd| {
-                        conn.write_command(
-                            &cmd,
-                            PendingCommand::CapturePane {
-                                session_id,
-                                clear_first: true,
-                            },
-                        )
-                    })
-                    .err()
+                queue_pane_resync(conn, bound, session_id, true).err()
             } else {
                 None
             };
@@ -3689,7 +3793,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     }
                     let target_size = bound.size;
                     let window_id = bound.window_id.clone();
-                    let pane_id = bound.pane_id.clone();
                     let capture_at = Instant::now().checked_add(TMUX_REDRAW_CAPTURE_DELAY);
                     if let Some(at) = capture_at {
                         bound.pending_redraw = Some(PendingRedrawStage::CapturePane { at });
@@ -3707,24 +3810,11 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         }
                     } else {
                         bound.pending_redraw = None;
-                        bound.passthrough.clear();
-                        bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
                         let write_err = if let Some(conn) = self.connection.as_mut() {
                             encode_refresh_client_size(Some(&window_id), target_size)
                                 .map_err(CoreError::from)
                                 .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
-                                .and_then(|()| {
-                                    encode_capture_pane(&pane_id).map_err(CoreError::from)
-                                })
-                                .and_then(|cmd| {
-                                    conn.write_command(
-                                        &cmd,
-                                        PendingCommand::CapturePane {
-                                            session_id,
-                                            clear_first: true,
-                                        },
-                                    )
-                                })
+                                .and_then(|()| queue_pane_resync(conn, bound, session_id, true))
                                 .err()
                         } else {
                             None
@@ -3743,22 +3833,8 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     if bound.exited {
                         continue;
                     }
-                    bound.passthrough.clear();
-                    bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
-                    let pane_id = bound.pane_id.clone();
                     let write_err = if let Some(conn) = self.connection.as_mut() {
-                        encode_capture_pane(&pane_id)
-                            .map_err(CoreError::from)
-                            .and_then(|cmd| {
-                                conn.write_command(
-                                    &cmd,
-                                    PendingCommand::CapturePane {
-                                        session_id,
-                                        clear_first: true,
-                                    },
-                                )
-                            })
-                            .err()
+                        queue_pane_resync(conn, bound, session_id, true).err()
                     } else {
                         None
                     };
@@ -4014,28 +4090,72 @@ pub(crate) fn upsert_discovered_pane(
     }
 }
 
-/// Formats captured `tmux` pane lines into a VT replay byte stream (optionally prefixed with screen clear/reset), trimming trailing blank lines.
-fn format_capture_pane_replay(lines: &[String], clear_first: bool) -> Vec<u8> {
+/// Atomically pipelines a `TmuxPaneModes` query immediately before `capture-pane` for one pane resync.
+fn queue_pane_resync(
+    conn: &mut ActiveConnection,
+    bound: &mut BoundPane,
+    session_id: SessionId,
+    clear_first: bool,
+) -> Result<(), CoreError> {
+    let modes_cmd = encode_pane_modes_query(&bound.pane_id).map_err(CoreError::from)?;
+    let capture_cmd = encode_capture_pane(&bound.pane_id).map_err(CoreError::from)?;
+    let mut combined = String::with_capacity(modes_cmd.len() + capture_cmd.len());
+    combined.push_str(&modes_cmd);
+    combined.push_str(&capture_cmd);
+    conn.write_raw(&combined)?;
+    conn.pending_commands
+        .push_back(PendingCommand::PaneModes { session_id });
+    conn.pending_commands.push_back(PendingCommand::CapturePane {
+        session_id,
+        clear_first,
+    });
+    bound.passthrough.clear();
+    bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
+    Ok(())
+}
+
+/// Formats captured `tmux` pane lines into a VT replay byte stream, applying optional `TmuxPaneModes`
+/// to restore alternate-screen state, terminal modes, and cursor position cleanly.
+fn format_capture_pane_replay(
+    lines: &[String],
+    clear_first: bool,
+    modes: Option<TmuxPaneModes>,
+) -> Vec<u8> {
+    let alternate_on = modes.and_then(|m| m.alternate_on);
+    let preserve_scrollback_viewport = alternate_on != Some(true)
+        && modes
+            .and_then(|m| m.pane_height)
+            .is_some_and(|height| height > 0 && lines.len() > usize::from(height));
+
     let mut end = lines.len();
-    while end > 0 && lines[end - 1].is_empty() {
-        end -= 1;
+    if !preserve_scrollback_viewport {
+        while end > 0 && lines[end - 1].is_empty() {
+            end -= 1;
+        }
     }
-    if end == 0 {
-        return if clear_first {
-            TERMINAL_FULL_RESYNC_PREFIX.to_vec()
+
+    let prefix: &[u8] = if alternate_on == Some(true) {
+        TERMINAL_ALT_SCREEN_RESYNC_PREFIX
+    } else if clear_first {
+        if alternate_on == Some(false) {
+            TERMINAL_NORMAL_SCREEN_RESYNC_PREFIX
         } else {
-            Vec::new()
-        };
-    }
+            TERMINAL_FULL_RESYNC_PREFIX
+        }
+    } else {
+        b""
+    };
+
     let mut output = Vec::new();
-    if clear_first {
-        output.extend_from_slice(TERMINAL_FULL_RESYNC_PREFIX);
-    }
+    output.extend_from_slice(prefix);
     for (idx, line) in lines[..end].iter().enumerate() {
         output.extend_from_slice(line.as_bytes());
         if idx + 1 < end {
             output.extend_from_slice(b"\r\n");
         }
+    }
+    if let Some(modes) = modes {
+        modes.append_restore_modes_vt(&mut output);
     }
     output
 }
@@ -4168,6 +4288,17 @@ impl SessionBackend for LocalSessionBackend {
         match self {
             Self::Tmux(backend) => backend.write_input(session_id, bytes),
             Self::Pty(backend) => backend.write_input(session_id, bytes),
+        }
+    }
+
+    fn write_terminal_reply(
+        &mut self,
+        session_id: SessionId,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        match self {
+            Self::Tmux(backend) => backend.write_terminal_reply(session_id, bytes),
+            Self::Pty(backend) => backend.write_terminal_reply(session_id, bytes),
         }
     }
 
@@ -4574,6 +4705,20 @@ impl SessionBackend for MultiHostSessionBackend {
             .write_input(session_id, bytes)
     }
 
+    fn write_terminal_reply(
+        &mut self,
+        session_id: SessionId,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        let host_id = self
+            .session_hosts
+            .get(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?
+            .clone();
+        self.backend_for_host_mut(&host_id)?
+            .write_terminal_reply(session_id, bytes)
+    }
+
     fn resize_session(
         &mut self,
         session_id: SessionId,
@@ -4924,7 +5069,7 @@ mod tests {
 
     /// Builds a connected `RemoteTmuxSessionBackend` with `pane_count` adopted panes and explicit base `liveness_poll_interval`.
     /// Waits for the initial reconcile pass, or it can overwrite state a test seeds right after setup, then drains the
-    /// three commands each adopt sends (resize, `capture-pane`, `bracket_paste_flag`), answering any `list-panes` poll
+    /// three commands each adopt sends (resize, `PaneModes` query, `capture-pane`), answering any `list-panes` poll
     /// that lands in between with the pane listing, since a short poll interval can fire mid-adopt.
     fn setup_unit_backend_with_panes_and_poll(
         pane_count: usize,
@@ -5562,6 +5707,13 @@ mod tests {
             &server_out_tx,
             b"%begin 3 20 1\n$0\twork\t@0\tflood-done\t%0\t/workspace\t0\t\t\t100\tzsh\n%end 3 20 1\n",
         )?;
+        let modes_cmd = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        assert!(
+            modes_cmd.starts_with("display-message -p -t %0 "),
+            "overflowing the backlog cap must pipeline a pane-modes query first, got {modes_cmd:?}"
+        );
         let resync_cmd = client_in_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|err| CoreError::backend("unit test", err.to_string()))?;

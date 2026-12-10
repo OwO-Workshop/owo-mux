@@ -1,10 +1,11 @@
 use owo_mux_core::{
     DEFAULT_PAUSE_AFTER_SECS, TerminalSize, TmuxCommandBlock, TmuxControlEvent, TmuxControlParser,
-    TmuxFlowController, TmuxLayoutChange, TmuxPaneInfo, TmuxPassthroughUnwrapper,
+    TmuxFlowController, TmuxLayoutChange, TmuxPaneInfo, TmuxPaneModes, TmuxPassthroughUnwrapper,
     TmuxPauseRecovery, TmuxProtocolError, decode_tmux_octal_bytes, encode_bracket_paste_query,
     encode_capture_pane, encode_continue_pane, encode_detach_client, encode_kill_pane,
-    encode_list_panes, encode_new_window, encode_refresh_client_pause_after,
-    encode_refresh_client_size, encode_send_keys_hex, encode_set_remain_on_exit, parse_pane_list,
+    encode_list_panes, encode_new_window, encode_pane_modes_query,
+    encode_refresh_client_pause_after, encode_refresh_client_size, encode_send_keys_hex,
+    encode_set_remain_on_exit, parse_pane_list, parse_pane_modes,
     unwrap_tmux_passthrough_sequences,
 };
 
@@ -276,12 +277,108 @@ fn passthrough_unwrapper_returns_owned_buffer_without_reallocation_when_no_wrapp
         unwrapper.feed(doubled_esc_before_prefix),
         b"pre\x1b\x1b]133;B\x07post"
     );
-
-    let mut overflow_frame = b"keep\x1bPtmux;\x1b\x1b]9;".to_vec();
-    overflow_frame.extend(std::iter::repeat_n(b'x', 16 * 1024));
-    let expected_raw = overflow_frame.clone();
-    assert_eq!(unwrapper.feed(overflow_frame), expected_raw);
     assert!(unwrapper.flush().is_empty());
+}
+
+#[test]
+fn streaming_passthrough_unwrapper_handles_large_osc52_payloads_and_4mib_safety_cap() {
+    let payload_len = 300 * 1024;
+    let mut wrapped = b"head\x1bPtmux;\x1b\x1b]52;c;".to_vec();
+    wrapped.extend(std::iter::repeat_n(b'A', payload_len));
+    wrapped.extend_from_slice(b"\x1b\x1b\\\x1b\\tail");
+
+    let mut expected = b"head\x1b]52;c;".to_vec();
+    expected.extend(std::iter::repeat_n(b'A', payload_len));
+    expected.extend_from_slice(b"\x1b\\tail");
+
+    let mut unwrapper = TmuxPassthroughUnwrapper::new();
+    let mut streamed = Vec::with_capacity(expected.len());
+    for chunk in wrapped.chunks(1024) {
+        let part = unwrapper.feed(chunk.to_vec());
+        streamed.extend_from_slice(&part);
+    }
+    streamed.extend_from_slice(&unwrapper.flush());
+    assert_eq!(streamed, expected);
+
+    let mut capped = TmuxPassthroughUnwrapper::new();
+    let mut opener = b"\x1bPtmux;\x1b\x1b]52;c;".to_vec();
+    opener.extend(std::iter::repeat_n(b'x', 64 * 1024));
+    let first = capped.feed(opener);
+    assert!(first.starts_with(b"\x1b]52;c;"));
+    for _ in 0..64 {
+        let _ = capped.feed(vec![b'x'; 64 * 1024]);
+    }
+    assert_eq!(
+        capped.feed(b"after\x1bPtmux;\x1b\x1b]7501;ok\x07\x1b\\done".to_vec()),
+        b"after\x1b]7501;ok\x07done"
+    );
+    assert!(capped.flush().is_empty());
+}
+
+#[test]
+fn pane_modes_query_parse_and_restore_vt_cover_full_and_partial_tmux_versions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let query = encode_pane_modes_query("%7")?;
+    assert!(query.starts_with("display-message -p -t %7 '#{alternate_on}\t#{cursor_x}\t"));
+    assert!(query.ends_with("#{pane_height}'\n"));
+    assert_eq!(
+        encode_pane_modes_query("%7;evil"),
+        Err(TmuxProtocolError::InvalidPaneId("%7;evil".into()))
+    );
+
+    let full = parse_pane_modes("1\t12\t5\t0\t1\t1\t1\t0\t1\t0\t1\t0\t0\t1\t40")
+        .ok_or("full 15-column mode line must parse")?;
+    assert_eq!(
+        full,
+        TmuxPaneModes {
+            alternate_on: Some(true),
+            cursor_x: Some(12),
+            cursor_y: Some(5),
+            cursor_visible: Some(false),
+            bracket_paste: Some(true),
+            keypad_cursor: Some(true),
+            keypad_application: Some(true),
+            mouse_standard: Some(false),
+            mouse_button: Some(true),
+            mouse_all: Some(false),
+            mouse_sgr: Some(true),
+            mouse_utf8: Some(false),
+            wrap: Some(false),
+            insert: Some(true),
+            pane_height: Some(40),
+        }
+    );
+
+    let mut vt = Vec::new();
+    full.append_restore_modes_vt(&mut vt);
+    let vt_str = String::from_utf8_lossy(&vt);
+    assert!(vt_str.contains("\x1b[?2004h"));
+    assert!(vt_str.contains("\x1b[?1h"));
+    assert!(vt_str.contains("\x1b="));
+    let reset_1000 = vt_str.find("\x1b[?1000l").ok_or("missing 1000l")?;
+    let reset_1003 = vt_str.find("\x1b[?1003l").ok_or("missing 1003l")?;
+    let set_1002 = vt_str.find("\x1b[?1002h").ok_or("missing 1002h")?;
+    assert!(reset_1000 < set_1002 && reset_1003 < set_1002);
+    let reset_1005 = vt_str.find("\x1b[?1005l").ok_or("missing 1005l")?;
+    let set_1006 = vt_str.find("\x1b[?1006h").ok_or("missing 1006h")?;
+    assert!(reset_1005 < set_1006);
+    assert!(vt_str.contains("\x1b[?7l"));
+    assert!(vt_str.contains("\x1b[4h"));
+    assert!(vt_str.contains("\x1b[?25l"));
+    assert!(vt_str.ends_with("\x1b[6;13H"));
+
+    let partial = parse_pane_modes("0\t3\t2\t1\t\t\t\t\t\t\t\t\t\t\t24")
+        .ok_or("partial mode line must degrade gracefully")?;
+    assert_eq!(partial.alternate_on, Some(false));
+    assert_eq!(partial.cursor_x, Some(3));
+    assert_eq!(partial.cursor_y, Some(2));
+    assert_eq!(partial.cursor_visible, Some(true));
+    assert_eq!(partial.bracket_paste, None);
+    assert_eq!(partial.pane_height, Some(24));
+
+    assert_eq!(parse_pane_modes(""), None);
+    assert_eq!(parse_pane_modes("\t\t\t\t"), None);
+    Ok(())
 }
 
 #[test]
