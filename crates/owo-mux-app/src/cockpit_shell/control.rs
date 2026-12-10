@@ -2875,6 +2875,7 @@ impl CockpitShell {
             }
             ControlCommand::ClearAllSessions => {
                 let before = clearable_user_session_ids(self.runtime.controller()).len();
+                self.mark_clearable_sessions_force_kill_tmux();
                 self.clear_all_sessions(cx);
                 let mut out = BTreeMap::new();
                 out.insert(

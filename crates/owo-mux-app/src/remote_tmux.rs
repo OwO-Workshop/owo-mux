@@ -891,8 +891,11 @@ enum WorkerCommand {
     },
     /// Triggers an immediate `list-panes -s` metadata poll for titles, CWDs, and agent detection.
     RefreshMetadata,
-    /// Detaches an adopted pane or kills a OwO Mux-spawned pane and cleans up local tracking.
-    CloseSession { session_id: SessionId },
+    /// Detaches an adopted pane or kills a OwO Mux-spawned pane (or force-kills any pane on Clear All) and cleans up local tracking.
+    CloseSession {
+        session_id: SessionId,
+        force_kill: bool,
+    },
 }
 
 impl WorkerCommand {
@@ -902,7 +905,7 @@ impl WorkerCommand {
             Self::WriteInput { session_id, .. }
             | Self::ResizeSession { session_id, .. }
             | Self::ForceRedrawSession { session_id, .. }
-            | Self::CloseSession { session_id } => Some(*session_id),
+            | Self::CloseSession { session_id, .. } => Some(*session_id),
             Self::SpawnSession { .. } | Self::AdoptPane { .. } | Self::RefreshMetadata => None,
         }
     }
@@ -1115,6 +1118,7 @@ pub struct RemoteTmuxSessionBackend {
     host_id: HostId,
     adopt_existing_sessions: bool,
     kill_adopted_on_close: bool,
+    force_kill_sessions: HashSet<SessionId>,
     worker_tx: Sender<WorkerInput>,
     queued_commands: Arc<AtomicUsize>,
     output_rxs: BTreeMap<SessionId, Receiver<Vec<u8>>>,
@@ -1400,6 +1404,7 @@ impl RemoteTmuxSessionBackend {
             host_id,
             adopt_existing_sessions,
             kill_adopted_on_close,
+            force_kill_sessions: HashSet::new(),
             worker_tx,
             queued_commands,
             output_rxs: BTreeMap::new(),
@@ -1880,15 +1885,23 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         }
     }
 
+    fn mark_force_kill_on_close(&mut self, session_id: SessionId) {
+        self.force_kill_sessions.insert(session_id);
+    }
+
     /// Drops the output receiver and echo estimator first, since a failed spawn already forgot the Session, then closes
     /// it on the worker.
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
+        let force_kill = self.force_kill_sessions.remove(&session_id);
         self.output_rxs.remove(&session_id);
         self.echo_latency.remove(&session_id);
         self.require_known_session(session_id)?;
         self.enqueue_command(
             "close remote tmux session",
-            WorkerCommand::CloseSession { session_id },
+            WorkerCommand::CloseSession {
+                session_id,
+                force_kill,
+            },
         )?;
         if let Ok(mut sessions) = self.known_sessions.lock() {
             sessions.remove(&session_id);
@@ -1906,6 +1919,7 @@ impl SessionBackend for RemoteTmuxSessionBackend {
             .and_then(|mut infos| infos.remove(&session_id));
         if let Some((pane_info, adopted)) = closed_info
             && adopted
+            && !force_kill
             && !self.kill_adopted_on_close
             && !pane_info.pane.is_dead
             && let Ok(mut unattached) = self.unattached_live_panes.lock()
@@ -2322,8 +2336,14 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         while let Ok(input) = self.try_recv_worker_input() {
             match input {
                 WorkerInput::Command(command) => match *command {
-                    WorkerCommand::CloseSession { session_id } => {
-                        self.handle_command(WorkerCommand::CloseSession { session_id });
+                    WorkerCommand::CloseSession {
+                        session_id,
+                        force_kill,
+                    } => {
+                        self.handle_command(WorkerCommand::CloseSession {
+                            session_id,
+                            force_kill,
+                        });
                     }
                     WorkerCommand::SpawnSession { config, .. } => {
                         self.fail_spawn(
@@ -3090,7 +3110,10 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             WorkerCommand::RefreshMetadata => {
                 self.trigger_liveness_poll();
             }
-            WorkerCommand::CloseSession { session_id } => {
+            WorkerCommand::CloseSession {
+                session_id,
+                force_kill,
+            } => {
                 let Some(bound) = self.sessions_by_id.remove(&session_id) else {
                     return;
                 };
@@ -3108,7 +3131,11 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 if let Ok(mut infos) = self.session_pane_infos.lock() {
                     infos.remove(&session_id);
                 }
-                if bound.adopted && !self.options.kill_adopted_on_close && !bound.exited {
+                if bound.adopted
+                    && !force_kill
+                    && !self.options.kill_adopted_on_close
+                    && !bound.exited
+                {
                     let pane_info = DiscoveredRemotePane {
                         host_id: self.host_config.id.clone(),
                         pane: bound.last_pane_info,
@@ -3129,8 +3156,8 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     self.closed_panes.clear();
                     self.announced_panes.clear();
                 }
-                // Only kill panes spawned by OwO Mux unless `kill_adopted_on_close` owns the server (`owo-mux-local`).
-                if !bound.adopted || self.options.kill_adopted_on_close {
+                // Only kill panes spawned by OwO Mux unless `kill_adopted_on_close` owns the server (`owo-mux-local`) or Clear All requested force-kill.
+                if force_kill || !bound.adopted || self.options.kill_adopted_on_close {
                     let write_err = if let Some(conn) = self.connection.as_mut() {
                         encode_kill_pane(&bound.pane_id)
                             .map_err(CoreError::from)
@@ -4461,6 +4488,13 @@ impl SessionBackend for LocalSessionBackend {
         }
     }
 
+    fn mark_force_kill_on_close(&mut self, session_id: SessionId) {
+        match self {
+            Self::Tmux(backend) => backend.mark_force_kill_on_close(session_id),
+            Self::Pty(backend) => backend.mark_force_kill_on_close(session_id),
+        }
+    }
+
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         match self {
             Self::Tmux(backend) => backend.close_session(session_id),
@@ -4881,6 +4915,14 @@ impl SessionBackend for MultiHostSessionBackend {
         self.local.refresh_metadata();
         for remote in self.remotes.values_mut() {
             remote.refresh_metadata();
+        }
+    }
+
+    fn mark_force_kill_on_close(&mut self, session_id: SessionId) {
+        if let Some(host_id) = self.session_hosts.get(&session_id).cloned()
+            && let Ok(backend) = self.backend_for_host_mut(&host_id)
+        {
+            backend.mark_force_kill_on_close(session_id);
         }
     }
 
@@ -5403,6 +5445,36 @@ mod tests {
         let kill = answer_until(&harness, "kill-pane ", &mut seq)?;
         assert!(kill.contains("%9"), "got {kill:?}");
         assert_eq!(harness.backend.session_tmux_pane_id(session_id), None);
+        Ok(())
+    }
+
+    #[test]
+    fn force_kill_on_close_kills_adopted_remote_tmux_pane_without_leaving_unattached_orphan()
+    -> Result<(), CoreError> {
+        let mut harness = setup_unit_backend_with_panes(1)?;
+        let adopted_session_id = SessionId::new(1);
+        let mut seq = 20_u64;
+
+        let pane_id = harness
+            .backend
+            .session_tmux_pane_id(adopted_session_id)
+            .ok_or_else(|| CoreError::backend("unit test", "missing adopted pane id"))?;
+
+        harness
+            .backend
+            .mark_force_kill_on_close(adopted_session_id);
+        harness.backend.close_session(adopted_session_id)?;
+
+        let kill = answer_until(&harness, "kill-pane ", &mut seq)?;
+        assert!(kill.contains(&pane_id), "expected kill-pane for {pane_id}, got {kill:?}");
+        assert_eq!(
+            harness.backend.session_tmux_pane_id(adopted_session_id),
+            None
+        );
+        assert!(
+            harness.backend.unattached_live_panes().is_empty(),
+            "force-killed adopted pane must not be returned to unattached_live_panes"
+        );
         Ok(())
     }
 

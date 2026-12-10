@@ -1421,6 +1421,62 @@ fn session_tracker_webview_action_parses_all_supported_actions_and_rejects_inval
         )
         .is_err()
     );
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "create_folder",
+            &JsonValue::Object(BTreeMap::from([(
+                "name".into(),
+                JsonValue::String("OwO-Workshop".into()),
+            )])),
+        )?,
+        SessionTrackerWebViewAction::CreateFolder {
+            name: "OwO-Workshop".into(),
+        }
+    );
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "delete_folder",
+            &JsonValue::Object(BTreeMap::from([(
+                "folder_id".into(),
+                JsonValue::String("folder-1".into()),
+            )])),
+        )?,
+        SessionTrackerWebViewAction::DeleteFolder {
+            folder_id: "folder-1".into(),
+        }
+    );
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "reorder_folder",
+            &JsonValue::Object(BTreeMap::from([
+                ("folder_id".into(), JsonValue::String("folder-2".into())),
+                ("target_index".into(), JsonValue::Integer(0)),
+            ])),
+        )?,
+        SessionTrackerWebViewAction::ReorderFolder {
+            folder_id: "folder-2".into(),
+            target_index: 0,
+        }
+    );
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "set_new_session_command",
+            &JsonValue::Object(BTreeMap::from([(
+                "command".into(),
+                JsonValue::String("  claude --resume  ".into()),
+            )])),
+        )?,
+        SessionTrackerWebViewAction::SetNewSessionCommand {
+            command: Some("claude --resume".into()),
+        }
+    );
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "set_new_session_command",
+            &JsonValue::Object(BTreeMap::from([("command".into(), JsonValue::Null)])),
+        )?,
+        SessionTrackerWebViewAction::SetNewSessionCommand { command: None }
+    );
     assert!(
         SessionTrackerWebViewAction::from_built_in_action("unknown_action", &JsonValue::Null)
             .is_err()
@@ -1471,6 +1527,7 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
     let history = vec![
         // Deduplicated against unattached pane %5 on devbox.
         SessionHistoryEntry {
+            session_id: Some("s-5".into()),
             title: "Remote worker old".into(),
             host_id: remote.clone(),
             working_directory: Some("/srv/worker".into()),
@@ -1483,6 +1540,7 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
         },
         // Closed history entry that should appear with original history_index = 1.
         SessionHistoryEntry {
+            session_id: Some("s-11".into()),
             title: "Docs site".into(),
             host_id: local.clone(),
             working_directory: Some("/work/docs".into()),
@@ -1524,12 +1582,26 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
         sessions: controller.sessions(),
         active_session_id: Some(live_id),
         folder_names: &folder_names,
+        folders: controller.folders(),
         unattached_panes: &unattached,
         history_entries: &history,
         live_sessions_by_pane: &live_sessions_by_pane,
         workspaces: &workspaces,
+        new_session_command: Some("claude"),
         now_epoch_ms: 124_000,
     });
+
+    assert_eq!(
+        snapshot
+            .get("new_session_command")
+            .and_then(|v| v.as_str()),
+        Some("claude")
+    );
+    let folders_out = snapshot
+        .get("folders")
+        .and_then(|v| v.as_array())
+        .ok_or("missing folders")?;
+    assert_eq!(folders_out.len(), controller.folders().len());
 
     let workspaces_out = snapshot
         .get("workspaces")

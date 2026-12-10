@@ -239,10 +239,12 @@ impl CockpitShell {
                 sessions: controller.sessions(),
                 active_session_id: controller.active_session_id(),
                 folder_names: &folder_names,
+                folders: controller.folders(),
                 unattached_panes: &unattached,
                 history_entries: self.session_history.entries(),
                 live_sessions_by_pane: &live_sessions,
                 workspaces: &workspaces,
+                new_session_command: self.session_history.new_session_command(),
                 now_epoch_ms,
             });
         }
@@ -1115,6 +1117,7 @@ impl CockpitShell {
                 true
             }
             SessionTrackerWebViewAction::ClearAllSessions => {
+                self.mark_clearable_sessions_force_kill_tmux();
                 self.clear_all_sessions(cx);
                 true
             }
@@ -1128,6 +1131,59 @@ impl CockpitShell {
             }
             SessionTrackerWebViewAction::DeleteWorkspacePreset { slug } => {
                 self.delete_workspace_preset_with_toast(&slug, cx);
+                true
+            }
+            SessionTrackerWebViewAction::CreateFolder { name } => {
+                match self.runtime.create_folder(&name) {
+                    Ok(_) => {
+                        self.persist_sessions_now();
+                        self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                    }
+                    Err(err) => {
+                        self.set_last_error("cockpit.webviews", err.to_string());
+                    }
+                }
+                let _ = self.push_built_in_webview_snapshot_if_active(true);
+                true
+            }
+            SessionTrackerWebViewAction::DeleteFolder { folder_id } => {
+                match self.runtime.delete_folder(&folder_id) {
+                    Ok(_) => {
+                        self.persist_sessions_now();
+                        self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                    }
+                    Err(err) => {
+                        self.set_last_error("cockpit.webviews", err.to_string());
+                    }
+                }
+                let _ = self.push_built_in_webview_snapshot_if_active(true);
+                true
+            }
+            SessionTrackerWebViewAction::ReorderFolder {
+                folder_id,
+                target_index,
+            } => {
+                match self.runtime.reorder_folder(&folder_id, target_index) {
+                    Ok(true) => {
+                        self.persist_sessions_now();
+                        self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.set_last_error("cockpit.webviews", err.to_string());
+                    }
+                }
+                let _ = self.push_built_in_webview_snapshot_if_active(true);
+                true
+            }
+            SessionTrackerWebViewAction::SetNewSessionCommand { command } => {
+                if self
+                    .session_history
+                    .set_new_session_command(command.as_deref())
+                {
+                    self.persist_session_history_now();
+                }
+                let _ = self.push_built_in_webview_snapshot_if_active(true);
                 true
             }
         }

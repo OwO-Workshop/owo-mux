@@ -31,9 +31,26 @@ const MS_PER_HOUR: u64 = 3_600_000;
 /// Milliseconds in one day (`24 * MS_PER_HOUR`) for relative closed-timestamp formatting (`PROG-051`).
 const MS_PER_DAY: u64 = 86_400_000;
 
+/// Maximum Unicode scalar count permitted for a persisted New Session Command (`PROG-051`).
+pub const MAX_NEW_SESSION_COMMAND_CHARS: usize = 256;
+
+/// Sanitizes an optional default shell/agent startup command by stripping control characters, trimming whitespace, and capping length.
+pub fn sanitize_new_session_command(raw: Option<&str>) -> Option<String> {
+    let text = raw?;
+    let cleaned: String = text
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_NEW_SESSION_COMMAND_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Metadata captured when a local or remote Session is closed cleanly and persisted to `session-history.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionHistoryEntry {
+    /// Stable OwO Mux session identifier recorded when the Session closed (for example `"s-4"`), if known.
+    pub session_id: Option<String>,
     /// User-visible Session title recorded when the Session closed.
     pub title: String,
     /// Owning Host identifier (`local`, `devbox`, etc.) for this Session.
@@ -67,6 +84,35 @@ impl SessionHistoryEntry {
         same_pane || same_identity
     }
 
+    /// Returns the preferred monospace session identifier for UI display (`agent_session_id`, `session_id`, `tmux_pane_id`, or a deterministic `s-` fallback).
+    pub fn display_session_id(&self) -> String {
+        if let Some(id) = self
+            .agent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_string();
+        }
+        if let Some(id) = self
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_string();
+        }
+        if let Some(id) = self
+            .tmux_pane_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_string();
+        }
+        format!("s-{:05}", self.closed_at_ms % 100_000)
+    }
+
     /// Projects this closed history entry into a `PersistedSession` for shared metadata restoration (`RULE-027`).
     pub fn to_persisted_session(&self) -> PersistedSession {
         PersistedSession {
@@ -90,11 +136,14 @@ impl SessionHistoryEntry {
     }
 }
 
-/// Ordered, deduplicated collection of recently closed Sessions capped at `MAX_SESSION_HISTORY_ENTRIES`.
+/// Ordered, deduplicated collection of recently closed Sessions capped at `MAX_SESSION_HISTORY_ENTRIES`,
+/// alongside Manage Panel default New Session Command configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionHistory {
     /// Closed Session entries maintained in most-recent-first (`closed_at_ms` descending) order.
     entries: Vec<SessionHistoryEntry>,
+    /// Optional default shell or coding agent startup command configured in the Manage Panel.
+    new_session_command: Option<String>,
 }
 
 impl SessionHistory {
@@ -129,7 +178,23 @@ impl SessionHistory {
         }
         Self {
             entries: normalized,
+            new_session_command: None,
         }
+    }
+
+    /// Returns the configured default shell/agent startup command for new Sessions, if set.
+    pub fn new_session_command(&self) -> Option<&str> {
+        self.new_session_command.as_deref()
+    }
+
+    /// Updates the configured default shell/agent startup command, returning `true` when the normalized value changed.
+    pub fn set_new_session_command(&mut self, command: Option<&str>) -> bool {
+        let normalized = sanitize_new_session_command(command);
+        if self.new_session_command == normalized {
+            return false;
+        }
+        self.new_session_command = normalized;
+        true
     }
 
     /// Returns all persisted closed Session entries in most-recent-first order.
@@ -260,6 +325,12 @@ pub fn serialize_session_history(history: &SessionHistory) -> String {
         JsonValue::Integer(i64::from(SESSION_HISTORY_SCHEMA_VERSION)),
     );
     root.insert("entries".into(), JsonValue::Array(entries_json));
+    if let Some(command) = history.new_session_command() {
+        root.insert(
+            "new_session_command".into(),
+            JsonValue::String(command.to_string()),
+        );
+    }
 
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
@@ -297,7 +368,19 @@ pub fn parse_session_history(input: &str) -> Result<SessionHistory, SessionHisto
         entries.push(parse_history_entry(item, index)?);
     }
 
-    Ok(SessionHistory::from_entries(entries))
+    let new_session_command = match root.get("new_session_command") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(raw)) => sanitize_new_session_command(Some(raw)),
+        Some(_) => {
+            return Err(SessionHistoryError::Parse(
+                "new_session_command must be a string or null".into(),
+            ));
+        }
+    };
+
+    let mut history = SessionHistory::from_entries(entries);
+    history.new_session_command = new_session_command;
+    Ok(history)
 }
 
 /// Loads and parses `session-history.json` from `path`, falling back for 1 release to
@@ -353,6 +436,7 @@ where
     let buddy_species = buddies.species_override(session_id);
 
     Some(SessionHistoryEntry {
+        session_id: Some(format!("s-{}", session_id.raw())),
         title: title.to_string(),
         host_id: session.host_id.clone(),
         working_directory: session.working_directory.clone(),
@@ -576,6 +660,10 @@ pub fn format_history_entry_subtitle(entry: &SessionHistoryEntry) -> String {
 /// Builds space-separated fallback search keywords for a closed `SessionHistoryEntry` (`RULE-027`).
 pub(crate) fn history_entry_keywords(entry: &SessionHistoryEntry) -> String {
     let mut keywords = entry.host_id.to_string();
+    if let Some(session_id) = entry.session_id.as_deref() {
+        keywords.push(' ');
+        keywords.push_str(session_id);
+    }
     if let Some(pane_id) = entry.tmux_pane_id.as_deref() {
         keywords.push(' ');
         keywords.push_str(pane_id);
@@ -682,6 +770,10 @@ pub fn rank_session_tracker_items(
 /// Serializes one `SessionHistoryEntry` into a deterministic `JsonValue::Object`.
 fn history_entry_to_json(entry: &SessionHistoryEntry) -> JsonValue {
     let mut map = BTreeMap::new();
+    map.insert(
+        "session_id".into(),
+        optional_string_to_json(entry.session_id.as_deref()),
+    );
     map.insert("title".into(), JsonValue::String(entry.title.clone()));
     map.insert(
         "host_id".into(),
@@ -736,6 +828,7 @@ fn parse_history_entry(
         )));
     };
 
+    let session_id = parse_optional_string(map, "session_id", index)?;
     let title = require_non_empty_string(map, "title", index)?;
     let host_id = require_non_empty_string(map, "host_id", index)?;
     let working_directory = parse_optional_string(map, "working_directory", index)?;
@@ -764,6 +857,7 @@ fn parse_history_entry(
         })?;
 
     Ok(SessionHistoryEntry {
+        session_id,
         title,
         host_id: HostId::new(host_id),
         working_directory,

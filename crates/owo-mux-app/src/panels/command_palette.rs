@@ -44,25 +44,31 @@ struct PrefixFilterChip {
     filter: PalettePrefixFilter,
 }
 
-/// Ordered prefix filter chips offered in the Command Palette header strip.
-const PREFIX_FILTER_CHIPS: [PrefixFilterChip; 4] = [
+/// Ordered prefix filter chips offered in the Command Palette Omni-Search header strip.
+const PREFIX_FILTER_CHIPS: [PrefixFilterChip; 5] = [
+    PrefixFilterChip {
+        id: "palette-filter-sessions",
+        prefix: "s: ",
+        label: "s: Sessions",
+        filter: PalettePrefixFilter::Sessions,
+    },
+    PrefixFilterChip {
+        id: "palette-filter-tickets",
+        prefix: "t: ",
+        label: "t: Tickets",
+        filter: PalettePrefixFilter::Tickets,
+    },
+    PrefixFilterChip {
+        id: "palette-filter-artifacts",
+        prefix: "a: ",
+        label: "a: Artifacts",
+        filter: PalettePrefixFilter::Artifacts,
+    },
     PrefixFilterChip {
         id: "palette-filter-commands",
         prefix: "> ",
         label: "> Commands",
         filter: PalettePrefixFilter::Commands,
-    },
-    PrefixFilterChip {
-        id: "palette-filter-sessions",
-        prefix: "@ ",
-        label: "@ Sessions",
-        filter: PalettePrefixFilter::Sessions,
-    },
-    PrefixFilterChip {
-        id: "palette-filter-tickets",
-        prefix: "# ",
-        label: "# Tickets",
-        filter: PalettePrefixFilter::Tickets,
     },
     PrefixFilterChip {
         id: "palette-filter-terminal-text",
@@ -578,7 +584,7 @@ pub(crate) fn render_command_palette(
                                     rgb(colors.text_primary)
                                 })
                                 .child(if query_is_empty {
-                                    "Search Commands, Sessions, Artifacts, Tickets, or terminal text…"
+                                    "Search s: Sessions, t: Tickets, a: Artifacts, > Commands, or type anything…"
                                         .to_string()
                                 } else {
                                     query_text
@@ -704,8 +710,14 @@ mod tests {
         let chip_labels: Vec<&str> = PREFIX_FILTER_CHIPS.iter().map(|chip| chip.label).collect();
         assert_eq!(
             chip_labels,
-            vec!["> Commands", "@ Sessions", "# Tickets", "$ Text"],
-            "header chips must match priority order and exclude `/ Files`"
+            vec![
+                "s: Sessions",
+                "t: Tickets",
+                "a: Artifacts",
+                "> Commands",
+                "$ Text",
+            ],
+            "header chips must match Omni-Search prefix order (s:, t:, a:, >, $) and exclude `/ Files`"
         );
 
         let items = vec![
@@ -796,15 +808,23 @@ mod tests {
         );
         assert!(footer_action_hint(state.ranked_results().get(2)).contains("Open Artifact"));
 
-        state.toggle_prefix_filter("@ ", PalettePrefixFilter::Sessions);
-        assert_eq!(state.input.query(), "@ audit");
+        state.toggle_prefix_filter("s: ", PalettePrefixFilter::Sessions);
+        assert_eq!(state.input.query(), "s: audit");
         assert_eq!(state.ranked_results().len(), 1);
         assert_eq!(
             state.ranked_results()[0].item.category,
             PaletteCategory::Session
         );
 
-        state.toggle_prefix_filter("@ ", PalettePrefixFilter::Sessions);
+        state.toggle_prefix_filter("a: ", PalettePrefixFilter::Artifacts);
+        assert_eq!(state.input.query(), "a: audit");
+        assert_eq!(state.ranked_results().len(), 1);
+        assert_eq!(
+            state.ranked_results()[0].item.category,
+            PaletteCategory::Artifact
+        );
+
+        state.toggle_prefix_filter("a: ", PalettePrefixFilter::Artifacts);
         assert_eq!(state.input.query(), "audit");
 
         let ticket_hint = footer_action_hint(Some(&owo_mux_core::RankedPaletteItem {

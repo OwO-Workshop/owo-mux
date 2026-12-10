@@ -19,7 +19,9 @@ use crate::ambient::{AmbientCategory, AmbientPreset};
 use crate::artifacts::{encode_url_path_segments, mime_type_for_path};
 use crate::control::{MAX_UNIX_SOCKET_PATH_BYTES, session_id_to_json};
 use crate::HostConnectionStatus;
-use crate::domain::{BuddySpecies, HostId, Session, SessionId, TicketId};
+use crate::domain::{
+    BuddySpecies, HostId, Session, SessionFolder, SessionId, TicketId, sanitize_folder_name,
+};
 use crate::error::CoreError;
 #[cfg(unix)]
 use crate::host_config::current_euid;
@@ -34,7 +36,8 @@ use crate::system_metrics::{
 };
 use crate::session_history::{
     SessionHistoryEntry, SessionTrackerItem, UnattachedPaneItem, format_history_entry_subtitle,
-    format_relative_closed_age, format_unattached_pane_subtitle, tracker_item_live_session_id,
+    format_relative_closed_age, format_unattached_pane_subtitle, sanitize_new_session_command,
+    tracker_item_live_session_id,
 };
 use crate::theme::{ThemeColors, format_hex_rgb_color};
 use crate::tickets::{
@@ -2927,6 +2930,28 @@ pub enum SessionTrackerWebViewAction {
         /// Validated workspace preset slug.
         slug: String,
     },
+    /// Creates a new Sidebar workspace folder from the Manage Panel.
+    CreateFolder {
+        /// Sanitized non-empty display name for the new folder.
+        name: String,
+    },
+    /// Deletes a Sidebar workspace folder (keeping its member Sessions at root).
+    DeleteFolder {
+        /// Stable identifier of the folder to delete.
+        folder_id: String,
+    },
+    /// Reorders a Sidebar workspace folder to `target_index` in display order.
+    ReorderFolder {
+        /// Stable identifier of the folder to move.
+        folder_id: String,
+        /// Zero-based destination index in `controller.folders()`.
+        target_index: usize,
+    },
+    /// Configures or clears the default shell/agent startup command for new Sessions.
+    SetNewSessionCommand {
+        /// Normalized command string, or `None` to reset to the default login shell.
+        command: Option<String>,
+    },
 }
 
 impl SessionTrackerWebViewAction {
@@ -3082,6 +3107,92 @@ impl SessionTrackerWebViewAction {
                 };
                 Ok(Self::SaveWorkspacePreset { slug, label })
             }
+            "create_folder" => {
+                let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload".into(),
+                    message: "session-tracker action `create_folder` requires object payload".into(),
+                })?;
+                let raw_name = obj
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload.name".into(),
+                        message: "session-tracker action `create_folder` requires string `payload.name`".into(),
+                    })?;
+                let name = sanitize_folder_name(raw_name);
+                if name.is_empty() {
+                    return Err(CoreError::InvalidConfig {
+                        key: "ipc.payload.name".into(),
+                        message: "session-tracker action `create_folder` requires non-empty `payload.name`".into(),
+                    });
+                }
+                Ok(Self::CreateFolder { name })
+            }
+            "delete_folder" => {
+                let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload".into(),
+                    message: "session-tracker action `delete_folder` requires object payload".into(),
+                })?;
+                let folder_id = obj
+                    .get("folder_id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload.folder_id".into(),
+                        message: "session-tracker action `delete_folder` requires non-empty `payload.folder_id`".into(),
+                    })?;
+                Ok(Self::DeleteFolder {
+                    folder_id: folder_id.to_string(),
+                })
+            }
+            "reorder_folder" => {
+                let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload".into(),
+                    message: "session-tracker action `reorder_folder` requires object payload".into(),
+                })?;
+                let folder_id = obj
+                    .get("folder_id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload.folder_id".into(),
+                        message: "session-tracker action `reorder_folder` requires non-empty `payload.folder_id`".into(),
+                    })?;
+                let raw_index = obj
+                    .get("target_index")
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload.target_index".into(),
+                        message: "session-tracker action `reorder_folder` requires integer `payload.target_index`".into(),
+                    })?;
+                let target_index = usize::try_from(raw_index).map_err(|_| CoreError::InvalidConfig {
+                    key: "ipc.payload.target_index".into(),
+                    message: "session-tracker action `reorder_folder` requires non-negative `payload.target_index`".into(),
+                })?;
+                Ok(Self::ReorderFolder {
+                    folder_id: folder_id.to_string(),
+                    target_index,
+                })
+            }
+            "set_new_session_command" => {
+                let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload".into(),
+                    message: "session-tracker action `set_new_session_command` requires object payload".into(),
+                })?;
+                let command = match obj.get("command") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(raw)) => sanitize_new_session_command(Some(raw)),
+                    Some(_) => {
+                        return Err(CoreError::InvalidConfig {
+                            key: "ipc.payload.command".into(),
+                            message: "session-tracker action `set_new_session_command` requires string or null `payload.command`".into(),
+                        });
+                    }
+                };
+                Ok(Self::SetNewSessionCommand { command })
+            }
             other => Err(CoreError::InvalidConfig {
                 key: "ipc.name".into(),
                 message: format!(
@@ -3104,6 +3215,8 @@ pub struct SessionTrackerSnapshotInput<'a> {
     pub active_session_id: Option<SessionId>,
     /// Folder ID -> human-readable folder name lookup for active Sessions.
     pub folder_names: &'a HashMap<String, String>,
+    /// Ordered Sidebar workspace folders managed in the Manage Panel.
+    pub folders: &'a [SessionFolder],
     /// Live unattached `tmux` panes discovered on remote Hosts.
     pub unattached_panes: &'a [UnattachedPaneItem],
     /// Closed historical Sessions from `session-history.json` (most-recent-first).
@@ -3112,6 +3225,8 @@ pub struct SessionTrackerSnapshotInput<'a> {
     pub live_sessions_by_pane: &'a HashMap<(HostId, String), SessionId>,
     /// Saved workspace presets from `~/.config/owo/workspaces/<slug>.toml`.
     pub workspaces: &'a [WorkspacePreset],
+    /// Optional default shell/agent startup command configured in the Manage Panel.
+    pub new_session_command: Option<&'a str>,
     /// Current Unix epoch timestamp in milliseconds for relative closed-age labels.
     pub now_epoch_ms: u64,
 }
@@ -3272,6 +3387,10 @@ pub fn build_session_tracker_webview_snapshot(
                 .or_else(|| entry.buddy_species.map(BuddySpecies::label))
                 .unwrap_or("History");
             let mut item = BTreeMap::new();
+            item.insert(
+                "session_id".into(),
+                JsonValue::String(entry.display_session_id()),
+            );
             item.insert("title".into(), JsonValue::String(entry.title.clone()));
             item.insert(
                 "host_id".into(),
@@ -3361,10 +3480,40 @@ pub fn build_session_tracker_webview_snapshot(
         })
         .collect();
 
+    let folders: Vec<JsonValue> = input
+        .folders
+        .iter()
+        .map(|folder| {
+            let member_count = input
+                .sessions
+                .iter()
+                .filter(|session| {
+                    !session.is_helper && session.folder_id.as_deref() == Some(folder.id.as_str())
+                })
+                .count();
+            let mut item = BTreeMap::new();
+            item.insert("id".into(), JsonValue::String(folder.id.clone()));
+            item.insert("name".into(), JsonValue::String(folder.name.clone()));
+            item.insert("collapsed".into(), JsonValue::Bool(folder.collapsed));
+            item.insert(
+                "session_count".into(),
+                JsonValue::Integer(i64::try_from(member_count).unwrap_or(i64::MAX)),
+            );
+            JsonValue::Object(item)
+        })
+        .collect();
+
     let mut root = BTreeMap::new();
     root.insert("surface".into(), MuxBuiltInSurface::SessionTracker.to_json());
     root.insert("theme".into(), JsonValue::String(input.theme.to_string()));
+    root.insert("folders".into(), JsonValue::Array(folders));
     root.insert("workspaces".into(), JsonValue::Array(workspaces));
+    root.insert(
+        "new_session_command".into(),
+        input
+            .new_session_command
+            .map_or(JsonValue::Null, |cmd| JsonValue::String(cmd.to_string())),
+    );
     root.insert("active_sessions".into(), JsonValue::Array(active_sessions));
     root.insert(
         "unattached_panes".into(),
@@ -4305,6 +4454,32 @@ button.danger:hover {
     cat.textContent = opts.badge;
     footer.appendChild(cat);
 
+    if (opts.onMoveUp) {
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.textContent = "↑";
+      upBtn.title = "Move up";
+      upBtn.disabled = Boolean(opts.disableMoveUp);
+      upBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        opts.onMoveUp();
+      });
+      actions.appendChild(upBtn);
+    }
+
+    if (opts.onMoveDown) {
+      const downBtn = document.createElement("button");
+      downBtn.type = "button";
+      downBtn.textContent = "↓";
+      downBtn.title = "Move down";
+      downBtn.disabled = Boolean(opts.disableMoveDown);
+      downBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        opts.onMoveDown();
+      });
+      actions.appendChild(downBtn);
+    }
+
     if (opts.onDelete) {
       const delBtn = document.createElement("button");
       delBtn.type = "button";
@@ -4766,8 +4941,8 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
     <div>
       <div class="eyebrow">Built-in Surface · owo-mux://session-tracker/</div>
       <div class="title-row">
-        <h1>Session Tracker</h1>
-        <span id="tracker-subtitle" class="subtitle">Active sessions, unattached panes, and closed history</span>
+        <h1>Manage</h1>
+        <span id="tracker-subtitle" class="subtitle">Workspaces, new session command, active sessions, and session history</span>
       </div>
     </div>
     <div class="top-actions">
@@ -4938,6 +5113,32 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
       actions.appendChild(copyBtn);
     }
 
+    if (opts.onMoveUp) {
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.textContent = "↑";
+      upBtn.title = "Move up";
+      upBtn.disabled = Boolean(opts.disableMoveUp);
+      upBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        opts.onMoveUp();
+      });
+      actions.appendChild(upBtn);
+    }
+
+    if (opts.onMoveDown) {
+      const downBtn = document.createElement("button");
+      downBtn.type = "button";
+      downBtn.textContent = "↓";
+      downBtn.title = "Move down";
+      downBtn.disabled = Boolean(opts.disableMoveDown);
+      downBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        opts.onMoveDown();
+      });
+      actions.appendChild(downBtn);
+    }
+
     if (opts.onDelete) {
       const delBtn = document.createElement("button");
       delBtn.type = "button";
@@ -4996,6 +5197,68 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
     return section;
   }
 
+  const folderForm = document.createElement("form");
+  folderForm.className = "workspace-form";
+  const folderFormLabel = document.createElement("span");
+  folderFormLabel.className = "workspace-form-label";
+  folderFormLabel.textContent = "Workspace Folder:";
+  const folderNameInput = document.createElement("input");
+  folderNameInput.className = "workspace-input";
+  folderNameInput.type = "text";
+  folderNameInput.placeholder = "New folder name (e.g. OwO-Workshop)";
+  folderNameInput.autocomplete = "off";
+  folderNameInput.setAttribute("aria-label", "Workspace folder name");
+  const folderAddBtn = document.createElement("button");
+  folderAddBtn.type = "submit";
+  folderAddBtn.className = "primary";
+  folderAddBtn.textContent = "Add Folder";
+  folderForm.appendChild(folderFormLabel);
+  folderForm.appendChild(folderNameInput);
+  folderForm.appendChild(folderAddBtn);
+  folderForm.addEventListener("submit", function(e) {
+    e.preventDefault();
+    const name = folderNameInput.value.trim();
+    if (!name) {
+      folderNameInput.focus();
+      return;
+    }
+    postAction("create_folder", { name: name });
+    folderNameInput.value = "";
+  });
+
+  const cmdForm = document.createElement("form");
+  cmdForm.className = "workspace-form";
+  const cmdFormLabel = document.createElement("span");
+  cmdFormLabel.className = "workspace-form-label";
+  cmdFormLabel.textContent = "New Session Command:";
+  const cmdInput = document.createElement("input");
+  cmdInput.id = "new-session-command-input";
+  cmdInput.className = "workspace-input";
+  cmdInput.type = "text";
+  cmdInput.placeholder = "Default shell / agent command (e.g. zsh, claude, codex)";
+  cmdInput.autocomplete = "off";
+  cmdInput.setAttribute("aria-label", "New session startup command");
+  const cmdSaveBtn = document.createElement("button");
+  cmdSaveBtn.type = "submit";
+  cmdSaveBtn.className = "primary";
+  cmdSaveBtn.textContent = "Save";
+  const cmdResetBtn = document.createElement("button");
+  cmdResetBtn.type = "button";
+  cmdResetBtn.textContent = "Reset";
+  cmdForm.appendChild(cmdFormLabel);
+  cmdForm.appendChild(cmdInput);
+  cmdForm.appendChild(cmdSaveBtn);
+  cmdForm.appendChild(cmdResetBtn);
+  cmdForm.addEventListener("submit", function(e) {
+    e.preventDefault();
+    const command = cmdInput.value.trim();
+    postAction("set_new_session_command", { command: command || null });
+  });
+  cmdResetBtn.addEventListener("click", function() {
+    cmdInput.value = "";
+    postAction("set_new_session_command", { command: null });
+  });
+
   const workspaceForm = document.createElement("form");
   workspaceForm.className = "workspace-form";
   const workspaceFormLabel = document.createElement("span");
@@ -5036,12 +5299,16 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
 
   function render() {
     if (!state) return;
+    const folders = Array.isArray(state.folders) ? state.folders : [];
     const workspaces = Array.isArray(state.workspaces) ? state.workspaces : [];
     const activeSessions = Array.isArray(state.active_sessions) ? state.active_sessions : [];
     const unattachedPanes = Array.isArray(state.unattached_panes) ? state.unattached_panes : [];
     const historyEntries = Array.isArray(state.history_entries) ? state.history_entries : [];
+    if (document.activeElement !== cmdInput) {
+      cmdInput.value = typeof state.new_session_command === "string" ? state.new_session_command : "";
+    }
     const counts = {
-      workspaces: workspaces.length,
+      workspaces: folders.length + workspaces.length,
       active: activeSessions.length,
       unattached: unattachedPanes.length,
       history: historyEntries.length
@@ -5053,9 +5320,14 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
       resetClearAllConfirm();
     }
     clearHistoryBtn.disabled = counts.history === 0;
-    footerCountsEl.textContent = counts.workspaces + " workspaces · " + counts.active + " active · " + counts.unattached + " unattached · " + counts.history + " history";
-    subtitleEl.textContent = counts.workspaces + " workspaces · " + counts.active + " active · " + counts.history + " saved";
+    footerCountsEl.textContent = folders.length + " folders · " + workspaces.length + " presets · " + counts.active + " active · " + counts.history + " history";
+    subtitleEl.textContent = counts.workspaces + " workspaces · " + counts.active + " active · " + counts.history + " history";
 
+    const filteredFolders = (activeTab === "all" || activeTab === "workspaces")
+      ? folders.filter(function(f) {
+          return matchesQuery([f.name, f.id]);
+        })
+      : [];
     const filteredWorkspaces = (activeTab === "all" || activeTab === "workspaces")
       ? workspaces.filter(function(w) {
           const hosts = Array.isArray(w.hosts) ? w.hosts.join(" ") : "";
@@ -5074,12 +5346,12 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
       : [];
     const filteredHistory = (activeTab === "all" || activeTab === "history")
       ? historyEntries.filter(function(h) {
-          return matchesQuery([h.title, h.host_id, h.working_directory, h.tmux_pane_id, h.linked_ticket_id, h.agent_session_id, h.badge, h.subtitle]);
+          return matchesQuery([h.title, h.session_id, h.host_id, h.working_directory, h.tmux_pane_id, h.linked_ticket_id, h.agent_session_id, h.badge, h.subtitle]);
         })
       : [];
 
     visibleActions = [];
-    const total = filteredWorkspaces.length + filteredActive.length + filteredUnattached.length + filteredHistory.length;
+    const total = filteredFolders.length + filteredWorkspaces.length + filteredActive.length + filteredUnattached.length + filteredHistory.length;
     if (total === 0) {
       selectedIndex = 0;
     } else if (selectedIndex >= total) {
@@ -5090,37 +5362,88 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
     let flatIdx = 0;
 
     if (activeTab === "all" || activeTab === "workspaces") {
-      const showWorkspacesSection = filteredWorkspaces.length > 0 || !searchQuery;
+      if (!searchQuery) {
+        const cmdSection = document.createElement("section");
+        cmdSection.className = "section";
+        const cmdHeader = document.createElement("div");
+        cmdHeader.className = "section-header";
+        cmdHeader.textContent = "New Session Command";
+        cmdSection.appendChild(cmdHeader);
+        cmdSection.appendChild(cmdForm);
+        sections.push(cmdSection);
+      }
+
+      const showWorkspacesSection = filteredFolders.length > 0 || filteredWorkspaces.length > 0 || !searchQuery;
       if (showWorkspacesSection) {
         const wsSection = document.createElement("section");
         wsSection.className = "section";
         const wsHeader = document.createElement("div");
         wsHeader.className = "section-header";
-        wsHeader.textContent = "Workspaces (" + filteredWorkspaces.length + ")";
+        wsHeader.textContent = "Workspaces (" + (filteredFolders.length + filteredWorkspaces.length) + ")";
         wsSection.appendChild(wsHeader);
+        wsSection.appendChild(folderForm);
         wsSection.appendChild(workspaceForm);
-        if (filteredWorkspaces.length > 0) {
-          const rows = filteredWorkspaces.map(function(w) {
-            const badges = [{ text: w.slug, cls: "session-id" }];
-            const count = Number(w.session_count || 0);
-            badges.push({ text: count + (count === 1 ? " session" : " sessions"), cls: "" });
-            if (w.include_count > 0) {
-              badges.push({ text: "+" + w.include_count + " included", cls: "" });
+        const rows = [];
+        for (let i = 0; i < filteredFolders.length; i++) {
+          const f = filteredFolders[i];
+          const folderIndex = folders.findIndex(function(item) { return item.id === f.id; });
+          const count = Number(f.session_count || 0);
+          const badges = [
+            { text: f.id, cls: "session-id" },
+            { text: count + (count === 1 ? " session" : " sessions"), cls: "" }
+          ];
+          const activate = function() {
+            if (folderIndex > 0) {
+              postAction("reorder_folder", { folder_id: f.id, target_index: folderIndex - 1 });
             }
-            const hosts = Array.isArray(w.hosts) && w.hosts.length > 0 ? w.hosts.join(", ") : "no sessions";
-            const activate = function() { postAction("launch_workspace_preset", { slug: w.slug }); };
-            visibleActions.push(activate);
-            return buildRow({
-              title: w.label || w.slug,
-              dotClass: "dot running",
-              badges: badges,
-              meta: hosts,
-              actionLabel: "Launch",
-              deleteLabel: "Delete",
-              onActivate: activate,
-              onDelete: function() { postAction("delete_workspace_preset", { slug: w.slug }); }
-            }, flatIdx++);
-          });
+          };
+          visibleActions.push(activate);
+          rows.push(buildRow({
+            title: f.name,
+            dotClass: "dot",
+            badges: badges,
+            meta: f.collapsed ? "Collapsed workspace folder" : "Expanded workspace folder",
+            actionLabel: "Folder",
+            deleteLabel: "Remove",
+            disableMoveUp: folderIndex <= 0,
+            disableMoveDown: folderIndex < 0 || folderIndex >= folders.length - 1,
+            onMoveUp: function() {
+              if (folderIndex > 0) {
+                postAction("reorder_folder", { folder_id: f.id, target_index: folderIndex - 1 });
+              }
+            },
+            onMoveDown: function() {
+              if (folderIndex >= 0 && folderIndex < folders.length - 1) {
+                postAction("reorder_folder", { folder_id: f.id, target_index: folderIndex + 1 });
+              }
+            },
+            onActivate: activate,
+            onDelete: function() { postAction("delete_folder", { folder_id: f.id }); }
+          }, flatIdx++));
+        }
+        for (let i = 0; i < filteredWorkspaces.length; i++) {
+          const w = filteredWorkspaces[i];
+          const badges = [{ text: w.slug, cls: "session-id" }];
+          const count = Number(w.session_count || 0);
+          badges.push({ text: count + (count === 1 ? " session" : " sessions"), cls: "" });
+          if (w.include_count > 0) {
+            badges.push({ text: "+" + w.include_count + " included", cls: "" });
+          }
+          const hosts = Array.isArray(w.hosts) && w.hosts.length > 0 ? w.hosts.join(", ") : "no sessions";
+          const activate = function() { postAction("launch_workspace_preset", { slug: w.slug }); };
+          visibleActions.push(activate);
+          rows.push(buildRow({
+            title: w.label || w.slug,
+            dotClass: "dot running",
+            badges: badges,
+            meta: hosts,
+            actionLabel: "Launch",
+            deleteLabel: "Delete",
+            onActivate: activate,
+            onDelete: function() { postAction("delete_workspace_preset", { slug: w.slug }); }
+          }, flatIdx++));
+        }
+        if (rows.length > 0) {
           const list = document.createElement("div");
           list.className = "rows";
           list.replaceChildren.apply(list, rows);
@@ -5188,7 +5511,8 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
           badges.push({ text: h.badge, cls: "" });
         }
         if (h.linked_ticket_id) badges.push({ text: h.linked_ticket_id, cls: "ticket" });
-        if (h.agent_session_id) badges.push({ text: h.agent_session_id, cls: "session-id", title: "Agent session ID: " + h.agent_session_id });
+        const displaySessionId = h.session_id || h.agent_session_id || null;
+        if (displaySessionId) badges.push({ text: displaySessionId, cls: "session-id", title: "Session ID: " + displaySessionId });
         if (h.closed_age) badges.push({ text: h.closed_age, cls: "" });
         const historyKey = { host_id: h.host_id, title: h.title, closed_at_ms: h.closed_at_ms };
         const activate = isLive
@@ -5201,12 +5525,12 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
           badges: badges,
           meta: h.subtitle,
           actionLabel: isLive ? "Focus" : "Reopen",
-          copySessionId: h.agent_session_id || null,
+          copySessionId: displaySessionId,
           onActivate: activate,
           onDelete: function() { postAction("delete_history", historyKey); }
         }, flatIdx++);
       });
-      sections.push(buildSection("Previous Sessions", rows));
+      sections.push(buildSection("Session History", rows));
     }
 
     if (sections.length === 0) {
@@ -5248,7 +5572,7 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
     render();
   });
   window.addEventListener("keydown", function(e) {
-    if (e.target === workspaceSlugInput || e.target === workspaceLabelInput) {
+    if (e.target === workspaceSlugInput || e.target === workspaceLabelInput || e.target === folderNameInput || e.target === cmdInput) {
       if (e.key === "Escape") {
         e.target.blur();
       }

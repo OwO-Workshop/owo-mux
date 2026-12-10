@@ -283,7 +283,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         "pal",
         "palette",
         "core pal rs",
-        "/ sidebar",
+        "s: repo",
+        "t: 102",
+        "a: audit",
+        "> nord",
         "zzzznomatch",
         "moiré",
     ];

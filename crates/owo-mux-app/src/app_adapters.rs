@@ -37,7 +37,7 @@ pub enum AppSessionBackend {
     #[cfg(any(test, feature = "sim-harness"))]
     Sim {
         /// Core in-memory `SessionBackend` double recording input and serving injected output.
-        backend: SimSessionBackend,
+        backend: Box<SimSessionBackend>,
         /// Synthetic per-Host connection status map surfaced to Settings, System Monitor, and `get_state`.
         remote_statuses: BTreeMap<HostId, RemoteConnectionStatus>,
     },
@@ -53,7 +53,7 @@ impl AppSessionBackend {
     #[cfg(any(test, feature = "sim-harness"))]
     pub fn sim(remote_statuses: BTreeMap<HostId, RemoteConnectionStatus>) -> Self {
         Self::Sim {
-            backend: SimSessionBackend::new(),
+            backend: Box::new(SimSessionBackend::new()),
             remote_statuses,
         }
     }
@@ -305,6 +305,14 @@ impl SessionBackend for AppSessionBackend {
             Self::Live(backend) => backend.refresh_metadata(),
             #[cfg(any(test, feature = "sim-harness"))]
             Self::Sim { backend, .. } => backend.refresh_metadata(),
+        }
+    }
+
+    fn mark_force_kill_on_close(&mut self, session_id: SessionId) {
+        match self {
+            Self::Live(backend) => backend.mark_force_kill_on_close(session_id),
+            #[cfg(any(test, feature = "sim-harness"))]
+            Self::Sim { backend, .. } => backend.mark_force_kill_on_close(session_id),
         }
     }
 
