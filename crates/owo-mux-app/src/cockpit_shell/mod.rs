@@ -1198,7 +1198,7 @@ impl CockpitShell {
         };
         let with_breathing = if self.window_is_active {
             let right_drawer_hidden = self.is_right_drawer_hidden();
-            let any_attention = self.any_session_needs_attention();
+            let any_attention = self.any_session_breathing();
             let sidebar_deadline = if right_drawer_hidden || any_attention {
                 self.sidebar_breathing_next_ms.or_else(|| {
                     sidebar_breathing_next_deadline_ms(now_ms, right_drawer_hidden, any_attention)
@@ -1395,7 +1395,7 @@ impl CockpitShell {
         }
 
         let breathing_active = self.window_is_active
-            && (self.is_right_drawer_hidden() || self.any_session_needs_attention());
+            && (self.is_right_drawer_hidden() || self.any_session_breathing());
         if breathing_active {
             if self
                 .sidebar_breathing_next_ms

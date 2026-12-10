@@ -745,17 +745,39 @@ pub(super) fn apply_session_switch_direction<S: SessionBackend, T: TerminalBacke
     }
 }
 
+/// Returns `true` when at least one live Session in `controller` displays a yellow or red breathing outline.
+pub(super) fn controller_any_session_needs_attention(controller: &CockpitController) -> bool {
+    let active_id = controller.active_session_id();
+    controller.sessions().iter().any(|session| {
+        let is_active = active_id == Some(session.id);
+        matches!(session.status, SessionStatus::Error)
+            || session.unread_attention
+            || (!is_active && matches!(session.status, SessionStatus::NeedsAttention))
+    })
+}
+
+/// Returns `true` when at least one live Session in `controller` has `SessionIndicator::Recording` active.
+pub(super) fn controller_any_session_recording(controller: &CockpitController) -> bool {
+    controller
+        .sessions()
+        .iter()
+        .any(|session| matches!(session.indicator, owo_mux_core::SessionIndicator::Recording))
+}
+
 impl CockpitShell {
     /// Returns `true` when at least one live Session displays a yellow (unfocused `NeedsAttention` / `unread_attention`) or red (`Error`) breathing outline.
     pub(super) fn any_session_needs_attention(&self) -> bool {
-        let controller = self.runtime.controller();
-        let active_id = controller.active_session_id();
-        controller.sessions().iter().any(|session| {
-            let is_active = active_id == Some(session.id);
-            matches!(session.status, SessionStatus::Error)
-                || session.unread_attention
-                || (!is_active && matches!(session.status, SessionStatus::NeedsAttention))
-        })
+        controller_any_session_needs_attention(self.runtime.controller())
+    }
+
+    /// Returns `true` when at least one live Session has `SessionIndicator::Recording` active (`0 Hz` idle when `false`).
+    pub(super) fn any_session_recording(&self) -> bool {
+        controller_any_session_recording(self.runtime.controller())
+    }
+
+    /// Returns `true` when at least one live Session requires the 20 Hz sidebar breathing timer (attention outline or recording indicator).
+    pub(super) fn any_session_breathing(&self) -> bool {
+        self.any_session_needs_attention() || self.any_session_recording()
     }
 
     /// Returns `true` when at least one adopted PTY Session tracks an external app OS `pid` (0 Hz check when `false`).
@@ -2889,5 +2911,54 @@ impl CockpitShell {
             self.restore_history_entry_metadata(session_id, &entry);
         }
         self.finish_session_spawn_with_optional_window(result, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod recording_indicator_tests {
+    use super::*;
+    use owo_mux_core::SessionIndicator;
+
+    #[test]
+    fn recording_indicator_gates_sidebar_breathing_timer_to_20hz_and_returns_to_0hz_idle()
+    -> Result<(), CoreError> {
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let s1 = controller.create_session(&HostId::new("local"), "main".into(), None)?;
+
+        assert!(!controller_any_session_recording(&controller));
+        assert_eq!(
+            sidebar_breathing_next_deadline_ms(
+                1_000,
+                false,
+                controller_any_session_needs_attention(&controller)
+                    || controller_any_session_recording(&controller)
+            ),
+            None
+        );
+
+        controller.set_session_indicator(s1, SessionIndicator::Recording)?;
+        assert!(controller_any_session_recording(&controller));
+        assert_eq!(
+            sidebar_breathing_next_deadline_ms(
+                1_000,
+                false,
+                controller_any_session_needs_attention(&controller)
+                    || controller_any_session_recording(&controller)
+            ),
+            Some(1_000 + crate::theme::BREATHING_FRAME_INTERVAL_MS)
+        );
+
+        controller.set_session_indicator(s1, SessionIndicator::None)?;
+        assert!(!controller_any_session_recording(&controller));
+        assert_eq!(
+            sidebar_breathing_next_deadline_ms(
+                1_050,
+                false,
+                controller_any_session_needs_attention(&controller)
+                    || controller_any_session_recording(&controller)
+            ),
+            None
+        );
+        Ok(())
     }
 }

@@ -9,7 +9,8 @@ use crate::artifact_discovery::{
 };
 use crate::controller::{CockpitController, ExternalAppReleaseOutcome};
 use crate::domain::{
-    ExternalAppTarget, Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus,
+    ExternalAppTarget, Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionIndicator,
+    SessionStatus,
     SessionTelemetry, Ticket, TicketId,
 };
 use crate::error::CoreError;
@@ -569,6 +570,18 @@ where
         status: SessionStatus,
         subtitle: Option<&str>,
     ) -> Result<(), CoreError> {
+        self.set_session_status_with_options(session_id, status, subtitle, None)
+    }
+
+    /// Explicitly sets a Session's live status, optional custom Sidebar subtitle, and optional
+    /// generic indicator (`None` leaves the existing indicator unchanged).
+    pub fn set_session_status_with_options(
+        &mut self,
+        session_id: SessionId,
+        status: SessionStatus,
+        subtitle: Option<&str>,
+        indicator: Option<SessionIndicator>,
+    ) -> Result<(), CoreError> {
         if let Some(raw_subtitle) = subtitle {
             self.controller
                 .set_session_subtitle(session_id, Some(raw_subtitle))?;
@@ -576,6 +589,10 @@ where
         let is_focused = self.is_session_effectively_focused(session_id);
         self.controller
             .set_session_status_with_focus(session_id, status, is_focused)?;
+        if let Some(next_indicator) = indicator {
+            self.controller
+                .set_session_indicator(session_id, next_indicator)?;
+        }
         Ok(())
     }
 

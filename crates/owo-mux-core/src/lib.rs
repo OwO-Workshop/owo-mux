@@ -188,7 +188,7 @@ pub use control::{
     parse_ambient_or_custom_arg, parse_ambient_preset_arg, parse_attention_color_spec,
     parse_control_watch_stage_request, parse_default_sidebar_mode_arg, parse_mcp_config,
     parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str,
-    parse_session_status, parse_sidebar_mode_arg, parse_terminal_font_size_f64,
+    parse_session_indicator, parse_session_status, parse_sidebar_mode_arg, parse_terminal_font_size_f64,
     parse_terminal_key_name, parse_terminal_settings_update_strict,
     parse_theme_or_custom_palette_arg, parse_ticket_filter, parse_ticket_state,
     parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64, plan_mux_settings_open,
@@ -231,7 +231,8 @@ pub use domain::{
     CONTEXT_USAGE_HIGH_THRESHOLD_PERCENT, CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT,
     ContextUsageLevel, ExternalAppTarget, Host, HostId, HostKind, KeepAliveState,
     MAX_EXTERNAL_APP_IDENTIFIER_CHARS, MAX_EXTERNAL_APP_SUBTITLE_CHARS, MAX_FOLDER_NAME_CHARS,
-    Panel, PanelId, PanelSlot, RightDrawerTab, Session, SessionFolder, SessionId, SessionStatus,
+    Panel, PanelId, PanelSlot, RightDrawerTab, Session, SessionFolder, SessionId, SessionIndicator,
+    SessionStatus,
     SessionTelemetry, Ticket, TicketId, TicketState, validate_external_app_bundle_id,
     validate_external_app_name, validate_external_app_subtitle, validate_external_app_window_key,
 };

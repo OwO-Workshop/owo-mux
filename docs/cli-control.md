@@ -192,6 +192,7 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
       "detected_agent": "shell",
       "has_custom_sprite": false,
       "host_id": "local",
+      "indicator": "none",
       "linked_ticket_id": null,
       "session_id": 1,
       "status": "running",
@@ -338,6 +339,7 @@ owo mux read [--session <id>]
 - `sessions close [<id>]` -> `{"active_session_id": 1 | null, "closed": true, "remaining_sessions": 1, "session_id": 2}` (defaults to active Session when `<id>` is omitted).
 - `send` -> `{"sent_bytes": 12, "session_id": 1}` (payload order: `--text`, then each `--key` in order, then `--enter`; max 64 KiB text, max 256 `--key` events; supported keys: `ctrl-<key>`, `alt-<key>`, `escape`/`esc`, `tab`, `shift-tab`/`backtab`, `enter`/`return`, `backspace`/`bs`, `space`, `up`, `down`, `left`, `right`, `home`, `end`, `page-up`, `page-down`, `insert`, `delete`, `f1`..`f12`).
 - `read` -> `{"cols": 100, "host_id": "local", "rows": 32, "session_id": 1, "status": "running", "text": "...", "title": "zsh", "working_directory": "..."}`
+- `set_session_status` (JSON-RPC / MCP `ctl/call` & `tools/call`) accepts `session_id`, `status` (`running`, `needs_attention`, `stopped`, `error`), optional `subtitle` (empty string clears), and optional `indicator` (`"none"` | `"recording"`; omitted or `null` leaves the existing indicator unchanged, unknown values return `invalid_params`). When `"indicator": "recording"` is set, the Sidebar renders a pulsing red corner dot and `get_session_status`, `list_sessions`, and `get_state` emit `"indicator": "recording"`.
 
 ### 4. Panels, Layout & Theme
 

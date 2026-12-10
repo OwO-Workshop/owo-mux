@@ -31,7 +31,7 @@ use crate::debug_perf::{DEBUG_MODE_REQUIRED_ERROR, run_debug_benchmark_suite};
 use crate::domain::{ArtifactTarget, Host};
 use crate::domain::{
     ExternalAppTarget, HostId, HostKind, Panel, PanelSlot, RightDrawerTab, Session, SessionId,
-    SessionStatus, Ticket, TicketId, TicketState, validate_external_app_subtitle,
+    SessionIndicator, SessionStatus, Ticket, TicketId, TicketState, validate_external_app_subtitle,
 };
 use crate::error::CoreError;
 use crate::ghostty_config::{
@@ -2183,7 +2183,7 @@ pub enum ControlCommand {
         /// Target Session ID to release.
         session_id: SessionId,
     },
-    /// Updates a Session's live status (`running|needs_attention|error|stopped`) and optional custom Sidebar subtitle.
+    /// Updates a Session's live status (`running|needs_attention|error|stopped`), optional custom Sidebar subtitle, and optional generic indicator (`none|recording`).
     SetSessionStatus {
         /// Target Session ID to update.
         session_id: SessionId,
@@ -2191,6 +2191,8 @@ pub enum ControlCommand {
         status: SessionStatus,
         /// Optional custom subtitle (`None` leaves existing subtitle unchanged; empty string clears it).
         subtitle: Option<String>,
+        /// Optional generic indicator (`None` leaves existing indicator unchanged).
+        indicator: Option<SessionIndicator>,
     },
     /// Returns the live center-stage global top-left screen rectangle and visibility snapshot for `session_id`.
     GetSessionStageRect {
@@ -3813,7 +3815,11 @@ impl ControlCommand {
                 Ok(Self::ReleaseExternalAppSession { session_id })
             }
             "set_session_status" => {
-                reject_unknown_keys(name, args, &["session_id", "status", "subtitle"])?;
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &["session_id", "status", "subtitle", "indicator"],
+                )?;
                 let session_id = require_session_id(name, args)?;
                 let raw_status = require_non_empty_string(name, args, "status")?;
                 let status = parse_session_status(&raw_status).map_err(|err| {
@@ -3840,10 +3846,21 @@ impl ControlCommand {
                         });
                     }
                 };
+                let indicator = match args.get("indicator") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(raw)) => Some(parse_session_indicator(raw)?),
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "field `indicator` must be a string".into(),
+                        });
+                    }
+                };
                 Ok(Self::SetSessionStatus {
                     session_id,
                     status,
                     subtitle,
+                    indicator,
                 })
             }
             "get_session_stage_rect" => {
@@ -4762,11 +4779,18 @@ impl ControlCommand {
                 session_id,
                 status,
                 subtitle,
+                indicator,
             } => {
                 map.insert("session_id".into(), session_id_to_json(*session_id));
                 map.insert("status".into(), JsonValue::String(status.as_str().into()));
                 if let Some(subtitle) = subtitle {
                     map.insert("subtitle".into(), JsonValue::String(subtitle.clone()));
+                }
+                if let Some(indicator) = indicator {
+                    map.insert(
+                        "indicator".into(),
+                        JsonValue::String(indicator.as_str().into()),
+                    );
                 }
             }
             Self::GetSessionStageRect { session_id } => {
@@ -5738,6 +5762,18 @@ pub fn parse_session_status(raw: &str) -> Result<SessionStatus, ControlError> {
             message: format!(
                 "unknown status `{raw}` (expected running, needs_attention, stopped, or error)"
             ),
+        }),
+    }
+}
+
+/// Parses a `set_session_status` indicator string (`none` or `recording`) (`RULE-027`).
+pub fn parse_session_indicator(raw: &str) -> Result<SessionIndicator, ControlError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(SessionIndicator::None),
+        "recording" => Ok(SessionIndicator::Recording),
+        _ => Err(ControlError::InvalidParams {
+            tool: "set_session_status".into(),
+            message: format!("unknown indicator `{raw}` (expected none or recording)"),
         }),
     }
 }
@@ -7383,6 +7419,10 @@ pub fn serialize_session_payload(
     obj.insert(
         "status".into(),
         JsonValue::String(session.status.as_str().into()),
+    );
+    obj.insert(
+        "indicator".into(),
+        JsonValue::String(session.indicator.as_str().into()),
     );
     obj.insert(
         "error_message".into(),
@@ -10694,7 +10734,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "set_session_status",
-            "Update a Session's live status (running, needs_attention, error, stopped) and optional custom Sidebar subtitle.",
+            "Update a Session's live status (running, needs_attention, error, stopped), optional custom Sidebar subtitle, and optional generic indicator (none, recording).",
             json_object_schema(
                 &[
                     (
@@ -10711,6 +10751,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "subtitle",
                         SchemaType::Scalar("string"),
                         "Optional custom subtitle shown under the Sidebar card (empty string clears)",
+                    ),
+                    (
+                        "indicator",
+                        SchemaType::Scalar("string"),
+                        "Optional Sidebar corner indicator: none or recording (omitted leaves unchanged)",
                     ),
                 ],
                 &["session_id", "status"],
@@ -13323,11 +13368,13 @@ impl ControlServer for SimControlServer {
                 session_id,
                 status,
                 subtitle,
+                indicator,
             } => {
-                self.runtime.set_session_status_with_subtitle(
+                self.runtime.set_session_status_with_options(
                     session_id,
                     status,
                     subtitle.as_deref(),
+                    indicator,
                 )?;
                 execute_get_session_status(self.runtime.controller(), &self.buddies, 0, session_id)
             }

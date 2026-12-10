@@ -1350,12 +1350,14 @@ impl CockpitShell {
                 session_id,
                 status,
                 subtitle,
+                indicator,
             } => {
                 self.runtime.set_timestamp_ms(self.elapsed_ms());
-                if let Err(err) = self.runtime.set_session_status_with_subtitle(
+                if let Err(err) = self.runtime.set_session_status_with_options(
                     session_id,
                     status,
                     subtitle.as_deref(),
+                    indicator,
                 ) {
                     return (Err(ControlError::Core(err)), false);
                 }

@@ -4,7 +4,8 @@ use crate::agent_detect::DetectedAgentKind;
 use crate::agents::is_valid_agent_id;
 use crate::domain::{
     Buddy, BuddyId, BuddySpecies, ExternalAppTarget, Host, HostId, KeepAliveState, Panel, PanelId,
-    PanelSlot, RightDrawerTab, Session, SessionFolder, SessionId, SessionStatus, SessionTelemetry,
+    PanelSlot, RightDrawerTab, Session, SessionFolder, SessionId, SessionIndicator, SessionStatus,
+    SessionTelemetry,
     Ticket, TicketId, TicketState, sanitize_folder_name, validate_external_app_subtitle,
 };
 use crate::error::CoreError;
@@ -617,6 +618,7 @@ impl CockpitController {
             host_id: host_id.clone(),
             working_directory,
             status: SessionStatus::Running,
+            indicator: SessionIndicator::None,
             error_message: None,
             buddy_id,
             linked_ticket_id: None,
@@ -785,6 +787,7 @@ impl CockpitController {
             host_id: host_id.clone(),
             working_directory: None,
             status: SessionStatus::Running,
+            indicator: SessionIndicator::None,
             error_message: None,
             buddy_id,
             linked_ticket_id: None,
@@ -1192,6 +1195,21 @@ impl CockpitController {
         }
         session.unread_attention =
             status == SessionStatus::NeedsAttention && !is_effectively_focused;
+        Ok(())
+    }
+
+    /// Updates a Session's generic Sidebar corner indicator (`None` or `Recording`).
+    pub fn set_session_indicator(
+        &mut self,
+        session_id: SessionId,
+        indicator: SessionIndicator,
+    ) -> Result<(), CoreError> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        session.indicator = indicator;
         Ok(())
     }
 

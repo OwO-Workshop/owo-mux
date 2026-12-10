@@ -9,8 +9,8 @@ use gpui::{
 };
 use owo_mux_core::{
     CockpitController, ContextUsageLevel, EcosystemStatusBadge, HostId, HostKind, PanelSlot,
-    Session, SessionId, SessionStatus, SidebarMenuItem, SidebarMenuTarget, SidebarMode,
-    ThemeColors, parse_hex_rgb_color,
+    Session, SessionId, SessionIndicator, SessionStatus, SidebarMenuItem, SidebarMenuTarget,
+    SidebarMode, ThemeColors, parse_hex_rgb_color,
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
@@ -1818,17 +1818,46 @@ fn render_session_corner_micro_badge(
         .into_any_element()
 }
 
+/// Computes the pulsing opacity (`0.35..=1.0`) for a Session's recording corner dot at `now_ms` (`RULE-024`).
+pub(super) fn recording_indicator_opacity(now_ms: u64) -> f32 {
+    let breath = theme::smooth_breathing_intensity(now_ms, theme::CMD_B_BREATH_PERIOD_MS);
+    0.35 + 0.65 * breath
+}
+
+/// Renders a pulsing red (`colors.status_error`) top-left corner `●` dot when `SessionIndicator::Recording` is active.
+fn render_recording_indicator_dot(
+    row_bg_hex: u32,
+    inset_px: f32,
+    now_ms: u64,
+    colors: ThemeColors,
+) -> AnyElement {
+    div()
+        .absolute()
+        .top(px(inset_px))
+        .left(px(inset_px))
+        .size(px(theme::SIDEBAR_BUDDY_STATUS_DOT_PX))
+        .rounded_full()
+        .bg(rgb(colors.status_error))
+        .border_1()
+        .border_color(rgb(row_bg_hex))
+        .opacity(recording_indicator_opacity(now_ms))
+        .into_any_element()
+}
+
 /// Renders an animated OwO Buddy sprite at exact 1:1 Retina pixel scale with a corner status dot,
-/// optional Treatment 07 top-right kind micro-badge, a distinct accent hover affordance + `"Click to change icon"` tooltip,
+/// optional Treatment 07 top-right kind micro-badge, optional pulsing red top-left recording dot,
+/// a distinct accent hover affordance + `"Click to change icon"` tooltip,
 /// and click handler opening or toggling the floating Buddy character picker.
 #[allow(clippy::too_many_arguments)]
 fn render_inline_buddy_sprite(
     session_id: SessionId,
     status: SessionStatus,
+    indicator: SessionIndicator,
     sprite_source: Option<ImageSource>,
     micro_badge: Option<SessionCornerMicroBadgeSpec>,
     row_bg_hex: u32,
     is_picker_target: bool,
+    now_ms: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
@@ -1884,6 +1913,11 @@ fn render_inline_buddy_sprite(
                 row_bg_hex,
                 SESSION_CORNER_MICRO_BADGE_EXPANDED_PX,
                 0.0,
+            ))
+        })
+        .when(indicator == SessionIndicator::Recording, |el| {
+            el.child(render_recording_indicator_dot(
+                row_bg_hex, 0.0, now_ms, colors,
             ))
         })
         .child(render_buddy_status_dot(
@@ -2582,6 +2616,14 @@ fn render_condensed_sidebar_panel(
                     SESSION_CORNER_MICRO_BADGE_CONDENSED_INSET_PX,
                 ))
             })
+            .when(session.indicator == SessionIndicator::Recording, |el| {
+                el.child(render_recording_indicator_dot(
+                    effective_bg,
+                    SESSION_CORNER_MICRO_BADGE_CONDENSED_INSET_PX,
+                    now_ms,
+                    colors,
+                ))
+            })
             .when(show_drop_before, |el| {
                 el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
             })
@@ -3214,19 +3256,22 @@ pub(crate) fn render_sidebar_panel(
             .filter(|buddy| buddy.session_id == session_id);
 
         let micro_badge = session_corner_micro_badge(session);
+        let is_recording = session.indicator == SessionIndicator::Recording;
         let leading_indicator = if let Some(buddy) = matching_buddy {
             let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
             render_inline_buddy_sprite(
                 session_id,
                 session.status,
+                session.indicator,
                 sprite_source,
                 micro_badge,
                 row_bg_hex,
                 active_picker_session_id == Some(session_id),
+                now_ms,
                 colors,
                 cx,
             )
-        } else if let Some(spec) = micro_badge {
+        } else if micro_badge.is_some() || is_recording {
             div()
                 .relative()
                 .flex_shrink_0()
@@ -3235,12 +3280,19 @@ pub(crate) fn render_sidebar_panel(
                 .items_center()
                 .justify_center()
                 .child(render_status_ring(session_id, session.status, colors))
-                .child(render_session_corner_micro_badge(
-                    spec,
-                    row_bg_hex,
-                    SESSION_CORNER_MICRO_BADGE_EXPANDED_PX,
-                    0.0,
-                ))
+                .when_some(micro_badge, |el, spec| {
+                    el.child(render_session_corner_micro_badge(
+                        spec,
+                        row_bg_hex,
+                        SESSION_CORNER_MICRO_BADGE_EXPANDED_PX,
+                        0.0,
+                    ))
+                })
+                .when(is_recording, |el| {
+                    el.child(render_recording_indicator_dot(
+                        row_bg_hex, 0.0, now_ms, colors,
+                    ))
+                })
                 .into_any_element()
         } else {
             render_status_ring(session_id, session.status, colors)
@@ -6020,6 +6072,7 @@ mod tests {
             host_id: HostId::new("local"),
             working_directory: None,
             status: SessionStatus::Running,
+            indicator: owo_mux_core::SessionIndicator::None,
             error_message: None,
             buddy_id: owo_mux_core::BuddyId::new(id),
             linked_ticket_id: None,
@@ -6197,6 +6250,49 @@ mod tests {
             sidebar_prod[condensed_idx..condensed_tile_end]
                 .contains("render_session_corner_micro_badge"),
             "Condensed sidebar session tile must render the Treatment 07 corner micro-badge"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recording_indicator_opacity_pulses_with_smooth_breathing_intensity() {
+        let trough = super::recording_indicator_opacity(0);
+        let peak = super::recording_indicator_opacity(crate::theme::CMD_B_BREATH_PERIOD_MS / 2);
+        assert!((trough - 0.35).abs() < 1e-5, "trough opacity was {trough}");
+        assert!((peak - 1.0).abs() < 1e-5, "peak opacity was {peak}");
+        for now_ms in (0..=crate::theme::CMD_B_BREATH_PERIOD_MS).step_by(50) {
+            let opacity = super::recording_indicator_opacity(now_ms);
+            assert!(
+                (0.35..=1.0).contains(&opacity) && opacity.is_finite(),
+                "recording opacity out of range at {now_ms}ms: {opacity}"
+            );
+        }
+    }
+
+    #[test]
+    fn recording_indicator_dot_anchors_top_left_in_expanded_and_condensed_without_collisions()
+    -> Result<(), owo_mux_core::CoreError> {
+        let sidebar_prod = include_str!("sidebar.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
+
+        let dot_fn_idx = sidebar_prod
+            .find("fn render_recording_indicator_dot(")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing render_recording_indicator_dot")
+            })?;
+        let dot_fn = &sidebar_prod[dot_fn_idx..(dot_fn_idx + 500).min(sidebar_prod.len())];
+        assert!(
+            dot_fn.contains(".top(px(")
+                && dot_fn.contains(".left(px(")
+                && dot_fn.contains("colors.status_error")
+                && dot_fn.contains("recording_indicator_opacity"),
+            "recording indicator dot must anchor top-left, use colors.status_error, and pulse via recording_indicator_opacity"
+        );
+        assert!(
+            sidebar_prod.matches("render_recording_indicator_dot(").count() >= 4,
+            "recording indicator dot must be defined and rendered in expanded (buddy + ring) and condensed modes"
         );
         Ok(())
     }

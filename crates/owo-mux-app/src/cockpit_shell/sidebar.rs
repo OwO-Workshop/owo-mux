@@ -93,7 +93,7 @@ pub(super) const fn cycle_panel_layout(
 /// Monotonic millisecond timestamp pinned in `sim_mode` so `⌘B` breathing outline renders at peak brightness (`1_200 ms`, half of `CMD_B_BREATH_PERIOD_MS`).
 pub(super) const SIM_BREATHING_NOW_MS: u64 = crate::theme::CMD_B_BREATH_PERIOD_MS / 2;
 
-/// Returns the next 20 Hz sidebar breathing deadline strictly while the Context Drawer is hidden or at least one Session needs attention (`0 Hz` otherwise, `RULE-024`).
+/// Returns the next 20 Hz sidebar breathing deadline strictly while the Context Drawer is hidden or at least one Session needs attention or is recording (`0 Hz` otherwise, `RULE-024`).
 pub(super) const fn sidebar_breathing_next_deadline_ms(
     now_ms: u64,
     right_drawer_hidden: bool,
@@ -1774,7 +1774,7 @@ impl CockpitShell {
         if !was_artifacts_visible && artifacts_visible {
             self.reconcile_active_session_artifacts(false, cx);
         }
-        if !right_drawer_hidden && !self.any_session_needs_attention() {
+        if !right_drawer_hidden && !self.any_session_breathing() {
             self.sidebar_breathing_next_ms = None;
         }
         self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
