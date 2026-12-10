@@ -10,6 +10,10 @@ default = []
 # Compile-time sim adapter gate (PROG-045): enabled only for tests, never shipped in binaries.
 sim = []
 
+[dependencies]
+owo-ctl = { path = "../../.owo-spec/crates/owo-ctl" }
+serde_json = "=1.0.157"
+
 [dev-dependencies]
 owo-mux-core = { path = ".", features = ["sim"] }
 

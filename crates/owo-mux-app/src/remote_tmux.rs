@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use owo_mux_core::{
     ActivePtyPidSnapshot, CoreError, EchoLatencyEstimator, EchoLatencySummary, HostId,
     LocalHostConfig, OSC_7501_CAPABILITY_RESPONSE, OWO_MUX_SESSION_ID_ENV, RemoteHostConfig,
-    SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent,
-    SessionProcessLiveness, SessionSpawnConfig, TerminalSize, TmuxCommandBlock, TmuxControlEvent,
-    TmuxControlParser, TmuxFlowController, TmuxPaneInfo, TmuxPaneModes, TmuxPassthroughUnwrapper,
+    SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness,
+    SessionSpawnConfig, TerminalSize, TmuxCommandBlock, TmuxControlEvent, TmuxControlParser,
+    TmuxFlowController, TmuxPaneInfo, TmuxPaneModes, TmuxPassthroughUnwrapper,
     build_remote_tmux_command, build_ssh_control_args, compute_redraw_bounce_size,
     default_control_socket_path_checked, encode_capture_pane, encode_detach_client,
     encode_kill_pane, encode_list_panes, encode_new_window, encode_new_window_with_env,
@@ -398,11 +398,23 @@ fn transport_connection_from_child(
                 let message = String::from_utf8_lossy(&captured);
                 let trimmed = message.trim();
                 if !trimmed.is_empty() {
-                    owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "remote_tmux", None, None, &format!("{thread_log_prefix} stderr: {trimmed}"));
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Error,
+                        "remote_tmux",
+                        None,
+                        None,
+                        &format!("{thread_log_prefix} stderr: {trimmed}"),
+                    );
                 }
             })
         {
-            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "remote_tmux", None, None, &format!("{log_prefix} failed to spawn stderr drain thread: {err}"));
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Error,
+                "remote_tmux",
+                None,
+                None,
+                &format!("{log_prefix} failed to spawn stderr drain thread: {err}"),
+            );
         }
     }
 
@@ -1452,8 +1464,16 @@ impl RemoteTmuxSessionBackend {
         if let Some(handle) = self.worker_handle.take()
             && handle.join().is_err()
         {
-            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "remote_tmux", None, None, &format!("owo-mux tmux worker ({}) panicked on shutdown",
-                self.host_id));
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Error,
+                "remote_tmux",
+                None,
+                None,
+                &format!(
+                    "owo-mux tmux worker ({}) panicked on shutdown",
+                    self.host_id
+                ),
+            );
         }
     }
 
@@ -1847,8 +1867,16 @@ impl SessionBackend for RemoteTmuxSessionBackend {
             "refresh remote tmux metadata",
             WorkerCommand::RefreshMetadata,
         ) {
-            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "remote_tmux", None, None, &format!("owo-mux remote tmux ({}) metadata refresh enqueue failed: {err}",
-                self.host_id));
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Error,
+                "remote_tmux",
+                None,
+                None,
+                &format!(
+                    "owo-mux remote tmux ({}) metadata refresh enqueue failed: {err}",
+                    self.host_id
+                ),
+            );
         }
     }
 
@@ -2350,14 +2378,15 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         let was_spawning = !self.spawning.is_empty();
         let mut remaining = deferred_spawns.into_iter();
         while let Some(deferred) = remaining.next() {
-            let closed_while_connecting = self.spawning.get(&deferred.session_id).is_some_and(
-                |pending| {
-                    pending
-                        .deferred
-                        .iter()
-                        .any(|cmd| matches!(cmd, WorkerCommand::CloseSession { .. }))
-                },
-            );
+            let closed_while_connecting =
+                self.spawning
+                    .get(&deferred.session_id)
+                    .is_some_and(|pending| {
+                        pending
+                            .deferred
+                            .iter()
+                            .any(|cmd| matches!(cmd, WorkerCommand::CloseSession { .. }))
+                    });
             if closed_while_connecting {
                 self.spawning.remove(&deferred.session_id);
                 continue;
@@ -2707,8 +2736,16 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             {
                 pending.deferred.push(command);
             } else {
-                owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "remote_tmux", None, None, &format!("owo-mux remote tmux ({}) dropped a command for a Session still spawning",
-                    self.host_config.id));
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Warn,
+                    "remote_tmux",
+                    None,
+                    None,
+                    &format!(
+                        "owo-mux remote tmux ({}) dropped a command for a Session still spawning",
+                        self.host_config.id
+                    ),
+                );
             }
             return;
         }
@@ -2716,8 +2753,16 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             WorkerCommand::SpawnSession { config, output_tx } => {
                 let session_id = config.session_id;
                 if self.sessions_by_id.contains_key(&session_id) {
-                    owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "remote_tmux", None, None, &format!("owo-mux remote tmux ({}) ignored a duplicate spawn of a bound Session",
-                        self.host_config.id));
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Error,
+                        "remote_tmux",
+                        None,
+                        None,
+                        &format!(
+                            "owo-mux remote tmux ({}) ignored a duplicate spawn of a bound Session",
+                            self.host_config.id
+                        ),
+                    );
                     return;
                 }
                 let working_dir = config
@@ -3217,6 +3262,58 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     }
 
     fn handle_wire_event(&mut self, event: TmuxControlEvent) {
+        if owo_mux_core::is_log_level_enabled(owo_mux_core::LogLevel::Debug)
+            && !matches!(
+                event,
+                TmuxControlEvent::Output { .. } | TmuxControlEvent::ExtendedOutput { .. }
+            )
+        {
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                "host_id".into(),
+                serde_json::Value::String(self.host_config.id.as_str().to_owned()),
+            );
+            let kind = match &event {
+                TmuxControlEvent::CommandResponse(block) => {
+                    fields.insert(
+                        "command_number".into(),
+                        serde_json::Value::from(block.command_number),
+                    );
+                    fields.insert("is_error".into(), serde_json::Value::Bool(block.is_error));
+                    "command_response"
+                }
+                TmuxControlEvent::Pause { pane_id } => {
+                    fields.insert("pane_id".into(), serde_json::Value::String(pane_id.clone()));
+                    "pause"
+                }
+                TmuxControlEvent::Continue { pane_id } => {
+                    fields.insert("pane_id".into(), serde_json::Value::String(pane_id.clone()));
+                    "continue"
+                }
+                TmuxControlEvent::WindowAdd { .. } => "window_add",
+                TmuxControlEvent::WindowClose { .. } => "window_close",
+                TmuxControlEvent::WindowRenamed { .. } => "window_renamed",
+                TmuxControlEvent::LayoutChange(_) => "layout_change",
+                TmuxControlEvent::SessionsChanged => "sessions_changed",
+                TmuxControlEvent::SessionChanged { .. } => "session_changed",
+                TmuxControlEvent::SessionRenamed { .. } => "session_renamed",
+                TmuxControlEvent::Exit { .. } => "exit",
+                TmuxControlEvent::ControlModeEntered => "control_mode_entered",
+                TmuxControlEvent::ControlModeExited => "control_mode_exited",
+                TmuxControlEvent::Other { .. } => "other",
+                TmuxControlEvent::Output { .. } | TmuxControlEvent::ExtendedOutput { .. } => {
+                    "output"
+                }
+            };
+            fields.insert("event_kind".into(), serde_json::Value::String(kind.into()));
+            owo_mux_core::log_structured(
+                owo_mux_core::LogLevel::Debug,
+                "mux::tmux",
+                "tmux.ipc_event",
+                None,
+                fields,
+            );
+        }
         match event {
             TmuxControlEvent::Output { .. } | TmuxControlEvent::ExtendedOutput { .. } => {}
             TmuxControlEvent::CommandResponse(block) => {
@@ -3234,7 +3331,8 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                             Some((session_id, bound)) => {
                                 queue_pane_resync(conn, bound, session_id, true)
                             }
-                            None => conn.write_command(&recovery.capture_command, PendingCommand::Ignore),
+                            None => conn
+                                .write_command(&recovery.capture_command, PendingCommand::Ignore),
                         };
                         capture_step
                             .and_then(|()| {
@@ -3289,9 +3387,17 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         match pending {
             Some(PendingCommand::ListPanes) => {
                 if block.is_error {
-                    owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "remote_tmux", None, None, &format!("owo-mux remote tmux ({}) list-panes error: {}",
-                        self.host_config.id,
-                        block.lines.join(" ")));
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Error,
+                        "remote_tmux",
+                        None,
+                        None,
+                        &format!(
+                            "owo-mux remote tmux ({}) list-panes error: {}",
+                            self.host_config.id,
+                            block.lines.join(" ")
+                        ),
+                    );
                     self.flush_pending_liveness_refresh();
                     return;
                 }
@@ -3304,8 +3410,16 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     match parse_pane_row(line) {
                         Ok(pane) => panes.push(pane),
                         Err(err) => {
-                            owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "remote_tmux", None, None, &format!("owo-mux remote tmux ({}) skipping malformed pane row: {err}",
-                                self.host_config.id));
+                            owo_mux_core::log_event(
+                                owo_mux_core::LogLevel::Error,
+                                "remote_tmux",
+                                None,
+                                None,
+                                &format!(
+                                    "owo-mux remote tmux ({}) skipping malformed pane row: {err}",
+                                    self.host_config.id
+                                ),
+                            );
                         }
                     }
                 }
@@ -3318,10 +3432,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     bound.pending_resync_modes = if block.is_error {
                         None
                     } else {
-                        block
-                            .lines
-                            .first()
-                            .and_then(|line| parse_pane_modes(line))
+                        block.lines.first().and_then(|line| parse_pane_modes(line))
                     };
                 }
             }
@@ -3361,12 +3472,20 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     .map(|pending| pending.deferred)
                     .unwrap_or_default();
                 if block.is_error {
-                    owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "remote_tmux", None, None, &format!("owo-mux remote tmux ({}) SpawnWindow error: session_id={} command_number={} is_error={} lines={:?}",
-                        self.host_config.id,
-                        session_id.raw(),
-                        block.command_number,
-                        block.is_error,
-                        block.lines));
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Error,
+                        "remote_tmux",
+                        None,
+                        None,
+                        &format!(
+                            "owo-mux remote tmux ({}) SpawnWindow error: session_id={} command_number={} is_error={} lines={:?}",
+                            self.host_config.id,
+                            session_id.raw(),
+                            block.command_number,
+                            block.is_error,
+                            block.lines
+                        ),
+                    );
                     self.fail_spawn(
                         session_id,
                         &CoreError::backend("tmux new-window", block.lines.join("\n")),
@@ -3404,12 +3523,20 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         }
                     }
                     Ok(_) => {
-                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "remote_tmux", None, None, &format!("owo-mux remote tmux ({}) SpawnWindow empty metadata: session_id={} command_number={} is_error={} lines={:?}",
-                            self.host_config.id,
-                            session_id.raw(),
-                            block.command_number,
-                            block.is_error,
-                            block.lines));
+                        owo_mux_core::log_event(
+                            owo_mux_core::LogLevel::Error,
+                            "remote_tmux",
+                            None,
+                            None,
+                            &format!(
+                                "owo-mux remote tmux ({}) SpawnWindow empty metadata: session_id={} command_number={} is_error={} lines={:?}",
+                                self.host_config.id,
+                                session_id.raw(),
+                                block.command_number,
+                                block.is_error,
+                                block.lines
+                            ),
+                        );
                         self.fail_spawn(
                             session_id,
                             &CoreError::backend(
@@ -3419,12 +3546,20 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         );
                     }
                     Err(err) => {
-                        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "remote_tmux", None, None, &format!("owo-mux remote tmux ({}) SpawnWindow parse error: session_id={} command_number={} is_error={} lines={:?} err={err}",
-                            self.host_config.id,
-                            session_id.raw(),
-                            block.command_number,
-                            block.is_error,
-                            block.lines));
+                        owo_mux_core::log_event(
+                            owo_mux_core::LogLevel::Error,
+                            "remote_tmux",
+                            None,
+                            None,
+                            &format!(
+                                "owo-mux remote tmux ({}) SpawnWindow parse error: session_id={} command_number={} is_error={} lines={:?} err={err}",
+                                self.host_config.id,
+                                session_id.raw(),
+                                block.command_number,
+                                block.is_error,
+                                block.lines
+                            ),
+                        );
                         self.fail_spawn(session_id, &CoreError::from(err));
                     }
                 }
@@ -4001,9 +4136,17 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             Some(self.host_config.id.as_str()),
             &err_message,
         );
-        owo_mux_core::log_event(owo_mux_core::LogLevel::Error, "remote_tmux", None, None, &format!("owo-mux remote tmux ({}) fail_spawn: session_id={} err={err}",
-            self.host_config.id,
-            session_id.raw()));
+        owo_mux_core::log_event(
+            owo_mux_core::LogLevel::Error,
+            "remote_tmux",
+            None,
+            None,
+            &format!(
+                "owo-mux remote tmux ({}) fail_spawn: session_id={} err={err}",
+                self.host_config.id,
+                session_id.raw()
+            ),
+        );
         self.spawning.remove(&session_id);
         let was_open = match self.known_sessions.lock() {
             Ok(mut sessions) => sessions.remove(&session_id),
@@ -4085,10 +4228,11 @@ fn queue_pane_resync(
     conn.write_raw(&combined)?;
     conn.pending_commands
         .push_back(PendingCommand::PaneModes { session_id });
-    conn.pending_commands.push_back(PendingCommand::CapturePane {
-        session_id,
-        clear_first,
-    });
+    conn.pending_commands
+        .push_back(PendingCommand::CapturePane {
+            session_id,
+            clear_first,
+        });
     bound.passthrough.clear();
     bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
     Ok(())
@@ -4192,7 +4336,15 @@ impl LocalSessionBackend {
         match tmux_result {
             Ok(backend) => Self::Tmux(backend),
             Err(err) => {
-                owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "remote_tmux", None, None, &format!("owo-mux persistent local tmux unavailable ({err}); falling back to ephemeral local PTY"));
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Warn,
+                    "remote_tmux",
+                    None,
+                    None,
+                    &format!(
+                        "owo-mux persistent local tmux unavailable ({err}); falling back to ephemeral local PTY"
+                    ),
+                );
                 Self::Pty(LocalPtySessionBackend::with_wakeup_and_scrub_env(
                     wakeup_signal,
                     scrubbed_env_vars,
@@ -6074,7 +6226,9 @@ mod tests {
         assert!(recv_unit_cmd(&client_in_rx)?.starts_with("refresh-client -f pause-after="));
         assert!(recv_unit_cmd(&client_in_rx)?.starts_with("list-panes -s -F "));
         assert!(
-            client_in_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            client_in_rx
+                .recv_timeout(Duration::from_millis(60))
+                .is_err(),
             "new-window must stay deferred until handshake confirmation"
         );
 
@@ -6166,7 +6320,9 @@ mod tests {
         assert!(recv_unit_cmd(&client_in_rx)?.starts_with("refresh-client -f pause-after="));
         assert!(recv_unit_cmd(&client_in_rx)?.starts_with("list-panes -s -F "));
         assert!(
-            client_in_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            client_in_rx
+                .recv_timeout(Duration::from_millis(60))
+                .is_err(),
             "new-window must stay deferred until handshake confirmation"
         );
 
@@ -6259,7 +6415,9 @@ mod tests {
         assert!(recv_unit_cmd(&client_in_rx2)?.starts_with("refresh-client -f pause-after="));
         assert!(recv_unit_cmd(&client_in_rx2)?.starts_with("list-panes -s -F "));
         assert!(
-            client_in_rx2.recv_timeout(Duration::from_millis(60)).is_err(),
+            client_in_rx2
+                .recv_timeout(Duration::from_millis(60))
+                .is_err(),
             "new-window must stay deferred until handshake confirmation"
         );
 

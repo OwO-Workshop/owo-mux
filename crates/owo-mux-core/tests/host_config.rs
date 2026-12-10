@@ -777,7 +777,10 @@ fn config_loader_reads_canonical_owo_mux_toml_only() -> Result<(), Box<dyn std::
     let primary_cfg = OwoMuxConfig::load_from_path(&primary)?;
     assert_eq!(primary_cfg.hosts.len(), 1);
     assert_eq!(primary_cfg.hosts[0].id, HostId::new("newbox"));
-    assert_eq!(McpConfig::load_from_path(&primary)?.allow_orchestrate, Some(true));
+    assert_eq!(
+        McpConfig::load_from_path(&primary)?.allow_orchestrate,
+        Some(true)
+    );
 
     if let Some(default_path) = OwoMuxConfig::default_path() {
         assert!(default_path.ends_with("mux.toml"));
@@ -807,7 +810,10 @@ fn host_mutations_preserve_existing_sections_in_canonical_config()
     assert_eq!(updated.hosts.len(), 2);
     assert_eq!(updated.hosts[0].id, HostId::new("alpha"));
     assert_eq!(updated.hosts[1].id, HostId::new("beta"));
-    assert_eq!(McpConfig::load_from_path(&primary)?.allow_orchestrate, Some(true));
+    assert_eq!(
+        McpConfig::load_from_path(&primary)?.allow_orchestrate,
+        Some(true)
+    );
     assert_eq!(
         parse_tickets_config(&fs::read_to_string(&primary)?)?
             .watched_repos
@@ -1388,5 +1394,70 @@ fn mux_toml_enforces_0600_file_0700_dir_and_tightens_legacy_0644_on_load_and_sav
     assert_eq!(after_remove.matches("schema_version").count(), 1);
     assert_eq!(OwoMuxConfig::load_from_path(&cfg_path)?.hosts.len(), 1);
 
+    Ok(())
+}
+
+#[test]
+fn parse_shared_logging_config_toml_handles_tables_dotted_keys_and_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let parsed = owo_mux_core::parse_shared_logging_config_toml(
+        r#"
+schema_version = 1
+
+[theme]
+preset = "owo-brass"
+
+[logging]
+level = "warn"
+max_file_mb = 25
+max_rotated_files = 8
+
+[logging.services]
+owod = "info"
+mux = "trace"
+"#,
+    )?;
+    assert_eq!(parsed.level, owo_mux_core::LogLevel::Warn);
+    assert_eq!(parsed.mux_level, Some(owo_mux_core::LogLevel::Trace));
+    assert_eq!(parsed.effective_mux_level(), owo_mux_core::LogLevel::Trace);
+    assert_eq!(parsed.max_file_mb, Some(25));
+    assert_eq!(parsed.max_rotated_files, Some(8));
+
+    let dotted = owo_mux_core::parse_shared_logging_config_toml(
+        r#"
+logging.level = "debug"
+logging.services.mux = "error"
+"#,
+    )?;
+    assert_eq!(dotted.level, owo_mux_core::LogLevel::Debug);
+    assert_eq!(dotted.effective_mux_level(), owo_mux_core::LogLevel::Error);
+
+    let fallback = owo_mux_core::parse_shared_logging_config_toml("[logging]\nlevel = \"warn\"\n")?;
+    assert_eq!(fallback.effective_mux_level(), owo_mux_core::LogLevel::Warn);
+
+    assert!(
+        owo_mux_core::parse_shared_logging_config_toml("[logging]\nlevel = \"noisy\"\n").is_err()
+    );
+    assert!(
+        owo_mux_core::parse_shared_logging_config_toml("[logging]\nmax_file_mb = 0\n").is_err()
+    );
+    assert!(
+        owo_mux_core::parse_shared_logging_config_toml("[logging]\nmax_rotated_files = 99\n")
+            .is_err()
+    );
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("level".into(), serde_json::Value::String("warn".into()));
+    assert_eq!(
+        owo_mux_core::resolve_logging_level_from_state_payload(&payload),
+        Some(owo_mux_core::LogLevel::Warn)
+    );
+    let mut services = serde_json::Map::new();
+    services.insert("mux".into(), serde_json::Value::String("debug".into()));
+    payload.insert("services".into(), serde_json::Value::Object(services));
+    assert_eq!(
+        owo_mux_core::resolve_logging_level_from_state_payload(&payload),
+        Some(owo_mux_core::LogLevel::Debug)
+    );
     Ok(())
 }

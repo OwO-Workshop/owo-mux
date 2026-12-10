@@ -768,6 +768,248 @@ pub fn load_theme_preset_from_config_dir(
     }
 }
 
+/// Parsed `[logging]` configuration from `~/.config/owo/owo.toml` (`policies/logging.md` §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwoLoggingConfig {
+    /// Global default log level (`logging.level`; defaults to `LogLevel::Info`).
+    pub level: crate::LogLevel,
+    /// Optional per-service override for `mux` (`logging.services.mux`).
+    pub mux_level: Option<crate::LogLevel>,
+    /// Optional max active file size in MiB (`1..=256`, default `10`).
+    pub max_file_mb: Option<u64>,
+    /// Optional retained rotated file count (`1..=32`, default `5`).
+    pub max_rotated_files: Option<usize>,
+}
+
+impl Default for OwoLoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: crate::LogLevel::Info,
+            mux_level: None,
+            max_file_mb: None,
+            max_rotated_files: None,
+        }
+    }
+}
+
+impl OwoLoggingConfig {
+    /// Returns the configured level for `mux` (`logging.services.mux` -> `logging.level` -> `info`).
+    ///
+    /// `OWO_LOG` environment precedence is enforced automatically by `OwoLogger::effective_level()`.
+    #[must_use]
+    pub const fn effective_mux_level(&self) -> crate::LogLevel {
+        match self.mux_level {
+            Some(level) => level,
+            None => self.level,
+        }
+    }
+}
+
+fn parse_logging_level_value(
+    raw_value: &str,
+    line_num: usize,
+    field: &'static str,
+) -> Result<crate::LogLevel, HostConfigError> {
+    let raw = parse_toml_string(raw_value, line_num)?;
+    crate::parse_log_level(&raw).ok_or_else(|| HostConfigError::InvalidField {
+        host_id: "logging".into(),
+        field,
+        reason: format!("invalid log level `{raw}`"),
+    })
+}
+
+fn parse_logging_u64_value(
+    raw_value: &str,
+    field: &'static str,
+    min: u64,
+    max: u64,
+) -> Result<u64, HostConfigError> {
+    let cleaned: String = raw_value.trim().chars().filter(|ch| *ch != '_').collect();
+    let parsed = cleaned
+        .parse::<u64>()
+        .map_err(|_| HostConfigError::InvalidField {
+            host_id: "logging".into(),
+            field,
+            reason: format!("expected integer in {min}..={max}"),
+        })?;
+    if !(min..=max).contains(&parsed) {
+        return Err(HostConfigError::InvalidField {
+            host_id: "logging".into(),
+            field,
+            reason: format!("value {parsed} outside allowed range {min}..={max}"),
+        });
+    }
+    Ok(parsed)
+}
+
+/// Extracts and validates `[logging]` and `[logging.services]` from `owo.toml` (`policies/logging.md` §2).
+///
+/// Ignores all sibling tables and unknown keys for forward compatibility.
+pub fn parse_shared_logging_config_toml(source: &str) -> Result<OwoLoggingConfig, HostConfigError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Root,
+        Logging,
+        LoggingServices,
+        Other,
+    }
+
+    let mut section = Section::Root;
+    let mut multiline = MultilineQuote::None;
+    let mut config = OwoLoggingConfig::default();
+
+    for (index, raw_line) in source.lines().enumerate() {
+        let line_num = index + 1;
+        if multiline != MultilineQuote::None {
+            multiline = advance_multiline_quote_state(raw_line, multiline);
+            continue;
+        }
+        let next_multiline = advance_multiline_quote_state(raw_line, MultilineQuote::None);
+        let stripped = strip_toml_comment(raw_line).trim();
+        if stripped.is_empty() {
+            multiline = next_multiline;
+            continue;
+        }
+        if stripped.starts_with("[[") && stripped.ends_with("]]") {
+            section = Section::Other;
+            multiline = next_multiline;
+            continue;
+        }
+        if let Some(inner) = stripped
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        {
+            let parts: Vec<&str> = inner
+                .split('.')
+                .map(|part| part.trim().trim_matches('"').trim_matches('\''))
+                .collect();
+            section = match parts.as_slice() {
+                ["logging"] => Section::Logging,
+                ["logging", "services"] => Section::LoggingServices,
+                _ => Section::Other,
+            };
+            multiline = next_multiline;
+            continue;
+        }
+
+        if section != Section::Other
+            && let Ok((key, value)) = parse_key_value(stripped, line_num)
+        {
+            let parts: Vec<&str> = key
+                .split('.')
+                .map(|part| part.trim().trim_matches('"').trim_matches('\''))
+                .collect();
+            match (section, parts.as_slice()) {
+                (Section::Logging, ["level"]) | (Section::Root, ["logging", "level"]) => {
+                    config.level = parse_logging_level_value(value, line_num, "level")?;
+                }
+                (Section::Logging, ["max_file_mb"])
+                | (Section::Root, ["logging", "max_file_mb"]) => {
+                    config.max_file_mb = Some(parse_logging_u64_value(
+                        value,
+                        "max_file_mb",
+                        owo_ctl::MIN_MAX_FILE_MB,
+                        owo_ctl::MAX_MAX_FILE_MB,
+                    )?);
+                }
+                (Section::Logging, ["max_rotated_files"])
+                | (Section::Root, ["logging", "max_rotated_files"]) => {
+                    let count = parse_logging_u64_value(
+                        value,
+                        "max_rotated_files",
+                        owo_ctl::MIN_MAX_ROTATED_FILES as u64,
+                        owo_ctl::MAX_MAX_ROTATED_FILES as u64,
+                    )?;
+                    config.max_rotated_files = Some(count as usize);
+                }
+                (Section::LoggingServices, ["mux"])
+                | (Section::Logging, ["services", "mux"])
+                | (Section::Root, ["logging", "services", "mux"]) => {
+                    config.mux_level =
+                        Some(parse_logging_level_value(value, line_num, "services.mux")?);
+                }
+                _ => {}
+            }
+        }
+        multiline = next_multiline;
+    }
+
+    Ok(config)
+}
+
+/// Reads and parses `[logging]` from `path` with non-symlink `O_NOFOLLOW` and `MAX_OWO_SHARED_CONFIG_BYTES` bounds.
+pub fn load_shared_logging_config_from_path(
+    path: &Path,
+) -> Result<OwoLoggingConfig, HostConfigError> {
+    let Some(content) = read_regular_config_file_bounded(path, MAX_OWO_SHARED_CONFIG_BYTES)? else {
+        return Ok(OwoLoggingConfig::default());
+    };
+    parse_shared_logging_config_toml(&content)
+}
+
+/// Loads `[logging]` from `config_dir/owo.toml` with graceful fallback to defaults on missing or invalid config.
+#[must_use]
+pub fn load_shared_logging_config_from_config_dir(
+    config_dir: &Path,
+) -> (OwoLoggingConfig, Option<HostConfigError>) {
+    if !config_dir.is_absolute() {
+        return (
+            OwoLoggingConfig::default(),
+            Some(HostConfigError::Io {
+                path: config_dir.display().to_string(),
+                message: "config directory must be an absolute path".into(),
+            }),
+        );
+    }
+    if let Err(err) = validate_config_path_safety(config_dir) {
+        return (OwoLoggingConfig::default(), Some(err));
+    }
+    match fs::symlink_metadata(config_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return (
+                OwoLoggingConfig::default(),
+                Some(HostConfigError::Io {
+                    path: config_dir.display().to_string(),
+                    message: "config directory must be a real directory, not a symlink".into(),
+                }),
+            );
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return (OwoLoggingConfig::default(), None);
+        }
+        Err(err) => {
+            return (
+                OwoLoggingConfig::default(),
+                Some(HostConfigError::Io {
+                    path: config_dir.display().to_string(),
+                    message: format!("stat config directory failed: {err}"),
+                }),
+            );
+        }
+    }
+
+    let owo_path = config_dir.join(OWO_SHARED_CONFIG_FILE_NAME);
+    match load_shared_logging_config_from_path(&owo_path) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => (OwoLoggingConfig::default(), Some(err)),
+    }
+}
+
+/// Resolves `mux`'s configured log level from an `owod` `("control", "logging")` `StateTable` or `logging.changed` payload.
+#[must_use]
+pub fn resolve_logging_level_from_state_payload(
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> Option<crate::LogLevel> {
+    let raw = payload
+        .get("services")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|svcs| svcs.get(crate::MUX_LOG_SERVICE_ID))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| payload.get("level").and_then(serde_json::Value::as_str))?;
+    crate::parse_log_level(raw)
+}
+
 /// Tightens an existing `mux.toml` regular file owned by the current UID to `0o600` on Unix without following symlinks.
 #[cfg(unix)]
 fn tighten_owned_config_file_permissions(path: &Path) {

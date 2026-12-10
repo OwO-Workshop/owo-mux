@@ -866,10 +866,7 @@ pub(crate) fn is_transient_promise_path(path: &std::path::Path) -> bool {
             continue;
         };
         let lower = os_str.to_string_lossy().to_ascii_lowercase();
-        if lower == "temporaryitems"
-            || lower == "screencaptureui"
-            || lower.starts_with("nsird_")
-        {
+        if lower == "temporaryitems" || lower == "screencaptureui" || lower.starts_with("nsird_") {
             return true;
         }
         if lower == "containers" || lower == "group containers" {
@@ -1431,8 +1428,7 @@ mod macos_ffi {
         NSBitmapImageFileType, NSBitmapImageRep, NSDragOperation, NSFilePromiseReceiver, NSImage,
         NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF,
         NSPasteboardURLReadingFileURLsOnlyKey, NSRunningApplication, NSScreen, NSView, NSWindow,
-        NSWindowButton,
-        NSWindowDidChangeScreenNotification, NSWindowDidDeminiaturizeNotification,
+        NSWindowButton, NSWindowDidChangeScreenNotification, NSWindowDidDeminiaturizeNotification,
         NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
         NSWindowDidMiniaturizeNotification, NSWindowDidMoveNotification,
         NSWindowDidResizeNotification, NSWindowStyleMask, NSWindowTitleVisibility,
@@ -1959,7 +1955,7 @@ mod macos_ffi {
                 "zero-swizzle attach skipped {}: class already defines selector",
                 sel.name().to_string_lossy()
             );
-            owo_mux_core::log_session_error("dnd.hook", None, None, &msg);
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Debug, "dnd.hook", None, None, &msg);
         }
     }
 
@@ -1972,7 +1968,7 @@ mod macos_ffi {
         let cls: *const AnyClass = unsafe { msg_send![view_obj, class] };
         if cls.is_null() {
             let msg = "NSView returned null class while installing zero-swizzle drag hooks";
-            owo_mux_core::log_session_error("dnd.hook", None, None, msg);
+            owo_mux_core::log_event(owo_mux_core::LogLevel::Warn, "dnd.hook", None, None, msg);
             return;
         }
         let cls_key = cls as usize;
@@ -1984,27 +1980,20 @@ mod macos_ffi {
         }
 
         unsafe {
-            let entered_imp: Imp = std::mem::transmute::<DraggingEnteredImp, Imp>(
-                bridge_dragging_entered,
-            );
-            let updated_imp: Imp = std::mem::transmute::<DraggingUpdatedImp, Imp>(
-                bridge_dragging_updated,
-            );
-            let exited_imp: Imp = std::mem::transmute::<DraggingExitedImp, Imp>(
-                bridge_dragging_exited,
-            );
-            let prepare_imp: Imp = std::mem::transmute::<PrepareDragImp, Imp>(
-                bridge_prepare_for_drag_operation,
-            );
-            let perform_imp: Imp = std::mem::transmute::<PerformDragImp, Imp>(
-                bridge_perform_drag_operation,
-            );
-            let conclude_imp: Imp = std::mem::transmute::<ConcludeDragImp, Imp>(
-                bridge_conclude_drag_operation,
-            );
-            let ended_imp: Imp = std::mem::transmute::<DraggingEndedImp, Imp>(
-                bridge_dragging_ended,
-            );
+            let entered_imp: Imp =
+                std::mem::transmute::<DraggingEnteredImp, Imp>(bridge_dragging_entered);
+            let updated_imp: Imp =
+                std::mem::transmute::<DraggingUpdatedImp, Imp>(bridge_dragging_updated);
+            let exited_imp: Imp =
+                std::mem::transmute::<DraggingExitedImp, Imp>(bridge_dragging_exited);
+            let prepare_imp: Imp =
+                std::mem::transmute::<PrepareDragImp, Imp>(bridge_prepare_for_drag_operation);
+            let perform_imp: Imp =
+                std::mem::transmute::<PerformDragImp, Imp>(bridge_perform_drag_operation);
+            let conclude_imp: Imp =
+                std::mem::transmute::<ConcludeDragImp, Imp>(bridge_conclude_drag_operation);
+            let ended_imp: Imp =
+                std::mem::transmute::<DraggingEndedImp, Imp>(bridge_dragging_ended);
 
             add_view_drag_method(cls, sel!(draggingEntered:), entered_imp, c"Q@:@");
             add_view_drag_method(cls, sel!(draggingUpdated:), updated_imp, c"Q@:@");
@@ -2125,22 +2114,35 @@ mod macos_ffi {
         }
         *guard = Some((reason.to_string(), now));
         drop(guard);
-        owo_mux_core::log_session_error("dnd.drag_hover", None, None, reason);
+        owo_mux_core::log_event(
+            owo_mux_core::LogLevel::Debug,
+            "dnd.drag_hover",
+            None,
+            None,
+            reason,
+        );
     }
 
     /// Resolves a local `file://` `NSURL` (including macOS `file:///.file/id=...` file reference URLs)
     /// to a real POSIX `PathBuf`, logging and returning `None` for non-file or unresolvable reference URLs.
     fn resolve_local_file_url_path(url: &NSURL) -> Option<PathBuf> {
         if !url.isFileURL() {
-            let desc = url
-                .absoluteString()
+            let scheme = url
+                .scheme()
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| "<unknown>".to_string());
-            owo_mux_core::log_session_error(
+                .unwrap_or_else(|| "none".to_string());
+            let mut fields = serde_json::Map::new();
+            fields.insert("scheme".into(), serde_json::Value::String(scheme));
+            fields.insert(
+                "reason".into(),
+                serde_json::Value::String("non_file_url".into()),
+            );
+            owo_mux_core::log_structured(
+                owo_mux_core::LogLevel::Debug,
+                "mux::dnd",
                 "dnd.file_url",
                 None,
-                None,
-                &format!("ignoring non-file URL on pasteboard: {desc}"),
+                fields,
             );
             return None;
         }
@@ -2325,9 +2327,8 @@ mod macos_ffi {
         };
         for batch in batches {
             for receiver in batch.0.iter() {
-                let _: () = unsafe {
-                    msg_send![&*receiver, draggingEnded: ptr::null::<AnyObject>()]
-                };
+                let _: () =
+                    unsafe { msg_send![&*receiver, draggingEnded: ptr::null::<AnyObject>()] };
             }
         }
     }
@@ -2572,11 +2573,8 @@ mod macos_ffi {
                     // If the first matched convertible UTI failed to decode, try any other advertised
                     // convertible UTI on this item without calling `dataForType:` on unadvertised types.
                     let matched_name = matched_ty.to_string();
-                    let advertised: HashSet<String> = item
-                        .types()
-                        .iter()
-                        .map(|ty| ty.to_string())
-                        .collect();
+                    let advertised: HashSet<String> =
+                        item.types().iter().map(|ty| ty.to_string()).collect();
                     for ty in &convertible_types {
                         let ty_name = ty.to_string();
                         if ty_name == matched_name || !advertised.contains(&ty_name) {
@@ -2603,7 +2601,9 @@ mod macos_ffi {
         }
 
         if let Some(matched_ty) = pasteboard.availableTypeFromArray(&convertible_array)
-            && let Some(raw) = pasteboard.dataForType(&matched_ty).filter(|d| !d.is_empty())
+            && let Some(raw) = pasteboard
+                .dataForType(&matched_ty)
+                .filter(|d| !d.is_empty())
             && let Some(png) = image_data_to_png(&raw)
         {
             return vec![unsafe { png.as_bytes_unchecked() }.to_vec()];
@@ -2635,12 +2635,9 @@ mod macos_ffi {
             if bytes.is_empty() {
                 continue;
             }
-            let path = materialize_dropped_image_png(
-                &cache_dir,
-                &bytes,
-                bridge.next_image_sequence(),
-            )
-            .map_err(|err| err.to_string())?;
+            let path =
+                materialize_dropped_image_png(&cache_dir, &bytes, bridge.next_image_sequence())
+                    .map_err(|err| err.to_string())?;
             paths.push(path);
         }
         Ok(paths)
@@ -2867,10 +2864,8 @@ mod macos_ffi {
         };
 
         let has_file_promises = pasteboard_has_file_promises(&pasteboard);
-        let file_url_paths = filter_ready_file_url_paths(
-            extract_file_url_paths(&pasteboard),
-            has_file_promises,
-        );
+        let file_url_paths =
+            filter_ready_file_url_paths(extract_file_url_paths(&pasteboard), has_file_promises);
         let ready_url_count = file_url_paths.len();
 
         // When file promises are advertised, always start them even if ready file URLs also exist
@@ -2919,9 +2914,7 @@ mod macos_ffi {
                 "dnd.perform_drop",
                 None,
                 None,
-                &format!(
-                    "accepted=true target={target:?} mode=file_urls count={ready_url_count}"
-                ),
+                &format!("accepted=true target={target:?} mode=file_urls count={ready_url_count}"),
             );
             bridge.push_resolved_drop(target, file_url_paths);
             return Bool::YES;
@@ -3082,8 +3075,8 @@ mod macos_ffi {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use owo_mux_core::{CoreError, ExternalAppTarget, SessionId};
 
@@ -3587,8 +3580,14 @@ mod tests {
         const GENERIC: usize = 4;
         const MOVE: usize = 16;
 
-        assert_eq!(negotiate_drag_operation_bits(COPY | GENERIC | LINK | MOVE), COPY);
-        assert_eq!(negotiate_drag_operation_bits(GENERIC | LINK | MOVE), GENERIC);
+        assert_eq!(
+            negotiate_drag_operation_bits(COPY | GENERIC | LINK | MOVE),
+            COPY
+        );
+        assert_eq!(
+            negotiate_drag_operation_bits(GENERIC | LINK | MOVE),
+            GENERIC
+        );
         assert_eq!(negotiate_drag_operation_bits(LINK | MOVE), LINK);
         assert_eq!(negotiate_drag_operation_bits(MOVE), MOVE);
         assert_eq!(negotiate_drag_operation_bits(0), COPY);
@@ -3916,7 +3915,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use objc2::rc::Retained;
         use objc2::runtime::ProtocolObject;
-        use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypePNG, NSPasteboardWriting};
+        use objc2_app_kit::{
+            NSPasteboard, NSPasteboardItem, NSPasteboardTypePNG, NSPasteboardWriting,
+        };
         use objc2_foundation::{NSArray, NSData};
 
         fn make_1x1_png(rgba: [u8; 4]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
