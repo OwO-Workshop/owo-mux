@@ -3,14 +3,14 @@
 //! via `owo-artifact://local/<path>` — zero TCP ports, zero external network requests.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,10 +25,11 @@ use owo_mux_core::{
     OWO_ARTIFACT_SCHEME, OWO_MUX_BUILT_IN_CSP, OWO_MUX_SCHEME, OWO_UI_SCHEME, OWO_UI_STRICT_CSP,
     OpenCenterTabList, OwOUiSurface, OwOUiWebViewTarget, SessionId, SidebarMenuTarget, ThemeColors,
     WebViewBounds, build_owo_artifact_uri, default_owo_ui_socket_path,
-    encode_built_in_webview_update_script, fetch_owo_ui_unix_socket, is_html_artifact_file,
-    is_owo_ui_socket_unavailable_error, parse_owo_artifact_request_path,
-    parse_owo_mux_request_surface, parse_owo_ui_request_target, render_built_in_surface_html,
-    render_owo_ui_offline_fallback_html, resolve_owo_cli_binary, resolve_scoped_artifact_file,
+    encode_built_in_webview_update_script, expand_tilde_path, fetch_owo_ui_unix_socket,
+    is_html_artifact_file, is_owo_ui_socket_unavailable_error, parse_json,
+    parse_owo_artifact_request_path, parse_owo_mux_request_surface, parse_owo_ui_request_target,
+    render_built_in_surface_html, render_owo_ui_offline_fallback_html, resolve_owo_cli_binary,
+    resolve_scoped_artifact_file,
 };
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::{Request, Response, StatusCode, header};
@@ -51,6 +52,125 @@ const SERVE_SOCKET_SPAWN_COOLDOWN_MS: u64 = 3_000;
 const SERVE_SOCKET_ARGS: &[&str] = &["ui", "serve-socket", "--idle-timeout-secs", "0"];
 /// Maximum number of queued JS -> Rust IPC messages retained before dropping oldest entries.
 const MAX_QUEUED_IPC_MESSAGES: usize = 256;
+/// Maximum number of buffered `console.*` or network log entries retained per Browser host (`PROG-051`).
+const MAX_BROWSER_LOG_ENTRIES: usize = 512;
+/// Maximum character length of one captured console message before truncation (`PROG-051`).
+const MAX_BROWSER_CONSOLE_MSG_CHARS: usize = 4_096;
+/// Default character cap returned by `browser.dom_snapshot` when `max_chars` is omitted.
+const DEFAULT_DOM_SNAPSHOT_MAX_CHARS: usize = 32_768;
+/// Native `WKUserScript` injected at document start to bridge `console.*`, `fetch`/`XHR`, and async `browser.eval_js` over `WKScriptMessageHandler`.
+const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function(){
+if(window.__owoBrowserBridgeInstalled){return;}
+window.__owoBrowserBridgeInstalled=true;
+function post(obj){try{if(window.ipc&&window.ipc.postMessage){window.ipc.postMessage(JSON.stringify(obj));}}catch(_e){}}
+function safeStr(v){try{if(typeof v==='string')return v;if(v instanceof Error)return v.stack||v.message||String(v);return JSON.stringify(v);}catch(_e){try{return String(v);}catch(_e2){return '[unserializable]';}}}
+window.__owoBrowserReply=function(id,ok,value,error){
+  var out={__owoBrowserBridge:'eval_result',id:id,ok:!!ok};
+  if(ok){
+    try{out.value=(value===undefined?null:JSON.parse(JSON.stringify(value)));}
+    catch(_e){out.value=safeStr(value);}
+  }else{
+    out.error=safeStr(error);
+  }
+  post(out);
+};
+['log','info','warn','error','debug'].forEach(function(level){
+  var orig=console[level];
+  if(typeof orig!=='function')return;
+  console[level]=function(){
+    try{
+      var parts=[];
+      for(var i=0;i<arguments.length;i++){parts.push(safeStr(arguments[i]));}
+      post({__owoBrowserBridge:'console',level:level,message:parts.join(' '),ts:Date.now()});
+    }catch(_e){}
+    return orig.apply(console,arguments);
+  };
+});
+window.addEventListener('error',function(ev){
+  post({__owoBrowserBridge:'console',level:'error',message:String(ev&&ev.message||'Script error'),ts:Date.now()});
+});
+window.addEventListener('unhandledrejection',function(ev){
+  post({__owoBrowserBridge:'console',level:'error',message:'Unhandled rejection: '+safeStr(ev&&ev.reason),ts:Date.now()});
+});
+if(typeof window.fetch==='function'){
+  var origFetch=window.fetch.bind(window);
+  window.fetch=function(input,init){
+    var started=Date.now();
+    var method=(init&&init.method)?String(init.method).toUpperCase():'GET';
+    var url=(typeof input==='string')?input:(input&&input.url?String(input.url):'');
+    return origFetch(input,init).then(function(resp){
+      post({__owoBrowserBridge:'network',method:method,url:url,status:resp.status,ok:!!resp.ok,duration_ms:Date.now()-started,ts:started});
+      return resp;
+    },function(err){
+      post({__owoBrowserBridge:'network',method:method,url:url,status:0,ok:false,error:safeStr(err),duration_ms:Date.now()-started,ts:started});
+      throw err;
+    });
+  };
+}
+if(typeof XMLHttpRequest==='function'){
+  var origOpen=XMLHttpRequest.prototype.open;
+  var origSend=XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open=function(method,url){
+    this.__owoNetMethod=String(method||'GET').toUpperCase();
+    this.__owoNetUrl=String(url||'');
+    return origOpen.apply(this,arguments);
+  };
+  XMLHttpRequest.prototype.send=function(){
+    var self=this;
+    var started=Date.now();
+    this.addEventListener('loadend',function(){
+      post({__owoBrowserBridge:'network',method:self.__owoNetMethod||'GET',url:self.__owoNetUrl||'',status:self.status||0,ok:self.status>=200&&self.status<400,duration_ms:Date.now()-started,ts:started});
+    });
+    return origSend.apply(this,arguments);
+  };
+}
+})();"#;
+
+/// Buffered console log entry captured from the live `WKWebView` via `WKUserScript`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrowserConsoleEntry {
+    level: String,
+    message: String,
+    timestamp_ms: i64,
+}
+
+impl BrowserConsoleEntry {
+    fn to_json(&self) -> JsonValue {
+        let mut obj = BTreeMap::new();
+        obj.insert("level".into(), JsonValue::String(self.level.clone()));
+        obj.insert("message".into(), JsonValue::String(self.message.clone()));
+        obj.insert("timestamp_ms".into(), JsonValue::Integer(self.timestamp_ms));
+        JsonValue::Object(obj)
+    }
+}
+
+/// Buffered `fetch`/`XMLHttpRequest` network entry captured from the live `WKWebView`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrowserNetworkEntry {
+    method: String,
+    url: String,
+    status: i64,
+    ok: bool,
+    duration_ms: i64,
+    timestamp_ms: i64,
+    error: Option<String>,
+}
+
+impl BrowserNetworkEntry {
+    fn to_json(&self) -> JsonValue {
+        let mut obj = BTreeMap::new();
+        obj.insert("method".into(), JsonValue::String(self.method.clone()));
+        obj.insert("url".into(), JsonValue::String(self.url.clone()));
+        obj.insert("status".into(), JsonValue::Integer(self.status));
+        obj.insert("ok".into(), JsonValue::Bool(self.ok));
+        obj.insert("duration_ms".into(), JsonValue::Integer(self.duration_ms));
+        obj.insert("timestamp_ms".into(), JsonValue::Integer(self.timestamp_ms));
+        if let Some(err) = &self.error {
+            obj.insert("error".into(), JsonValue::String(err.clone()));
+        }
+        JsonValue::Object(obj)
+    }
+}
 
 /// Shared synchronized state read by custom `WKURLSchemeHandler` and IPC callbacks off the GPUI thread.
 struct CenterWebViewProtocolState {
@@ -62,10 +182,20 @@ struct CenterWebViewProtocolState {
     last_spawn_attempt: Mutex<Option<Instant>>,
     /// True when the most recent `owo-ui://` protocol request fell back to offline/503.
     last_owo_ui_offline: AtomicBool,
+    /// True only while the active Browser session explicitly navigated to an `http://`, `https://`, or `about:blank` URL.
+    allow_http_navigation: AtomicBool,
     /// Bounded FIFO queue of validated JS -> Rust IPC messages received from built-in `owo-mux://` pages.
     ipc_queue: Mutex<VecDeque<BuiltInWebViewMessage>>,
     /// Optional wakeup callback signaling the GPUI shell to drain `ipc_queue`.
     ipc_wakeup: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Bounded ring buffer of `console.*` and uncaught error entries from the active Browser `WKWebView`.
+    console_logs: Mutex<VecDeque<BrowserConsoleEntry>>,
+    /// Bounded ring buffer of `fetch`/`XHR` entries from the active Browser `WKWebView`.
+    network_logs: Mutex<VecDeque<BrowserNetworkEntry>>,
+    /// Monotonic request ID generator correlating async `browser.eval_js` calls with `WKScriptMessageHandler` replies.
+    next_eval_id: AtomicU64,
+    /// In-flight `browser.eval_js` reply channels keyed by request ID.
+    pending_evals: Mutex<HashMap<u64, mpsc::SyncSender<Result<JsonValue, String>>>>,
 }
 
 impl CenterWebViewProtocolState {
@@ -75,9 +205,184 @@ impl CenterWebViewProtocolState {
             artifact_root: RwLock::new(None),
             last_spawn_attempt: Mutex::new(None),
             last_owo_ui_offline: AtomicBool::new(false),
+            allow_http_navigation: AtomicBool::new(false),
             ipc_queue: Mutex::new(VecDeque::new()),
             ipc_wakeup: Mutex::new(None),
+            console_logs: Mutex::new(VecDeque::new()),
+            network_logs: Mutex::new(VecDeque::new()),
+            next_eval_id: AtomicU64::new(1),
+            pending_evals: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn allows_http_navigation(&self) -> bool {
+        self.allow_http_navigation.load(Ordering::Acquire)
+    }
+
+    fn set_allow_http_navigation(&self, allowed: bool) {
+        self.allow_http_navigation.store(allowed, Ordering::Release);
+    }
+
+    fn try_handle_browser_bridge_ipc(&self, raw: &str) -> bool {
+        let Ok(JsonValue::Object(map)) = parse_json(raw) else {
+            return false;
+        };
+        let Some(kind) = map.get("__owoBrowserBridge").and_then(JsonValue::as_str) else {
+            return false;
+        };
+        match kind {
+            "console" => {
+                let level = map
+                    .get("level")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("log")
+                    .to_ascii_lowercase();
+                let raw_msg = map
+                    .get("message")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                let message: String = raw_msg.chars().take(MAX_BROWSER_CONSOLE_MSG_CHARS).collect();
+                let timestamp_ms = map.get("ts").and_then(JsonValue::as_i64).unwrap_or(0);
+                let mut logs = match self.console_logs.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if logs.len() >= MAX_BROWSER_LOG_ENTRIES {
+                    logs.pop_front();
+                }
+                logs.push_back(BrowserConsoleEntry {
+                    level,
+                    message,
+                    timestamp_ms,
+                });
+                true
+            }
+            "network" => {
+                let method = map
+                    .get("method")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("GET")
+                    .to_string();
+                let url = map
+                    .get("url")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(2_048)
+                    .collect();
+                let status = map.get("status").and_then(JsonValue::as_i64).unwrap_or(0);
+                let ok = map.get("ok").and_then(JsonValue::as_bool).unwrap_or(false);
+                let duration_ms = map
+                    .get("duration_ms")
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(0);
+                let timestamp_ms = map.get("ts").and_then(JsonValue::as_i64).unwrap_or(0);
+                let error = map
+                    .get("error")
+                    .and_then(JsonValue::as_str)
+                    .map(|s| s.chars().take(512).collect());
+                let mut logs = match self.network_logs.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if logs.len() >= MAX_BROWSER_LOG_ENTRIES {
+                    logs.pop_front();
+                }
+                logs.push_back(BrowserNetworkEntry {
+                    method,
+                    url,
+                    status,
+                    ok,
+                    duration_ms,
+                    timestamp_ms,
+                    error,
+                });
+                true
+            }
+            "eval_result" => {
+                let Some(id) = map.get("id").and_then(JsonValue::as_u64) else {
+                    return true;
+                };
+                let tx = {
+                    let mut pending = match self.pending_evals.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    pending.remove(&id)
+                };
+                if let Some(tx) = tx {
+                    let ok = map.get("ok").and_then(JsonValue::as_bool).unwrap_or(false);
+                    let outcome = if ok {
+                        Ok(map.get("value").cloned().unwrap_or(JsonValue::Null))
+                    } else {
+                        Err(map
+                            .get("error")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("JavaScript evaluation failed")
+                            .to_string())
+                    };
+                    let _ = tx.send(outcome);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn read_console_logs(&self, level: Option<&str>, clear: bool) -> Vec<JsonValue> {
+        let mut logs = match self.console_logs.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let out: Vec<JsonValue> = logs
+            .iter()
+            .filter(|entry| level.is_none_or(|wanted| entry.level == wanted))
+            .map(BrowserConsoleEntry::to_json)
+            .collect();
+        if clear {
+            logs.clear();
+        }
+        out
+    }
+
+    fn read_network_logs(&self, clear: bool) -> Vec<JsonValue> {
+        let mut logs = match self.network_logs.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let out: Vec<JsonValue> = logs.iter().map(BrowserNetworkEntry::to_json).collect();
+        if clear {
+            logs.clear();
+        }
+        out
+    }
+
+    fn clear_browser_logs(&self) {
+        if let Ok(mut logs) = self.console_logs.lock() {
+            logs.clear();
+        }
+        if let Ok(mut logs) = self.network_logs.lock() {
+            logs.clear();
+        }
+    }
+
+    fn register_eval_request(&self) -> (u64, mpsc::Receiver<Result<JsonValue, String>>) {
+        let id = self.next_eval_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut pending = match self.pending_evals.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        pending.insert(id, tx);
+        (id, rx)
+    }
+
+    fn cancel_eval_request(&self, id: u64) {
+        let mut pending = match self.pending_evals.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        pending.remove(&id);
     }
 
     fn set_ipc_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
@@ -190,9 +495,15 @@ impl CenterWebViewProtocolState {
 }
 
 /// Returns `true` ONLY for allowlisted `owo-ui://`, `owo-mux://`, or `owo-artifact://` URIs; rejects all network/file/js navigations.
+#[cfg(test)]
 pub(crate) fn is_allowed_center_webview_navigation(url: &str) -> bool {
+    is_allowed_center_webview_navigation_with_http(url, false)
+}
+
+/// Navigation allowlist supporting `owo-ui://`, `owo-mux://`, `owo-artifact://`, plus `http://`/`https://`/`about:blank` when `allow_http` is enabled for a Browser session.
+pub(crate) fn is_allowed_center_webview_navigation_with_http(url: &str, allow_http: bool) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return false;
     }
     let ui_prefix = format!("{OWO_UI_SCHEME}://");
@@ -215,6 +526,15 @@ pub(crate) fn is_allowed_center_webview_navigation(url: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(&artifact_prefix))
     {
         return parse_owo_artifact_request_path(trimmed).is_ok();
+    }
+    if allow_http {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "about:blank"
+            || (lower.starts_with("http://") && trimmed.len() > "http://".len())
+            || (lower.starts_with("https://") && trimmed.len() > "https://".len())
+        {
+            return true;
+        }
     }
     false
 }
@@ -509,6 +829,12 @@ pub(crate) struct CenterStageWebViewHost {
     last_error: Option<String>,
     /// Last JSON state snapshot pushed to the active built-in `owo-mux://` surface (for dedup & tests).
     last_pushed_snapshot: Option<JsonValue>,
+    /// Active arbitrary Browser `(url, title)` when navigated to `http://`, `https://`, or `about:blank`.
+    browser_url_title: Option<(String, String)>,
+    /// Unified Browser navigation history stack for `browser.back` / `browser.forward`.
+    browser_history: Vec<String>,
+    /// Current cursor index inside `browser_history`.
+    browser_history_index: Option<usize>,
 }
 
 impl CenterStageWebViewHost {
@@ -526,6 +852,9 @@ impl CenterStageWebViewHost {
             sim_mode,
             last_error: None,
             last_pushed_snapshot: None,
+            browser_url_title: None,
+            browser_history: Vec::new(),
+            browser_history_index: None,
         }
     }
 
@@ -557,7 +886,423 @@ impl CenterStageWebViewHost {
 
     /// Returns `true` when the active terminal canvas owns Center Stage.
     pub(crate) const fn is_terminal(&self) -> bool {
-        self.active_view.is_terminal()
+        self.active_view.is_terminal() && self.browser_url_title.is_none()
+    }
+
+    /// Returns the active Browser URL (`http(s)://`, `owo-ui://`, `owo-mux://`, or `owo-artifact://`), if any.
+    pub(crate) fn active_browser_url(&self) -> Option<&str> {
+        self.browser_url_title
+            .as_ref()
+            .map(|(url, _)| url.as_str())
+            .or(self.active_uri.as_deref())
+    }
+
+    /// Returns the active arbitrary Browser title when an `http(s)://` / `about:blank` page is loaded.
+    #[cfg(test)]
+    pub(crate) fn active_browser_title(&self) -> Option<&str> {
+        self.browser_url_title
+            .as_ref()
+            .map(|(_, title)| title.as_str())
+    }
+
+    /// Pushes `uri` onto the Browser history stack, truncating any forward entries.
+    fn record_browser_history(&mut self, uri: String) {
+        if let Some(idx) = self.browser_history_index {
+            if self.browser_history.get(idx).is_some_and(|cur| cur == &uri) {
+                return;
+            }
+            self.browser_history.truncate(idx + 1);
+        }
+        self.browser_history.push(uri);
+        self.browser_history_index = Some(self.browser_history.len() - 1);
+    }
+
+    /// Navigates the unified Browser (`WKWebView`) to a validated `http(s)://`, `about:blank`, `owo-artifact://`, or local HTML/WASM path.
+    pub(crate) fn browser_navigate(
+        &mut self,
+        url: String,
+        title: Option<String>,
+    ) -> Result<JsonValue, CoreError> {
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.starts_with('/') || trimmed.starts_with("~/") {
+            let expanded = expand_tilde_path(trimmed)
+                .map_err(|err| CoreError::backend("browser.navigate", err.to_string()))?;
+            let html_path = if expanded.is_dir() {
+                expanded.join("index.html")
+            } else {
+                expanded
+            };
+            let display_title = title.unwrap_or_else(|| {
+                html_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Artifact")
+                    .to_string()
+            });
+            self.browser_url_title = None;
+            self.protocol_state.set_allow_http_navigation(false);
+            self.protocol_state.clear_browser_logs();
+            self.open_local_artifact(html_path, display_title.clone())?;
+            let effective_uri = self.active_uri.clone().unwrap_or_else(|| url.clone());
+            self.record_browser_history(effective_uri.clone());
+            let mut out = BTreeMap::new();
+            out.insert("ok".into(), JsonValue::Bool(true));
+            out.insert("url".into(), JsonValue::String(effective_uri));
+            out.insert("title".into(), JsonValue::String(display_title));
+            out.insert(
+                "can_go_back".into(),
+                JsonValue::Bool(self.browser_history_index.is_some_and(|i| i > 0)),
+            );
+            out.insert("can_go_forward".into(), JsonValue::Bool(false));
+            return Ok(JsonValue::Object(out));
+        }
+
+        if lower == "about:blank" || lower.starts_with("http://") || lower.starts_with("https://") {
+            let display_title = title.unwrap_or_else(|| trimmed.to_string());
+            self.protocol_state.set_artifact_root(None);
+            self.protocol_state.clear_ipc_queue();
+            self.protocol_state.clear_browser_logs();
+            self.protocol_state.set_allow_http_navigation(true);
+            self.active_view = CenterStageView::Terminal;
+            self.browser_url_title = Some((trimmed.to_string(), display_title.clone()));
+            self.active_uri = Some(trimmed.to_string());
+            self.synced_bounds = None;
+            self.last_error = None;
+            self.last_pushed_snapshot = None;
+            self.record_browser_history(trimmed.to_string());
+            if let Some(webview) = &self.webview
+                && let Err(err) = webview.load_url(trimmed)
+            {
+                let msg = format!("failed to navigate browser to {trimmed}: {err}");
+                self.last_error = Some(msg.clone());
+                return Err(CoreError::backend("browser.navigate", msg));
+            }
+            self.apply_native_visibility();
+            let mut out = BTreeMap::new();
+            out.insert("ok".into(), JsonValue::Bool(true));
+            out.insert("url".into(), JsonValue::String(trimmed.to_string()));
+            out.insert("title".into(), JsonValue::String(display_title));
+            out.insert(
+                "can_go_back".into(),
+                JsonValue::Bool(self.browser_history_index.is_some_and(|i| i > 0)),
+            );
+            out.insert("can_go_forward".into(), JsonValue::Bool(false));
+            return Ok(JsonValue::Object(out));
+        }
+
+        Err(CoreError::backend(
+            "browser.navigate",
+            format!("unsupported browser target `{trimmed}`"),
+        ))
+    }
+
+    /// Navigates backward in the Browser history stack (or calls `window.history.back()`).
+    pub(crate) fn browser_back(&mut self) -> Result<JsonValue, CoreError> {
+        let Some(idx) = self.browser_history_index.filter(|i| *i > 0) else {
+            return Err(CoreError::backend(
+                "browser.back",
+                "cannot navigate back: no previous history entry",
+            ));
+        };
+        let next_idx = idx - 1;
+        let target_url = self.browser_history[next_idx].clone();
+        self.browser_history_index = Some(next_idx);
+        self.load_history_entry(&target_url)?;
+        let mut out = BTreeMap::new();
+        out.insert("ok".into(), JsonValue::Bool(true));
+        out.insert("url".into(), JsonValue::String(target_url));
+        out.insert("can_go_back".into(), JsonValue::Bool(next_idx > 0));
+        out.insert("can_go_forward".into(), JsonValue::Bool(true));
+        Ok(JsonValue::Object(out))
+    }
+
+    /// Navigates forward in the Browser history stack (or calls `window.history.forward()`).
+    pub(crate) fn browser_forward(&mut self) -> Result<JsonValue, CoreError> {
+        let Some(idx) = self
+            .browser_history_index
+            .filter(|i| *i + 1 < self.browser_history.len())
+        else {
+            return Err(CoreError::backend(
+                "browser.forward",
+                "cannot navigate forward: no next history entry",
+            ));
+        };
+        let next_idx = idx + 1;
+        let target_url = self.browser_history[next_idx].clone();
+        self.browser_history_index = Some(next_idx);
+        self.load_history_entry(&target_url)?;
+        let mut out = BTreeMap::new();
+        out.insert("ok".into(), JsonValue::Bool(true));
+        out.insert("url".into(), JsonValue::String(target_url));
+        out.insert("can_go_back".into(), JsonValue::Bool(true));
+        out.insert(
+            "can_go_forward".into(),
+            JsonValue::Bool(next_idx + 1 < self.browser_history.len()),
+        );
+        Ok(JsonValue::Object(out))
+    }
+
+    fn load_history_entry(&mut self, uri: &str) -> Result<(), CoreError> {
+        let lower = uri.to_ascii_lowercase();
+        let is_http =
+            lower == "about:blank" || lower.starts_with("http://") || lower.starts_with("https://");
+        self.protocol_state.set_allow_http_navigation(is_http);
+        self.active_uri = Some(uri.to_string());
+        if is_http {
+            self.browser_url_title = Some((uri.to_string(), uri.to_string()));
+        }
+        if let Some(webview) = &self.webview
+            && let Err(err) = webview.load_url(uri)
+        {
+            return Err(CoreError::backend(
+                "browser.history",
+                format!("failed to load history entry {uri}: {err}"),
+            ));
+        }
+        self.apply_native_visibility();
+        Ok(())
+    }
+
+    /// Returns buffered `console.*` entries captured from the live `WKWebView`.
+    pub(crate) fn browser_console_logs(&self, level: Option<&str>, clear: bool) -> JsonValue {
+        let entries = self.protocol_state.read_console_logs(level, clear);
+        let mut out = BTreeMap::new();
+        out.insert("ok".into(), JsonValue::Bool(true));
+        out.insert("count".into(), JsonValue::Integer(entries.len() as i64));
+        out.insert("entries".into(), JsonValue::Array(entries));
+        JsonValue::Object(out)
+    }
+
+    /// Returns buffered `fetch`/`XHR` network entries captured from the live `WKWebView`.
+    pub(crate) fn browser_network_log(&self, clear: bool) -> JsonValue {
+        let entries = self.protocol_state.read_network_logs(clear);
+        let mut out = BTreeMap::new();
+        out.insert("ok".into(), JsonValue::Bool(true));
+        out.insert("count".into(), JsonValue::Integer(entries.len() as i64));
+        out.insert("entries".into(), JsonValue::Array(entries));
+        JsonValue::Object(out)
+    }
+
+    /// Cancels an in-flight `browser.eval_js` request ID after timeout so its channel is released.
+    pub(crate) fn cancel_eval_request(&self, id: u64) {
+        self.protocol_state.cancel_eval_request(id);
+    }
+
+    /// Evaluates a JavaScript body asynchronously via `WKWebView.evaluate_script` + `WKScriptMessageHandler` reply channel.
+    fn run_browser_script_async(
+        &self,
+        context: &'static str,
+        js_body: &str,
+    ) -> Result<(u64, mpsc::Receiver<Result<JsonValue, String>>), CoreError> {
+        if self.is_terminal() {
+            return Err(CoreError::backend(context, "no active browser session"));
+        }
+        let Some(webview) = &self.webview else {
+            return Err(CoreError::backend(
+                context,
+                "browser WKWebView is not mounted yet",
+            ));
+        };
+        let (req_id, rx) = self.protocol_state.register_eval_request();
+        let wrapper = format!(
+            "(function(){{var __id={req_id};try{{Promise.resolve((function(){{{js_body}}})()).then(function(v){{if(window.__owoBrowserReply){{window.__owoBrowserReply(__id,true,v,null);}}}},function(e){{if(window.__owoBrowserReply){{window.__owoBrowserReply(__id,false,null,e);}}}});}}catch(e){{if(window.__owoBrowserReply){{window.__owoBrowserReply(__id,false,null,e);}}}}}})();"
+        );
+        if let Err(err) = webview.evaluate_script(&wrapper) {
+            self.protocol_state.cancel_eval_request(req_id);
+            return Err(CoreError::backend(
+                context,
+                format!("evaluate_script failed: {err}"),
+            ));
+        }
+        Ok((req_id, rx))
+    }
+
+    /// Evaluates a controlled JavaScript expression in the active Browser `WKWebView`.
+    pub(crate) fn browser_eval_js_async(
+        &self,
+        expr: &str,
+    ) -> Result<(u64, mpsc::Receiver<Result<JsonValue, String>>), CoreError> {
+        let encoded = JsonValue::String(expr.to_string()).to_json_string();
+        let body = format!("return (0, eval)({encoded});");
+        self.run_browser_script_async("browser.eval_js", &body)
+    }
+
+    /// Captures a structured DOM and visible text snapshot from the active Browser `WKWebView`.
+    pub(crate) fn browser_dom_snapshot_async(
+        &self,
+        max_chars: Option<usize>,
+    ) -> Result<(u64, mpsc::Receiver<Result<JsonValue, String>>), CoreError> {
+        let cap = max_chars.unwrap_or(DEFAULT_DOM_SNAPSHOT_MAX_CHARS);
+        let body = format!(
+            "var body=document.body;var text=body&&body.innerText?body.innerText:'';var html=document.documentElement?document.documentElement.outerHTML:'';return {{url:String(location.href||''),title:String(document.title||''),ready_state:String(document.readyState||''),text:text.slice(0,{cap}),html_len:html.length,truncated:text.length>{cap}}};"
+        );
+        self.run_browser_script_async("browser.dom_snapshot", &body)
+    }
+
+    /// Dispatches a DOM click by CSS selector or viewport `(x, y)` coordinates inside the active Browser `WKWebView`.
+    pub(crate) fn browser_click_async(
+        &self,
+        selector: Option<&str>,
+        x: Option<i64>,
+        y: Option<i64>,
+    ) -> Result<(u64, mpsc::Receiver<Result<JsonValue, String>>), CoreError> {
+        let body = if let Some(sel) = selector {
+            let sel_json = JsonValue::String(sel.to_string()).to_json_string();
+            format!(
+                "var el=document.querySelector({sel_json});if(!el){{throw new Error('selector not found: '+{sel_json});}}if(typeof el.focus==='function')el.focus();el.click();return {{clicked:true,selector:{sel_json},tag:el.tagName||''}};"
+            )
+        } else {
+            let cx = x.unwrap_or(0);
+            let cy = y.unwrap_or(0);
+            format!(
+                "var el=document.elementFromPoint({cx},{cy});if(!el){{throw new Error('no element at ({cx},{cy})');}}var opts={{bubbles:true,cancelable:true,clientX:{cx},clientY:{cy}}};el.dispatchEvent(new MouseEvent('mousedown',opts));el.dispatchEvent(new MouseEvent('mouseup',opts));el.dispatchEvent(new MouseEvent('click',opts));if(typeof el.click==='function')el.click();return {{clicked:true,x:{cx},y:{cy},tag:el.tagName||''}};"
+            )
+        };
+        self.run_browser_script_async("browser.click", &body)
+    }
+
+    /// Types text into the focused element or target CSS selector inside the active Browser `WKWebView`.
+    pub(crate) fn browser_type_async(
+        &self,
+        text: &str,
+        selector: Option<&str>,
+    ) -> Result<(u64, mpsc::Receiver<Result<JsonValue, String>>), CoreError> {
+        let text_json = JsonValue::String(text.to_string()).to_json_string();
+        let sel_setup = match selector {
+            Some(sel) => {
+                let sel_json = JsonValue::String(sel.to_string()).to_json_string();
+                format!(
+                    "var el=document.querySelector({sel_json});if(!el){{throw new Error('selector not found: '+{sel_json});}}if(typeof el.focus==='function')el.focus();"
+                )
+            }
+            None => "var el=document.activeElement||document.body;".to_string(),
+        };
+        let body = format!(
+            "{sel_setup}var txt={text_json};if(el&&('value' in el)){{el.value=String(el.value||'')+txt;el.dispatchEvent(new Event('input',{{bubbles:true}}));el.dispatchEvent(new Event('change',{{bubbles:true}}));}}else if(el&&el.isContentEditable){{el.textContent=String(el.textContent||'')+txt;el.dispatchEvent(new Event('input',{{bubbles:true}}));}}return {{typed_len:txt.length,tag:el&&el.tagName||''}};"
+        );
+        self.run_browser_script_async("browser.type", &body)
+    }
+
+    /// Dispatches a keyboard `keydown` + `keyup` sequence (with optional `duration_ms` hold) in the active Browser `WKWebView`.
+    pub(crate) fn browser_key_async(
+        &self,
+        code: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<(u64, mpsc::Receiver<Result<JsonValue, String>>), CoreError> {
+        let code_json = JsonValue::String(code.to_string()).to_json_string();
+        let hold = duration_ms.unwrap_or(0);
+        let body = format!(
+            "var target=document.activeElement||document.body||window;var c={code_json};var init={{key:c,code:c,bubbles:true,cancelable:true}};target.dispatchEvent(new KeyboardEvent('keydown',init));if({hold}>0){{return new Promise(function(resolve){{setTimeout(function(){{target.dispatchEvent(new KeyboardEvent('keyup',init));resolve({{code:c,duration_ms:{hold}}});}},{hold});}});}}target.dispatchEvent(new KeyboardEvent('keyup',init));return {{code:c,duration_ms:0}};"
+        );
+        self.run_browser_script_async("browser.key", &body)
+    }
+
+    /// Scrolls the active Browser `WKWebView` window or targeted scrollable element.
+    pub(crate) fn browser_scroll_async(
+        &self,
+        delta_x: i64,
+        delta_y: i64,
+        selector: Option<&str>,
+    ) -> Result<(u64, mpsc::Receiver<Result<JsonValue, String>>), CoreError> {
+        let body = match selector {
+            Some(sel) => {
+                let sel_json = JsonValue::String(sel.to_string()).to_json_string();
+                format!(
+                    "var el=document.querySelector({sel_json});if(!el){{throw new Error('selector not found: '+{sel_json});}}el.scrollBy({delta_x},{delta_y});return {{scroll_x:el.scrollLeft||0,scroll_y:el.scrollTop||0}};"
+                )
+            }
+            None => format!(
+                "window.scrollBy({delta_x},{delta_y});return {{scroll_x:window.scrollX||0,scroll_y:window.scrollY||0}};"
+            ),
+        };
+        self.run_browser_script_async("browser.scroll", &body)
+    }
+
+    /// Captures a live PNG screenshot of the active Browser `WKWebView` viewport via native `WKWebView.takeSnapshotWithConfiguration:`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn browser_screenshot_async(
+        &self,
+        output: Option<String>,
+        on_done: Box<dyn FnOnce(Result<JsonValue, CoreError>) + 'static>,
+    ) {
+        use std::cell::RefCell;
+
+        use block2::RcBlock;
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::NSImage;
+        use objc2_foundation::NSError;
+        use objc2_web_kit::WKSnapshotConfiguration;
+        use wry::WebViewExtMacOS;
+
+        if self.is_terminal() {
+            on_done(Err(CoreError::backend(
+                "browser.screenshot",
+                "no active browser session",
+            )));
+            return;
+        }
+        let Some(webview) = &self.webview else {
+            on_done(Err(CoreError::backend(
+                "browser.screenshot",
+                "browser WKWebView is not mounted yet",
+            )));
+            return;
+        };
+        let Some(mtm) = MainThreadMarker::new() else {
+            on_done(Err(CoreError::backend(
+                "browser.screenshot",
+                "browser.screenshot must run on the AppKit main thread",
+            )));
+            return;
+        };
+        let output_path = match resolve_browser_screenshot_path(output.as_deref()) {
+            Ok(path) => path,
+            Err(err) => {
+                on_done(Err(err));
+                return;
+            }
+        };
+        let wk_webview = webview.webview();
+        let callback = RefCell::new(Some(on_done));
+        let completion = RcBlock::new(move |image_ptr: *mut NSImage, error_ptr: *mut NSError| {
+            let Some(finish) = callback.borrow_mut().take() else {
+                return;
+            };
+            let result = if !error_ptr.is_null() {
+                let err = unsafe { &*error_ptr };
+                Err(CoreError::backend(
+                    "browser.screenshot",
+                    format!("WKWebView snapshot failed: {}", err.localizedDescription()),
+                ))
+            } else if image_ptr.is_null() {
+                Err(CoreError::backend(
+                    "browser.screenshot",
+                    "WKWebView snapshot returned a null NSImage",
+                ))
+            } else {
+                let ns_image = unsafe { &*image_ptr };
+                write_ns_image_png(ns_image, &output_path)
+            };
+            finish(result);
+        });
+        unsafe {
+            let config = WKSnapshotConfiguration::new(mtm);
+            config.setAfterScreenUpdates(true);
+            wk_webview.takeSnapshotWithConfiguration_completionHandler(Some(&config), &completion);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn browser_screenshot_async(
+        &self,
+        _output: Option<String>,
+        on_done: Box<dyn FnOnce(Result<JsonValue, CoreError>) + 'static>,
+    ) {
+        on_done(Err(CoreError::backend(
+            "browser.screenshot",
+            "native WKWebView screenshot capture is only supported on macOS",
+        )));
     }
 
     /// Returns the active Center Stage URI (`owo-ui://...` or `owo-artifact://...`), if any.
@@ -629,8 +1374,11 @@ impl CenterStageWebViewHost {
     ) -> Result<(), CoreError> {
         self.protocol_state.set_artifact_root(None);
         self.protocol_state.clear_ipc_queue();
+        self.protocol_state.set_allow_http_navigation(false);
+        self.browser_url_title = None;
         self.active_view = view;
         self.active_uri = Some(uri.clone());
+        self.record_browser_history(uri.clone());
         self.synced_bounds = None;
         self.last_error = None;
         self.last_pushed_snapshot = None;
@@ -730,13 +1478,15 @@ impl CenterStageWebViewHost {
 
     /// Switches Center Stage back to `CenterStageView::Terminal` and hides the native `WKWebView` while keeping open sidebar tabs.
     pub(crate) fn show_terminal(&mut self) -> bool {
-        let was_active = !self.active_view.is_terminal();
+        let was_active = !self.is_terminal();
         self.active_view = CenterStageView::Terminal;
+        self.browser_url_title = None;
         self.active_uri = None;
         self.synced_bounds = None;
         self.last_error = None;
         self.last_pushed_snapshot = None;
         self.protocol_state.set_artifact_root(None);
+        self.protocol_state.set_allow_http_navigation(false);
         self.protocol_state.clear_ipc_queue();
         self.apply_native_visibility();
         was_active
@@ -792,7 +1542,7 @@ impl CenterStageWebViewHost {
 
     /// Reloads the currently active Center Stage `WKWebView` page.
     pub(crate) fn reload(&mut self) -> Result<(), CoreError> {
-        if self.active_view.is_terminal() {
+        if self.is_terminal() {
             return Ok(());
         }
         if let Some(webview) = &self.webview {
@@ -855,7 +1605,7 @@ impl CenterStageWebViewHost {
 
     /// Returns `true` when the native `WKWebView` should currently be visible on screen.
     pub(crate) fn should_show_native_webview(&self) -> bool {
-        !self.sim_mode && !self.active_view.is_terminal() && !self.occluded
+        !self.sim_mode && !self.is_terminal() && !self.occluded
     }
 
     /// Returns the live OS `CursorStyle` to preserve across GPUI repaints when the real macOS pointer
@@ -874,6 +1624,27 @@ impl CenterStageWebViewHost {
             return None;
         }
         current_macos_cursor_style()
+    }
+
+    /// Eagerly mounts the pooled `WKWebView` inside `window` using current viewport dimensions so headless `browser.*` commands work before the first paint frame.
+    pub(crate) fn ensure_mounted_for_window(&mut self, window: &Window) {
+        if self.webview.is_some() || !self.should_show_native_webview() {
+            return;
+        }
+        let vp = window.viewport_size();
+        let width = (f32::from(vp.width) - crate::theme::SIDEBAR_WIDTH_PX)
+            .round()
+            .max(320.0) as u32;
+        let height = (f32::from(vp.height) - CENTER_STAGE_HEADER_HEIGHT_PX)
+            .round()
+            .max(240.0) as u32;
+        let bounds = WebViewBounds {
+            x: crate::theme::SIDEBAR_WIDTH_PX.round() as i32,
+            y: CENTER_STAGE_HEADER_HEIGHT_PX.round() as i32,
+            width,
+            height,
+        };
+        self.sync_bounds(bounds, window);
     }
 
     /// Lazily mounts the single pooled `wry::WebView` inside `window` and syncs logical viewport bounds.
@@ -969,6 +1740,7 @@ impl CenterStageWebViewHost {
         let mux_state = Arc::clone(&self.protocol_state);
         let artifact_state = Arc::clone(&self.protocol_state);
         let ipc_state = Arc::clone(&self.protocol_state);
+        let nav_state = Arc::clone(&self.protocol_state);
 
         let rect = Rect {
             position: LogicalPosition::new(bounds.x, bounds.y).into(),
@@ -979,6 +1751,7 @@ impl CenterStageWebViewHost {
         let webview = WebViewBuilder::new()
             .with_bounds(rect)
             .with_background_color(webview_background_rgba(initial_theme))
+            .with_initialization_script(BROWSER_BRIDGE_INIT_SCRIPT)
             .with_asynchronous_custom_protocol(
                 OWO_UI_SCHEME.to_string(),
                 move |_id, req, responder| {
@@ -997,12 +1770,20 @@ impl CenterStageWebViewHost {
                 handle_owo_artifact_protocol_request(&req, root.as_deref())
             })
             .with_ipc_handler(move |req| {
+                if ipc_state.try_handle_browser_bridge_ipc(req.body()) {
+                    return;
+                }
                 let origin = req.uri().to_string();
                 if let Err(err) = ipc_state.enqueue_ipc_payload(&origin, req.body()) {
                     eprintln!("owo-mux ignored invalid built-in webview IPC message: {err}");
                 }
             })
-            .with_navigation_handler(|url| is_allowed_center_webview_navigation(&url))
+            .with_navigation_handler(move |url| {
+                is_allowed_center_webview_navigation_with_http(
+                    &url,
+                    nav_state.allows_http_navigation(),
+                )
+            })
             .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Deny)
             .with_url(&initial_url)
             .build_as_child(window)
@@ -1021,6 +1802,98 @@ impl CenterStageWebViewHost {
         self.protocol_state.clear_ipc_queue();
         Ok(())
     }
+}
+
+/// Resolves and ensures the parent directory for a `browser.screenshot` PNG output path.
+#[cfg(target_os = "macos")]
+fn resolve_browser_screenshot_path(explicit: Option<&str>) -> Result<PathBuf, CoreError> {
+    let path = match explicit {
+        Some(raw) => expand_tilde_path(raw)
+            .map_err(|err| CoreError::backend("browser.screenshot", err.to_string()))?,
+        None => {
+            let home = std::env::var_os("HOME").ok_or_else(|| {
+                CoreError::backend("browser.screenshot", "HOME environment variable is unset")
+            })?;
+            let dir = PathBuf::from(home).join("Library/Caches/owo-mux/screenshots");
+            let epoch_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            dir.join(format!("browser-{epoch_ms}.png"))
+        }
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            CoreError::backend(
+                "browser.screenshot",
+                format!(
+                    "failed to create screenshot directory {}: {err}",
+                    parent.display()
+                ),
+            )
+        })?;
+    }
+    Ok(path)
+}
+
+/// Encodes a native AppKit `NSImage` snapshot into PNG bytes and writes them to `output_path`.
+#[cfg(target_os = "macos")]
+fn write_ns_image_png(
+    ns_image: &objc2_app_kit::NSImage,
+    output_path: &Path,
+) -> Result<JsonValue, CoreError> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_foundation::NSDictionary;
+
+    let tiff = ns_image.TIFFRepresentation().ok_or_else(|| {
+        CoreError::backend(
+            "browser.screenshot",
+            "NSImage did not produce a TIFF representation",
+        )
+    })?;
+    let rep = NSBitmapImageRep::imageRepWithData(&tiff).ok_or_else(|| {
+        CoreError::backend(
+            "browser.screenshot",
+            "failed to build NSBitmapImageRep from snapshot",
+        )
+    })?;
+    let width = rep.pixelsWide();
+    let height = rep.pixelsHigh();
+    let props = NSDictionary::new();
+    let png_data = unsafe {
+        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
+    }
+    .ok_or_else(|| {
+        CoreError::backend(
+            "browser.screenshot",
+            "NSBitmapImageRep PNG encoding returned null",
+        )
+    })?;
+    let bytes = png_data.to_vec();
+    if bytes.is_empty() {
+        return Err(CoreError::backend(
+            "browser.screenshot",
+            "encoded PNG snapshot was empty",
+        ));
+    }
+    fs::write(output_path, &bytes).map_err(|err| {
+        CoreError::backend(
+            "browser.screenshot",
+            format!("failed to write {}: {err}", output_path.display()),
+        )
+    })?;
+    let mut out = BTreeMap::new();
+    out.insert("ok".into(), JsonValue::Bool(true));
+    out.insert(
+        "path".into(),
+        JsonValue::String(output_path.display().to_string()),
+    );
+    out.insert("width".into(), JsonValue::Integer(width as i64));
+    out.insert("height".into(), JsonValue::Integer(height as i64));
+    out.insert("bytes".into(), JsonValue::Integer(bytes.len() as i64));
+    Ok(JsonValue::Object(out))
 }
 
 /// Returns `true` when logical window coordinate `(x, y)` lies inside non-empty `bounds`.
@@ -1472,6 +2345,8 @@ pub(crate) fn render_center_stage_webview_panel(
         .min_w_0()
         .min_h_0()
         .bg(rgb(colors.bg_window))
+        .border_1()
+        .border_color(rgb(colors.border_accent))
         .flex()
         .flex_col()
         .child(header)
@@ -1576,7 +2451,8 @@ mod tests {
         CENTER_STAGE_HEADER_HEIGHT_PX, CenterStageWebViewHost, CenterWebViewProtocolState,
         build_live_theme_sync_script, handle_owo_artifact_protocol_request,
         handle_owo_mux_protocol_request, handle_owo_ui_protocol_request,
-        is_allowed_center_webview_navigation, webview_background_rgba,
+        is_allowed_center_webview_navigation, is_allowed_center_webview_navigation_with_http,
+        webview_background_rgba,
     };
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -2126,5 +3002,89 @@ mod tests {
         assert_eq!(host.protocol_state.current_theme(), dark);
         host.set_theme(light);
         assert_eq!(host.protocol_state.current_theme(), light);
+    }
+
+    #[test]
+    fn browser_bridge_ipc_buffers_console_network_and_eval_replies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let theme = ThemeColors::from_preset(owo_mux_core::ThemePreset::OwoBrass);
+        let state = CenterWebViewProtocolState::new(theme);
+
+        assert!(!is_allowed_center_webview_navigation_with_http(
+            "http://127.0.0.1:8080/",
+            false
+        ));
+        assert!(is_allowed_center_webview_navigation_with_http(
+            "http://127.0.0.1:8080/",
+            true
+        ));
+        assert!(is_allowed_center_webview_navigation_with_http(
+            "https://example.com/",
+            true
+        ));
+        assert!(is_allowed_center_webview_navigation_with_http(
+            "about:blank",
+            true
+        ));
+        assert!(!is_allowed_center_webview_navigation_with_http(
+            "javascript:alert(1)",
+            true
+        ));
+        assert!(!is_allowed_center_webview_navigation_with_http(
+            "file:///etc/passwd",
+            true
+        ));
+
+        assert!(state.try_handle_browser_bridge_ipc(
+            r#"{"__owoBrowserBridge":"console","level":"warn","message":"hi warn","ts":100}"#
+        ));
+        assert!(state.try_handle_browser_bridge_ipc(
+            r#"{"__owoBrowserBridge":"console","level":"error","message":"boom","ts":101}"#
+        ));
+        assert_eq!(state.read_console_logs(None, false).len(), 2);
+        assert_eq!(state.read_console_logs(Some("error"), false).len(), 1);
+        assert_eq!(state.read_console_logs(None, true).len(), 2);
+        assert_eq!(state.read_console_logs(None, false).len(), 0);
+
+        assert!(state.try_handle_browser_bridge_ipc(
+            r#"{"__owoBrowserBridge":"network","method":"GET","url":"http://127.0.0.1/api","status":200,"ok":true,"duration_ms":12,"ts":200}"#
+        ));
+        assert_eq!(state.read_network_logs(false).len(), 1);
+        assert_eq!(state.read_network_logs(true).len(), 1);
+        assert_eq!(state.read_network_logs(false).len(), 0);
+
+        let (req_id, rx) = state.register_eval_request();
+        let reply = format!(
+            r#"{{"__owoBrowserBridge":"eval_result","id":{req_id},"ok":true,"value":42}}"#
+        );
+        assert!(state.try_handle_browser_bridge_ipc(&reply));
+        assert_eq!(rx.try_recv().ok(), Some(Ok(JsonValue::Integer(42))));
+
+        assert!(!state.try_handle_browser_bridge_ipc(
+            r#"{"type":"ready","surface":"kanban"}"#
+        ));
+
+        let mut host = CenterStageWebViewHost::new(theme, true);
+        assert!(host.is_terminal());
+        let nav1 =
+            host.browser_navigate("http://127.0.0.1:3000/".into(), Some("App".into()))?;
+        assert_eq!(nav1.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert!(!host.is_terminal());
+        assert_eq!(host.active_browser_url(), Some("http://127.0.0.1:3000/"));
+        assert_eq!(host.active_browser_title(), Some("App"));
+        let _ = host.browser_navigate("https://example.com/".into(), None)?;
+        let back = host.browser_back()?;
+        assert_eq!(
+            back.get("url").and_then(JsonValue::as_str),
+            Some("http://127.0.0.1:3000/")
+        );
+        let fwd = host.browser_forward()?;
+        assert_eq!(
+            fwd.get("url").and_then(JsonValue::as_str),
+            Some("https://example.com/")
+        );
+        assert!(host.show_terminal());
+        assert!(host.is_terminal());
+        Ok(())
     }
 }

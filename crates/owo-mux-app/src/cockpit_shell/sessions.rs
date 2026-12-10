@@ -1544,6 +1544,7 @@ impl CockpitShell {
         let artifact_closed = self.center_webview.active_view().artifact_path().is_some()
             && self.center_webview.show_terminal();
         self.sync_center_stage_to_active_session(cx);
+        self.sync_coupled_agent_driver_for_browser_session(cx);
         if artifact_closed || !was_terminal || !self.center_webview.is_terminal() {
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR

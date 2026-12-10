@@ -165,6 +165,84 @@ impl CockpitShell {
                 self.execute_control_capture_screenshot(window, open, output, reply, timed_out, cx);
                 false
             }
+            ControlCommand::BrowserScreenshot { output } => {
+                self.center_webview.browser_screenshot_async(
+                    output,
+                    Box::new(move |result| {
+                        if !timed_out.load(Ordering::SeqCst) {
+                            let _ = reply.send(result.map_err(ControlError::Core));
+                        }
+                    }),
+                );
+                false
+            }
+            ControlCommand::BrowserClick { selector, x, y } => {
+                self.dispatch_async_browser_eval(
+                    self.center_webview
+                        .browser_click_async(selector.as_deref(), x, y),
+                    false,
+                    reply,
+                    timed_out,
+                    cx,
+                );
+                false
+            }
+            ControlCommand::BrowserType { text, selector } => {
+                self.dispatch_async_browser_eval(
+                    self.center_webview
+                        .browser_type_async(&text, selector.as_deref()),
+                    false,
+                    reply,
+                    timed_out,
+                    cx,
+                );
+                false
+            }
+            ControlCommand::BrowserKey { code, duration_ms } => {
+                self.dispatch_async_browser_eval(
+                    self.center_webview.browser_key_async(&code, duration_ms),
+                    false,
+                    reply,
+                    timed_out,
+                    cx,
+                );
+                false
+            }
+            ControlCommand::BrowserScroll {
+                delta_x,
+                delta_y,
+                selector,
+            } => {
+                self.dispatch_async_browser_eval(
+                    self.center_webview
+                        .browser_scroll_async(delta_x, delta_y, selector.as_deref()),
+                    false,
+                    reply,
+                    timed_out,
+                    cx,
+                );
+                false
+            }
+            ControlCommand::BrowserDomSnapshot { max_chars } => {
+                self.dispatch_async_browser_eval(
+                    self.center_webview.browser_dom_snapshot_async(max_chars),
+                    false,
+                    reply,
+                    timed_out,
+                    cx,
+                );
+                false
+            }
+            ControlCommand::BrowserEvalJs { expr } => {
+                self.dispatch_async_browser_eval(
+                    self.center_webview.browser_eval_js_async(&expr),
+                    true,
+                    reply,
+                    timed_out,
+                    cx,
+                );
+                false
+            }
             ControlCommand::NavigateUi {
                 target: UiNavigationTarget::BorderlessFullScreen { enabled },
             } => {
@@ -240,6 +318,69 @@ impl CockpitShell {
                 changed
             }
         }
+    }
+
+    /// Awaits an async `WKWebView` JS bridge reply on a background thread so the AppKit/GPUI main thread never blocks.
+    fn dispatch_async_browser_eval(
+        &mut self,
+        started: Result<(u64, mpsc::Receiver<Result<JsonValue, String>>), CoreError>,
+        wrap_as_value: bool,
+        reply: mpsc::SyncSender<Result<JsonValue, ControlError>>,
+        timed_out: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let (req_id, rx) = match started {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = reply.send(Err(ControlError::Core(err)));
+                return;
+            }
+        };
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = bg
+                .spawn(async move {
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(Ok(val)) => Ok(val),
+                        Ok(Err(js_err)) => Err(ControlError::ExecutionFailed(js_err)),
+                        Err(mpsc::RecvTimeoutError::Timeout) => Err(ControlError::ExecutionFailed(
+                            "browser JS evaluation timed out after 5s".into(),
+                        )),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => Err(
+                            ControlError::ExecutionFailed(
+                                "browser JS bridge channel disconnected".into(),
+                            ),
+                        ),
+                    }
+                })
+                .await;
+            if outcome.is_err() {
+                let _ = this.update(cx, |shell, _| {
+                    shell.center_webview.cancel_eval_request(req_id);
+                });
+            }
+            if timed_out.load(Ordering::SeqCst) {
+                return;
+            }
+            let payload = outcome.map(|val| {
+                if wrap_as_value {
+                    let mut out = BTreeMap::new();
+                    out.insert("ok".into(), JsonValue::Bool(true));
+                    out.insert("value".into(), val);
+                    JsonValue::Object(out)
+                } else if let JsonValue::Object(mut obj) = val {
+                    obj.insert("ok".into(), JsonValue::Bool(true));
+                    JsonValue::Object(obj)
+                } else {
+                    let mut out = BTreeMap::new();
+                    out.insert("ok".into(), JsonValue::Bool(true));
+                    out.insert("value".into(), val);
+                    JsonValue::Object(out)
+                }
+            });
+            let _ = reply.send(payload);
+        })
+        .detach();
     }
 
     /// Executes a synchronous `ControlCommand` against `CockpitShell`, returning `(json_result, ui_changed)`.
@@ -878,6 +1019,63 @@ impl CockpitShell {
                 out.insert("hidden".into(), JsonValue::Bool(hidden));
                 (Ok(JsonValue::Object(out)), ui_changed)
             }
+            ControlCommand::BrowserNavigate { url, title } => {
+                match self.browser_navigate_url(url, title, cx) {
+                    Ok(payload) => (Ok(payload), true),
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
+            ControlCommand::BrowserReload => {
+                if self.center_webview.is_terminal() {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "no active browser session".into(),
+                        )),
+                        false,
+                    );
+                }
+                match self.center_webview.reload() {
+                    Ok(()) => {
+                        let mut out = BTreeMap::new();
+                        out.insert("ok".into(), JsonValue::Bool(true));
+                        out.insert("reloaded".into(), JsonValue::Bool(true));
+                        if let Some(url) = self.center_webview.active_browser_url() {
+                            out.insert("url".into(), JsonValue::String(url.to_string()));
+                        }
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
+            ControlCommand::BrowserBack => match self.center_webview.browser_back() {
+                Ok(payload) => (Ok(payload), true),
+                Err(err) => (Err(ControlError::Core(err)), false),
+            },
+            ControlCommand::BrowserForward => match self.center_webview.browser_forward() {
+                Ok(payload) => (Ok(payload), true),
+                Err(err) => (Err(ControlError::Core(err)), false),
+            },
+            ControlCommand::BrowserConsoleLogs { level, clear } => (
+                Ok(self
+                    .center_webview
+                    .browser_console_logs(level.as_deref(), clear)),
+                false,
+            ),
+            ControlCommand::BrowserNetworkLog { clear } => {
+                (Ok(self.center_webview.browser_network_log(clear)), false)
+            }
+            ControlCommand::BrowserClick { .. }
+            | ControlCommand::BrowserType { .. }
+            | ControlCommand::BrowserKey { .. }
+            | ControlCommand::BrowserScroll { .. }
+            | ControlCommand::BrowserScreenshot { .. }
+            | ControlCommand::BrowserDomSnapshot { .. }
+            | ControlCommand::BrowserEvalJs { .. } => (
+                Err(ControlError::ExecutionFailed(
+                    "async browser command routed unexpectedly to sync handler".into(),
+                )),
+                false,
+            ),
             ControlCommand::CloseCenterView => {
                 let had_active_view = match self.center_webview.active_view().webview_session_id() {
                     Some(session_id) => {
@@ -886,7 +1084,10 @@ impl CockpitShell {
                         }
                         true
                     }
-                    None => self.center_webview.close_active_tab(),
+                    None => {
+                        self.center_webview.close_active_tab()
+                            || self.center_webview.show_terminal()
+                    }
                 };
                 self.pending_terminal_focus = true;
                 self.notify_panels(

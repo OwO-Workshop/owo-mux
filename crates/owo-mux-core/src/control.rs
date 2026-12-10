@@ -411,7 +411,13 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "get_approval"
         | "list_palettes"
         | "list_ambients"
-        | "list_buddy_sprites" => Some(CapabilityTier::Read),
+        | "list_buddy_sprites"
+        | "browser.dom_snapshot"
+        | "browser_dom_snapshot"
+        | "browser.console_logs"
+        | "browser_console_logs"
+        | "browser.network_log"
+        | "browser_network_log" => Some(CapabilityTier::Read),
         "update_settings"
         | "import_ghostty_config"
         | "send_toast"
@@ -473,7 +479,15 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "delete_buddy_sprite"
         | "save_preset"
         | "toggle_debug_hud"
-        | "run_debug_benchmark" => Some(CapabilityTier::Customize),
+        | "run_debug_benchmark"
+        | "browser.navigate"
+        | "browser_navigate"
+        | "browser.reload"
+        | "browser_reload"
+        | "browser.back"
+        | "browser_back"
+        | "browser.forward"
+        | "browser_forward" => Some(CapabilityTier::Customize),
         "create_session"
         | "close_session"
         | "close_folder"
@@ -502,6 +516,18 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "remove_remote_host"
         | "manage_addon"
         | "request_orchestrate"
+        | "browser.click"
+        | "browser_click"
+        | "browser.type"
+        | "browser_type"
+        | "browser.key"
+        | "browser_key"
+        | "browser.scroll"
+        | "browser_scroll"
+        | "browser.screenshot"
+        | "browser_screenshot"
+        | "browser.eval_js"
+        | "browser_eval_js"
         | "quit" => Some(CapabilityTier::Orchestrate),
         _ => None,
     }
@@ -2747,6 +2773,78 @@ pub enum ControlCommand {
         /// Approval card identifier (`apr_<hex>`).
         approval_id: String,
     },
+    /// Navigates the unified Browser (`WKWebView`) session to a validated URL, `owo-ui://`/`owo-mux://` surface, or local HTML/WASM path.
+    BrowserNavigate {
+        /// Validated URL (`http://`, `https://`, `owo-ui://`, `owo-mux://`, `owo-artifact://`, `about:blank`) or local path.
+        url: String,
+        /// Optional display title overriding the derived Browser header title.
+        title: Option<String>,
+    },
+    /// Reloads the active Browser (`WKWebView`) session.
+    BrowserReload,
+    /// Navigates backward in the active Browser (`WKWebView`) session history.
+    BrowserBack,
+    /// Navigates forward in the active Browser (`WKWebView`) session history.
+    BrowserForward,
+    /// Dispatches a click inside the active Browser (`WKWebView`) by CSS selector or viewport `(x, y)` coordinates.
+    BrowserClick {
+        /// Optional CSS selector identifying the element to click.
+        selector: Option<String>,
+        /// Optional viewport horizontal coordinate in logical pixels.
+        x: Option<i64>,
+        /// Optional viewport vertical coordinate in logical pixels.
+        y: Option<i64>,
+    },
+    /// Types text into the focused element or target CSS selector inside the active Browser (`WKWebView`).
+    BrowserType {
+        /// Text to insert into the focused or targeted input element.
+        text: String,
+        /// Optional CSS selector to focus before typing.
+        selector: Option<String>,
+    },
+    /// Dispatches a keyboard key press (`keydown` + `keyup`) inside the active Browser (`WKWebView`).
+    BrowserKey {
+        /// DOM `KeyboardEvent.code` or key name (for example `"Enter"`, `"Space"`, `"ArrowRight"`).
+        code: String,
+        /// Optional hold duration in milliseconds before `keyup` (`0..=10_000`).
+        duration_ms: Option<u64>,
+    },
+    /// Scrolls the active Browser (`WKWebView`) viewport or a targeted scrollable element.
+    BrowserScroll {
+        /// Horizontal scroll delta in pixels.
+        delta_x: i64,
+        /// Vertical scroll delta in pixels.
+        delta_y: i64,
+        /// Optional CSS selector for a scrollable container (defaults to `window`).
+        selector: Option<String>,
+    },
+    /// Captures a live PNG screenshot of the active Browser (`WKWebView`) viewport via native `WKWebView.takeSnapshot`.
+    BrowserScreenshot {
+        /// Optional explicit output PNG path (defaults under `~/Library/Caches/owo-mux/screenshots/`).
+        output: Option<String>,
+    },
+    /// Returns a structured DOM/text snapshot of the active Browser (`WKWebView`) document.
+    BrowserDomSnapshot {
+        /// Optional character budget capping returned text/DOM snapshot (`1..=262_144`).
+        max_chars: Option<usize>,
+    },
+    /// Returns buffered console entries (`log`, `info`, `warn`, `error`, `debug`) captured from the active Browser (`WKWebView`).
+    BrowserConsoleLogs {
+        /// Optional severity filter (`log`, `info`, `warn`, `error`, or `debug`).
+        level: Option<String>,
+        /// When `true`, clears buffered console entries after reading.
+        clear: bool,
+    },
+    /// Returns buffered `fetch`/`XMLHttpRequest` network entries captured from the active Browser (`WKWebView`).
+    BrowserNetworkLog {
+        /// When `true`, clears buffered network entries after reading.
+        clear: bool,
+    },
+    /// Evaluates a controlled JavaScript expression in the active Browser (`WKWebView`) and returns its JSON-serialized value.
+    BrowserEvalJs {
+        /// JavaScript expression or async body to evaluate in the active document.
+        expr: String,
+    },
     /// Cleanly quits the running OwO Mux desktop application and unlinks `control.sock`.
     Quit,
 }
@@ -2780,7 +2878,10 @@ impl ControlCommand {
             | Self::GetApproval { .. }
             | Self::ListPalettes
             | Self::ListAmbients
-            | Self::ListBuddySprites => CapabilityTier::Read,
+            | Self::ListBuddySprites
+            | Self::BrowserDomSnapshot { .. }
+            | Self::BrowserConsoleLogs { .. }
+            | Self::BrowserNetworkLog { .. } => CapabilityTier::Read,
             Self::UpdateSettings {
                 dangerously_skip_permissions: Some(_),
                 ..
@@ -2848,7 +2949,11 @@ impl ControlCommand {
             | Self::DeleteBuddySprite { .. }
             | Self::SavePreset { .. }
             | Self::ToggleDebugHud { .. }
-            | Self::RunDebugBenchmark => CapabilityTier::Customize,
+            | Self::RunDebugBenchmark
+            | Self::BrowserNavigate { .. }
+            | Self::BrowserReload
+            | Self::BrowserBack
+            | Self::BrowserForward => CapabilityTier::Customize,
             Self::CreateSession { .. }
             | Self::CloseSession { .. }
             | Self::CloseFolder { .. }
@@ -2877,6 +2982,12 @@ impl ControlCommand {
             | Self::RemoveRemoteHost { .. }
             | Self::ManageAddon { .. }
             | Self::RequestOrchestrate { .. }
+            | Self::BrowserClick { .. }
+            | Self::BrowserType { .. }
+            | Self::BrowserKey { .. }
+            | Self::BrowserScroll { .. }
+            | Self::BrowserScreenshot { .. }
+            | Self::BrowserEvalJs { .. }
             | Self::Quit => CapabilityTier::Orchestrate,
         }
     }
@@ -2999,6 +3110,19 @@ impl ControlCommand {
             Self::DismissTicketDispatchNotice => "dismiss_ticket_dispatch_notice",
             Self::RequestOrchestrate { .. } => "request_orchestrate",
             Self::GetApproval { .. } => "get_approval",
+            Self::BrowserNavigate { .. } => "browser.navigate",
+            Self::BrowserReload => "browser.reload",
+            Self::BrowserBack => "browser.back",
+            Self::BrowserForward => "browser.forward",
+            Self::BrowserClick { .. } => "browser.click",
+            Self::BrowserType { .. } => "browser.type",
+            Self::BrowserKey { .. } => "browser.key",
+            Self::BrowserScroll { .. } => "browser.scroll",
+            Self::BrowserScreenshot { .. } => "browser.screenshot",
+            Self::BrowserDomSnapshot { .. } => "browser.dom_snapshot",
+            Self::BrowserConsoleLogs { .. } => "browser.console_logs",
+            Self::BrowserNetworkLog { .. } => "browser.network_log",
+            Self::BrowserEvalJs { .. } => "browser.eval_js",
             Self::Quit => "quit",
         }
     }
@@ -5087,6 +5211,196 @@ impl ControlCommand {
                 }
                 Ok(Self::GetApproval { approval_id })
             }
+            "browser.navigate" | "browser_navigate" => {
+                reject_unknown_keys(name, args, &["url", "title"])?;
+                let raw_url = require_non_empty_string(name, args, "url")?;
+                let url = Session::validate_browser_url(&raw_url).map_err(|err| {
+                    ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: err.to_string(),
+                    }
+                })?;
+                let title = optional_non_empty_string(name, args, "title")?;
+                if let Some(ref t) = title
+                    && (t.chars().count() > 160 || t.chars().any(char::is_control))
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "`title` must be <= 160 chars without control characters".into(),
+                    });
+                }
+                Ok(Self::BrowserNavigate { url, title })
+            }
+            "browser.reload" | "browser_reload" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::BrowserReload)
+            }
+            "browser.back" | "browser_back" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::BrowserBack)
+            }
+            "browser.forward" | "browser_forward" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::BrowserForward)
+            }
+            "browser.click" | "browser_click" => {
+                reject_unknown_keys(name, args, &["selector", "x", "y"])?;
+                let selector = optional_non_empty_string(name, args, "selector")?;
+                if let Some(ref sel) = selector
+                    && (sel.chars().count() > 1_024 || sel.chars().any(char::is_control))
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "`selector` must be <= 1024 chars without control characters".into(),
+                    });
+                }
+                let x = parse_optional_browser_coord(name, args, "x")?;
+                let y = parse_optional_browser_coord(name, args, "y")?;
+                if selector.is_none() && (x.is_none() || y.is_none()) {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "provide either `selector` or both `x` and `y` coordinates".into(),
+                    });
+                }
+                if x.is_some() != y.is_some() {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "`x` and `y` must be provided together".into(),
+                    });
+                }
+                Ok(Self::BrowserClick { selector, x, y })
+            }
+            "browser.type" | "browser_type" => {
+                reject_unknown_keys(name, args, &["text", "selector"])?;
+                let text = match args.get("text") {
+                    Some(JsonValue::String(s)) => {
+                        if s.len() > MAX_SEND_KEYS_BYTES {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: format!("`text` exceeds {MAX_SEND_KEYS_BYTES} bytes"),
+                            });
+                        }
+                        s.clone()
+                    }
+                    _ => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "missing required string field `text`".into(),
+                        });
+                    }
+                };
+                let selector = optional_non_empty_string(name, args, "selector")?;
+                if let Some(ref sel) = selector
+                    && (sel.chars().count() > 1_024 || sel.chars().any(char::is_control))
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "`selector` must be <= 1024 chars without control characters".into(),
+                    });
+                }
+                Ok(Self::BrowserType { text, selector })
+            }
+            "browser.key" | "browser_key" => {
+                reject_unknown_keys(name, args, &["code", "duration_ms"])?;
+                let code = require_non_empty_string(name, args, "code")?;
+                if code.chars().count() > 64 || code.chars().any(char::is_control) {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "`code` must be <= 64 chars without control characters".into(),
+                    });
+                }
+                let duration_ms = match args.get("duration_ms") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Integer(n)) if (0..=10_000).contains(n) => Some(*n as u64),
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`duration_ms` must be an integer in 0..=10000".into(),
+                        });
+                    }
+                };
+                Ok(Self::BrowserKey { code, duration_ms })
+            }
+            "browser.scroll" | "browser_scroll" => {
+                reject_unknown_keys(name, args, &["delta_x", "delta_y", "selector"])?;
+                let delta_x = parse_optional_browser_delta(name, args, "delta_x")?.unwrap_or(0);
+                let delta_y = parse_optional_browser_delta(name, args, "delta_y")?.unwrap_or(0);
+                let selector = optional_non_empty_string(name, args, "selector")?;
+                if let Some(ref sel) = selector
+                    && (sel.chars().count() > 1_024 || sel.chars().any(char::is_control))
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "`selector` must be <= 1024 chars without control characters".into(),
+                    });
+                }
+                Ok(Self::BrowserScroll {
+                    delta_x,
+                    delta_y,
+                    selector,
+                })
+            }
+            "browser.screenshot" | "browser_screenshot" => {
+                reject_unknown_keys(name, args, &["output"])?;
+                let output = optional_non_empty_string(name, args, "output")?;
+                if let Some(ref path) = output
+                    && (path.chars().count() > 1_024 || path.chars().any(char::is_control))
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "`output` must be <= 1024 chars without control characters".into(),
+                    });
+                }
+                Ok(Self::BrowserScreenshot { output })
+            }
+            "browser.dom_snapshot" | "browser_dom_snapshot" => {
+                reject_unknown_keys(name, args, &["max_chars"])?;
+                let max_chars = match args.get("max_chars") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Integer(n)) if (1..=262_144).contains(n) => Some(*n as usize),
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`max_chars` must be an integer in 1..=262144".into(),
+                        });
+                    }
+                };
+                Ok(Self::BrowserDomSnapshot { max_chars })
+            }
+            "browser.console_logs" | "browser_console_logs" => {
+                reject_unknown_keys(name, args, &["level", "clear"])?;
+                let level = match optional_non_empty_string(name, args, "level")? {
+                    None => None,
+                    Some(raw) => {
+                        let lower = raw.to_ascii_lowercase();
+                        if !matches!(lower.as_str(), "log" | "info" | "warn" | "error" | "debug") {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`level` must be one of `log`, `info`, `warn`, `error`, or `debug`".into(),
+                            });
+                        }
+                        Some(lower)
+                    }
+                };
+                let clear = optional_bool(name, args, "clear")?.unwrap_or(false);
+                Ok(Self::BrowserConsoleLogs { level, clear })
+            }
+            "browser.network_log" | "browser_network_log" => {
+                reject_unknown_keys(name, args, &["clear"])?;
+                let clear = optional_bool(name, args, "clear")?.unwrap_or(false);
+                Ok(Self::BrowserNetworkLog { clear })
+            }
+            "browser.eval_js" | "browser_eval_js" => {
+                reject_unknown_keys(name, args, &["expr"])?;
+                let expr = require_non_empty_string(name, args, "expr")?;
+                if expr.len() > MAX_SEND_KEYS_BYTES {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: format!("`expr` exceeds {MAX_SEND_KEYS_BYTES} bytes"),
+                    });
+                }
+                Ok(Self::BrowserEvalJs { expr })
+            }
             "quit" => {
                 reject_unknown_keys(name, args, &[])?;
                 Ok(Self::Quit)
@@ -6095,6 +6409,73 @@ impl ControlCommand {
             Self::GetApproval { approval_id } => {
                 map.insert("approval_id".into(), JsonValue::String(approval_id.clone()));
             }
+            Self::BrowserNavigate { url, title } => {
+                map.insert("url".into(), JsonValue::String(url.clone()));
+                if let Some(title) = title {
+                    map.insert("title".into(), JsonValue::String(title.clone()));
+                }
+            }
+            Self::BrowserReload | Self::BrowserBack | Self::BrowserForward => {}
+            Self::BrowserClick { selector, x, y } => {
+                if let Some(selector) = selector {
+                    map.insert("selector".into(), JsonValue::String(selector.clone()));
+                }
+                if let Some(x) = x {
+                    map.insert("x".into(), JsonValue::Integer(*x));
+                }
+                if let Some(y) = y {
+                    map.insert("y".into(), JsonValue::Integer(*y));
+                }
+            }
+            Self::BrowserType { text, selector } => {
+                map.insert("text".into(), JsonValue::String(text.clone()));
+                if let Some(selector) = selector {
+                    map.insert("selector".into(), JsonValue::String(selector.clone()));
+                }
+            }
+            Self::BrowserKey { code, duration_ms } => {
+                map.insert("code".into(), JsonValue::String(code.clone()));
+                if let Some(duration_ms) = duration_ms {
+                    map.insert("duration_ms".into(), JsonValue::Integer(*duration_ms as i64));
+                }
+            }
+            Self::BrowserScroll {
+                delta_x,
+                delta_y,
+                selector,
+            } => {
+                map.insert("delta_x".into(), JsonValue::Integer(*delta_x));
+                map.insert("delta_y".into(), JsonValue::Integer(*delta_y));
+                if let Some(selector) = selector {
+                    map.insert("selector".into(), JsonValue::String(selector.clone()));
+                }
+            }
+            Self::BrowserScreenshot { output } => {
+                if let Some(output) = output {
+                    map.insert("output".into(), JsonValue::String(output.clone()));
+                }
+            }
+            Self::BrowserDomSnapshot { max_chars } => {
+                if let Some(max_chars) = max_chars {
+                    map.insert("max_chars".into(), JsonValue::Integer(*max_chars as i64));
+                }
+            }
+            Self::BrowserConsoleLogs { level, clear } => {
+                if let Some(level) = level {
+                    map.insert("level".into(), JsonValue::String(level.clone()));
+                }
+                if *clear {
+                    map.insert("clear".into(), JsonValue::Bool(true));
+                }
+            }
+            Self::BrowserNetworkLog { clear } => {
+                if *clear {
+                    map.insert("clear".into(), JsonValue::Bool(true));
+                }
+            }
+            Self::BrowserEvalJs { expr } => {
+                map.insert("expr".into(), JsonValue::String(expr.clone()));
+            }
             Self::Quit => {}
         }
         JsonValue::Object(map)
@@ -6397,6 +6778,44 @@ fn optional_bool(
         Some(_) => Err(ControlError::InvalidParams {
             tool: tool.into(),
             message: format!("field `{key}` must be a boolean"),
+        }),
+    }
+}
+
+/// Extracts an optional non-negative viewport coordinate (`0..=16384`) for `browser.click`.
+fn parse_optional_browser_coord(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<i64>, ControlError> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Integer(n)) if (0..=16_384).contains(n) => Ok(Some(*n)),
+        Some(JsonValue::Float(f)) if f.is_finite() && (0.0..=16_384.0).contains(f) => {
+            Ok(Some(f.round() as i64))
+        }
+        Some(_) => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be a number in 0..=16384"),
+        }),
+    }
+}
+
+/// Extracts an optional scroll delta (`-100000..=100000`) for `browser.scroll`.
+fn parse_optional_browser_delta(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<i64>, ControlError> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Integer(n)) if (-100_000..=100_000).contains(n) => Ok(Some(*n)),
+        Some(JsonValue::Float(f)) if f.is_finite() && (-100_000.0..=100_000.0).contains(f) => {
+            Ok(Some(f.round() as i64))
+        }
+        Some(_) => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be a number in -100000..=100000"),
         }),
     }
 }
@@ -8892,6 +9311,10 @@ pub fn serialize_session_payload(
         JsonValue::Bool(session.unread_attention),
     );
     obj.insert("is_helper".into(), JsonValue::Bool(session.is_helper));
+    obj.insert(
+        "session_primitive".into(),
+        JsonValue::String(session.session_primitive_str().into()),
+    );
     obj.insert(
         "folder_id".into(),
         optional_str_to_json(session.folder_id.as_deref()),
@@ -13017,6 +13440,83 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                 &["ticket_id"],
             ),
         ),
+        tool_descriptor(
+            "browser.navigate",
+            "Navigate the unified Browser (WKWebView) session to a validated URL, owo-ui:// surface, or local HTML/WASM path.",
+            json_object_schema(
+                &[
+                    (
+                        "url",
+                        SchemaType::Scalar("string"),
+                        "Target http(s)://, owo-ui://, owo-mux://, owo-artifact://, about:blank, or local HTML/WASM path",
+                    ),
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "Optional display title shown in the Browser header",
+                    ),
+                ],
+                &["url"],
+            ),
+        ),
+        tool_descriptor(
+            "browser.reload",
+            "Reload the currently active Browser (WKWebView) session.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "browser.back",
+            "Navigate backward in the active Browser (WKWebView) session history.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "browser.forward",
+            "Navigate forward in the active Browser (WKWebView) session history.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "browser.dom_snapshot",
+            "Return a structured DOM and visible text snapshot from the active Browser (WKWebView) document.",
+            json_object_schema(
+                &[(
+                    "max_chars",
+                    SchemaType::Scalar("integer"),
+                    "Optional character budget capping returned snapshot text (1..=262144)",
+                )],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "browser.console_logs",
+            "Read buffered console.log/info/warn/error/debug entries captured from the active Browser (WKWebView).",
+            json_object_schema(
+                &[
+                    (
+                        "level",
+                        SchemaType::StringEnum(&["log", "info", "warn", "error", "debug"]),
+                        "Optional severity filter",
+                    ),
+                    (
+                        "clear",
+                        SchemaType::Scalar("boolean"),
+                        "Clear buffered console logs after reading (default false)",
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "browser.network_log",
+            "Read buffered fetch/XMLHttpRequest network entries captured from the active Browser (WKWebView).",
+            json_object_schema(
+                &[(
+                    "clear",
+                    SchemaType::Scalar("boolean"),
+                    "Clear buffered network logs after reading (default false)",
+                )],
+                &[],
+            ),
+        ),
     ];
 
     if policy.prompt_user_staging {
@@ -13460,6 +13960,116 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             ));
         }
         tools.push(tool_descriptor(
+            "browser.click",
+            "[orchestrate] Click an element by CSS selector or viewport (x, y) coordinates in the active Browser (WKWebView).",
+            json_object_schema(
+                &[
+                    (
+                        "selector",
+                        SchemaType::Scalar("string"),
+                        "Optional CSS selector to click",
+                    ),
+                    (
+                        "x",
+                        SchemaType::Scalar("integer"),
+                        "Optional viewport X coordinate in logical pixels (must be paired with y)",
+                    ),
+                    (
+                        "y",
+                        SchemaType::Scalar("integer"),
+                        "Optional viewport Y coordinate in logical pixels (must be paired with x)",
+                    ),
+                ],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "browser.type",
+            "[orchestrate] Type text into the focused element or target CSS selector in the active Browser (WKWebView).",
+            json_object_schema(
+                &[
+                    (
+                        "text",
+                        SchemaType::Scalar("string"),
+                        "Text string to type",
+                    ),
+                    (
+                        "selector",
+                        SchemaType::Scalar("string"),
+                        "Optional CSS selector to focus before typing",
+                    ),
+                ],
+                &["text"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "browser.key",
+            "[orchestrate] Dispatch a keyboard key press (keydown + keyup) in the active Browser (WKWebView).",
+            json_object_schema(
+                &[
+                    (
+                        "code",
+                        SchemaType::Scalar("string"),
+                        "DOM KeyboardEvent.code or key name (e.g. Enter, Space, ArrowRight)",
+                    ),
+                    (
+                        "duration_ms",
+                        SchemaType::Scalar("integer"),
+                        "Optional hold duration in milliseconds before keyup (0..=10000)",
+                    ),
+                ],
+                &["code"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "browser.scroll",
+            "[orchestrate] Scroll the active Browser (WKWebView) viewport or a scrollable element.",
+            json_object_schema(
+                &[
+                    (
+                        "delta_x",
+                        SchemaType::Scalar("integer"),
+                        "Horizontal scroll delta in pixels (default 0)",
+                    ),
+                    (
+                        "delta_y",
+                        SchemaType::Scalar("integer"),
+                        "Vertical scroll delta in pixels (default 0)",
+                    ),
+                    (
+                        "selector",
+                        SchemaType::Scalar("string"),
+                        "Optional CSS selector for a scrollable container",
+                    ),
+                ],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "browser.screenshot",
+            "[orchestrate] Capture a live PNG screenshot of the active Browser (WKWebView) viewport.",
+            json_object_schema(
+                &[(
+                    "output",
+                    SchemaType::Scalar("string"),
+                    "Optional explicit output PNG path",
+                )],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "browser.eval_js",
+            "[orchestrate] Evaluate a controlled JavaScript expression in the active Browser (WKWebView) and return its JSON value.",
+            json_object_schema(
+                &[(
+                    "expr",
+                    SchemaType::Scalar("string"),
+                    "JavaScript expression to evaluate",
+                )],
+                &["expr"],
+            ),
+        ));
+        tools.push(tool_descriptor(
             "quit",
             "[orchestrate] Cleanly quit the running OwO Mux desktop application and unlink control.sock.",
             json_object_schema(&[], &[]),
@@ -13513,8 +14123,9 @@ pub fn build_ability_manifest_json() -> JsonValue {
                 CapabilityTier::Customize => ("write", false),
                 CapabilityTier::Orchestrate => ("privileged", false),
             };
+            let manifest_action = action.replace('.', "_");
             commands.push(ability_command_json(
-                &format!("mux.{action}"),
+                &format!("mux.{manifest_action}"),
                 description,
                 input_schema,
                 risk_tier,
@@ -14006,6 +14617,14 @@ pub struct SimControlServer {
     quit_requested: bool,
     /// Simulated installed first-party add-ons driven by `manage_addon`.
     installed_addons: Vec<OwOAddonId>,
+    /// Simulated Browser (`WKWebView`) navigation history stack for `browser.*` unit/sim tests.
+    sim_browser_history: Vec<String>,
+    /// Current index within `sim_browser_history`, or `None` before the first `browser.navigate`.
+    sim_browser_index: Option<usize>,
+    /// Simulated buffered `console.*` entries returned by `browser.console_logs`.
+    sim_browser_console_logs: Vec<JsonValue>,
+    /// Simulated buffered `fetch`/`XHR` network entries returned by `browser.network_log`.
+    sim_browser_network_logs: Vec<JsonValue>,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -14091,6 +14710,10 @@ impl SimControlServer {
             window_activations: 0,
             quit_requested: false,
             installed_addons: Vec::new(),
+            sim_browser_history: Vec::new(),
+            sim_browser_index: None,
+            sim_browser_console_logs: Vec::new(),
+            sim_browser_network_logs: Vec::new(),
         })
     }
 
@@ -16655,6 +17278,189 @@ impl ControlServer for SimControlServer {
             ControlCommand::GetApproval { approval_id } => Err(ControlError::ExecutionFailed(
                 format!("approval card `{approval_id}` is managed by McpServer/control listener"),
             )),
+            ControlCommand::BrowserNavigate { url, title } => {
+                if let Some(idx) = self.sim_browser_index {
+                    self.sim_browser_history.truncate(idx + 1);
+                }
+                self.sim_browser_history.push(url.clone());
+                self.sim_browser_index = Some(self.sim_browser_history.len() - 1);
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("url".into(), JsonValue::String(url));
+                if let Some(title) = title {
+                    out.insert("title".into(), JsonValue::String(title));
+                }
+                out.insert("can_go_back".into(), JsonValue::Bool(self.sim_browser_index.is_some_and(|i| i > 0)));
+                out.insert("can_go_forward".into(), JsonValue::Bool(false));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserReload => {
+                let url = self
+                    .sim_browser_index
+                    .and_then(|i| self.sim_browser_history.get(i))
+                    .cloned()
+                    .ok_or_else(|| ControlError::ExecutionFailed("no active browser session".into()))?;
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("reloaded".into(), JsonValue::Bool(true));
+                out.insert("url".into(), JsonValue::String(url));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserBack => {
+                let idx = self
+                    .sim_browser_index
+                    .filter(|i| *i > 0)
+                    .ok_or_else(|| ControlError::ExecutionFailed("cannot navigate back: no previous history entry".into()))?;
+                let next_idx = idx - 1;
+                self.sim_browser_index = Some(next_idx);
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("url".into(), JsonValue::String(self.sim_browser_history[next_idx].clone()));
+                out.insert("can_go_back".into(), JsonValue::Bool(next_idx > 0));
+                out.insert("can_go_forward".into(), JsonValue::Bool(true));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserForward => {
+                let idx = self
+                    .sim_browser_index
+                    .filter(|i| *i + 1 < self.sim_browser_history.len())
+                    .ok_or_else(|| ControlError::ExecutionFailed("cannot navigate forward: no next history entry".into()))?;
+                let next_idx = idx + 1;
+                self.sim_browser_index = Some(next_idx);
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("url".into(), JsonValue::String(self.sim_browser_history[next_idx].clone()));
+                out.insert("can_go_back".into(), JsonValue::Bool(true));
+                out.insert(
+                    "can_go_forward".into(),
+                    JsonValue::Bool(next_idx + 1 < self.sim_browser_history.len()),
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserClick { selector, x, y } => {
+                if self.sim_browser_index.is_none() {
+                    return Err(ControlError::ExecutionFailed("no active browser session".into()));
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("clicked".into(), JsonValue::Bool(true));
+                out.insert("selector".into(), optional_str_to_json(selector.as_deref()));
+                if let Some(x) = x {
+                    out.insert("x".into(), JsonValue::Integer(x));
+                }
+                if let Some(y) = y {
+                    out.insert("y".into(), JsonValue::Integer(y));
+                }
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserType { text, selector } => {
+                if self.sim_browser_index.is_none() {
+                    return Err(ControlError::ExecutionFailed("no active browser session".into()));
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("typed_len".into(), JsonValue::Integer(text.chars().count() as i64));
+                out.insert("selector".into(), optional_str_to_json(selector.as_deref()));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserKey { code, duration_ms } => {
+                if self.sim_browser_index.is_none() {
+                    return Err(ControlError::ExecutionFailed("no active browser session".into()));
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("code".into(), JsonValue::String(code));
+                out.insert("duration_ms".into(), JsonValue::Integer(duration_ms.unwrap_or(0) as i64));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserScroll {
+                delta_x,
+                delta_y,
+                selector,
+            } => {
+                if self.sim_browser_index.is_none() {
+                    return Err(ControlError::ExecutionFailed("no active browser session".into()));
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("delta_x".into(), JsonValue::Integer(delta_x));
+                out.insert("delta_y".into(), JsonValue::Integer(delta_y));
+                out.insert("selector".into(), optional_str_to_json(selector.as_deref()));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserScreenshot { output } => {
+                if self.sim_browser_index.is_none() {
+                    return Err(ControlError::ExecutionFailed("no active browser session".into()));
+                }
+                let path = output.unwrap_or_else(|| "/tmp/sim-browser-screenshot.png".into());
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("path".into(), JsonValue::String(path));
+                out.insert("width".into(), JsonValue::Integer(1280));
+                out.insert("height".into(), JsonValue::Integer(720));
+                out.insert("bytes".into(), JsonValue::Integer(64));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserDomSnapshot { max_chars } => {
+                let url = self
+                    .sim_browser_index
+                    .and_then(|i| self.sim_browser_history.get(i))
+                    .cloned()
+                    .ok_or_else(|| ControlError::ExecutionFailed("no active browser session".into()))?;
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("url".into(), JsonValue::String(url));
+                out.insert("title".into(), JsonValue::String("Simulated Browser".into()));
+                out.insert("text".into(), JsonValue::String("Simulated DOM body".into()));
+                if let Some(max_chars) = max_chars {
+                    out.insert("max_chars".into(), JsonValue::Integer(max_chars as i64));
+                }
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserConsoleLogs { level, clear } => {
+                let entries: Vec<JsonValue> = self
+                    .sim_browser_console_logs
+                    .iter()
+                    .filter(|entry| {
+                        level.as_deref().is_none_or(|wanted| {
+                            entry
+                                .as_object()
+                                .and_then(|obj| obj.get("level"))
+                                .and_then(JsonValue::as_str)
+                                == Some(wanted)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                if clear {
+                    self.sim_browser_console_logs.clear();
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("count".into(), JsonValue::Integer(entries.len() as i64));
+                out.insert("entries".into(), JsonValue::Array(entries));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserNetworkLog { clear } => {
+                let entries = self.sim_browser_network_logs.clone();
+                if clear {
+                    self.sim_browser_network_logs.clear();
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("count".into(), JsonValue::Integer(entries.len() as i64));
+                out.insert("entries".into(), JsonValue::Array(entries));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::BrowserEvalJs { expr } => {
+                if self.sim_browser_index.is_none() {
+                    return Err(ControlError::ExecutionFailed("no active browser session".into()));
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ok".into(), JsonValue::Bool(true));
+                out.insert("value".into(), JsonValue::String(format!("sim:{expr}")));
+                Ok(JsonValue::Object(out))
+            }
             ControlCommand::Quit => {
                 self.quit_requested = true;
                 let mut out = BTreeMap::new();

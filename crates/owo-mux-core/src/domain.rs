@@ -745,9 +745,88 @@ pub struct Session {
 }
 
 impl Session {
+    /// Maximum Unicode scalar length accepted for a Browser session navigation URL or local path (`PROG-051`).
+    pub const MAX_BROWSER_URL_CHARS: usize = 4_096;
+
     /// Returns `true` when this Session is a webview Session (`owo-ui://` or built-in `owo-mux://`) with no PTY behind it.
     pub const fn is_webview(&self) -> bool {
         self.webview.is_some() || self.built_in_webview.is_some()
+    }
+
+    /// Returns `true` when this Session is a unified Browser (`WKWebView`) primitive rather than a PTY Terminal.
+    pub const fn is_browser_session(&self) -> bool {
+        self.is_webview()
+    }
+
+    /// Returns the canonical session primitive wire label (`"browser"` or `"terminal"`).
+    pub const fn session_primitive_str(&self) -> &'static str {
+        if self.is_browser_session() {
+            "browser"
+        } else {
+            "terminal"
+        }
+    }
+
+    /// Validates a `browser.navigate` target URL or local artifact/WASM path fail-closed (`PROG-064`).
+    ///
+    /// Permits `http://`, `https://`, `owo-ui://`, `owo-mux://`, `owo-artifact://`, `about:blank`,
+    /// or a local filesystem path starting with `/` or `~/` without `..` traversal segments.
+    /// Rejects `javascript:`, `data:`, `file:`, `vbscript:`, `blob:`, control characters, and oversized inputs.
+    pub fn validate_browser_url(raw: &str) -> Result<String, CoreError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidConfig {
+                key: "browser.url".into(),
+                message: "browser url cannot be empty".into(),
+            });
+        }
+        if trimmed.chars().count() > Self::MAX_BROWSER_URL_CHARS {
+            return Err(CoreError::InvalidConfig {
+                key: "browser.url".into(),
+                message: format!(
+                    "browser url exceeds maximum length of {} characters",
+                    Self::MAX_BROWSER_URL_CHARS
+                ),
+            });
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(CoreError::InvalidConfig {
+                key: "browser.url".into(),
+                message: "browser url cannot contain control characters".into(),
+            });
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "about:blank" {
+            return Ok("about:blank".into());
+        }
+        let allowed_scheme = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("owo-ui://")
+            || lower.starts_with("owo-mux://")
+            || lower.starts_with("owo-artifact://");
+        if allowed_scheme {
+            let after_scheme = trimmed.split_once("://").map_or("", |(_, rest)| rest);
+            if after_scheme.is_empty() {
+                return Err(CoreError::InvalidConfig {
+                    key: "browser.url".into(),
+                    message: "browser url is missing host or path after scheme".into(),
+                });
+            }
+            return Ok(trimmed.to_string());
+        }
+        if trimmed.starts_with('/') || trimmed.starts_with("~/") {
+            if trimmed.split('/').any(|seg| seg == "..") {
+                return Err(CoreError::InvalidConfig {
+                    key: "browser.url".into(),
+                    message: "local browser path cannot contain `..` traversal segments".into(),
+                });
+            }
+            return Ok(trimmed.to_string());
+        }
+        Err(CoreError::InvalidConfig {
+            key: "browser.url".into(),
+            message: "unsupported browser url scheme (expected http://, https://, owo-ui://, owo-mux://, owo-artifact://, about:blank, or an absolute/tilde local path)".into(),
+        })
     }
 
     /// Returns `true` when this Session tracks an external local desktop application (standalone or adopted).
