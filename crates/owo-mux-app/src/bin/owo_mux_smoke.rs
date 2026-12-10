@@ -540,10 +540,9 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
         cx.bind_keys([
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", QuitApp, None),
-            KeyBinding::new("cmd-k", ToggleCommandPalette, None),
-            KeyBinding::new("cmd-m", ToggleTicketsKanban, None),
+            KeyBinding::new("cmd-shift-p", ToggleCommandPalette, None),
             KeyBinding::new("cmd-shift-k", ToggleTicketsKanban, None),
-            KeyBinding::new("cmd-s", ToggleSystemMonitor, None),
+            KeyBinding::new("cmd-alt-s", ToggleSystemMonitor, None),
             KeyBinding::new("cmd-shift-0", ResetLayout, None),
         ]);
 

@@ -171,11 +171,10 @@ impl CockpitShell {
         }
     }
 
-    /// Ends any active drag, reported mouse button, or context menu interaction on both terminal panes.
-    pub(super) fn end_all_pane_interactions(&self, cx: &mut Context<Self>) {
+    /// Ends any active drag, reported mouse button (emitting Release first), or context menu interaction on both terminal panes.
+    pub(super) fn end_all_pane_interactions(&mut self, cx: &mut Context<Self>) {
         for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
-            self.pane_entity(role)
-                .update(cx, |pane, _| pane.selection.end_interaction());
+            self.release_reported_mouse_and_end_interaction(role, cx);
         }
     }
 

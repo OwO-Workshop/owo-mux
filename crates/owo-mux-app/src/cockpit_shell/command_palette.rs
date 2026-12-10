@@ -466,7 +466,7 @@ impl CockpitShell {
                 subtitle: "Zoom into the 4-column Frontier, Active, Needs Human, and Blocked board"
                     .into(),
                 keywords: "tickets kanban board columns frontier active blocked needs human",
-                shortcut: Some("⌘M"),
+                shortcut: Some("⌘⇧K"),
                 kind: PaletteActionKind::OpenTicketsKanban,
             },
             QuickActionSpec {
@@ -490,7 +490,7 @@ impl CockpitShell {
                 title: "Toggle Ambient Bar",
                 subtitle: "Show or hide the top-middle native ambient visualization bar".into(),
                 keywords: "ambient sliver bar visualization shader",
-                shortcut: Some("⌘⇧V"),
+                shortcut: Some("⌥⌘V"),
                 kind: PaletteActionKind::ToggleAmbientSliver,
             },
             QuickActionSpec {

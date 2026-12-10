@@ -10,8 +10,8 @@
     "crates/owo-mux-app/src/cockpit_shell.rs",
     "crates/owo-mux-app/src/cockpit_shell/mod.rs"
   ],
-  "max_cockpit_shell_total_loc": 33374,
-  "max_cockpit_shell_prod_loc": 26981,
+  "max_cockpit_shell_total_loc": 2670,
+  "max_cockpit_shell_prod_loc": 2670,
   "appkit_metal_hook_allowlist": [
     "crates/owo-mux-app/src/macos_capture.rs",
     "crates/owo-mux-app/src/macos_window.rs",

@@ -2395,7 +2395,6 @@ impl Render for CockpitShell {
             let elapsed_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
             self.debug_frame_timings.record_frame_us(elapsed_us.max(1));
         }
-
         div()
             .id("owo-mux-root")
             .relative()
@@ -2406,6 +2405,7 @@ impl Render for CockpitShell {
             .on_action(cx.listener(Self::handle_toggle_tickets_kanban))
             .on_action(cx.listener(Self::handle_toggle_system_monitor))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(Self::handle_key_up))
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .on_mouse_down(
                 MouseButton::Left,

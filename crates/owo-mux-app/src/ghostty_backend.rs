@@ -3,12 +3,17 @@ use std::time::{Duration, Instant};
 
 use ghostty_vt::error::Error as GhosttyError;
 use ghostty_vt::fmt::Format;
-use ghostty_vt::key::Mods as GhosttyMods;
+use ghostty_vt::focus::Event as GhosttyFocusEvent;
+use ghostty_vt::key::{
+    Action as GhosttyKeyAction, Encoder as GhosttyKeyEncoder, Event as GhosttyKeyEvent,
+    Key as GhosttyKey, Mods as GhosttyMods, OptionAsAlt as GhosttyOptionAsAlt,
+};
 use ghostty_vt::mouse::{
     Action as GhosttyMouseAction, Button as GhosttyMouseButton, Encoder as GhosttyMouseEncoder,
     EncoderSize as GhosttyMouseEncoderSize, Event as GhosttyMouseEvent,
     Position as GhosttyMousePosition,
 };
+use ghostty_vt::paste as ghostty_paste;
 use ghostty_vt::render::{
     CellIterator, CursorVisualStyle, Dirty, Overscan, RenderState, RowIteration, RowIterator,
     Snapshot,
@@ -32,10 +37,10 @@ use owo_mux_core::{
     DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, DebugBenchmarkSuiteReport, KeyModifiers,
     MAX_OSC52_CLIPBOARD_BYTES, OscSignalScanner, TerminalBackend, TerminalCell, TerminalCellPoint,
     TerminalCellStyle, TerminalClipboardWritePolicy, TerminalCursor, TerminalCursorStyle,
-    TerminalEvent, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
-    TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta, TerminalScroll,
-    TerminalScrollback, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot, TerminalVtConfig,
-    run_debug_benchmark_suite,
+    TerminalEvent, TerminalKeyAction, TerminalKeyEvent, TerminalMouseAction, TerminalMouseButton,
+    TerminalMouseEvent, TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta,
+    TerminalScroll, TerminalScrollback, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot,
+    TerminalVtConfig, run_debug_benchmark_suite,
 };
 
 /// Default scrollback memory cap per Session terminal (~10 MB, matching Ghostty defaults).
@@ -107,6 +112,8 @@ pub struct GhosttyTerminalBackend {
     cell_iter: CellIterator,
     mouse_encoder: GhosttyMouseEncoder,
     mouse_event: GhosttyMouseEvent,
+    key_encoder: GhosttyKeyEncoder,
+    key_event: GhosttyKeyEvent,
     last_motion_report: Option<(
         TerminalCellPoint,
         Option<TerminalMouseButton>,
@@ -188,6 +195,10 @@ impl GhosttyTerminalBackend {
             .map_err(|err| CoreError::backend("ghostty mouse encoder init", err.to_string()))?;
         let mouse_event = GhosttyMouseEvent::new()
             .map_err(|err| CoreError::backend("ghostty mouse event init", err.to_string()))?;
+        let key_encoder = GhosttyKeyEncoder::new()
+            .map_err(|err| CoreError::backend("ghostty key encoder init", err.to_string()))?;
+        let key_event = GhosttyKeyEvent::new()
+            .map_err(|err| CoreError::backend("ghostty key event init", err.to_string()))?;
 
         Ok(Self {
             terminal,
@@ -196,6 +207,8 @@ impl GhosttyTerminalBackend {
             cell_iter,
             mouse_encoder,
             mouse_event,
+            key_encoder,
+            key_event,
             last_motion_report: None,
             size,
             queued_events: Vec::new(),
@@ -1302,6 +1315,95 @@ impl TerminalBackend for GhosttyTerminalBackend {
         Ok(encoded)
     }
 
+    fn kitty_keyboard_flags(&self) -> Result<u8, CoreError> {
+        self.terminal
+            .kitty_keyboard_flags()
+            .map(|flags| flags.bits())
+            .map_err(|err| CoreError::backend("ghostty kitty keyboard flags", err.to_string()))
+    }
+
+    fn encode_key_event(
+        &mut self,
+        event: &TerminalKeyEvent,
+        option_as_alt: bool,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        // Command shortcuts belong to OwO Mux / macOS and never go through Ghostty's key encoder.
+        if event.input.modifiers.platform {
+            return Ok(None);
+        }
+
+        // `set_options_from_terminal` resets `macos_option_as_alt` to `False`, so always apply it afterward.
+        self.key_encoder.set_options_from_terminal(&self.terminal);
+        self.key_encoder
+            .set_macos_option_as_alt(if option_as_alt {
+                GhosttyOptionAsAlt::True
+            } else {
+                GhosttyOptionAsAlt::False
+            });
+
+        let (physical_key, inferred_unshifted) =
+            to_ghostty_key_and_unshifted(event.input.key.as_str());
+        let unshifted = event.unshifted_codepoint.or(inferred_unshifted).unwrap_or('\0');
+        let mods = to_ghostty_mods(event.input.modifiers);
+        let (utf8_text, consumed_mods) =
+            resolve_ghostty_key_utf8_and_consumed_mods(event, physical_key, option_as_alt);
+
+        self.key_event
+            .set_action(to_ghostty_key_action(event.action))
+            .set_key(physical_key)
+            .set_mods(mods)
+            .set_consumed_mods(consumed_mods)
+            .set_composing(event.composing)
+            .set_unshifted_codepoint(unshifted)
+            .set_utf8(utf8_text);
+
+        let mut encoded = Vec::new();
+        self.key_encoder
+            .encode_to_vec(&self.key_event, &mut encoded)
+            .map_err(|err| CoreError::backend("ghostty encode key event", err.to_string()))?;
+        Ok((!encoded.is_empty()).then_some(encoded))
+    }
+
+    fn encode_paste(&self, text: &str) -> Result<Vec<u8>, CoreError> {
+        let bracketed = self.bracketed_paste_enabled()?;
+        if text.is_empty() && !bracketed {
+            return Ok(Vec::new());
+        }
+        let mut data = text.as_bytes().to_vec();
+        let mut buf = vec![0u8; data.len().saturating_add(16)];
+        let written = match ghostty_paste::encode(&mut data, bracketed, &mut buf) {
+            Ok(written) => written,
+            Err(GhosttyError::OutOfSpace { required }) => {
+                data.clear();
+                data.extend_from_slice(text.as_bytes());
+                buf.resize(required, 0);
+                ghostty_paste::encode(&mut data, bracketed, &mut buf)
+                    .map_err(|err| CoreError::backend("ghostty encode paste", err.to_string()))?
+            }
+            Err(err) => {
+                return Err(CoreError::backend("ghostty encode paste", err.to_string()));
+            }
+        };
+        buf.truncate(written);
+        Ok(buf)
+    }
+
+    fn encode_focus_event(&self, focused: bool) -> Result<Option<Vec<u8>>, CoreError> {
+        if !self.focus_reporting_enabled()? {
+            return Ok(None);
+        }
+        let event = if focused {
+            GhosttyFocusEvent::Gained
+        } else {
+            GhosttyFocusEvent::Lost
+        };
+        let mut buf = [0u8; 8];
+        let written = event
+            .encode(&mut buf)
+            .map_err(|err| CoreError::backend("ghostty encode focus event", err.to_string()))?;
+        Ok(Some(buf[..written].to_vec()))
+    }
+
     fn hyperlink_at(&self, col: u16, row: u16) -> Result<Option<String>, CoreError> {
         if col >= self.size.cols() || row >= self.size.rows() {
             return Ok(None);
@@ -1513,6 +1615,220 @@ fn to_ghostty_mods(modifiers: KeyModifiers) -> GhosttyMods {
         mods |= GhosttyMods::SUPER;
     }
     mods
+}
+
+const fn to_ghostty_key_action(action: TerminalKeyAction) -> GhosttyKeyAction {
+    match action {
+        TerminalKeyAction::Press => GhosttyKeyAction::Press,
+        TerminalKeyAction::Repeat => GhosttyKeyAction::Repeat,
+        TerminalKeyAction::Release => GhosttyKeyAction::Release,
+    }
+}
+
+/// Maps a normalized GPUI/core key identifier to `(ghostty_vt::key::Key, Option<unshifted_char>)`.
+fn to_ghostty_key_and_unshifted(key: &str) -> (GhosttyKey, Option<char>) {
+    match key {
+        "a" | "A" => (GhosttyKey::A, Some('a')),
+        "b" | "B" => (GhosttyKey::B, Some('b')),
+        "c" | "C" => (GhosttyKey::C, Some('c')),
+        "d" | "D" => (GhosttyKey::D, Some('d')),
+        "e" | "E" => (GhosttyKey::E, Some('e')),
+        "f" | "F" => (GhosttyKey::F, Some('f')),
+        "g" | "G" => (GhosttyKey::G, Some('g')),
+        "h" | "H" => (GhosttyKey::H, Some('h')),
+        "i" | "I" => (GhosttyKey::I, Some('i')),
+        "j" | "J" => (GhosttyKey::J, Some('j')),
+        "k" | "K" => (GhosttyKey::K, Some('k')),
+        "l" | "L" => (GhosttyKey::L, Some('l')),
+        "m" | "M" => (GhosttyKey::M, Some('m')),
+        "n" | "N" => (GhosttyKey::N, Some('n')),
+        "o" | "O" => (GhosttyKey::O, Some('o')),
+        "p" | "P" => (GhosttyKey::P, Some('p')),
+        "q" | "Q" => (GhosttyKey::Q, Some('q')),
+        "r" | "R" => (GhosttyKey::R, Some('r')),
+        "s" | "S" => (GhosttyKey::S, Some('s')),
+        "t" | "T" => (GhosttyKey::T, Some('t')),
+        "u" | "U" => (GhosttyKey::U, Some('u')),
+        "v" | "V" => (GhosttyKey::V, Some('v')),
+        "w" | "W" => (GhosttyKey::W, Some('w')),
+        "x" | "X" => (GhosttyKey::X, Some('x')),
+        "y" | "Y" => (GhosttyKey::Y, Some('y')),
+        "z" | "Z" => (GhosttyKey::Z, Some('z')),
+        "0" | ")" => (GhosttyKey::Digit0, Some('0')),
+        "1" | "!" => (GhosttyKey::Digit1, Some('1')),
+        "2" | "@" => (GhosttyKey::Digit2, Some('2')),
+        "3" | "#" => (GhosttyKey::Digit3, Some('3')),
+        "4" | "$" => (GhosttyKey::Digit4, Some('4')),
+        "5" | "%" => (GhosttyKey::Digit5, Some('5')),
+        "6" | "^" => (GhosttyKey::Digit6, Some('6')),
+        "7" | "&" => (GhosttyKey::Digit7, Some('7')),
+        "8" | "*" => (GhosttyKey::Digit8, Some('8')),
+        "9" | "(" => (GhosttyKey::Digit9, Some('9')),
+        "`" | "~" => (GhosttyKey::Backquote, Some('`')),
+        "-" | "_" => (GhosttyKey::Minus, Some('-')),
+        "=" | "+" => (GhosttyKey::Equal, Some('=')),
+        "[" | "{" => (GhosttyKey::BracketLeft, Some('[')),
+        "]" | "}" => (GhosttyKey::BracketRight, Some(']')),
+        "\\" | "|" => (GhosttyKey::Backslash, Some('\\')),
+        ";" | ":" => (GhosttyKey::Semicolon, Some(';')),
+        "'" | "\"" => (GhosttyKey::Quote, Some('\'')),
+        "," | "<" => (GhosttyKey::Comma, Some(',')),
+        "." | ">" => (GhosttyKey::Period, Some('.')),
+        "/" | "?" => (GhosttyKey::Slash, Some('/')),
+        "space" | " " => (GhosttyKey::Space, Some(' ')),
+        "enter" | "return" => (GhosttyKey::Enter, None),
+        "tab" => (GhosttyKey::Tab, None),
+        "backspace" => (GhosttyKey::Backspace, None),
+        "delete" => (GhosttyKey::Delete, None),
+        "escape" | "esc" => (GhosttyKey::Escape, None),
+        "up" => (GhosttyKey::ArrowUp, None),
+        "down" => (GhosttyKey::ArrowDown, None),
+        "left" => (GhosttyKey::ArrowLeft, None),
+        "right" => (GhosttyKey::ArrowRight, None),
+        "home" => (GhosttyKey::Home, None),
+        "end" => (GhosttyKey::End, None),
+        "pageup" => (GhosttyKey::PageUp, None),
+        "pagedown" => (GhosttyKey::PageDown, None),
+        "insert" => (GhosttyKey::Insert, None),
+        "f1" => (GhosttyKey::F1, None),
+        "f2" => (GhosttyKey::F2, None),
+        "f3" => (GhosttyKey::F3, None),
+        "f4" => (GhosttyKey::F4, None),
+        "f5" => (GhosttyKey::F5, None),
+        "f6" => (GhosttyKey::F6, None),
+        "f7" => (GhosttyKey::F7, None),
+        "f8" => (GhosttyKey::F8, None),
+        "f9" => (GhosttyKey::F9, None),
+        "f10" => (GhosttyKey::F10, None),
+        "f11" => (GhosttyKey::F11, None),
+        "f12" => (GhosttyKey::F12, None),
+        "f13" => (GhosttyKey::F13, None),
+        "f14" => (GhosttyKey::F14, None),
+        "f15" => (GhosttyKey::F15, None),
+        "f16" => (GhosttyKey::F16, None),
+        "f17" => (GhosttyKey::F17, None),
+        "f18" => (GhosttyKey::F18, None),
+        "f19" => (GhosttyKey::F19, None),
+        "f20" => (GhosttyKey::F20, None),
+        "f21" => (GhosttyKey::F21, None),
+        "f22" => (GhosttyKey::F22, None),
+        "f23" => (GhosttyKey::F23, None),
+        "f24" => (GhosttyKey::F24, None),
+        "f25" => (GhosttyKey::F25, None),
+        _ => {
+            let mut chars = key.chars();
+            let single = match (chars.next(), chars.next()) {
+                (Some(ch), None) => Some(ch),
+                _ => None,
+            };
+            (GhosttyKey::Unidentified, single)
+        }
+    }
+}
+
+fn is_safe_ghostty_key_utf8(text: &str) -> bool {
+    !text.is_empty()
+        && !text.chars().any(|ch| {
+            let cp = ch as u32;
+            cp <= 0x1F || cp == 0x7F || (0xF700..=0xF8FF).contains(&cp)
+        })
+}
+
+/// Resolves the UTF-8 text and `consumed_mods` passed to `ghostty_vt::key::Event`.
+///
+/// Omits C0 control bytes, macOS PUA function codes, and `Ctrl`/Option-as-Alt chords so
+/// `libghostty-vt` derives control/Meta/Kitty sequences cleanly from the logical key and modifiers.
+fn resolve_ghostty_key_utf8_and_consumed_mods(
+    event: &TerminalKeyEvent,
+    physical_key: GhosttyKey,
+    option_as_alt: bool,
+) -> (Option<String>, GhosttyMods) {
+    let mods = event.input.modifiers;
+    let is_named_non_text_key = matches!(
+        physical_key,
+        GhosttyKey::Enter
+            | GhosttyKey::Tab
+            | GhosttyKey::Backspace
+            | GhosttyKey::Delete
+            | GhosttyKey::Escape
+            | GhosttyKey::ArrowUp
+            | GhosttyKey::ArrowDown
+            | GhosttyKey::ArrowLeft
+            | GhosttyKey::ArrowRight
+            | GhosttyKey::Home
+            | GhosttyKey::End
+            | GhosttyKey::PageUp
+            | GhosttyKey::PageDown
+            | GhosttyKey::Insert
+            | GhosttyKey::F1
+            | GhosttyKey::F2
+            | GhosttyKey::F3
+            | GhosttyKey::F4
+            | GhosttyKey::F5
+            | GhosttyKey::F6
+            | GhosttyKey::F7
+            | GhosttyKey::F8
+            | GhosttyKey::F9
+            | GhosttyKey::F10
+            | GhosttyKey::F11
+            | GhosttyKey::F12
+            | GhosttyKey::F13
+            | GhosttyKey::F14
+            | GhosttyKey::F15
+            | GhosttyKey::F16
+            | GhosttyKey::F17
+            | GhosttyKey::F18
+            | GhosttyKey::F19
+            | GhosttyKey::F20
+            | GhosttyKey::F21
+            | GhosttyKey::F22
+            | GhosttyKey::F23
+            | GhosttyKey::F24
+            | GhosttyKey::F25
+    );
+    if is_named_non_text_key || mods.control {
+        return (None, GhosttyMods::empty());
+    }
+    if mods.alt && option_as_alt {
+        // When macOS Option acts as Alt, omit Option-composed glyphs (e.g. `∫` for Opt+B)
+        // so libghostty-vt encodes ESC+b / Kitty Alt+b from the logical key and unshifted codepoint.
+        return (None, GhosttyMods::empty());
+    }
+
+    let utf8 = event
+        .input
+        .key_char
+        .as_deref()
+        .filter(|text| is_safe_ghostty_key_utf8(text))
+        .map(str::to_string)
+        .or_else(|| {
+            if physical_key == GhosttyKey::Space {
+                Some(" ".to_string())
+            } else {
+                let mut chars = event.input.key.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) if is_safe_ghostty_key_utf8(event.input.key.as_str()) => {
+                        if mods.shift {
+                            Some(ch.to_ascii_uppercase().to_string())
+                        } else {
+                            Some(ch.to_string())
+                        }
+                    }
+                    _ => None,
+                }
+            }
+        });
+
+    let mut consumed = GhosttyMods::empty();
+    if utf8.is_some() {
+        if mods.shift {
+            consumed |= GhosttyMods::SHIFT;
+        }
+        if mods.alt && !option_as_alt {
+            consumed |= GhosttyMods::ALT;
+        }
+    }
+    (utf8, consumed)
 }
 
 /// Maximum UTF-8 byte length extracted for one OSC 133 command output block (1 MiB bounds clipboard memory against huge scrollback dumps).
@@ -3350,6 +3666,101 @@ mod tests {
         backend.apply_terminal_config(&vt_cfg);
         let after_config = backend.snapshot_shared()?;
         assert_eq!(after_config.row_text_trimmed(0), "after-config");
+
+        Ok(())
+    }
+
+    #[test]
+    fn ghostty_key_paste_focus_encoders_respect_kitty_flags_and_option_as_alt()
+    -> Result<(), CoreError> {
+        let mut backend = GhosttyTerminalBackend::new(TerminalSize::new(80, 24, 8, 16)?)?;
+        assert_eq!(backend.kitty_keyboard_flags()?, 0);
+        assert_eq!(backend.encode_focus_event(true)?, None);
+
+        // Enable DECSET 1004 focus reporting + DECSET 2004 bracketed paste.
+        backend.feed_bytes(b"\x1b[?1004h\x1b[?2004h")?;
+        assert_eq!(backend.encode_focus_event(true)?, Some(b"\x1b[I".to_vec()));
+        assert_eq!(backend.encode_focus_event(false)?, Some(b"\x1b[O".to_vec()));
+
+        let bracketed = backend.encode_paste("hello\nworld")?;
+        assert_eq!(bracketed, b"\x1b[200~hello\nworld\x1b[201~");
+        let sanitized = backend.encode_paste("a\x1b[201~b")?;
+        assert!(sanitized.starts_with(b"\x1b[200~"));
+        assert!(sanitized.ends_with(b"\x1b[201~"));
+        assert!(
+            !sanitized[6..sanitized.len() - 6]
+                .windows(6)
+                .any(|w| w == b"\x1b[201~"),
+            "bracketed paste encoder must sanitize embedded end markers"
+        );
+
+        // Disable bracketed paste -> newlines become CR.
+        backend.feed_bytes(b"\x1b[?2004l")?;
+        assert_eq!(backend.encode_paste("ls\npwd")?, b"ls\rpwd");
+
+        // Option-as-Alt must be applied AFTER set_options_from_terminal:
+        // Opt+b with option_as_alt=true -> ESC b, with option_as_alt=false -> composed `∫`.
+        let opt_b = TerminalKeyEvent::from_input(owo_mux_core::TerminalKeyInput {
+            key: "b".into(),
+            key_char: Some("∫".into()),
+            modifiers: KeyModifiers {
+                alt: true,
+                ..KeyModifiers::default()
+            },
+        });
+        assert_eq!(backend.encode_key_event(&opt_b, true)?, Some(b"\x1bb".to_vec()));
+        assert_eq!(
+            backend.encode_key_event(&opt_b, false)?,
+            Some("∫".as_bytes().to_vec())
+        );
+
+        // Push Kitty Keyboard Protocol flags (DISAMBIGUATE | REPORT_EVENTS = 3).
+        backend.feed_bytes(b"\x1b[>3u")?;
+        assert_eq!(backend.kitty_keyboard_flags()?, 3);
+
+        let shift_enter = TerminalKeyEvent::from_input(owo_mux_core::TerminalKeyInput {
+            key: "enter".into(),
+            key_char: None,
+            modifiers: KeyModifiers {
+                shift: true,
+                ..KeyModifiers::default()
+            },
+        });
+        assert_eq!(
+            backend.encode_key_event(&shift_enter, true)?,
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        // Under DISAMBIGUATE | REPORT_EVENTS (3), Up release is encoded; Enter release requires REPORT_ALL.
+        let up_release = TerminalKeyEvent::from_input(owo_mux_core::TerminalKeyInput {
+            key: "up".into(),
+            key_char: None,
+            modifiers: KeyModifiers::default(),
+        })
+        .with_action(TerminalKeyAction::Release);
+        assert_eq!(
+            backend.encode_key_event(&up_release, true)?,
+            Some(b"\x1b[1;1:3A".to_vec())
+        );
+        assert_eq!(
+            backend.encode_key_event(&shift_enter.clone().with_composing(true), true)?,
+            None
+        );
+
+        // Push REPORT_ALL | REPORT_EVENTS | DISAMBIGUATE (11) -> Shift+Enter release is encoded.
+        backend.feed_bytes(b"\x1b[>11u")?;
+        assert_eq!(backend.kitty_keyboard_flags()?, 11);
+        assert_eq!(
+            backend.encode_key_event(
+                &shift_enter.with_action(TerminalKeyAction::Release),
+                true,
+            )?,
+            Some(b"\x1b[13;2:3u".to_vec())
+        );
+
+        // Pop both Kitty flag frames back to 0 -> release produces None.
+        backend.feed_bytes(b"\x1b[<2u")?;
+        assert_eq!(backend.kitty_keyboard_flags()?, 0);
+        assert_eq!(backend.encode_key_event(&up_release, true)?, None);
 
         Ok(())
     }
