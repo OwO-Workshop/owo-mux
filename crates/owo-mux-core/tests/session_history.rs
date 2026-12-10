@@ -55,6 +55,7 @@ fn sample_entry(
     closed_at_ms: u64,
 ) -> SessionHistoryEntry {
     SessionHistoryEntry {
+        session_id: None,
         title: title.into(),
         host_id: HostId::new(host),
         working_directory: cwd.map(ToString::to_string),
@@ -89,6 +90,7 @@ fn save_and_load_round_trip_preserves_all_fields_and_sets_0600_mode()
 
     let mut history = SessionHistory::new();
     history.record(SessionHistoryEntry {
+        session_id: Some("s-164".into()),
         title: "Ticket #164 worker".into(),
         host_id: HostId::new("devbox"),
         working_directory: Some("/workspace/owo-mux".into()),
@@ -100,6 +102,7 @@ fn save_and_load_round_trip_preserves_all_fields_and_sets_0600_mode()
         closed_at_ms: 1_700_000_000_000,
     });
     history.record(SessionHistoryEntry {
+        session_id: Some("s-42".into()),
         title: "Local shell".into(),
         host_id: HostId::new("local"),
         working_directory: None,
@@ -571,5 +574,39 @@ fn capture_closed_session_history_entry_skips_helper_sessions()
         capture_closed_session_history_entry(&controller, &buddies, helper_id, 1_700_000_000_000, |_| None),
         None
     );
+    Ok(())
+}
+
+#[test]
+fn session_history_persists_new_session_command_and_display_session_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut history = SessionHistory::new();
+    assert_eq!(history.new_session_command(), None);
+    assert!(history.set_new_session_command(Some("  claude --model sonnet\n\x07 ")));
+    assert_eq!(
+        history.new_session_command(),
+        Some("claude --model sonnet")
+    );
+    assert!(!history.set_new_session_command(Some("claude --model sonnet")));
+
+    let mut entry = sample_entry("Shell Tab", "local", Some("/tmp"), None, 1_700_000_123_456);
+    entry.session_id = Some("s-7".into());
+    assert_eq!(entry.display_session_id(), "s-7");
+    history.record(entry);
+
+    let serialized = serialize_session_history(&history);
+    assert!(serialized.contains("\"new_session_command\":\"claude --model sonnet\""));
+    assert!(serialized.contains("\"session_id\":\"s-7\""));
+    let reparsed = parse_session_history(&serialized)?;
+    assert_eq!(reparsed, history);
+
+    assert!(history.clear());
+    assert!(history.is_empty());
+    assert_eq!(
+        history.new_session_command(),
+        Some("claude --model sonnet")
+    );
+    assert!(history.set_new_session_command(None));
+    assert_eq!(history.new_session_command(), None);
     Ok(())
 }

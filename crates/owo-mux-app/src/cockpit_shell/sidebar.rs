@@ -2426,4 +2426,14 @@ impl CockpitShell {
 
         menu
     }
+
+    /// Marks every clearable user Session so the upcoming `Clear All` / `Close All` batch kills
+    /// its underlying local or remote `tmux` pane/session instead of merely detaching it.
+    pub(super) fn mark_clearable_sessions_force_kill_tmux(&mut self) {
+        let user_session_ids = clearable_user_session_ids(self.runtime.controller());
+        let backend = self.runtime.session_backend_mut();
+        for session_id in user_session_ids {
+            backend.mark_force_kill_on_close(session_id);
+        }
+    }
 }

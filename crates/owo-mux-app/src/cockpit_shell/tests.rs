@@ -6179,9 +6179,16 @@ fn clear_all_sessions_closes_user_sessions_preserves_helper_and_tracker_prunes_f
     let target_ids = clearable_user_session_ids(runtime.controller());
     assert_eq!(target_ids, vec![local_user_id, remote_user_id, kanban_id]);
 
+    for &id in &target_ids {
+        runtime.session_backend_mut().mark_force_kill_on_close(id);
+    }
     let close_err = close_session_batch(target_ids, |id| runtime.close_session(id));
     assert_eq!(close_err, None);
     pending_remote_sessions.clear();
+    assert_eq!(
+        runtime.session_backend().killed_tmux_sessions(),
+        &[local_user_id, remote_user_id]
+    );
 
     let remaining_ids: Vec<SessionId> = runtime
         .controller()

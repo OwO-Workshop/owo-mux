@@ -894,6 +894,7 @@ fn build_showcase_history(
         .saturating_mul(1_000);
     vec![
         SessionHistoryEntry {
+            session_id: Some("s-101".into()),
             title: "Auth Service Refactor".into(),
             host_id: local_id.clone(),
             working_directory: Some("/workspace/auth-service".into()),
@@ -905,6 +906,7 @@ fn build_showcase_history(
             closed_at_ms: base_epoch_ms.saturating_sub(12 * MS_PER_MINUTE),
         },
         SessionHistoryEntry {
+            session_id: Some("s-102".into()),
             title: "CI Matrix Tuning".into(),
             host_id: remote_id.clone(),
             working_directory: Some("/srv/workspace/ci-matrix".into()),
@@ -916,6 +918,7 @@ fn build_showcase_history(
             closed_at_ms: base_epoch_ms.saturating_sub(45 * MS_PER_MINUTE),
         },
         SessionHistoryEntry {
+            session_id: Some("s-103".into()),
             title: "Storage Benchmarks".into(),
             host_id: local_id.clone(),
             working_directory: Some("/workspace/storage-bench".into()),

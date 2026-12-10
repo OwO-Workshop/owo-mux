@@ -781,7 +781,7 @@ impl PaletteCategory {
     }
 }
 
-/// Optional category filter parsed from a leading prefix character (`>`, `@`, `#`, `$`).
+/// Optional category filter parsed from a leading Omni-Search prefix (`s:`, `t:`, `a:`, `>`, or legacy `@`, `#`, `$`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PalettePrefixFilter {
     /// Search across every non-file category (empty query surfaces Commands -> Sessions -> Artifacts).
@@ -789,10 +789,12 @@ pub enum PalettePrefixFilter {
     All,
     /// `>` — restrict results to Quick Actions (Commands).
     Commands,
-    /// `#` — restrict results to synced Tickets.
+    /// `t:` (or legacy `#`) — restrict results to synced Tickets.
     Tickets,
-    /// `@` — restrict results to open Sessions, unattached live panes, and closed Session history.
+    /// `s:` (or legacy `@`) — restrict results to open Sessions, unattached live panes, and closed Session history.
     Sessions,
+    /// `a:` — restrict results to discovered and active Artifacts / WASM panels.
+    Artifacts,
     /// `$` — restrict results to live Session terminal text snapshots.
     TerminalText,
 }
@@ -808,6 +810,7 @@ impl PalettePrefixFilter {
                 category,
                 PaletteCategory::Session | PaletteCategory::History
             ),
+            Self::Artifacts => matches!(category, PaletteCategory::Artifact),
             Self::TerminalText => matches!(category, PaletteCategory::TerminalText),
         }
     }
@@ -817,8 +820,9 @@ impl PalettePrefixFilter {
         match self {
             Self::All => None,
             Self::Commands => Some("> Commands"),
-            Self::Tickets => Some("# Tickets"),
-            Self::Sessions => Some("@ Sessions"),
+            Self::Tickets => Some("t: Tickets"),
+            Self::Sessions => Some("s: Sessions"),
+            Self::Artifacts => Some("a: Artifacts"),
             Self::TerminalText => Some("$ Text"),
         }
     }
@@ -827,15 +831,32 @@ impl PalettePrefixFilter {
 /// Parsed prefix filter and trimmed fuzzy query terms extracted from raw palette input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedPaletteQuery<'a> {
-    /// Category filter inferred from the leading prefix glyph, if any.
+    /// Category filter inferred from the leading prefix token, if any.
     pub filter: PalettePrefixFilter,
-    /// Trimmed search terms with any leading prefix glyph stripped.
+    /// Trimmed search terms with any leading prefix token stripped.
     pub terms: &'a str,
 }
 
-/// Parses optional prefix filters (`>` Commands, `#` Tickets, `@` Sessions, `$` Text) from `raw`.
+/// Parses optional Omni-Search prefix filters (`s:` Sessions, `t:` Tickets, `a:` Artifacts, `>` Commands,
+/// plus legacy `@`, `#`, `$` single-char aliases) from `raw`.
 pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
     let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        let colon_filter = match bytes[0] {
+            b's' | b'S' => Some(PalettePrefixFilter::Sessions),
+            b't' | b'T' => Some(PalettePrefixFilter::Tickets),
+            b'a' | b'A' => Some(PalettePrefixFilter::Artifacts),
+            _ => None,
+        };
+        if let Some(filter) = colon_filter {
+            return ParsedPaletteQuery {
+                filter,
+                terms: trimmed[2..].trim(),
+            };
+        }
+    }
+
     let mut chars = trimmed.chars();
     let Some(first) = chars.next() else {
         return ParsedPaletteQuery {

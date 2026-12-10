@@ -1,5 +1,5 @@
 #[cfg(any(test, feature = "sim"))]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::domain::{HostId, SessionId};
 use crate::error::CoreError;
@@ -131,6 +131,10 @@ pub trait SessionBackend {
     /// Triggers an immediate asynchronous refresh of backend Session metadata (tmux pane titles, CWDs, and foreground commands).
     fn refresh_metadata(&mut self) {}
 
+    /// Marks `session_id` so the next `close_session` forcefully kills its underlying `tmux` pane/session
+    /// even when the pane was adopted on a remote Host (`Clear All` / `Close All`).
+    fn mark_force_kill_on_close(&mut self, _session_id: SessionId) {}
+
     /// Terminates and cleans up a running Session.
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError>;
 
@@ -249,6 +253,10 @@ pub struct SimSessionBackend {
     fail_next_write: Option<(SessionId, String)>,
     /// Number of `refresh_metadata` calls observed on this simulated backend.
     metadata_refresh_count: usize,
+    /// Sessions flagged via `mark_force_kill_on_close` to tear down their underlying `tmux` session.
+    force_kill_sessions: HashSet<SessionId>,
+    /// Ordered history of Sessions whose underlying `tmux` pane/session was force-killed on close.
+    killed_tmux_sessions: Vec<SessionId>,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -299,6 +307,11 @@ impl SimSessionBackend {
     /// Returns how many times `refresh_metadata` ran on this simulated backend.
     pub const fn metadata_refresh_count(&self) -> usize {
         self.metadata_refresh_count
+    }
+
+    /// Returns the ordered list of Session IDs whose underlying `tmux` pane/session was force-killed on close.
+    pub fn killed_tmux_sessions(&self) -> &[SessionId] {
+        &self.killed_tmux_sessions
     }
 
     /// Returns the recorded spawn title for a simulated Session, if any.
@@ -495,10 +508,18 @@ impl SessionBackend for SimSessionBackend {
         self.metadata_refresh_count = self.metadata_refresh_count.saturating_add(1);
     }
 
+    fn mark_force_kill_on_close(&mut self, session_id: SessionId) {
+        self.force_kill_sessions.insert(session_id);
+    }
+
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
+        let force_kill = self.force_kill_sessions.remove(&session_id);
         self.sessions
             .remove(&session_id)
             .ok_or(CoreError::UnknownSession(session_id))?;
+        if force_kill {
+            self.killed_tmux_sessions.push(session_id);
+        }
         Ok(())
     }
 

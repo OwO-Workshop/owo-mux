@@ -317,6 +317,30 @@ fn parse_palette_query_recognizes_all_prefix_filters() {
     let cmds = parse_palette_query("> theme nord");
     assert_eq!(cmds.filter, PalettePrefixFilter::Commands);
     assert_eq!(cmds.terms, "theme nord");
+    assert_eq!(cmds.filter.badge_label(), Some("> Commands"));
+
+    let sessions_colon = parse_palette_query("s: devbox");
+    assert_eq!(sessions_colon.filter, PalettePrefixFilter::Sessions);
+    assert_eq!(sessions_colon.terms, "devbox");
+    assert_eq!(sessions_colon.filter.badge_label(), Some("s: Sessions"));
+
+    let sessions_compact = parse_palette_query("S:owo-mux");
+    assert_eq!(sessions_compact.filter, PalettePrefixFilter::Sessions);
+    assert_eq!(sessions_compact.terms, "owo-mux");
+
+    let tickets_colon = parse_palette_query("t: 102");
+    assert_eq!(tickets_colon.filter, PalettePrefixFilter::Tickets);
+    assert_eq!(tickets_colon.terms, "102");
+    assert_eq!(tickets_colon.filter.badge_label(), Some("t: Tickets"));
+
+    let artifacts_colon = parse_palette_query("a: audit");
+    assert_eq!(artifacts_colon.filter, PalettePrefixFilter::Artifacts);
+    assert_eq!(artifacts_colon.terms, "audit");
+    assert_eq!(artifacts_colon.filter.badge_label(), Some("a: Artifacts"));
+
+    let artifacts_empty = parse_palette_query("A:");
+    assert_eq!(artifacts_empty.filter, PalettePrefixFilter::Artifacts);
+    assert_eq!(artifacts_empty.terms, "");
 
     let tickets = parse_palette_query("#102");
     assert_eq!(tickets.filter, PalettePrefixFilter::Tickets);
@@ -389,6 +413,30 @@ fn rank_palette_items_handles_empty_query_prefix_filters_and_multi_field_search(
     let actions_only = rank_palette_items("> nord", &items, DEFAULT_MAX_PALETTE_RESULTS);
     assert_eq!(actions_only.len(), 1);
     assert_eq!(actions_only[0].item.id, "action:theme-nord");
+
+    let s_prefix = rank_palette_items("s: devbox", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(!s_prefix.is_empty());
+    assert!(
+        s_prefix
+            .iter()
+            .all(|entry| entry.item.category == PaletteCategory::Session)
+    );
+    assert_eq!(s_prefix[0].item.id, "session:2");
+
+    let t_prefix = rank_palette_items("t: 102", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert_eq!(t_prefix.len(), 1);
+    assert_eq!(t_prefix[0].item.id, "ticket:102");
+
+    let a_prefix = rank_palette_items("a:", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert_eq!(a_prefix.len(), 1);
+    assert_eq!(a_prefix[0].item.category, PaletteCategory::Artifact);
+
+    let a_prefix_filtered = rank_palette_items("a: audit", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(
+        a_prefix_filtered
+            .iter()
+            .all(|entry| entry.item.category == PaletteCategory::Artifact)
+    );
 
     let cross_field = rank_palette_items("owo-mux working", &items, DEFAULT_MAX_PALETTE_RESULTS);
     assert_eq!(cross_field.len(), 1);
@@ -545,6 +593,7 @@ fn palette_surfaces_reopen_history_and_attach_unattached_panes_in_search_and_ses
         current_command: Some("cargo".into()),
     };
     let closed_entry = SessionHistoryEntry {
+        session_id: Some("s-8".into()),
         title: "Auth refactor".into(),
         host_id: HostId::new("mini"),
         working_directory: Some("/workspace/auth-service".into()),
@@ -1454,6 +1503,7 @@ fn rank_palette_items_strictly_prioritizes_commands_sessions_artifacts_and_exclu
             shortcut: None,
             default_priority: 20_000,
             kind: PaletteItemKind::ReopenSession(SessionHistoryEntry {
+                session_id: Some("s-9".into()),
                 title: "audit".into(),
                 host_id: HostId::new("local"),
                 working_directory: Some("/workspace/repo".into()),
