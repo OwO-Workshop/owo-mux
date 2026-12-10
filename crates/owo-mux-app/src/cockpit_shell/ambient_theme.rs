@@ -182,6 +182,8 @@ impl CockpitShell {
         }
         self.custom_palette_id = Some(palette_id.to_string());
         self.theme_colors = next_colors;
+        self.center_webview.set_theme(next_colors);
+        self.push_built_in_webview_snapshot_if_active(true);
         self.sync_terminal_vt_config();
         self.invalidate_all_pane_snapshots(cx);
         self.clear_all_shaped_row_caches(cx);

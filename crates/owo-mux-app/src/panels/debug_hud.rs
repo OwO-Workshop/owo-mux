@@ -9,16 +9,26 @@ use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
 use crate::theme::AMBIENT_SLIVER_HEIGHT_PX;
 
-/// Translucent dark slate backdrop (`#0B0F18` at 92% opacity) matching Minecraft F3 monospace blocks.
-const DEBUG_HUD_BG_RGBA: u32 = 0x0B0F_18EA;
-/// Slightly darker inner well (`#05080E` at 84% opacity) behind the frame-time bar chart.
-const DEBUG_HUD_GRAPH_BG_RGBA: u32 = 0x0508_0ED6;
-/// Subtle translucent slate border (`#475569` at 65% opacity) framing both HUD corner panels.
-const DEBUG_HUD_BORDER_RGBA: u32 = 0x4755_69A6;
+/// Alpha channel for the translucent F3 Debug HUD outer backdrop (`92%` opacity).
+const DEBUG_HUD_BG_ALPHA: u32 = 0xEA;
+/// Alpha channel for the inner frame-time graph well (`88%` opacity).
+const DEBUG_HUD_GRAPH_BG_ALPHA: u32 = 0xE0;
+/// Alpha channel for the translucent F3 Debug HUD border (`80%` opacity).
+const DEBUG_HUD_BORDER_ALPHA: u32 = 0xCC;
 /// Faint horizontal guide line (`#22C55E` at 45% opacity) marking the `8.3 ms` (120 Hz) budget.
 const DEBUG_HUD_GUIDE_GOOD_RGBA: u32 = 0x22C5_5E73;
 /// Faint horizontal guide line (`#F59E0B` at 55% opacity) marking the `16.6 ms` (60 Hz) budget.
 const DEBUG_HUD_GUIDE_WARN_RGBA: u32 = 0xF59E_0B8C;
+
+/// Derives theme-aware `(panel_bg_rgba, graph_bg_rgba, border_rgba)` for the F3 Debug HUD
+/// so dark and light themes both preserve `>= 4.5:1` text readability.
+pub(crate) const fn debug_hud_surface_rgba(colors: ThemeColors) -> (u32, u32, u32) {
+    (
+        (colors.bg_panel << 8) | DEBUG_HUD_BG_ALPHA,
+        (colors.bg_surface << 8) | DEBUG_HUD_GRAPH_BG_ALPHA,
+        (colors.border_subtle << 8) | DEBUG_HUD_BORDER_ALPHA,
+    )
+}
 /// Logical corner inset in pixels from the center Terminal viewport edges.
 const DEBUG_HUD_EDGE_INSET_PX: f32 = 8.0;
 /// Maximum logical width in pixels of the top-left Minecraft F3 telemetry block.
@@ -177,7 +187,7 @@ fn render_benchmark_metric_row(
                         .rounded_sm()
                         .border_1()
                         .border_color(rgb(badge_color))
-                        .bg(rgba(DEBUG_HUD_GRAPH_BG_RGBA))
+                        .bg(rgba(debug_hud_surface_rgba(colors).1))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(badge_color))
                         .child(badge_label),
@@ -235,6 +245,8 @@ pub(crate) fn render_debug_hud_left_overlay(
     );
     let host_metrics_line = format_debug_hud_host_metrics_line(snapshot);
 
+    let (hud_bg_rgba, _hud_graph_bg_rgba, hud_border_rgba) = debug_hud_surface_rgba(colors);
+
     div()
         .id("debug-hud-left")
         .absolute()
@@ -244,9 +256,9 @@ pub(crate) fn render_debug_hud_left_overlay(
         .px_2p5()
         .py_1p5()
         .rounded_sm()
-        .bg(rgba(DEBUG_HUD_BG_RGBA))
+        .bg(rgba(hud_bg_rgba))
         .border_1()
-        .border_color(rgba(DEBUG_HUD_BORDER_RGBA))
+        .border_color(rgba(hud_border_rgba))
         .font_family(DEFAULT_TERMINAL_FONT_FAMILY)
         .text_size(px(DEBUG_HUD_FONT_SIZE_PX))
         .line_height(px(DEBUG_HUD_LINE_HEIGHT_PX))
@@ -293,7 +305,7 @@ pub(crate) fn render_debug_hud_left_overlay(
                         .px_1()
                         .rounded_sm()
                         .border_1()
-                        .border_color(rgba(DEBUG_HUD_BORDER_RGBA))
+                        .border_color(rgba(hud_border_rgba))
                         .cursor_pointer()
                         .text_size(px(DEBUG_HUD_COMPACT_FONT_PX))
                         .text_color(rgb(colors.text_secondary))
@@ -397,9 +409,9 @@ pub(crate) fn render_debug_hud_right_overlay(
         .px_1()
         .py(px(3.0))
         .rounded_sm()
-        .bg(rgba(DEBUG_HUD_GRAPH_BG_RGBA))
+        .bg(rgba(debug_hud_surface_rgba(colors).1))
         .border_1()
-        .border_color(rgba(DEBUG_HUD_BORDER_RGBA))
+        .border_color(rgba(debug_hud_surface_rgba(colors).2))
         .overflow_hidden()
         .child(bars_row)
         .child(
@@ -446,6 +458,8 @@ pub(crate) fn render_debug_hud_right_overlay(
         );
     }
 
+    let (hud_bg_rgba, _hud_graph_bg_rgba, hud_border_rgba) = debug_hud_surface_rgba(colors);
+
     div()
         .id("debug-hud-right")
         .absolute()
@@ -455,9 +469,9 @@ pub(crate) fn render_debug_hud_right_overlay(
         .px_2p5()
         .py_1p5()
         .rounded_sm()
-        .bg(rgba(DEBUG_HUD_BG_RGBA))
+        .bg(rgba(hud_bg_rgba))
         .border_1()
-        .border_color(rgba(DEBUG_HUD_BORDER_RGBA))
+        .border_color(rgba(hud_border_rgba))
         .font_family(DEFAULT_TERMINAL_FONT_FAMILY)
         .text_size(px(DEBUG_HUD_COMPACT_FONT_PX))
         .line_height(px(DEBUG_HUD_COMPACT_LINE_HEIGHT_PX))
@@ -503,7 +517,7 @@ pub(crate) fn render_debug_hud_right_overlay(
                 .w_full()
                 .pt_0p5()
                 .border_t_1()
-                .border_color(rgba(DEBUG_HUD_BORDER_RGBA))
+                .border_color(rgba(hud_border_rgba))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -540,11 +554,17 @@ pub(crate) fn render_debug_hud_right_overlay(
                                 .py_0p5()
                                 .rounded_sm()
                                 .border_1()
-                                .border_color(rgb(colors.accent_primary))
+                                .border_color(rgb(crate::theme::contrasting_accent_ui(
+                                    colors,
+                                    colors.bg_surface,
+                                )))
                                 .bg(rgb(colors.bg_surface))
                                 .cursor_pointer()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.accent_primary))
+                                .text_color(rgb(crate::theme::contrasting_accent_fg(
+                                    colors,
+                                    colors.bg_surface,
+                                )))
                                 .hover(|style| {
                                     style
                                         .bg(rgb(colors.bg_surface_hover))
@@ -576,8 +596,9 @@ mod tests {
     };
 
     use super::{
-        DEBUG_HUD_EDGE_INSET_PX, debug_hud_guide_bottom_px, debug_hud_tier_color,
-        debug_hud_top_offset_px, format_debug_hud_host_metrics_line, format_debug_hud_session_line,
+        DEBUG_HUD_EDGE_INSET_PX, debug_hud_guide_bottom_px, debug_hud_surface_rgba,
+        debug_hud_tier_color, debug_hud_top_offset_px, format_debug_hud_host_metrics_line,
+        format_debug_hud_session_line,
     };
     use crate::theme::AMBIENT_SLIVER_HEIGHT_PX;
 
@@ -655,5 +676,32 @@ mod tests {
             format_debug_hud_session_line(&remote),
             "Session: shell · Host: devbox · RTT: 31ms · Echo p50/p90: 42/88ms (12)"
         );
+    }
+
+    #[test]
+    fn debug_hud_surface_preserves_wcag_aa_contrast_across_all_nine_presets() {
+        for preset in owo_mux_core::ThemePreset::ALL {
+            let colors = ThemeColors::from_preset(preset);
+            let (panel_bg_rgba, graph_bg_rgba, _border_rgba) = debug_hud_surface_rgba(colors);
+            let panel_bg_rgb = panel_bg_rgba >> 8;
+            let graph_bg_rgb = graph_bg_rgba >> 8;
+            let primary_ratio = crate::theme::wcag_contrast_ratio(
+                crate::theme::rgb_from_u32(colors.text_primary),
+                crate::theme::rgb_from_u32(panel_bg_rgb),
+            );
+            assert!(
+                primary_ratio >= 4.5,
+                "{preset:?} Debug HUD text_primary contrast {primary_ratio:.2}:1 < 4.5:1"
+            );
+            let bench_fg = crate::theme::contrasting_accent_fg(colors, graph_bg_rgb);
+            let bench_ratio = crate::theme::wcag_contrast_ratio(
+                crate::theme::rgb_from_u32(bench_fg),
+                crate::theme::rgb_from_u32(graph_bg_rgb),
+            );
+            assert!(
+                bench_ratio >= 4.5,
+                "{preset:?} Debug HUD Run Bench contrast {bench_ratio:.2}:1 < 4.5:1"
+            );
+        }
     }
 }

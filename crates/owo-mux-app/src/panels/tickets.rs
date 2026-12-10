@@ -2790,7 +2790,9 @@ fn render_dispatch_launcher(
                     .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
                     .text_xs()
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(colors.text_primary))
+                    .text_color(rgb(crate::theme::contrasting_foreground_for_bg(
+                        colors.accent_primary,
+                    )))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|shell, _, window, cx| {

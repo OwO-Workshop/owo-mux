@@ -455,3 +455,74 @@ fn embedded_theme_palettes() -> &'static [ThemeColors; ThemePreset::ALL.len()] {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn srgb_channel_luminance(byte: u8) -> f64 {
+        let s = f64::from(byte) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(hex: u32) -> f64 {
+        let r = ((hex >> 16) & 0xFF) as u8;
+        let g = ((hex >> 8) & 0xFF) as u8;
+        let b = (hex & 0xFF) as u8;
+        0.2126 * srgb_channel_luminance(r)
+            + 0.7152 * srgb_channel_luminance(g)
+            + 0.0722 * srgb_channel_luminance(b)
+    }
+
+    fn contrast_ratio(fg: u32, bg: u32) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_nine_presets_satisfy_wcag_aa_text_and_accent_contrast() {
+        for preset in ThemePreset::ALL {
+            let c = ThemeColors::from_preset(preset);
+            for (bg_name, bg) in [
+                ("bg_window", c.bg_window),
+                ("bg_panel", c.bg_panel),
+                ("bg_surface", c.bg_surface),
+                ("bg_surface_active", c.bg_surface_active),
+            ] {
+                let primary = contrast_ratio(c.text_primary, bg);
+                assert!(
+                    primary >= 4.5,
+                    "{preset:?} text_primary on {bg_name} contrast {primary:.2}:1 < 4.5:1"
+                );
+                let secondary = contrast_ratio(c.text_secondary, bg);
+                assert!(
+                    secondary >= 4.5,
+                    "{preset:?} text_secondary on {bg_name} contrast {secondary:.2}:1 < 4.5:1"
+                );
+                let border_accent = contrast_ratio(c.border_accent, bg);
+                assert!(
+                    border_accent >= 3.0,
+                    "{preset:?} border_accent on {bg_name} contrast {border_accent:.2}:1 < 3.0:1"
+                );
+                let accent = contrast_ratio(c.accent_primary, bg);
+                assert!(
+                    accent >= 3.0,
+                    "{preset:?} accent_primary on {bg_name} contrast {accent:.2}:1 < 3.0:1"
+                );
+            }
+            for (bg_name, bg) in [("bg_window", c.bg_window), ("bg_panel", c.bg_panel)] {
+                let muted = contrast_ratio(c.text_muted, bg);
+                assert!(
+                    muted >= 4.5,
+                    "{preset:?} text_muted on {bg_name} contrast {muted:.2}:1 < 4.5:1"
+                );
+            }
+        }
+    }
+}

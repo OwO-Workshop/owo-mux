@@ -37,8 +37,8 @@ use wry::{Rect, WebView, WebViewBuilder};
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
 
-/// Fixed logical height in pixels of the slim Center Stage header bar (`← Back to Terminal` | title | actions).
-pub(crate) const CENTER_STAGE_HEADER_HEIGHT_PX: f32 = 30.0;
+/// Fixed logical height in pixels of the Center Stage header bar (matches `PANEL_HEADER_HEIGHT_PX` = `56 px` for a continuous top-bar hairline).
+pub(crate) const CENTER_STAGE_HEADER_HEIGHT_PX: f32 = crate::theme::PANEL_HEADER_HEIGHT_PX;
 /// Maximum file size in bytes served by `owo-artifact://` from a validated local artifact directory (`16 MiB`).
 const MAX_LOCAL_ARTIFACT_ASSET_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum milliseconds spent polling for `ui.sock` after lazily spawning `owo ui serve-socket`.
@@ -571,9 +571,24 @@ impl CenterStageWebViewHost {
         self.last_error.as_deref()
     }
 
-    /// Updates the theme palette used for offline fallback HTML rendering.
+    /// Updates the theme palette used for offline fallback HTML rendering and live-syncs any mounted `WKWebView`.
     pub(crate) fn set_theme(&mut self, theme: ThemeColors) {
         self.protocol_state.set_theme(theme);
+        if let Some(webview) = self.webview.as_ref() {
+            if let Err(err) = webview.set_background_color(webview_background_rgba(theme)) {
+                eprintln!("owo-mux failed to update center webview background color: {err}");
+            }
+            let script = build_live_theme_sync_script(theme);
+            if let Err(err) = webview.evaluate_script(&script) {
+                eprintln!("owo-mux failed to push live theme tokens to center webview: {err}");
+            }
+        }
+    }
+
+    /// Returns the latest resolved `ThemeColors` stored in the protocol state.
+    #[cfg(test)]
+    pub(crate) fn current_theme(&self) -> ThemeColors {
+        self.protocol_state.current_theme()
     }
 
     /// Shows webview Session `session_id`'s `owo-ui://` page in Center Stage (no sidebar tab: the Session is its row).
@@ -945,8 +960,12 @@ impl CenterStageWebViewHost {
             size: LogicalSize::new(bounds.width, bounds.height).into(),
         };
 
+        let initial_theme = self.protocol_state.current_theme();
+        let init_theme_script = build_live_theme_sync_script(initial_theme);
         let webview = WebViewBuilder::new()
             .with_bounds(rect)
+            .with_background_color(webview_background_rgba(initial_theme))
+            .with_initialization_script(&init_theme_script)
             .with_asynchronous_custom_protocol(
                 OWO_UI_SCHEME.to_string(),
                 move |_id, req, responder| {
@@ -1095,7 +1114,7 @@ pub(crate) fn render_center_stage_webview_panel(
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
     let title = view.title();
-    let subtitle = match view {
+    let placeholder_subtitle = match view {
         CenterStageView::Terminal => String::new(),
         CenterStageView::WebViewSession { target, .. } => target.uri(),
         CenterStageView::BuiltInWebViewSession { surface, .. } => surface.uri(),
@@ -1103,6 +1122,7 @@ pub(crate) fn render_center_stage_webview_panel(
     };
     let artifact_browser_path = view.artifact_path().map(Path::to_path_buf);
     let is_artifact = artifact_browser_path.is_some();
+    let header_subtitle = is_artifact.then(|| placeholder_subtitle.clone());
     let error_banner = error_message.map(ToOwned::to_owned);
     let shell_entity = cx.entity().clone();
 
@@ -1111,10 +1131,10 @@ pub(crate) fn render_center_stage_webview_panel(
         .flex_shrink_0()
         .w_full()
         .h(px(CENTER_STAGE_HEADER_HEIGHT_PX))
-        .px_2p5()
+        .px_3()
         .bg(rgb(colors.bg_panel))
         .border_b_1()
-        .border_color(rgb(colors.border_subtle))
+        .border_color(rgb(crate::theme::top_bar_hairline_color(colors)))
         .flex()
         .items_center()
         .justify_between()
@@ -1165,23 +1185,25 @@ pub(crate) fn render_center_stage_webview_panel(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_xs()
+                        .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .child(title.clone()),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(subtitle.clone()),
-                ),
+                .when_some(header_subtitle, |el, sub| {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(colors.text_muted))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(sub),
+                    )
+                }),
         )
         .child(
             div()
@@ -1340,18 +1362,19 @@ pub(crate) fn render_center_stage_webview_panel(
                             }),
                         )
                         .child("× Close"),
-                ),
+                )
+                .child(super::render_top_right_product_badge(colors)),
         );
 
     let viewport_placeholder = if sim_mode || error_banner.is_some() {
         let body_copy = error_banner.unwrap_or_else(|| {
             if view.built_in_surface().is_some() {
                 format!(
-                    "Built-in in-app WKWebView surface ({subtitle}) · zero-network · live JS bridge"
+                    "Built-in in-app WKWebView surface ({placeholder_subtitle}) · zero-network · live JS bridge"
                 )
             } else {
                 format!(
-                    "Zero-network local WKWebView surface ({subtitle}) · 0600 AF_UNIX · strict CSP"
+                    "Zero-network local WKWebView surface ({placeholder_subtitle}) · 0600 AF_UNIX · strict CSP"
                 )
             }
         });
@@ -1379,10 +1402,13 @@ pub(crate) fn render_center_stage_webview_panel(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.accent_primary))
+                                .text_color(rgb(crate::theme::contrasting_accent_fg(
+                                    colors,
+                                    colors.bg_surface,
+                                )))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .child(subtitle),
+                                .child(placeholder_subtitle),
                         )
                         .child(
                             div()
@@ -1452,6 +1478,79 @@ pub(crate) fn render_center_stage_webview_panel(
         .into_any_element()
 }
 
+/// Converts `colors.bg_window` into an opaque `(r, g, b, 255)` tuple for `wry` native `WKWebView` background setup.
+pub(crate) const fn webview_background_rgba(colors: ThemeColors) -> (u8, u8, u8, u8) {
+    let rgb = crate::theme::rgb_from_u32(colors.bg_window);
+    (rgb.r, rgb.g, rgb.b, 0xFF)
+}
+
+/// Builds a pure, strict-CSP-safe JS snippet that updates all canonical `--owo-*` CSS custom properties
+/// and dispatches `owo:theme-change` on a mounted `owo-ui://` / `owo-mux://` document without reloading.
+pub(crate) fn build_live_theme_sync_script(colors: ThemeColors) -> String {
+    let hex = |c: u32| format!("#{:06X}", c & 0x00FF_FFFF);
+    let accent_ink = crate::theme::contrasting_foreground_for_bg(colors.accent_primary);
+    let accent_text = crate::theme::contrasting_accent_fg(colors, colors.bg_surface);
+    let is_light = crate::theme::wcag_contrast_ratio(
+        crate::theme::rgb_from_u32(colors.bg_window),
+        crate::theme::rgb_from_u32(0x000000),
+    ) > crate::theme::wcag_contrast_ratio(
+        crate::theme::rgb_from_u32(colors.bg_window),
+        crate::theme::rgb_from_u32(0xFFFFFF),
+    );
+    let color_scheme = if is_light { "light" } else { "dark" };
+    let bg_window = hex(colors.bg_window);
+    format!(
+        "(function(){{var r=document.documentElement;if(!r)return;var s=r.style;\
+s.setProperty('color-scheme','{color_scheme}');\
+s.setProperty('--owo-bg-window','{bg_window}');\
+s.setProperty('--owo-bg-panel','{}');\
+s.setProperty('--owo-bg-surface','{}');\
+s.setProperty('--owo-bg-surface-active','{}');\
+s.setProperty('--owo-bg-surface-hover','{}');\
+s.setProperty('--owo-border-subtle','{}');\
+s.setProperty('--owo-border-accent','{}');\
+s.setProperty('--owo-text-primary','{}');\
+s.setProperty('--owo-text-secondary','{}');\
+s.setProperty('--owo-text-muted','{}');\
+s.setProperty('--owo-status-running','{}');\
+s.setProperty('--owo-status-attention','{}');\
+s.setProperty('--owo-status-stopped','{}');\
+s.setProperty('--owo-status-error','{}');\
+s.setProperty('--owo-context-warn','{}');\
+s.setProperty('--owo-accent-primary','{}');\
+s.setProperty('--owo-accent-primary-hover','{}');\
+s.setProperty('--owo-accent-text','{}');\
+s.setProperty('--owo-accent-ink','{}');\
+s.setProperty('--owo-terminal-bg','{}');\
+s.setProperty('--owo-terminal-fg','{}');\
+s.setProperty('--owo-terminal-cursor','{}');\
+s.background='{bg_window}';\
+try{{window.dispatchEvent(new CustomEvent('owo:theme-change',{{detail:{{bgWindow:'{bg_window}',colorScheme:'{color_scheme}'}}}}));}}catch(_e){{}}\
+}})();",
+        hex(colors.bg_panel),
+        hex(colors.bg_surface),
+        hex(colors.bg_surface_active),
+        hex(colors.bg_surface_hover),
+        hex(colors.border_subtle),
+        hex(colors.border_accent),
+        hex(colors.text_primary),
+        hex(colors.text_secondary),
+        hex(colors.text_muted),
+        hex(colors.status_running),
+        hex(colors.status_attention),
+        hex(colors.status_stopped),
+        hex(colors.status_error),
+        hex(colors.context_warn),
+        hex(colors.accent_primary),
+        hex(colors.accent_primary_hover),
+        hex(accent_text),
+        hex(accent_ink),
+        hex(colors.terminal_bg),
+        hex(colors.terminal_fg),
+        hex(colors.terminal_cursor),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1467,9 +1566,10 @@ mod tests {
     use wry::http::Request;
 
     use super::{
-        CenterStageWebViewHost, CenterWebViewProtocolState, handle_owo_artifact_protocol_request,
+        CENTER_STAGE_HEADER_HEIGHT_PX, CenterStageWebViewHost, CenterWebViewProtocolState,
+        build_live_theme_sync_script, handle_owo_artifact_protocol_request,
         handle_owo_mux_protocol_request, handle_owo_ui_protocol_request,
-        is_allowed_center_webview_navigation,
+        is_allowed_center_webview_navigation, webview_background_rgba,
     };
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -1992,5 +2092,32 @@ mod tests {
         assert_eq!(sym_spawns.load(Ordering::SeqCst), 0);
         assert!(state.was_last_owo_ui_offline());
         Ok(())
+    }
+
+    #[test]
+    fn webview_header_background_and_live_theme_sync_script_match_contract() {
+        assert_eq!(
+            CENTER_STAGE_HEADER_HEIGHT_PX,
+            crate::theme::PANEL_HEADER_HEIGHT_PX
+        );
+
+        let dark = ThemeColors::from_preset(owo_mux_core::ThemePreset::OwoBrass);
+        assert_eq!(webview_background_rgba(dark), (0x10, 0x11, 0x13, 0xFF));
+        let light = ThemeColors::from_preset(owo_mux_core::ThemePreset::SlateLight);
+        assert_eq!(webview_background_rgba(light), (0xF8, 0xFA, 0xFC, 0xFF));
+
+        let dark_js = build_live_theme_sync_script(dark);
+        assert!(dark_js.contains("--owo-bg-window"));
+        assert!(dark_js.contains("#101113"));
+        assert!(dark_js.contains("--owo-accent-primary"));
+        assert!(dark_js.contains("#C8A86B"));
+        assert!(dark_js.contains("--owo-accent-ink"));
+        assert!(dark_js.contains("owo:theme-change"));
+        assert!(dark_js.contains("color-scheme"));
+
+        let mut host = CenterStageWebViewHost::new(dark, true);
+        assert_eq!(host.current_theme(), dark);
+        host.set_theme(light);
+        assert_eq!(host.current_theme(), light);
     }
 }

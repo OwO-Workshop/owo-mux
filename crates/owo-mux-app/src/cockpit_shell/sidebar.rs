@@ -1786,6 +1786,17 @@ impl CockpitShell {
         sidebar_width_px(self.sidebar_mode)
     }
 
+    /// Resolves the effective `SidebarMode` for `viewport_width_px`, auto-condensing when `< 824 px` and the Right Drawer is open.
+    pub(super) fn effective_sidebar_mode_for_viewport(&self, viewport_width_px: f32) -> SidebarMode {
+        let right_drawer_open = self.runtime.controller().active_right_drawer_tab().is_some();
+        crate::theme::effective_sidebar_mode(self.sidebar_mode, viewport_width_px, right_drawer_open)
+    }
+
+    /// Returns the effective logical pixel width occupied by the Left Sessions Sidebar for `viewport_width_px`.
+    pub(super) fn effective_sidebar_width_px(&self, viewport_width_px: f32) -> f32 {
+        sidebar_width_px(self.effective_sidebar_mode_for_viewport(viewport_width_px))
+    }
+
     /// Runs shared side effects after any `SidebarMode` change: dismisses incompatible overlays,
     /// invalidates the docked Artifact `WKWebView` host, persists `sessions.json`, and reschedules the deadline timer (`RULE-027`).
     pub(super) fn finish_sidebar_mode_change(&mut self, cx: &mut Context<Self>) {

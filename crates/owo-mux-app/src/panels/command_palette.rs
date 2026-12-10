@@ -213,14 +213,14 @@ pub(crate) fn footer_action_hint(selected: Option<&RankedPaletteItem>) -> &'stat
 }
 
 /// Maps each `PaletteCategory` to its semantic badge foreground color in `colors`.
-const fn category_badge_color(category: PaletteCategory, colors: ThemeColors) -> u32 {
+fn category_badge_color(category: PaletteCategory, colors: ThemeColors) -> u32 {
     match category {
         PaletteCategory::Session => colors.status_running,
         PaletteCategory::History => colors.context_warn,
         PaletteCategory::TerminalText => colors.terminal_fg,
         PaletteCategory::File => colors.border_accent,
         PaletteCategory::Ticket => colors.status_attention,
-        PaletteCategory::Artifact => colors.accent_primary,
+        PaletteCategory::Artifact => crate::theme::contrasting_accent_fg(colors, colors.bg_surface),
         PaletteCategory::Action => colors.text_secondary,
     }
 }
@@ -570,6 +570,10 @@ pub(crate) fn render_command_palette(
                                 })
                                 .text_color(if query_is_empty {
                                     rgb(colors.text_muted)
+                                } else if selected_all {
+                                    rgb(crate::theme::contrasting_foreground_for_bg(
+                                        colors.accent_primary,
+                                    ))
                                 } else {
                                     rgb(colors.text_primary)
                                 })

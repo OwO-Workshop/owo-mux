@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    AnyView, App, Context, CursorStyle, Div, FontWeight, ImageSource, MouseButton, ObjectFit,
-    Render, RenderImage, SharedString, Stateful, Window, div, img, prelude::*, px, rgb,
+    AnyView, App, Context, CursorStyle, Div, FontWeight, Image, ImageFormat, ImageSource,
+    MouseButton, ObjectFit, Render, SharedString, Stateful, Window, div, img, prelude::*, px, rgb,
 };
 use owo_mux_core::{
     CockpitController, ContextDrawerTileInputs, ContextDrawerWasmPluginSummary, ContextPluginId,
@@ -28,7 +28,6 @@ use owo_mux_core::{
     context_tile_row_ranges,
 };
 
-use crate::buddy_sprites::{SpriteError, build_render_image_from_rgba, decode_rgba_png};
 use crate::cockpit_shell::CockpitShell;
 use crate::theme;
 
@@ -104,46 +103,77 @@ const DOCUMENT_ICON_LINE_WIDTHS_PX: [f32; 2] = [6.0, 4.0];
 const DICTATION_WAVEFORM_BAR_HEIGHTS_PX: [f32; 4] = [6.0, 12.0, 9.0, 5.0];
 /// Font size in logical pixels for micro-labels such as the WASM plugin revision badge.
 const CONTEXT_MICRO_LABEL_FONT_PX: f32 = 10.5;
-/// Embedded canonical OwO Mux app icon (`docs/logo.png`, 512×512 8-bit RGBA PNG).
-const PRODUCT_LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../../docs/logo.png");
+/// Canonical OwO Mux product icon SVG embedded directly from `.owo-spec/assets/product-icons/svg/owo-mux.svg`.
+const PRODUCT_LOGO_SVG_BYTES: &[u8] =
+    include_bytes!("../../../../.owo-spec/assets/product-icons/svg/owo-mux.svg");
 /// Logical width and height in pixels of the OwO Mux product logo badge in the sidebar header.
 const PRODUCT_LOGO_SIZE_PX: f32 = 28.0;
+/// Logical width and height in pixels of the OwO Mux product logo inside the top-right chrome badge.
+const TOP_RIGHT_PRODUCT_LOGO_SIZE_PX: f32 = 20.0;
 
-static PRODUCT_LOGO_RENDER_IMAGE: OnceLock<Result<Arc<RenderImage>, SpriteError>> = OnceLock::new();
+static PRODUCT_LOGO_SVG_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 
-/// Decodes and caches the embedded OwO Mux product logo once as a GPUI BGRA8 `RenderImage`.
-fn cached_product_logo_render_image() -> Result<Arc<RenderImage>, SpriteError> {
-    PRODUCT_LOGO_RENDER_IMAGE
-        .get_or_init(|| {
-            // shortcut: buddy_sprites caps PNG decode/render at 512 px; decode directly if docs/logo.png exceeds 512 px.
-            let result = decode_rgba_png(PRODUCT_LOGO_PNG_BYTES).and_then(|rgba| {
-                build_render_image_from_rgba(&rgba.rgba, rgba.width, rgba.height, 1)
-            });
-            if let Err(err) = &result {
-                eprintln!("owo-mux failed to decode embedded product logo: {err}");
-            }
-            result
-        })
-        .clone()
+/// Caches the canonical `.owo-spec/assets/product-icons/svg/owo-mux.svg` vector mark as a GPUI `Image`.
+fn cached_product_logo_svg_image() -> Arc<Image> {
+    Arc::clone(PRODUCT_LOGO_SVG_IMAGE.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            PRODUCT_LOGO_SVG_BYTES.to_vec(),
+        ))
+    }))
 }
 
-/// Renders the crisp `#owo-mux-product-logo` image badge when the embedded logo decoded cleanly.
+/// Renders a crisp canonical OwO Mux SVG logo badge with `id` at `size_px` × `size_px`.
+pub(super) fn render_product_logo_badge_sized(id: &'static str, size_px: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .w(px(size_px))
+        .h(px(size_px))
+        .rounded_md()
+        .overflow_hidden()
+        .child(
+            img(ImageSource::Image(cached_product_logo_svg_image()))
+                .size_full()
+                .object_fit(ObjectFit::Contain),
+        )
+}
+
+/// Renders the crisp `#owo-mux-product-logo` canonical SVG badge for the sidebar header.
 pub(super) fn render_product_logo_badge() -> Option<Stateful<Div>> {
-    let image = cached_product_logo_render_image().ok()?;
-    Some(
-        div()
-            .id("owo-mux-product-logo")
-            .flex_shrink_0()
-            .w(px(PRODUCT_LOGO_SIZE_PX))
-            .h(px(PRODUCT_LOGO_SIZE_PX))
-            .rounded_md()
-            .overflow_hidden()
-            .child(
-                img(ImageSource::Render(image))
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            ),
-    )
+    Some(render_product_logo_badge_sized(
+        "owo-mux-product-logo",
+        PRODUCT_LOGO_SIZE_PX,
+    ))
+}
+
+/// Renders the canonical top-right OwO Mux product badge (`SVG` + `OwO Mux` label) aligned to the `56 px` top bar.
+pub(crate) fn render_top_right_product_badge(colors: ThemeColors) -> Stateful<Div> {
+    div()
+        .id("owo-mux-top-right-product-badge")
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(colors.bg_panel))
+        .border_1()
+        .border_color(rgb(theme::top_bar_hairline_color(colors)))
+        .child(render_product_logo_badge_sized(
+            "owo-mux-top-right-logo-svg",
+            TOP_RIGHT_PRODUCT_LOGO_SIZE_PX,
+        ))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(colors.text_primary))
+                .whitespace_nowrap()
+                .child(crate::APP_DISPLAY_NAME),
+        )
 }
 
 /// Reusable theme-aware GPUI hover tooltip view shared across Sidebar, Buddy picker, and upcoming rail/palette controls (`RULE-027`).
@@ -348,7 +378,7 @@ pub(super) fn render_session_section_header(
                         .flex_shrink_0()
                         .text_xs()
                         .text_color(rgb(if is_active {
-                            colors.accent_primary
+                            theme::contrasting_accent_fg(colors, colors.bg_surface)
                         } else {
                             colors.text_muted
                         }))
@@ -469,12 +499,14 @@ pub(crate) fn render_right_drawer(
         .flex_shrink_0()
         .w_full()
         .min_w_0()
+        .min_h(px(theme::PANEL_HEADER_HEIGHT_PX))
         .px_2()
         .py_2()
         .border_b_1()
-        .border_color(rgb(colors.border_subtle))
+        .border_color(rgb(theme::top_bar_hairline_color(colors)))
         .flex()
         .flex_col()
+        .justify_center()
         .gap_1p5();
 
     for range in row_ranges {
@@ -623,9 +655,12 @@ const fn context_tile_icon_kind(id: &ContextPluginId) -> ContextTileIconKind {
 }
 
 /// Resolves the `(icon_color, count_color)` RGB theme pair for an active or inactive Context Drawer tile.
-const fn context_plugin_tile_colors(selected: bool, colors: ThemeColors) -> (u32, u32) {
+fn context_plugin_tile_colors(selected: bool, colors: ThemeColors) -> (u32, u32) {
     if selected {
-        (colors.accent_primary, colors.text_primary)
+        (
+            theme::contrasting_accent_ui(colors, colors.bg_surface_active),
+            colors.text_primary,
+        )
     } else {
         (colors.text_secondary, colors.text_muted)
     }
@@ -831,7 +866,10 @@ fn render_context_plugin_tile(
             rgb(colors.bg_surface)
         })
         .border_color(if selected {
-            rgb(colors.accent_primary)
+            rgb(theme::contrasting_accent_ui(
+                colors,
+                colors.bg_surface_active,
+            ))
         } else {
             rgb(colors.border_subtle)
         })
@@ -1051,7 +1089,10 @@ fn render_wasm_plugin_context_panel(
                                     div()
                                         .flex_shrink_0()
                                         .text_xs()
-                                        .text_color(rgb(colors.accent_primary))
+                                        .text_color(rgb(theme::contrasting_accent_fg(
+                                            colors,
+                                            colors.bg_panel,
+                                        )))
                                         .child("◈"),
                                 )
                                 .child(
@@ -1103,14 +1144,16 @@ fn render_wasm_plugin_context_panel(
 
 #[cfg(test)]
 mod tests {
+    use gpui::ImageFormat;
     use owo_mux_core::{ContextPluginId, HostId, ThemeColors, ThemePreset};
 
     use super::{
         CONTEXT_TILE_HEIGHT_PX, CONTEXT_TILE_ICON_SIZE_PX, ContextTileIconKind,
         DICTATION_WAVEFORM_BAR_HEIGHTS_PX, DOCUMENT_ICON_FOLD_SIZE_PX, DOCUMENT_ICON_HEIGHT_PX,
-        DOCUMENT_ICON_LINE_WIDTHS_PX, DOCUMENT_ICON_WIDTH_PX, PRODUCT_LOGO_SIZE_PX, SimpleTooltip,
-        TICKETS_ICON_BAR_WIDTHS_PX, cached_product_logo_render_image, context_plugin_tile_colors,
-        context_plugin_tile_element_id, context_tile_icon_kind,
+        DOCUMENT_ICON_LINE_WIDTHS_PX, DOCUMENT_ICON_WIDTH_PX, PRODUCT_LOGO_SIZE_PX,
+        PRODUCT_LOGO_SVG_BYTES, SimpleTooltip, TICKETS_ICON_BAR_WIDTHS_PX,
+        cached_product_logo_svg_image, context_plugin_tile_colors, context_plugin_tile_element_id,
+        context_tile_icon_kind,
     };
     use crate::theme;
 
@@ -1214,15 +1257,29 @@ mod tests {
             ContextTileIconKind::ModuleGrid
         );
 
-        let colors = ThemeColors::from_preset(ThemePreset::Nord);
-        assert_eq!(
-            context_plugin_tile_colors(true, colors),
-            (colors.accent_primary, colors.text_primary)
-        );
-        assert_eq!(
-            context_plugin_tile_colors(false, colors),
-            (colors.text_secondary, colors.text_muted)
-        );
+        for preset in ThemePreset::ALL {
+            let colors = ThemeColors::from_preset(preset);
+            let (selected_icon, selected_count) = context_plugin_tile_colors(true, colors);
+            assert_eq!(
+                selected_icon,
+                theme::contrasting_accent_ui(colors, colors.bg_surface_active)
+            );
+            assert_eq!(selected_count, colors.text_primary);
+            assert!(
+                theme::wcag_contrast_ratio(
+                    theme::rgb_from_u32(selected_icon),
+                    theme::rgb_from_u32(colors.bg_surface_active),
+                ) >= 3.0,
+                "{preset:?} selected plugin tile icon contrast < 3.0:1"
+            );
+            assert_eq!(
+                context_plugin_tile_colors(false, colors),
+                (colors.text_secondary, colors.text_muted)
+            );
+        }
+
+        assert!(PRODUCT_LOGO_SVG_BYTES.starts_with(b"<svg"));
+        assert_eq!(cached_product_logo_svg_image().format(), ImageFormat::Svg);
 
         const {
             assert!(CONTEXT_TILE_HEIGHT_PX == 32.0);
@@ -1253,21 +1310,18 @@ mod tests {
     }
 
     #[test]
-    fn embedded_product_logo_decodes_with_valid_dimensions_and_caches_arc()
-    -> Result<(), crate::buddy_sprites::SpriteError> {
-        let first = cached_product_logo_render_image()?;
-        let second = cached_product_logo_render_image()?;
+    fn embedded_product_logo_decodes_with_valid_dimensions_and_caches_arc() {
+        let first = cached_product_logo_svg_image();
+        let second = cached_product_logo_svg_image();
         assert!(
             std::sync::Arc::ptr_eq(&first, &second),
-            "product logo RenderImage must be decoded once and reused across frames"
+            "product logo SVG Image must be initialized once and reused across frames"
         );
-        let size = first.size(0);
-        assert_eq!(size.width, gpui::DevicePixels(512));
-        assert_eq!(size.height, gpui::DevicePixels(512));
+        assert_eq!(first.format(), ImageFormat::Svg);
+        assert!(first.bytes().starts_with(b"<svg"));
         const {
             assert!(PRODUCT_LOGO_SIZE_PX <= theme::PANEL_HEADER_HEIGHT_PX);
         }
-        Ok(())
     }
 
     #[test]
