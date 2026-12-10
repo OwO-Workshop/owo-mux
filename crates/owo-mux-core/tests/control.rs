@@ -306,7 +306,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 87);
+    assert_eq!(tool_names.len(), 94);
     for expected in [
         "owo_mux_get_state",
         "owo_mux_get_settings",
@@ -408,7 +408,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 115);
+    assert_eq!(opt_in_names.len(), 128);
     for orchestrate_tool in [
         "owo_mux_create_session",
         "owo_mux_dispatch_ticket",
@@ -9939,9 +9939,9 @@ fn mcp_action_parity_tool_catalog_and_ability_manifest_match_exact_counts()
         .and_then(JsonValue::as_array)
         .ok_or("missing manifest commands")?;
 
-    assert_eq!(default_tools.len(), 87);
-    assert_eq!(full_tools.len(), 115);
-    assert_eq!(manifest_cmds.len(), 119);
+    assert_eq!(default_tools.len(), 94);
+    assert_eq!(full_tools.len(), 128);
+    assert_eq!(manifest_cmds.len(), 132);
 
     assert_eq!(tool_tier_by_name("set_keep_alive_popover"), None);
     assert!(!full_tools.iter().any(|t| {
@@ -10763,7 +10763,6 @@ fn lifecycle_capability_and_close_ui_surface_and_quit_parity() -> TestResult {
         close_all
     );
 
-    // Fail-closed validation: empty, all=false, conflicting surface+all=true, invalid surface id.
     for invalid in [
         JsonValue::Object(BTreeMap::new()),
         json_args(&[("all", JsonValue::Bool(false))]),
@@ -10847,5 +10846,317 @@ fn lifecycle_capability_and_close_ui_surface_and_quit_parity() -> TestResult {
         Some(true)
     );
     assert!(server.backend().quit_requested());
+    Ok(())
+}
+
+#[test]
+fn browser_tools_tiers_validation_and_sim_round_trip() -> TestResult {
+    assert_eq!(
+        tool_tier_by_name("browser.dom_snapshot"),
+        Some(CapabilityTier::Read)
+    );
+    assert_eq!(
+        tool_tier_by_name("browser_console_logs"),
+        Some(CapabilityTier::Read)
+    );
+    assert_eq!(
+        tool_tier_by_name("owo_mux_browser.network_log"),
+        Some(CapabilityTier::Read)
+    );
+    assert_eq!(
+        tool_tier_by_name("browser.navigate"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("browser.reload"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("browser.back"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("browser.forward"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("browser.click"),
+        Some(CapabilityTier::Orchestrate)
+    );
+    assert_eq!(
+        tool_tier_by_name("browser.type"),
+        Some(CapabilityTier::Orchestrate)
+    );
+    assert_eq!(
+        tool_tier_by_name("browser.key"),
+        Some(CapabilityTier::Orchestrate)
+    );
+    assert_eq!(
+        tool_tier_by_name("browser.scroll"),
+        Some(CapabilityTier::Orchestrate)
+    );
+    assert_eq!(
+        tool_tier_by_name("browser.screenshot"),
+        Some(CapabilityTier::Orchestrate)
+    );
+    assert_eq!(
+        tool_tier_by_name("browser.eval_js"),
+        Some(CapabilityTier::Orchestrate)
+    );
+
+    for bad_url in [
+        "",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "data:text/html,<script>alert(1)</script>",
+        "/tmp/../etc/passwd",
+        "http://",
+        "http://localhost/foo\nbar",
+    ] {
+        assert!(
+            ControlCommand::from_tool_call(
+                "browser.navigate",
+                &json_args(&[("url", JsonValue::String(bad_url.into()))]),
+            )
+            .is_err(),
+            "unsafe url `{bad_url}` must fail closed"
+        );
+    }
+
+    assert!(
+        ControlCommand::from_tool_call("browser.click", &json_args(&[])).is_err(),
+        "browser.click without selector or x/y must fail closed"
+    );
+    assert!(
+        ControlCommand::from_tool_call(
+            "browser.click",
+            &json_args(&[("x", JsonValue::Integer(10))]),
+        )
+        .is_err(),
+        "browser.click with only x must fail closed"
+    );
+    assert!(
+        ControlCommand::from_tool_call(
+            "browser.key",
+            &json_args(&[
+                ("code", JsonValue::String("Space".into())),
+                ("duration_ms", JsonValue::Integer(20_000)),
+            ]),
+        )
+        .is_err(),
+        "browser.key duration_ms > 10000 must fail closed"
+    );
+    assert!(
+        ControlCommand::from_tool_call(
+            "browser.console_logs",
+            &json_args(&[("level", JsonValue::String("trace".into()))]),
+        )
+        .is_err(),
+        "browser.console_logs unknown level must fail closed"
+    );
+    assert!(
+        ControlCommand::from_tool_call(
+            "browser.dom_snapshot",
+            &json_args(&[("max_chars", JsonValue::Integer(0))]),
+        )
+        .is_err(),
+        "browser.dom_snapshot max_chars == 0 must fail closed"
+    );
+
+    let mut server = McpServer::new(
+        McpPolicy::with_orchestrate(true),
+        SimControlServer::new_with_local_session()?,
+    );
+
+    let nav1 = extract_tool_payload(&call_tool(
+        &mut server,
+        901,
+        "browser.navigate",
+        json_args(&[
+            ("url", JsonValue::String("http://127.0.0.1:4173/".into())),
+            ("title", JsonValue::String("Local Dev".into())),
+        ]),
+    )?)?;
+    assert_eq!(nav1.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        nav1.get("url").and_then(JsonValue::as_str),
+        Some("http://127.0.0.1:4173/")
+    );
+    assert_eq!(
+        nav1.get("can_go_back").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let nav2 = extract_tool_payload(&call_tool(
+        &mut server,
+        902,
+        "owo_mux_browser_navigate",
+        json_args(&[("url", JsonValue::String("https://example.com/game".into()))]),
+    )?)?;
+    assert_eq!(
+        nav2.get("can_go_back").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let back = extract_tool_payload(&call_tool(
+        &mut server,
+        903,
+        "browser.back",
+        json_args(&[]),
+    )?)?;
+    assert_eq!(
+        back.get("url").and_then(JsonValue::as_str),
+        Some("http://127.0.0.1:4173/")
+    );
+    assert_eq!(
+        back.get("can_go_forward").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let fwd = extract_tool_payload(&call_tool(
+        &mut server,
+        904,
+        "browser.forward",
+        json_args(&[]),
+    )?)?;
+    assert_eq!(
+        fwd.get("url").and_then(JsonValue::as_str),
+        Some("https://example.com/game")
+    );
+
+    let reloaded = extract_tool_payload(&call_tool(
+        &mut server,
+        905,
+        "browser.reload",
+        json_args(&[]),
+    )?)?;
+    assert_eq!(
+        reloaded.get("reloaded").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let clicked = extract_tool_payload(&call_tool(
+        &mut server,
+        906,
+        "browser.click",
+        json_args(&[("selector", JsonValue::String("#play-btn".into()))]),
+    )?)?;
+    assert_eq!(
+        clicked.get("clicked").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let typed = extract_tool_payload(&call_tool(
+        &mut server,
+        907,
+        "browser.type",
+        json_args(&[
+            ("text", JsonValue::String("hello".into())),
+            ("selector", JsonValue::String("input".into())),
+        ]),
+    )?)?;
+    assert_eq!(typed.get("typed_len").and_then(JsonValue::as_i64), Some(5));
+
+    let keyed = extract_tool_payload(&call_tool(
+        &mut server,
+        908,
+        "browser.key",
+        json_args(&[
+            ("code", JsonValue::String("Space".into())),
+            ("duration_ms", JsonValue::Integer(120)),
+        ]),
+    )?)?;
+    assert_eq!(keyed.get("code").and_then(JsonValue::as_str), Some("Space"));
+
+    let scrolled = extract_tool_payload(&call_tool(
+        &mut server,
+        909,
+        "browser.scroll",
+        json_args(&[("delta_y", JsonValue::Integer(240))]),
+    )?)?;
+    assert_eq!(
+        scrolled.get("delta_y").and_then(JsonValue::as_i64),
+        Some(240)
+    );
+
+    let snap = extract_tool_payload(&call_tool(
+        &mut server,
+        910,
+        "browser.dom_snapshot",
+        json_args(&[("max_chars", JsonValue::Integer(4096))]),
+    )?)?;
+    assert_eq!(snap.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+    let logs = extract_tool_payload(&call_tool(
+        &mut server,
+        911,
+        "browser.console_logs",
+        json_args(&[("level", JsonValue::String("error".into()))]),
+    )?)?;
+    assert_eq!(logs.get("count").and_then(JsonValue::as_i64), Some(0));
+
+    let net = extract_tool_payload(&call_tool(
+        &mut server,
+        912,
+        "browser.network_log",
+        json_args(&[]),
+    )?)?;
+    assert_eq!(net.get("count").and_then(JsonValue::as_i64), Some(0));
+
+    let eval_res = extract_tool_payload(&call_tool(
+        &mut server,
+        913,
+        "browser.eval_js",
+        json_args(&[("expr", JsonValue::String("1 + 1".into()))]),
+    )?)?;
+    assert_eq!(
+        eval_res.get("value").and_then(JsonValue::as_str),
+        Some("sim:1 + 1")
+    );
+
+    let shot = extract_tool_payload(&call_tool(
+        &mut server,
+        914,
+        "browser.screenshot",
+        json_args(&[]),
+    )?)?;
+    assert_eq!(shot.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+    let sessions = extract_tool_payload(&call_tool(
+        &mut server,
+        915,
+        "list_sessions",
+        json_args(&[]),
+    )?)?;
+    let first_primitive = sessions
+        .get("sessions")
+        .and_then(JsonValue::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|s| s.get("session_primitive"))
+        .and_then(JsonValue::as_str);
+    assert_eq!(first_primitive, Some("terminal"));
+
+    let _ = call_tool(
+        &mut server,
+        916,
+        "open_ui_surface",
+        json_args(&[("surface", JsonValue::String("mux".into()))]),
+    )?;
+    let sessions_after = extract_tool_payload(&call_tool(
+        &mut server,
+        917,
+        "list_sessions",
+        json_args(&[]),
+    )?)?;
+    let has_browser_primitive = sessions_after
+        .get("sessions")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|s| {
+                s.get("session_primitive").and_then(JsonValue::as_str) == Some("browser")
+            })
+        });
+    assert!(has_browser_primitive);
+
     Ok(())
 }

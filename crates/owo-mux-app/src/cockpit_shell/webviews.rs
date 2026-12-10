@@ -66,6 +66,90 @@ impl CockpitShell {
         Ok((session_id, created))
     }
 
+    /// Couples the right-hand Agent Driver terminal when a unified Browser (`WKWebView`) session is active
+    /// and restores workspace utility drawers when returning to a Terminal session.
+    pub(super) fn sync_coupled_agent_driver_for_browser_session(&mut self, cx: &mut Context<Self>) {
+        let is_browser = !self.center_webview.is_terminal();
+        let drawer_open = self.runtime.controller().active_right_drawer_tab().is_some();
+        if is_browser {
+            if drawer_open && self.active_context_override != Some(ContextPluginId::Helper) {
+                self.active_context_override = Some(ContextPluginId::Helper);
+                if self.runtime.controller().helper_session_id().is_none() {
+                    let _ = self.ensure_docked_helper_session_inner(None, cx);
+                }
+                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            }
+        } else if self.active_context_override == Some(ContextPluginId::Helper) {
+            self.active_context_override = None;
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        }
+    }
+
+    /// Routes `browser.navigate` across `owo-ui://`, `owo-mux://`, `http(s)://`, `about:blank`, and local HTML/WASM paths.
+    pub(super) fn browser_navigate_url(
+        &mut self,
+        url: String,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<JsonValue, CoreError> {
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("owo-ui://") {
+            let (surface, route) = owo_mux_core::parse_owo_ui_request_target(trimmed)?;
+            let stripped = route
+                .strip_prefix(&format!("/{}", surface.as_str()))
+                .unwrap_or("")
+                .trim_start_matches('/');
+            let target = OwOUiWebViewTarget::new(
+                surface,
+                (!stripped.is_empty()).then_some(stripped),
+            )?;
+            let (session_id, _) = self.open_ui_webview_session(target, None, cx)?;
+            self.sync_coupled_agent_driver_for_browser_session(cx);
+            let mut out = BTreeMap::new();
+            out.insert("ok".into(), JsonValue::Bool(true));
+            out.insert("url".into(), JsonValue::String(trimmed.to_string()));
+            out.insert(
+                "session_id".into(),
+                owo_mux_core::session_id_to_json(session_id),
+            );
+            return Ok(JsonValue::Object(out));
+        }
+        if lower.starts_with("owo-mux://") {
+            let surface = owo_mux_core::parse_owo_mux_request_surface(trimmed)?;
+            let (session_id, _) = self.open_built_in_webview_session(surface, None, cx)?;
+            self.sync_coupled_agent_driver_for_browser_session(cx);
+            let mut out = BTreeMap::new();
+            out.insert("ok".into(), JsonValue::Bool(true));
+            out.insert("url".into(), JsonValue::String(trimmed.to_string()));
+            out.insert(
+                "session_id".into(),
+                owo_mux_core::session_id_to_json(session_id),
+            );
+            return Ok(JsonValue::Object(out));
+        }
+        let payload = self.center_webview.browser_navigate(url, title)?;
+        self.sync_coupled_agent_driver_for_browser_session(cx);
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |shell, _| {
+                    shell.center_webview.ensure_mounted_for_window(window);
+                });
+            });
+        })
+        .detach();
+        self.notify_panels(
+            PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::RIGHT_DRAWER)
+                .union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        cx.notify();
+        Ok(payload)
+    }
+
     /// Focuses the built-in `owo-mux://` webview Session for `surface`, creating it when none is open;
     /// returns the Session and whether it was created.
     pub(crate) fn open_built_in_webview_session(
