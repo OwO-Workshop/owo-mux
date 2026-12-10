@@ -26,6 +26,142 @@ const DEFAULT_LOG_RELATIVE_PATH: &str = "Library/Logs/owo-mux.log";
 
 static GLOBAL_FILE_LOGGER: OnceLock<Mutex<RollingFileLogger>> = OnceLock::new();
 static GLOBAL_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
+static INPUT_DEBUG_LOGGING_ENABLED: OnceLock<bool> = OnceLock::new();
+
+/// Coarse classification of keyboard/IME/focus events for `OWO_LOG=debug` diagnostics.
+///
+/// Never carries raw typed characters or clipboard contents (`ADR-0002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputKeyKind {
+    /// Printable text keystroke (letters, digits, punctuation, space).
+    Printable,
+    /// Non-printable control key (Enter, Tab, Backspace, Delete, Escape, Ctrl+key).
+    Control,
+    /// Cursor or viewport navigation key (arrows, Home, End, PageUp, PageDown, Insert).
+    Navigation,
+    /// Function key (`F1`..`F25`).
+    Function,
+    /// Command (`Cmd+...`) shortcut keystroke.
+    Shortcut,
+    /// Committed text delivered by GPUI `EntityInputHandler::replace_text_in_range`.
+    ImeCommit,
+    /// Marked composition update delivered by `EntityInputHandler::replace_and_mark_text_in_range`.
+    ImeMarked,
+    /// Focus transition between terminal panes or shell root.
+    FocusChange,
+    /// Clipboard paste dispatch.
+    Paste,
+}
+
+impl InputKeyKind {
+    /// Stable lowercase wire label for structured `DEBUG` log lines.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Printable => "printable",
+            Self::Control => "control",
+            Self::Navigation => "navigation",
+            Self::Function => "function",
+            Self::Shortcut => "shortcut",
+            Self::ImeCommit => "ime_commit",
+            Self::ImeMarked => "ime_marked",
+            Self::FocusChange => "focus_change",
+            Self::Paste => "paste",
+        }
+    }
+}
+
+/// Structured focus/keyboard/IME debug record (zero raw keystroke payloads per `ADR-0002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputDebugEvent<'a> {
+    /// Subsystem source label (e.g. `input.key_down`, `input.ime_commit`, `input.focus`).
+    pub source: &'a str,
+    /// Active focused pane (`center`, `helper`, `shell_root`, `none`).
+    pub focused_pane: &'a str,
+    /// Coarse key/event kind without raw typed characters.
+    pub key_kind: InputKeyKind,
+    /// Whether the target pane's `EntityInputHandler` / IME path is active.
+    pub ime_active: bool,
+    /// Whether the event was handled and dispatched.
+    pub handled: bool,
+    /// Optional reason why the event was dropped, delegated, or healed.
+    pub drop_reason: Option<&'a str>,
+}
+
+/// Returns `true` when an `OWO_LOG` environment variable value enables `debug`-level input/focus logging.
+#[must_use]
+pub fn is_owo_log_debug_enabled_value(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return false;
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            let lower = token.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "debug"
+                    | "trace"
+                    | "all"
+                    | "1"
+                    | "true"
+                    | "input=debug"
+                    | "input=trace"
+                    | "focus=debug"
+                    | "focus=trace"
+                    | "owo_mux=debug"
+                    | "owo_mux=trace"
+                    | "owo-mux=debug"
+                    | "owo-mux=trace"
+            )
+        })
+}
+
+/// Returns `true` when `OWO_LOG` enables structured `debug` input/focus logging (cached once per process).
+#[must_use]
+pub fn is_input_debug_logging_enabled() -> bool {
+    *INPUT_DEBUG_LOGGING_ENABLED.get_or_init(|| {
+        let env_val = std::env::var("OWO_LOG").ok();
+        is_owo_log_debug_enabled_value(env_val.as_deref())
+    })
+}
+
+/// Appends a structured `DEBUG` focus/keyboard/IME log line when `OWO_LOG` enables debug logging.
+pub fn log_input_debug(event: &InputDebugEvent<'_>) {
+    if !is_input_debug_logging_enabled() {
+        return;
+    }
+    let timestamp = format_utc_timestamp(SystemTime::now());
+    let line = format_input_debug_line(&timestamp, event);
+    if let Some(logger) = GLOBAL_FILE_LOGGER.get() {
+        let mut guard = match logger.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = guard.append_line(&line);
+    } else {
+        eprintln!("{line}");
+    }
+}
+
+/// Formats one single-line structured `DEBUG` record for focus/keyboard/IME diagnostics.
+#[must_use]
+pub fn format_input_debug_line(timestamp_utc: &str, event: &InputDebugEvent<'_>) -> String {
+    let drop_reason = event
+        .drop_reason
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("-");
+    format!(
+        "{timestamp_utc} DEBUG source={} focused_pane={} key_kind={} ime_active={} handled={} drop_reason={drop_reason}",
+        event.source,
+        event.focused_pane,
+        event.key_kind.as_str(),
+        event.ime_active,
+        event.handled,
+    )
+}
 
 /// Severity level for structured entries written to `owo-mux.log`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,14 +670,14 @@ mod tests {
     fn resolve_log_path_prefers_env_override_over_home() {
         assert_eq!(
             resolve_log_path_from(
-                Some(OsStr::new("/Volumes/Tabletop/.tmp/custom.log")),
-                Some(OsStr::new("/Users/test"))
+                Some(OsStr::new("/Volumes/Disk/.tmp/custom.log")),
+                Some(OsStr::new("/Users/tester"))
             ),
-            Some(PathBuf::from("/Volumes/Tabletop/.tmp/custom.log"))
+            Some(PathBuf::from("/Volumes/Disk/.tmp/custom.log"))
         );
         assert_eq!(
-            resolve_log_path_from(Some(OsStr::new("   ")), Some(OsStr::new("/Users/test"))),
-            Some(PathBuf::from("/Users/test/Library/Logs/owo-mux.log"))
+            resolve_log_path_from(Some(OsStr::new("   ")), Some(OsStr::new("/Users/tester"))),
+            Some(PathBuf::from("/Users/tester/Library/Logs/owo-mux.log"))
         );
         assert_eq!(resolve_log_path_from(None, None), None);
     }
@@ -682,5 +818,32 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn owo_log_debug_gate_and_input_debug_line_format() {
+        assert!(!is_owo_log_debug_enabled_value(None));
+        assert!(!is_owo_log_debug_enabled_value(Some("")));
+        assert!(!is_owo_log_debug_enabled_value(Some("info")));
+        assert!(!is_owo_log_debug_enabled_value(Some("warn,error")));
+        assert!(is_owo_log_debug_enabled_value(Some("debug")));
+        assert!(is_owo_log_debug_enabled_value(Some("INFO, input=debug")));
+        assert!(is_owo_log_debug_enabled_value(Some("owo_mux=trace")));
+
+        let line = format_input_debug_line(
+            "2026-01-02T03:04:05.000Z",
+            &InputDebugEvent {
+                source: "input.key_down",
+                focused_pane: "center",
+                key_kind: InputKeyKind::Printable,
+                ime_active: true,
+                handled: false,
+                drop_reason: Some("delegated_to_ime"),
+            },
+        );
+        assert_eq!(
+            line,
+            "2026-01-02T03:04:05.000Z DEBUG source=input.key_down focused_pane=center key_kind=printable ime_active=true handled=false drop_reason=delegated_to_ime"
+        );
     }
 }

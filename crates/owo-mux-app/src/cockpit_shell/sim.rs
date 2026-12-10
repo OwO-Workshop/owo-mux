@@ -860,6 +860,31 @@ impl CockpitShell {
         self.focus_handle.focus(window);
     }
 
+    /// Opens the docked `OwO Helper` panel, ensures its simulated session is spawned, and focuses it (`#668`).
+    pub fn sim_open_and_focus_helper(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<SessionId> {
+        self.active_context_override = Some(ContextPluginId::Helper);
+        if self
+            .runtime
+            .controller()
+            .active_right_drawer_tab()
+            .is_none()
+        {
+            let _ = self.runtime.toggle_right_drawer();
+        }
+        let helper_id = self.ensure_docked_helper_session_inner(Some(window), cx)?;
+        self.focus_docked_helper_pane(window, cx);
+        Some(helper_id)
+    }
+
+    /// Focuses the Center Terminal pane using the production `focus_center_terminal` path (`#668`).
+    pub fn sim_focus_center_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_center_terminal(window, cx);
+    }
+
     /// Returns whether the center `TerminalPane`'s native GPUI `FocusHandle` currently holds window focus (`#665`).
     pub fn sim_is_center_pane_focused(&self, window: &Window, cx: &App) -> bool {
         self.center_terminal_pane
@@ -867,7 +892,6 @@ impl CockpitShell {
             .focus_handle()
             .is_focused(window)
     }
-
     /// Dispatches a `KeyDownEvent` directly into `CockpitShell::handle_key_down` for headless GPUI regression tests (`#665`).
     pub fn sim_dispatch_key_down(
         &mut self,
