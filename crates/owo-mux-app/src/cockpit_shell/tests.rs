@@ -6775,30 +6775,6 @@ fn invalidate_status_bar_reload_caches_clears_active_host_and_session_staleness_
     );
 
     let mut agent_context_polled_at = HashMap::from([(s1, now), (s2, now)]);
-    let local_audit_key = DailyAuditCacheKey {
-        host_id: local.clone(),
-        repo_key: "gh:OwO-Workshop/owo-mux".into(),
-    };
-    let remote_audit_key = DailyAuditCacheKey {
-        host_id: remote.clone(),
-        repo_key: "gh:OwO-Workshop/other".into(),
-    };
-    let mut daily_audit_by_key = HashMap::from([
-        (
-            local_audit_key.clone(),
-            CachedDailyAuditStatus {
-                result: None,
-                fetched_at_ms: 500,
-            },
-        ),
-        (
-            remote_audit_key.clone(),
-            CachedDailyAuditStatus {
-                result: None,
-                fetched_at_ms: 500,
-            },
-        ),
-    ]);
     let mtime = Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(42));
     let mut claude_hook_seen_by_session = HashMap::from([(s1, (7, 3, 1, mtime)), (s2, (9, 4, 2, mtime))]);
     let mut last_claude_hook_poll_ms = 999_u64;
@@ -6807,13 +6783,11 @@ fn invalidate_status_bar_reload_caches_clears_active_host_and_session_staleness_
         StatusBarReloadTarget {
             active_host_id: &local,
             active_session_id: Some(s1),
-            daily_audit_key: Some(&local_audit_key),
-            clear_daily_audit: true,
+            expire_host_usage_throttle: true,
         },
         StatusBarReloadCaches {
             usage_by_host: &mut usage_by_host,
             agent_context_polled_at: &mut agent_context_polled_at,
-            daily_audit_by_key: &mut daily_audit_by_key,
             claude_hook_seen_by_session: &mut claude_hook_seen_by_session,
             last_claude_hook_poll_ms: &mut last_claude_hook_poll_ms,
         },
@@ -6835,24 +6809,36 @@ fn invalidate_status_bar_reload_caches_clears_active_host_and_session_staleness_
     );
     assert!(
         usage_by_host
-            .get(&(remote, QuotaProvider::Claude))
+            .get(&(remote.clone(), QuotaProvider::Claude))
             .and_then(|entry| entry.remaining_throttle_delay(interval, now))
             .is_some()
     );
     assert!(!agent_context_polled_at.contains_key(&s1));
     assert!(agent_context_polled_at.contains_key(&s2));
-    assert!(!daily_audit_by_key.contains_key(&local_audit_key));
-    assert!(daily_audit_by_key.contains_key(&remote_audit_key));
     assert_eq!(claude_hook_seen_by_session.get(&s1), Some(&(7, 3, 1, None)));
     assert_eq!(claude_hook_seen_by_session.get(&s2), Some(&(9, 4, 2, mtime)));
     assert_eq!(last_claude_hook_poll_ms, 0);
-}
 
-#[test]
-fn session_switch_status_bar_dirty_mask_fires_only_when_active_session_changes() {
-    assert_eq!(
-        session_switch_status_bar_dirty_mask(true),
-        PanelDirtyMask::STATUS_BAR
+    invalidate_status_bar_reload_caches(
+        StatusBarReloadTarget {
+            active_host_id: &remote,
+            active_session_id: Some(s2),
+            expire_host_usage_throttle: false,
+        },
+        StatusBarReloadCaches {
+            usage_by_host: &mut usage_by_host,
+            agent_context_polled_at: &mut agent_context_polled_at,
+            claude_hook_seen_by_session: &mut claude_hook_seen_by_session,
+            last_claude_hook_poll_ms: &mut last_claude_hook_poll_ms,
+        },
+        now,
+        interval,
     );
-    assert!(session_switch_status_bar_dirty_mask(false).is_empty());
+    assert!(
+        usage_by_host
+            .get(&(remote, QuotaProvider::Claude))
+            .and_then(|entry| entry.remaining_throttle_delay(interval, now))
+            .is_some()
+    );
+    assert!(!agent_context_polled_at.contains_key(&s2));
 }

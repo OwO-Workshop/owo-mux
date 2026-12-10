@@ -573,9 +573,8 @@ impl CockpitShell {
         } else {
             invalidate_all_agy_usage_caches();
             self.invalidate_active_status_bar_caches(true);
-            let _ = self.poll_local_claude_hook_telemetry(self.elapsed_ms());
+            tracking_changed |= self.poll_local_claude_hook_telemetry(self.elapsed_ms());
             self.trigger_full_refresh_background_probes(cx);
-            self.sync_status_bar_usage_poll_task(cx);
             self.reconcile_active_session_artifacts(true, cx);
             self.refresh_local_addon_statuses(cx);
             self.reload_configured_apps(cx);

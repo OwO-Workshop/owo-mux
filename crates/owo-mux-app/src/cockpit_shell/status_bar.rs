@@ -477,47 +477,38 @@ pub(super) fn refresh_all_panel_dirty_mask(tracking_changed: bool) -> PanelDirty
     })
 }
 
-/// Returns `PanelDirtyMask::STATUS_BAR` whenever active session focus changes so cached `StatusBarPanelView` repaints immediately.
-pub(super) const fn session_switch_status_bar_dirty_mask(active_changed: bool) -> PanelDirtyMask {
-    if active_changed {
-        PanelDirtyMask::STATUS_BAR
-    } else {
-        PanelDirtyMask::NONE
-    }
-}
-
-/// Active host, session, and Daily Audit cache key whose Bottom Status Bar staleness caches should be invalidated on reload.
+/// Active host and session whose Bottom Status Bar staleness caches should be invalidated on reload.
 pub(super) struct StatusBarReloadTarget<'a> {
     pub(super) active_host_id: &'a HostId,
     pub(super) active_session_id: Option<SessionId>,
-    pub(super) daily_audit_key: Option<&'a DailyAuditCacheKey>,
-    pub(super) clear_daily_audit: bool,
+    pub(super) expire_host_usage_throttle: bool,
 }
 
 /// Mutable Bottom Status Bar caches invalidated on explicit reload (`Cmd+R`) or session switch.
 pub(super) struct StatusBarReloadCaches<'a> {
     pub(super) usage_by_host: &'a mut BTreeMap<(HostId, QuotaProvider), CachedHostUsage>,
     pub(super) agent_context_polled_at: &'a mut HashMap<SessionId, Instant>,
-    pub(super) daily_audit_by_key: &'a mut HashMap<DailyAuditCacheKey, CachedDailyAuditStatus>,
     pub(super) claude_hook_seen_by_session: &'a mut HashMap<SessionId, ClaudeHookSeenState>,
     pub(super) last_claude_hook_poll_ms: &'a mut u64,
 }
 
-/// Clears throttle and staleness state for `target` without discarding rendered quota snapshots during in-flight probes.
+/// Clears throttle and staleness state for `target` without discarding rendered quota or Daily Audit snapshots during in-flight probes.
 pub(super) fn invalidate_status_bar_reload_caches(
     target: StatusBarReloadTarget<'_>,
     caches: StatusBarReloadCaches<'_>,
     now: Instant,
     interval: Duration,
 ) {
-    let expired_attempt_at = now
-        .checked_sub(interval.saturating_add(Duration::from_millis(1)))
-        .or_else(|| now.checked_sub(interval));
-    for ((host_id, _), cached) in caches.usage_by_host.iter_mut() {
-        if host_id == target.active_host_id
-            && let Some(expired) = expired_attempt_at
-        {
-            cached.last_attempt_at = expired;
+    if target.expire_host_usage_throttle {
+        let expired_attempt_at = now
+            .checked_sub(interval.saturating_add(Duration::from_millis(1)))
+            .or_else(|| now.checked_sub(interval));
+        for ((host_id, _), cached) in caches.usage_by_host.iter_mut() {
+            if host_id == target.active_host_id
+                && let Some(expired) = expired_attempt_at
+            {
+                cached.last_attempt_at = expired;
+            }
         }
     }
     if let Some(session_id) = target.active_session_id {
@@ -525,11 +516,6 @@ pub(super) fn invalidate_status_bar_reload_caches(
         if let Some((_, _, _, mtime)) = caches.claude_hook_seen_by_session.get_mut(&session_id) {
             *mtime = None;
         }
-    }
-    if target.clear_daily_audit
-        && let Some(audit_key) = target.daily_audit_key
-    {
-        caches.daily_audit_by_key.remove(audit_key);
     }
     *caches.last_claude_hook_poll_ms = 0;
 }
@@ -985,6 +971,7 @@ impl CockpitShell {
 
         let Some(target) = self.build_metrics_host_target(&active_host_id) else {
             self.manual_refresh_task = None;
+            self.sync_status_bar_usage_poll_task(cx);
             return;
         };
 
@@ -1059,10 +1046,6 @@ impl CockpitShell {
                         },
                         extra_contexts,
                     )) => {
-                        let metrics_changed = Self::status_bar_system_metrics_changed(
-                            shell.last_system_metrics_by_host.get(&active_host_id),
-                            &snapshot,
-                        );
                         let collected_at_epoch_secs = snapshot.collected_at_epoch_secs;
                         shell
                             .last_system_metrics_by_host
@@ -1074,10 +1057,9 @@ impl CockpitShell {
                             monitor.apply_snapshot(snapshot);
                             monitor_updated = true;
                         }
-                        let mut usage_changed = false;
                         if shell.bridges_config.usage_pill_enabled {
                             if let Some(claude_state) = claude_usage {
-                                usage_changed |= CachedHostUsage::record_success(
+                                CachedHostUsage::record_success(
                                     &mut shell.status_bar_usage_by_host,
                                     (active_host_id.clone(), QuotaProvider::Claude),
                                     claude_state,
@@ -1085,7 +1067,7 @@ impl CockpitShell {
                                     poll_now,
                                 );
                             }
-                            usage_changed |= CachedHostUsage::record_agy_success(
+                            CachedHostUsage::record_agy_success(
                                 &mut shell.status_bar_usage_by_host,
                                 active_host_id.clone(),
                                 agy_quota,
@@ -1093,7 +1075,7 @@ impl CockpitShell {
                                 poll_now,
                             );
                             if let Some(codex_state) = codex_usage {
-                                usage_changed |= CachedHostUsage::record_success(
+                                CachedHostUsage::record_success(
                                     &mut shell.status_bar_usage_by_host,
                                     (active_host_id.clone(), QuotaProvider::Codex),
                                     codex_state,
@@ -1102,32 +1084,28 @@ impl CockpitShell {
                                 );
                             }
                         }
-                        let mut context_changed = false;
                         let mut telemetry_changed = false;
                         if let Some((session_id, probe)) = active_agent_target {
-                            let (ctx_changed, tel_changed) = shell.apply_polled_agent_context(
+                            let (_, tel_changed) = shell.apply_polled_agent_context(
                                 session_id,
                                 probe.agent,
                                 &probe.cwd,
                                 active_agent_context,
                                 poll_now,
                             );
-                            context_changed |= ctx_changed;
                             telemetry_changed |= tel_changed;
                         }
                         for (session_id, polled_agent, polled_cwd, next_ctx) in extra_contexts {
-                            let (ctx_changed, tel_changed) = shell.apply_polled_agent_context(
+                            let (_, tel_changed) = shell.apply_polled_agent_context(
                                 session_id,
                                 polled_agent,
                                 &polled_cwd,
                                 next_ctx,
                                 poll_now,
                             );
-                            context_changed |= ctx_changed;
                             telemetry_changed |= tel_changed;
                         }
                         shell.sync_status_bar_usage_poll_task(cx);
-                        let _ = (metrics_changed, usage_changed, context_changed);
                         shell.notify_panels(
                             route_panel_dirty_mask(FrameDirtyInputs {
                                 chrome_dirty: telemetry_changed,
@@ -1141,14 +1119,15 @@ impl CockpitShell {
                         }
                     }
                     Err(err) => {
-                        let _ = if shell.bridges_config.usage_pill_enabled
+                        if shell.bridges_config.usage_pill_enabled
                             && matches!(
                                 active_provider,
                                 QuotaProvider::Claude
                                     | QuotaProvider::Antigravity
                                     | QuotaProvider::Codex
-                            ) {
-                            let (usage_changed, log_error) = CachedHostUsage::record_failure(
+                            )
+                        {
+                            let (_, log_error) = CachedHostUsage::record_failure(
                                 &mut shell.status_bar_usage_by_host,
                                 (active_host_id.clone(), active_provider),
                                 err.to_string(),
@@ -1160,13 +1139,11 @@ impl CockpitShell {
                                     "owo-mux full refresh probe failed for `{active_host_id}`: {message}"
                                 );
                             }
-                            usage_changed
                         } else {
                             eprintln!(
                                 "owo-mux full refresh probe failed for `{active_host_id}`: {err}"
                             );
-                            false
-                        };
+                        }
                         let mut monitor_updated = false;
                         if let Some(monitor) = shell.system_monitor.as_mut()
                             && monitor.selected_host_id() == &active_host_id
@@ -1174,6 +1151,7 @@ impl CockpitShell {
                             monitor.apply_error(active_host_id.clone(), err.to_string());
                             monitor_updated = true;
                         }
+                        shell.sync_status_bar_usage_poll_task(cx);
                         shell.notify_panels(
                             route_panel_dirty_mask(FrameDirtyInputs {
                                 status_bar_changed: true,
@@ -1629,23 +1607,18 @@ impl CockpitShell {
     }
 
     /// Invalidates cached Bottom Status Bar throttle and staleness state for the active Host and Session.
-    pub(super) fn invalidate_active_status_bar_caches(&mut self, clear_daily_audit: bool) {
+    pub(super) fn invalidate_active_status_bar_caches(&mut self, expire_host_usage_throttle: bool) {
         let active_host_id = self.active_status_bar_host_id();
         let active_session_id = self.runtime.controller().active_session_id();
-        let daily_audit_key = self
-            .active_daily_audit_target()
-            .map(|(_, _, _, key)| key);
         invalidate_status_bar_reload_caches(
             StatusBarReloadTarget {
                 active_host_id: &active_host_id,
                 active_session_id,
-                daily_audit_key: daily_audit_key.as_ref(),
-                clear_daily_audit,
+                expire_host_usage_throttle,
             },
             StatusBarReloadCaches {
                 usage_by_host: &mut self.status_bar_usage_by_host,
                 agent_context_polled_at: &mut self.status_bar_agent_context_polled_at,
-                daily_audit_by_key: &mut self.daily_audit_by_key,
                 claude_hook_seen_by_session: &mut self.claude_hook_seen_by_session,
                 last_claude_hook_poll_ms: &mut self.last_claude_hook_poll_ms,
             },
@@ -1654,27 +1627,30 @@ impl CockpitShell {
         );
     }
 
-    /// Immediately reloads Bottom Status Bar state and probes for the newly active Session while preserving 0 Hz idle guarantees.
+    /// Immediately reloads Bottom Status Bar state and probes for the newly active Session while preserving 0 Hz idle guarantees and remote SSH host throttles.
     pub(super) fn reload_status_bar_for_active_session(&mut self, cx: &mut Context<Self>) {
-        self.invalidate_active_status_bar_caches(false);
-        let _ = self.poll_local_claude_hook_telemetry(self.elapsed_ms());
-        self.force_sync_status_bar_usage_poll_task(cx);
-        self.maybe_refresh_active_daily_audit(true, cx);
+        let is_local_host = self.active_status_bar_host_id() == *self.runtime.local_host_id();
+        self.invalidate_active_status_bar_caches(is_local_host);
+        let hook_changed = self.poll_local_claude_hook_telemetry(self.elapsed_ms());
+        self.sync_status_bar_usage_poll_task_inner(is_local_host, cx);
+        self.maybe_refresh_active_daily_audit(false, cx);
         if !self.is_status_bar_audit_pill_visible() {
             self.status_bar_breathing_next_ms = None;
         }
         self.reschedule_deadline_timer_if_sooner(cx);
-        self.notify_panels(session_switch_status_bar_dirty_mask(true), cx);
+        self.notify_panels(
+            route_panel_dirty_mask(FrameDirtyInputs {
+                chrome_dirty: hook_changed,
+                status_bar_changed: true,
+                ..Default::default()
+            }),
+            cx,
+        );
     }
 
     /// Starts, retargets, or stops the Utility-QoS background status-bar and unfocused-agent poller, guaranteeing 0 Hz when window inactive.
     pub(super) fn sync_status_bar_usage_poll_task(&mut self, cx: &mut Context<Self>) {
         self.sync_status_bar_usage_poll_task_inner(false, cx);
-    }
-
-    /// Forces an immediate Utility-QoS status-bar poller sync for the active Session/Host, bypassing same-host skip and throttle guards while preserving 0 Hz idle guarantees.
-    pub(super) fn force_sync_status_bar_usage_poll_task(&mut self, cx: &mut Context<Self>) {
-        self.sync_status_bar_usage_poll_task_inner(true, cx);
     }
 
     /// Internal status-bar poller lifecycle reconciler supporting normal deduped syncs and forced immediate reloads.
