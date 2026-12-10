@@ -218,6 +218,7 @@ test_info_plist_valid_and_required_keys() {
     assert_eq "$(plist_value "${plist}" LSApplicationCategoryType)" "public.app-category.developer-tools" "LSApplicationCategoryType"
     assert_eq "$(plist_value "${plist}" LSMinimumSystemVersion)" "13.0" "LSMinimumSystemVersion"
     assert_eq "$(plist_value "${plist}" NSHighResolutionCapable)" "true" "NSHighResolutionCapable"
+    assert_eq "$(plist_value "${plist}" CFBundleURLTypes:0:CFBundleURLSchemes:0)" "owo" "CFBundleURLTypes[0].CFBundleURLSchemes[0]"
     assert_eq "$(plist_value "${plist}" OwOComponent:product_id)" "mux" "OwOComponent.product_id"
     assert_eq "$(plist_value "${plist}" OwOComponent:schema_version)" "1" "OwOComponent.schema_version"
     assert_eq "$(plist_value "${plist}" OwOComponent:socket_path)" \~"/Library/Application Support/owo/mux/control.sock" "OwOComponent.socket_path"
@@ -418,6 +419,8 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
     assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleVersion)" "0.2.3" "bundle version strips leading v"
     assert_eq "$(plist_value "${app}/Contents/Info.plist" OwOComponent:product_id)" "mux" "packaged OwOComponent.product_id"
     assert_eq "$(plist_value "${app}/Contents/Info.plist" OwOComponent:schema_version)" "1" "packaged OwOComponent.schema_version"
+    assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleURLTypes:0:CFBundleURLSchemes:0)" "owo" "packaged CFBundleURLTypes[0].CFBundleURLSchemes[0]"
+    "${REPO_ROOT}/scripts/package-dmg.sh" --lint-entitlements "${app}" >/dev/null
 
     local icns_magic
     icns_magic="$(head -c 4 "${app}/Contents/Resources/AppIcon.icns")"

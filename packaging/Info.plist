@@ -24,6 +24,17 @@
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.constdecimalserrno.owo-mux.owo</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>owo</string>
+			</array>
+		</dict>
+	</array>
 	<key>OwOComponent</key>
 	<dict>
 		<key>product_id</key>

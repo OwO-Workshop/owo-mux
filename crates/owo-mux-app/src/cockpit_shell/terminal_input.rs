@@ -1953,6 +1953,10 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_room_join.is_some() {
+            self.handle_room_join_key_down(event, window, cx);
+            return;
+        }
         if self.command_palette.is_some() {
             self.handle_command_palette_key_down(event, window, cx);
             return;

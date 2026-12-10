@@ -6438,3 +6438,268 @@ fn dropped_paste_surfaces_unknown_session_and_re_toasts_on_retry() -> Result<(),
     ));
     Ok(())
 }
+
+#[test]
+fn cold_launch_url_buffer_queues_valid_links_drains_fifo_and_forwards_warm_links()
+-> Result<(), CoreError> {
+    let mut buffer = ColdLaunchUrlBuffer::new();
+    assert_eq!(buffer.buffered_len(), 0);
+    assert_eq!(
+        buffer.push_raw_urls([
+            "https://evil.example/room/join?host=a.b&id=1&k=secret",
+            "owo://room/join?host=127.0.0.1&id=1&k=secret",
+        ]),
+        0
+    );
+    assert_eq!(buffer.buffered_len(), 0);
+
+    assert_eq!(
+        buffer.push_raw_urls([
+            "owo://room/join?host=relay1.owo.dev&id=room-1&k=tok1",
+            "owo://room/join?host=relay2.owo.dev&id=room-2&k=tok2",
+        ]),
+        2
+    );
+    assert_eq!(buffer.buffered_len(), 2);
+
+    let delivered = Rc::new(RefCell::new(Vec::<String>::new()));
+    let delivered_sink = Rc::clone(&delivered);
+    let drained = buffer.attach_sink(move |link| {
+        delivered_sink
+            .borrow_mut()
+            .push(format!("{}::{}", link.host, link.room_id));
+    });
+    assert_eq!(drained, 2);
+    assert_eq!(buffer.buffered_len(), 0);
+    assert_eq!(
+        delivered.borrow().as_slice(),
+        &[
+            "relay1.owo.dev::room-1".to_string(),
+            "relay2.owo.dev::room-2".to_string()
+        ]
+    );
+
+    assert_eq!(
+        buffer.push_raw_urls(["owo://room/join?host=relay3.owo.dev&id=room-3&k=tok3"]),
+        1
+    );
+    assert_eq!(
+        delivered.borrow().as_slice(),
+        &[
+            "relay1.owo.dev::room-1".to_string(),
+            "relay2.owo.dev::room-2".to_string(),
+            "relay3.owo.dev::room-3".to_string()
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_room_join_modal_blocks_input_supports_offline_fallback_and_zeroizes_on_cancel()
+-> Result<(), CoreError> {
+    assert!(!modal_overlay_blocks_input(false, false));
+    assert!(modal_overlay_blocks_input(true, false));
+    assert!(modal_overlay_blocks_input(false, true));
+    assert!(modal_overlay_blocks_input(true, true));
+
+    assert!(is_room_join_cancel_key("escape", KeyModifiers::default()));
+    assert!(!is_room_join_cancel_key(
+        "escape",
+        KeyModifiers {
+            platform: true,
+            ..KeyModifiers::default()
+        }
+    ));
+    assert!(!is_room_join_cancel_key("enter", KeyModifiers::default()));
+
+    let link = owo_mux_core::parse_owo_room_join_url(
+        "owo://room/join?host=relay.owo.dev&id=room-42&k=TOP_SECRET_ROOM_TOKEN",
+    )?;
+    let mut state = PendingRoomJoinState::new(link);
+    assert!(state.error_message.is_none());
+    assert!(state.browser_fallback_url.is_none());
+    assert!(!format!("{state:?}").contains("TOP_SECRET_ROOM_TOKEN"));
+
+    state.set_offline_fallback("owo-roomd offline".to_string());
+    assert_eq!(state.error_message.as_deref(), Some("owo-roomd offline"));
+    assert_eq!(
+        state.browser_fallback_url.as_deref(),
+        Some("https://relay.owo.dev/room/room-42")
+    );
+    assert!(
+        !state
+            .browser_fallback_url
+            .as_deref()
+            .unwrap_or("")
+            .contains("TOP_SECRET_ROOM_TOKEN")
+    );
+
+    state.clear_and_zeroize();
+    assert!(state.link.key.is_empty());
+    assert!(state.error_message.is_none());
+    assert!(state.browser_fallback_url.is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn forward_room_join_ipc_routes_via_owod_falls_back_to_room_sock_and_fails_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    use super::webviews::forward_room_join_ipc;
+
+    let temp_dir = std::env::temp_dir().join(format!("rji-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir)?;
+    std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o700))?;
+    let temp_dir = std::fs::canonicalize(&temp_dir)?;
+
+    let link = owo_mux_core::parse_owo_room_join_url(
+        "owo://room/join?host=relay.owo.dev&id=room-77&k=SUPER_SECRET_KEY_77",
+    )?;
+
+    let missing_owod = temp_dir.join("m1.sock");
+    let missing_room = temp_dir.join("m2.sock");
+    let offline_err = forward_room_join_ipc(&link, Some(&missing_owod), Some(&missing_room));
+    let offline_err = match offline_err {
+        Ok(()) => return Err("expected offline fallback error".into()),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(offline_err, RoomJoinIpcError::Offline(_)),
+        "expected Offline, got {offline_err:?}"
+    );
+    assert!(!offline_err.message().contains("SUPER_SECRET_KEY_77"));
+
+    let insecure_room = temp_dir.join("bad.sock");
+    let _insecure_listener = std::os::unix::net::UnixListener::bind(&insecure_room)?;
+    std::fs::set_permissions(&insecure_room, std::fs::Permissions::from_mode(0o644))?;
+    let sec_err = forward_room_join_ipc(&link, Some(&missing_owod), Some(&insecure_room));
+    let sec_err = match sec_err {
+        Ok(()) => return Err("expected 0644 socket to fail closed".into()),
+        Err(err) => err,
+    };
+    assert!(matches!(sec_err, RoomJoinIpcError::SecurityRejected(_)));
+    assert!(!sec_err.message().contains("SUPER_SECRET_KEY_77"));
+
+    type RoomJoinServerHandle =
+        std::thread::JoinHandle<Result<(String, String, String, String), String>>;
+    let serve_one_room_join =
+        |sock_path: PathBuf| -> Result<RoomJoinServerHandle, Box<dyn std::error::Error>> {
+            let listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
+            std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+            Ok(std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
+                let hello = owo_ctl::read_frame(&mut stream, owo_ctl::MAX_FRAME_BYTES)
+                    .map_err(|e| e.to_string())?;
+                let hello_id = match hello {
+                    owo_ctl::Envelope::Req { id, method, .. } if method == "hello" => id,
+                    other => return Err(format!("expected hello req, got {other:?}")),
+                };
+                let hello_res = owo_ctl::HelloResult {
+                    protocol: owo_ctl::PROTOCOL_NAME.to_string(),
+                    negotiated_version: owo_ctl::PROTOCOL_VERSION,
+                    daemon_version: "0.1.0".to_string(),
+                    session_id: "ses_0123456789abcdef".to_string(),
+                    max_frame_bytes: owo_ctl::MAX_FRAME_BYTES as u32,
+                    ping_interval_ms: owo_ctl::PING_INTERVAL_MS,
+                    idle_timeout_ms: 60_000,
+                    capabilities: Vec::new(),
+                    snapshot: owo_ctl::HelloSnapshot {
+                        theme_preset: owo_ctl::ThemePreset::Midnight,
+                        config_rev: 1,
+                    },
+                };
+                let hello_map = match serde_json::to_value(hello_res).map_err(|e| e.to_string())? {
+                    serde_json::Value::Object(m) => m,
+                    _ => return Err("hello result must be object".into()),
+                };
+                owo_ctl::write_frame(
+                    &mut stream,
+                    &owo_ctl::Envelope::ResOk {
+                        id: hello_id,
+                        result: hello_map,
+                    },
+                    owo_ctl::MAX_FRAME_BYTES,
+                )
+                .map_err(|e| e.to_string())?;
+
+                let invoke = owo_ctl::read_frame(&mut stream, owo_ctl::MAX_FRAME_BYTES)
+                    .map_err(|e| e.to_string())?;
+                let (req_id, params) = match invoke {
+                    owo_ctl::Envelope::Req { id, method, params }
+                        if method == "command.invoke" =>
+                    {
+                        (id, params)
+                    }
+                    other => return Err(format!("expected command.invoke req, got {other:?}")),
+                };
+                let cmd = params
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let args = params
+                    .get("arguments")
+                    .and_then(serde_json::Value::as_object)
+                    .ok_or_else(|| "missing arguments object".to_string())?;
+                let host = args
+                    .get("host")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let room_id = args
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let key = args
+                    .get("k")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+
+                let mut res_map = serde_json::Map::new();
+                res_map.insert("ok".into(), serde_json::Value::Bool(true));
+                owo_ctl::write_frame(
+                    &mut stream,
+                    &owo_ctl::Envelope::ResOk {
+                        id: req_id,
+                        result: res_map,
+                    },
+                    owo_ctl::MAX_FRAME_BYTES,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok((cmd, host, room_id, key))
+            }))
+        };
+
+    let owod_sock = temp_dir.join("owod.sock");
+    let owod_server = serve_one_room_join(owod_sock.clone())?;
+    forward_room_join_ipc(&link, Some(&owod_sock), Some(&missing_room))
+        .map_err(|err| err.message().to_string())?;
+    let (cmd, host, room_id, key) = owod_server
+        .join()
+        .map_err(|_| "owod server panicked")?
+        .map_err(|e| format!("owod server error: {e}"))?;
+    assert_eq!(cmd, "room.join");
+    assert_eq!(host, "relay.owo.dev");
+    assert_eq!(room_id, "room-77");
+    assert_eq!(key, "SUPER_SECRET_KEY_77");
+
+    let room_sock = temp_dir.join("room.sock");
+    let room_server = serve_one_room_join(room_sock.clone())?;
+    forward_room_join_ipc(&link, Some(&missing_owod), Some(&room_sock))
+        .map_err(|err| err.message().to_string())?;
+    let (cmd2, host2, room_id2, key2) = room_server
+        .join()
+        .map_err(|_| "room server panicked")?
+        .map_err(|e| format!("room server error: {e}"))?;
+    assert_eq!(cmd2, "room.join");
+    assert_eq!(host2, "relay.owo.dev");
+    assert_eq!(room_id2, "room-77");
+    assert_eq!(key2, "SUPER_SECRET_KEY_77");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}

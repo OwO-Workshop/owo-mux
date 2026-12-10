@@ -49,14 +49,17 @@ impl Drop for TempDir {
 }
 
 #[test]
-fn surface_enum_roundtrips_all_ten_variants_and_rejects_unknowns() {
-    assert_eq!(OwOUiSurface::ALL.len(), 10);
+fn surface_enum_roundtrips_all_eleven_variants_and_rejects_unknowns() {
+    assert_eq!(OwOUiSurface::ALL.len(), 11);
     assert_eq!(OwOUiSurface::parse("macros"), Some(OwOUiSurface::Macros));
     assert_eq!(OwOUiSurface::Macros.label(), "OwO Macros");
     assert_eq!(OwOUiSurface::parse("maker"), Some(OwOUiSurface::Maker));
     assert_eq!(OwOUiSurface::Maker.label(), "OwO Maker");
     assert_eq!(OwOUiSurface::Hardware.label(), "OwO Hardware");
     assert_eq!(OwOUiSurface::parse("print"), Some(OwOUiSurface::Print));
+    assert_eq!(OwOUiSurface::parse("room"), Some(OwOUiSurface::Room));
+    assert_eq!(OwOUiSurface::Room.label(), "OwO Room");
+    assert_eq!(OwOUiSurface::Room.uri(), "owo-ui://room/");
     for surface in OwOUiSurface::ALL {
         assert_eq!(OwOUiSurface::parse(surface.as_str()), Some(surface));
         assert_eq!(
@@ -1917,5 +1920,113 @@ fn owo_ui_peer_auth_extracts_local_peertoken_and_rejects_mismatched_tokens()
         is_valid: true,
     };
     assert!(validate_peer_code_signing(&signed_mux, &wrong_team_ui).is_err());
+    Ok(())
+}
+
+#[test]
+fn parse_owo_room_join_url_enforces_strict_host_query_and_secret_hygiene() -> Result<(), CoreError>
+{
+    use owo_mux_core::{
+        OWO_ROOM_MAX_HOST_BYTES, OWO_ROOM_MAX_ID_BYTES, OWO_ROOM_MAX_KEY_BYTES,
+        OWO_ROOM_MAX_URL_BYTES, RoomSecret, default_owo_room_socket_path_from,
+        parse_owo_room_join_url,
+    };
+
+    let valid = parse_owo_room_join_url(
+        "owo://room/join?host=room-relay.owo.dev&id=room_01-XYZ&k=secretKey_1234=",
+    )?;
+    assert_eq!(valid.host, "room-relay.owo.dev");
+    assert_eq!(valid.room_id, "room_01-XYZ");
+    assert_eq!(valid.key.expose(), "secretKey_1234=");
+    assert_eq!(format!("{:?}", valid.key), "[REDACTED]");
+    assert_eq!(format!("{}", valid.key), "[REDACTED]");
+    assert!(!format!("{valid:?}").contains("secretKey_1234="));
+    assert_eq!(
+        valid.browser_fallback_url(),
+        "https://room-relay.owo.dev/room/room_01-XYZ"
+    );
+
+    let reordered = parse_owo_room_join_url(
+        "OWO://room/join?k=token99&id=r1&host=Sub.Example.COM",
+    )?;
+    assert_eq!(reordered.host, "sub.example.com");
+    assert_eq!(reordered.room_id, "r1");
+    assert_eq!(reordered.key, RoomSecret::new("token99".into()));
+
+    let oversized_url = format!(
+        "owo://room/join?host=relay.owo.dev&id=r1&k={}",
+        "a".repeat(OWO_ROOM_MAX_URL_BYTES)
+    );
+    let oversized_host = format!(
+        "owo://room/join?host={}.com&id=r1&k=abc",
+        "a".repeat(OWO_ROOM_MAX_HOST_BYTES)
+    );
+    let oversized_id = format!(
+        "owo://room/join?host=relay.owo.dev&id={}&k=abc",
+        "r".repeat(OWO_ROOM_MAX_ID_BYTES + 1)
+    );
+    let oversized_key = format!(
+        "owo://room/join?host=relay.owo.dev&id=r1&k={}",
+        "k".repeat(OWO_ROOM_MAX_KEY_BYTES + 1)
+    );
+
+    let rejected = [
+        "",
+        "https://room/join?host=relay.owo.dev&id=r1&k=abc",
+        "owo-ui://room/join?host=relay.owo.dev&id=r1&k=abc",
+        "owo://room/join",
+        "owo://room/join?",
+        "owo://room/other?host=relay.owo.dev&id=r1&k=abc",
+        "owo://room/join/extra?host=relay.owo.dev&id=r1&k=abc",
+        "owo://room/../room/join?host=relay.owo.dev&id=r1&k=abc",
+        "owo://user@room/join?host=relay.owo.dev&id=r1&k=abc",
+        "owo://room/join?host=relay.owo.dev&id=r1",
+        "owo://room/join?host=relay.owo.dev&k=abc",
+        "owo://room/join?id=r1&k=abc",
+        "owo://room/join?host=relay.owo.dev&id=r1&k=abc&extra=1",
+        "owo://room/join?host=relay.owo.dev&host=other.dev&id=r1&k=abc",
+        "owo://room/join?host=relay.owo.dev&id=r1&k=abc#frag",
+        "owo://room/join?host=user@relay.owo.dev&id=r1&k=abc",
+        "owo://room/join?host=https://relay.owo.dev&id=r1&k=abc",
+        "owo://room/join?host=relay.owo.dev:443&id=r1&k=abc",
+        "owo://room/join?host=127.0.0.1&id=r1&k=abc",
+        "owo://room/join?host=192.168.1.10&id=r1&k=abc",
+        "owo://room/join?host=[::1]&id=r1&k=abc",
+        "owo://room/join?host=::1&id=r1&k=abc",
+        "owo://room/join?host=2130706433&id=r1&k=abc",
+        "owo://room/join?host=0x7f000001&id=r1&k=abc",
+        "owo://room/join?host=-bad.owo.dev&id=r1&k=abc",
+        "owo://room/join?host=bad-.owo.dev&id=r1&k=abc",
+        "owo://room/join?host=bad_host.owo.dev&id=r1&k=abc",
+        "owo://room/join?host=a..b.owo.dev&id=r1&k=abc",
+        "owo://room/join?host=.owo.dev&id=r1&k=abc",
+        "owo://room/join?host=owo.dev.&id=r1&k=abc",
+        "owo://room/join?host=relay.owo.dev&id=../etc&k=abc",
+        "owo://room/join?host=relay.owo.dev&id=a%2fb&k=abc",
+        "owo://room/join?host=relay.owo.dev&id=a\\b&k=abc",
+        "owo://room/join?host=relay.owo.dev&id=r1&k=abc\n",
+        "owo://room/join?host=relay.owo.dev&id=r1&k=abc\0",
+        "owo://room/join?host=relay.owo.dev&id=r1&k=a%00b",
+        "owo://room/join?host=relay.owo.dev&id=r1&k=a%2eb",
+        "owo://room/join?host=relay.owo.dev&id=r1&k=a/b",
+        "owo://room/join?host=relay.owo.dev&id=r1&k=a b",
+        oversized_url.as_str(),
+        oversized_host.as_str(),
+        oversized_id.as_str(),
+        oversized_key.as_str(),
+    ];
+    for raw in rejected {
+        assert!(
+            parse_owo_room_join_url(raw).is_err(),
+            "expected fail-closed rejection for `{raw}`"
+        );
+    }
+
+    assert_eq!(
+        default_owo_room_socket_path_from(Some(Path::new("/Users/tester"))),
+        Some(PathBuf::from(
+            "/Users/tester/Library/Application Support/owo/room/control.sock"
+        ))
+    );
     Ok(())
 }
