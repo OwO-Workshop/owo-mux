@@ -11,21 +11,22 @@ use owo_mux_core::{
     DEFAULT_DISPATCH_HOST, DispatchRequest, Host, HostId, KanbanBoardColumns, KanbanTicket,
     NEEDS_INFO_LABEL, NEEDS_TRIAGE_LABEL, READY_FOR_AGENT_LABEL, READY_FOR_HUMAN_LABEL,
     RUNBOOK_TOTAL_STEPS, RepoSlug, RunbookPopoverStep, RunbookProgressPopoverView,
-    RunbookStepProgress, RunbookStepStatus, SessionId, SessionStatus, SubIssueProgress,
+    RunbookStepProgress, RunbookStepStatus, SessionId, SessionStatus,
+    StaleTicketsAutoRefreshInput, SubIssueProgress,
     TICKET_SPINNER_FRAME_DURATION_MS, TICKET_SPINNER_FRAMES, TICKET_SYNC_STALE_THRESHOLD_MS,
     TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS, TicketFilter, TicketId, TicketRecord, TicketStageTone,
     TicketState, TicketStatusBarView, TicketSyncErrorKind, TicketSyncPhase, TicketsStatusBarInput,
     TicketsStatusTone, agent_skip_permissions_flag, apply_skip_permissions_flag,
     build_agent_invocation, build_agent_invocation_with_options, build_ticket_dispatch_prompt,
-    classify_ticket_sync_error, decode_working_directory_path, extract_fallback_blockers,
-    extract_fallback_parent, format_relative_sync_age, group_tickets, is_ticket_sync_stale,
-    match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
-    next_relative_age_boundary_ms, parse_github_remote_url, parse_runbook_rollout_checklist,
-    parse_runbook_step_label, parse_tickets_config, plan_worktree_dispatch,
-    plan_worktree_dispatch_with_skip_permissions, project_kanban_columns,
-    project_runbook_progress_popover, project_ticket_status_bar, project_tickets_status_bar,
-    resolve_active_session_repo, should_auto_refresh_visible_tickets, slugify_issue_title,
-    tickets_next_deadline_ms,
+    classify_ticket_sync_error, collect_unprobed_session_dirs, decode_working_directory_path,
+    extract_fallback_blockers, extract_fallback_parent, format_relative_sync_age, group_tickets,
+    is_ticket_sync_stale, is_tickets_drawer_visible, match_configured_repo_for_dir,
+    merge_repo_ticket_records, merge_watched_repos, next_relative_age_boundary_ms,
+    parse_github_remote_url, parse_runbook_rollout_checklist, parse_runbook_step_label,
+    parse_tickets_config, plan_worktree_dispatch, plan_worktree_dispatch_with_skip_permissions,
+    project_kanban_columns, project_runbook_progress_popover, project_ticket_status_bar,
+    project_tickets_status_bar, resolve_active_session_repo, should_auto_refresh_stale_tickets,
+    should_auto_refresh_visible_tickets, slugify_issue_title, tickets_next_deadline_ms,
 };
 #[cfg(feature = "sim")]
 use owo_mux_core::{SimTicketSource, TicketSource};
@@ -2284,4 +2285,141 @@ helper_effort = "low"
     assert!(parse_tickets_config("[dispatch]\nhelper_effort = \"--low\"\n").is_err());
     assert!(parse_tickets_config("[dispatch]\nhelper_effort = \"very low\"\n").is_err());
     Ok(())
+}
+
+#[test]
+fn collect_unprobed_session_dirs_discovers_non_active_and_remote_sessions_and_skips_cached_or_in_flight()
+-> Result<(), CoreError> {
+    let local_host = HostId::new("local");
+    let remote_host = HostId::new("devbox");
+    let mut controller = CockpitController::new(Host::local(local_host.clone(), "Local"));
+    controller.register_host(Host::remote_ssh(
+        remote_host.clone(),
+        "Dev Box",
+        "devbox",
+    ))?;
+
+    let active_cached = controller.create_session(
+        &local_host,
+        "active-alpha".into(),
+        Some("/workspace/alpha".into()),
+    )?;
+    let _non_active_local = controller.create_session(
+        &local_host,
+        "bg-beta".into(),
+        Some("/workspace/beta".into()),
+    )?;
+    let _remote_one = controller.create_session(
+        &remote_host,
+        "remote-gamma-1".into(),
+        Some("/srv/workspace/gamma".into()),
+    )?;
+    let _remote_dup = controller.create_session(
+        &remote_host,
+        "remote-gamma-2".into(),
+        Some("/srv/workspace/gamma".into()),
+    )?;
+    let _in_flight_sess = controller.create_session(
+        &local_host,
+        "in-flight".into(),
+        Some("/workspace/in-flight".into()),
+    )?;
+    let _configured_sess = controller.create_session(
+        &local_host,
+        "configured".into(),
+        Some("/workspace/configured".into()),
+    )?;
+    let _no_cwd = controller.create_session(&remote_host, "pending-cwd".into(), None)?;
+    controller.focus_session(active_cached)?;
+
+    let mut repo_paths = BTreeMap::new();
+    repo_paths.insert(
+        RepoSlug::parse("example/configured")?,
+        "/workspace/configured".to_string(),
+    );
+    let mut dir_repo_cache = HashMap::new();
+    dir_repo_cache.insert(
+        (local_host.clone(), "/workspace/alpha".to_string()),
+        Some(RepoSlug::parse("example/alpha")?),
+    );
+    let mut in_flight_dir_lookups = HashSet::new();
+    in_flight_dir_lookups.insert((local_host.clone(), "/workspace/in-flight".to_string()));
+
+    let unprobed = collect_unprobed_session_dirs(
+        &controller,
+        &repo_paths,
+        &dir_repo_cache,
+        &in_flight_dir_lookups,
+    );
+    assert_eq!(
+        unprobed,
+        vec![
+            (local_host, "/workspace/beta".to_string()),
+            (remote_host, "/srv/workspace/gamma".to_string()),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn should_auto_refresh_stale_tickets_unblocks_when_discovery_targets_exist_without_watched_repos() {
+    let base = StaleTicketsAutoRefreshInput {
+        window_is_active: true,
+        tickets_visible: true,
+        refresh_in_flight: false,
+        has_in_flight_repo_fetches: false,
+        has_status_error: false,
+        has_watched_repos: false,
+        has_discovery_targets: true,
+        effective_filter: TicketFilter::AllWatchedRepos,
+        has_current_repo: false,
+        last_synced_at_ms: None,
+        now_ms: 5_000,
+    };
+    assert!(should_auto_refresh_stale_tickets(&base));
+    assert!(!should_auto_refresh_stale_tickets(
+        &StaleTicketsAutoRefreshInput {
+            has_discovery_targets: false,
+            ..base
+        }
+    ));
+    assert!(!should_auto_refresh_stale_tickets(
+        &StaleTicketsAutoRefreshInput {
+            has_status_error: true,
+            ..base
+        }
+    ));
+    assert!(!should_auto_refresh_stale_tickets(
+        &StaleTicketsAutoRefreshInput {
+            has_watched_repos: true,
+            effective_filter: TicketFilter::CurrentRepo,
+            has_current_repo: false,
+            ..base
+        }
+    ));
+    assert!(!should_auto_refresh_stale_tickets(
+        &StaleTicketsAutoRefreshInput {
+            has_watched_repos: true,
+            last_synced_at_ms: Some(1_000),
+            now_ms: 1_000 + TICKET_SYNC_STALE_THRESHOLD_MS - 1,
+            ..base
+        }
+    ));
+    assert!(should_auto_refresh_stale_tickets(
+        &StaleTicketsAutoRefreshInput {
+            has_watched_repos: true,
+            last_synced_at_ms: Some(1_000),
+            now_ms: 1_000 + TICKET_SYNC_STALE_THRESHOLD_MS,
+            ..base
+        }
+    ));
+}
+
+#[test]
+fn is_tickets_drawer_visible_gates_panel_on_active_context_override_while_preserving_kanban() {
+    assert!(is_tickets_drawer_visible(true, true, false));
+    assert!(!is_tickets_drawer_visible(true, false, false));
+    assert!(!is_tickets_drawer_visible(false, true, false));
+    assert!(is_tickets_drawer_visible(true, false, true));
+    assert!(is_tickets_drawer_visible(false, false, true));
 }

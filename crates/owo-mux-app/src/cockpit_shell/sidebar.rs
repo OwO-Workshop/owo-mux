@@ -1629,12 +1629,14 @@ impl CockpitShell {
     /// stale Tickets auto-refresh on reveal, and deadline timer rescheduling after right-drawer changes.
     pub(super) fn sync_right_drawer_side_effects(&mut self, cx: &mut Context<Self>) {
         self.right_drawer_resize.end_drag();
+        let no_context_override = self.active_context_override.is_none();
         let controller = self.runtime.controller();
-        let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
+        let tickets_visible =
+            no_context_override && controller.is_panel_visible(PanelSlot::Tickets);
         let was_tickets_visible = self.tickets_was_visible;
         self.tickets_was_visible = tickets_visible;
-        let artifacts_visible = controller.is_panel_visible(PanelSlot::Artifact)
-            && self.active_context_override.is_none();
+        let artifacts_visible =
+            no_context_override && controller.is_panel_visible(PanelSlot::Artifact);
         let was_artifacts_visible = self.artifacts_was_visible;
         self.artifacts_was_visible = artifacts_visible;
         let right_drawer_hidden = controller.active_right_drawer_tab().is_none();
@@ -1648,6 +1650,7 @@ impl CockpitShell {
             self.tickets.dismiss_runbook_popover();
         }
         if !was_tickets_visible && tickets_visible {
+            self.sync_unprobed_session_repos(cx);
             self.maybe_auto_refresh_stale_tickets(cx);
         }
         if !was_artifacts_visible && artifacts_visible {

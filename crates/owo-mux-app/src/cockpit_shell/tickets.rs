@@ -81,12 +81,15 @@ where
 }
 
 impl CockpitShell {
-    /// Returns `true` while the right-hand drawer is open on the `Tickets` tab or the built-in Kanban WebView Session is active.
+    /// Returns `true` while the right-hand drawer is open on the `Tickets` tab (not overridden by Helper/WASM) or the built-in Kanban WebView Session is active.
     pub(super) fn is_tickets_visible(&self) -> bool {
-        self.runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Tickets)
-            || is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban)
+        is_tickets_drawer_visible(
+            self.runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Tickets),
+            self.active_context_override.is_none(),
+            is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban),
+        )
     }
 
     /// Emits deduplicated `Success` toasts + Bell for Tickets that disappeared from `repo`'s open list after a prior sync.
@@ -374,25 +377,23 @@ impl CockpitShell {
         if self.sim_mode {
             return;
         }
-        if !self.window_is_active
-            || !self.is_tickets_visible()
-            || self.tickets.refresh_in_flight
-            || !self.tickets.in_flight_repo_fetches.is_empty()
-            || self.tickets.status_error.is_some()
-            || !self.tickets.has_watched_repos()
-            || (self.tickets.effective_filter() == TicketFilter::CurrentRepo
-                && self.tickets.current_repo.is_none())
-        {
+        let has_discovery_targets = !self.collect_discovery_targets().is_empty();
+        if !should_auto_refresh_stale_tickets(&StaleTicketsAutoRefreshInput {
+            window_is_active: self.window_is_active,
+            tickets_visible: self.is_tickets_visible(),
+            refresh_in_flight: self.tickets.refresh_in_flight,
+            has_in_flight_repo_fetches: !self.tickets.in_flight_repo_fetches.is_empty(),
+            has_status_error: self.tickets.status_error.is_some(),
+            has_watched_repos: self.tickets.has_watched_repos(),
+            has_discovery_targets,
+            effective_filter: self.tickets.effective_filter(),
+            has_current_repo: self.tickets.current_repo.is_some(),
+            last_synced_at_ms: self.tickets.effective_last_synced_at_ms(),
+            now_ms: self.elapsed_ms(),
+        }) {
             return;
         }
-        let now_ms = self.elapsed_ms();
-        if is_ticket_sync_stale(
-            self.tickets.effective_last_synced_at_ms(),
-            now_ms,
-            TICKET_SYNC_STALE_THRESHOLD_MS,
-        ) {
-            self.refresh_tickets(cx);
-        }
+        self.refresh_tickets(cx);
     }
 
     /// Runs a staged progressive discovery + per-repo `TicketSource::list_open` sweep inside the owned `Task<()>`,
@@ -847,6 +848,29 @@ impl CockpitShell {
             return false;
         }
         self.sync_active_session_repo(cx);
+        true
+    }
+
+    /// Spawns background git/SSH repo probes for any open Session whose working directory
+    /// is not yet present in `[repos]`, `dir_repo_cache`, or `in_flight_dir_lookups`.
+    pub(super) fn sync_unprobed_session_repos(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.sim_mode {
+            return false;
+        }
+        let targets = collect_unprobed_session_dirs(
+            self.runtime.controller(),
+            &self.tickets.config.repo_paths,
+            &self.tickets.dir_repo_cache,
+            &self.tickets.in_flight_dir_lookups,
+        );
+        if targets.is_empty() {
+            return false;
+        }
+        for (host_id, normalized_dir) in targets {
+            self.spawn_background_repo_lookup(host_id, normalized_dir, cx);
+        }
+        let active_key = self.active_session_lookup_key();
+        self.tickets.update_loading_flag(active_key.as_ref());
         true
     }
 

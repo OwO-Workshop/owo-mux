@@ -486,6 +486,65 @@ pub const fn tickets_next_deadline_ms(
     }
 }
 
+/// Returns `true` while the right-hand `Tickets` tab is visibly active (not occluded by an active
+/// context override such as Helper or a WASM panel) or the built-in Kanban WebView Session is active.
+pub const fn is_tickets_drawer_visible(
+    tickets_panel_visible: bool,
+    no_context_override: bool,
+    kanban_surface_active: bool,
+) -> bool {
+    (tickets_panel_visible && no_context_override) || kanban_surface_active
+}
+
+/// Inputs governing whether a stale (>60s) Tickets auto-refresh should fire on reveal or focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleTicketsAutoRefreshInput {
+    /// Whether the main application window is currently active/focused.
+    pub window_is_active: bool,
+    /// Whether the Tickets drawer (without context override) or Kanban surface is visible.
+    pub tickets_visible: bool,
+    /// Whether a full `refresh_tickets` sweep is already in flight.
+    pub refresh_in_flight: bool,
+    /// Whether any single-repo Ticket fetch is currently in flight.
+    pub has_in_flight_repo_fetches: bool,
+    /// Whether a prior Tickets sync recorded a status error (pauses auto-refresh until retried).
+    pub has_status_error: bool,
+    /// Whether at least one watched or discovered repository is already known.
+    pub has_watched_repos: bool,
+    /// Whether at least one open Session or local cwd can be probed for repository discovery.
+    pub has_discovery_targets: bool,
+    /// Active Tickets filter scope.
+    pub effective_filter: TicketFilter,
+    /// Whether the active Session currently resolves to a repository.
+    pub has_current_repo: bool,
+    /// Monotonic timestamp (ms) of the last successful sync for the active scope, if any.
+    pub last_synced_at_ms: Option<u64>,
+    /// Current monotonic timestamp (ms).
+    pub now_ms: u64,
+}
+
+/// Returns `true` when stale (>60s) or never-synced Tickets should auto-refresh on reveal/focus,
+/// unblocking initial discovery when `has_discovery_targets` is `true` even before watched repos exist.
+pub const fn should_auto_refresh_stale_tickets(input: &StaleTicketsAutoRefreshInput) -> bool {
+    if !input.window_is_active
+        || !input.tickets_visible
+        || input.refresh_in_flight
+        || input.has_in_flight_repo_fetches
+        || input.has_status_error
+        || !(input.has_watched_repos || input.has_discovery_targets)
+    {
+        return false;
+    }
+    if matches!(input.effective_filter, TicketFilter::CurrentRepo) && !input.has_current_repo {
+        return false;
+    }
+    is_ticket_sync_stale(
+        input.last_synced_at_ms,
+        input.now_ms,
+        TICKET_SYNC_STALE_THRESHOLD_MS,
+    )
+}
+
 /// Returns `true` when visibly open, active, healthy Tickets have reached the 5-minute periodic auto-refresh TTL.
 pub const fn should_auto_refresh_visible_tickets(
     window_is_active: bool,
@@ -1902,6 +1961,45 @@ pub fn resolve_active_session_repo(
         ),
         None => ActiveRepoResolution::Resolved(None),
     }
+}
+
+/// Collects deduplicated `(HostId, normalized_dir)` targets across all open Sessions whose
+/// working directories are not yet present in `[repos]`, `dir_repo_cache`, or `in_flight_dir_lookups`.
+pub fn collect_unprobed_session_dirs(
+    controller: &CockpitController,
+    repo_paths: &BTreeMap<RepoSlug, String>,
+    dir_repo_cache: &HashMap<(HostId, String), Option<RepoSlug>>,
+    in_flight_dir_lookups: &HashSet<(HostId, String)>,
+) -> Vec<(HostId, String)> {
+    let mut seen: HashSet<(HostId, String)> = HashSet::new();
+    let mut unprobed = Vec::new();
+    for session in controller.sessions() {
+        if session
+            .linked_ticket_id
+            .as_ref()
+            .and_then(RepoSlug::from_ticket_id)
+            .is_some()
+        {
+            continue;
+        }
+        let Some(raw_dir) = session.working_directory.as_deref() else {
+            continue;
+        };
+        let Some(normalized_dir) = decode_working_directory_path(raw_dir) else {
+            continue;
+        };
+        let key = (session.host_id.clone(), normalized_dir.clone());
+        if dir_repo_cache.contains_key(&key)
+            || in_flight_dir_lookups.contains(&key)
+            || match_configured_repo_for_dir(&normalized_dir, repo_paths).is_some()
+        {
+            continue;
+        }
+        if seen.insert(key.clone()) {
+            unprobed.push(key);
+        }
+    }
+    unprobed
 }
 
 /// Synchronously resolves `(host_id, raw_dir)` from `dir_repo_cache` or `[repos]` config, otherwise requesting a background lookup.

@@ -591,6 +591,32 @@ pub(crate) fn render_right_drawer(
         dictation_loading: transcripts_loading,
         dictation_has_error,
     });
+    let tickets_status_clickable =
+        coupled_driver.is_none() && props.active_plugin == ContextPluginId::Tickets;
+    let footer_right_el = div()
+        .id("right-drawer-footer-status")
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .when(tickets_status_clickable, |status| {
+            status
+                .cursor_pointer()
+                .rounded_sm()
+                .px_1()
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .text_color(rgb(colors.text_primary))
+                })
+                .tooltip(simple_tooltip_builder("Refresh tickets", colors))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, _window, cx| {
+                        cx.stop_propagation();
+                        shell.refresh_tickets(cx);
+                    }),
+                )
+        })
+        .child(footer_right);
     let right_footer = div()
         .id("right-drawer-footer")
         .flex_shrink_0()
@@ -604,7 +630,7 @@ pub(crate) fn render_right_drawer(
         .text_size(px(10.5))
         .text_color(rgb(colors.text_muted))
         .child(div().overflow_hidden().whitespace_nowrap().child(footer_left))
-        .child(div().flex_shrink_0().whitespace_nowrap().child(footer_right));
+        .child(footer_right_el);
 
     let resize_handle = div()
         .id("right-drawer-resize-handle")
