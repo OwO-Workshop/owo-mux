@@ -13,16 +13,18 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub use owo_ctl::is_launchd_socket_activation_peer;
 use owo_ctl::{
     AbilitiesGetResult, AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams,
-    CommandInvokeResult, ConfigChangedParams, CtlClient, CtlError, DirWatcher, Envelope, ErrorCode,
-    ErrorObject, EventEmitParams, EventLaggedParams, EventSubscribeParams, EventSubscribeResult,
-    HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams, MAX_FRAME_BYTES,
-    MIN_PROTOCOL_VERSION, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
-    PeerRole, PollInterest, ProductAbilitiesRecord, ProtocolCompat, ProtocolTransport,
-    ProtocolVersion, ReadinessState, ReconnectMachine, RegisterParams, ServiceHealthStatus,
-    StateDeltaParams, StateEntry, StatePublishParams, StateWatchParams, StateWatchResult,
-    SubsystemHealth, SummaryState, ThemePreset as CtlThemePreset, ThemeSetParams,
+    CommandInvokeResult, ComponentInfo, ComponentListParams, ComponentListResult, ComponentState,
+    ConfigChangedParams, CtlClient, CtlError, DirWatcher,
+    Envelope, ErrorCode, ErrorObject, EventEmitParams, EventLaggedParams, EventSubscribeParams,
+    EventSubscribeResult, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams,
+    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR, PeerRole, PollInterest, ProductAbilitiesRecord, ProtocolCompat,
+    ProtocolTransport, ProtocolVersion, ReadinessState, ReconnectMachine, RegisterParams,
+    ServiceHealthStatus, StateDeltaParams, StateEntry, StatePublishParams, StateWatchParams,
+    StateWatchResult, SubsystemHealth, SummaryState, ThemePreset as CtlThemePreset, ThemeSetParams,
     UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
     UpdateReadinessParams, is_valid_approval_id, is_valid_surface_id, read_frame,
     resolve_socket_path, wait_ready, write_frame,
@@ -281,6 +283,10 @@ pub struct OwodClientConfig {
     pub rng_seed: u64,
     /// Fail-closed parent-PID lookup used by PTY-ancestry verification (defaults to `owo_ctl::parent_pid`).
     pub parent_pid_lookup: ParentPidLookup,
+    /// When `true`, once per `OwodClientHandle` lifetime right after `hello` + `register`, asks
+    /// `owod` (`component.list` + `component.start`) to cold-start stopped installed products.
+    /// Defaults to `true` for normal GUI startup and `false` in `--headless` / test harnesses.
+    pub auto_start_installed_components: bool,
 }
 
 impl OwodClientConfig {
@@ -320,6 +326,7 @@ impl OwodClientConfig {
             drain_reconnect_ms: (100, 250),
             rng_seed: u64::from(std::process::id()) ^ 0x517C_C1B7_2722_0A95,
             parent_pid_lookup: Arc::new(default_parent_pid_lookup),
+            auto_start_installed_components: true,
         }
     }
 }
@@ -525,6 +532,21 @@ pub const fn is_security_halt_error(err: &CtlError) -> bool {
     )
 }
 
+/// Selects the ordered `service_id`s eligible for one-shot startup auto-start:
+/// `state == ComponentState::Stopped`, `cold_start_supported == true`, and `service_id != "mux"`.
+#[must_use]
+pub fn select_auto_start_components(components: &[ComponentInfo]) -> Vec<String> {
+    components
+        .iter()
+        .filter(|comp| {
+            comp.state == ComponentState::Stopped
+                && comp.cold_start_supported
+                && comp.service_id != "mux"
+        })
+        .map(|comp| comp.service_id.clone())
+        .collect()
+}
+
 /// Scans a JSON value recursively for `RULE-036` secret patterns or sensitive key names without
 /// echoing any secret material.
 #[must_use]
@@ -682,6 +704,7 @@ fn run_client_loop(
     let mut reconnect = ReconnectMachine::new(config.backoff_config, config.rng_seed);
     let mut drain_rng = config.rng_seed ^ 0xA24B_AED4_963E_E407;
     let mut consumed_tokens: HashSet<String> = HashSet::new();
+    let mut attempted_auto_start = false;
 
     let socket_path = match &config.socket_path {
         Some(path) => path.clone(),
@@ -722,6 +745,7 @@ fn run_client_loop(
                     started_at,
                     &mut consumed_tokens,
                     &mut reconnect,
+                    &mut attempted_auto_start,
                 );
                 speak_events_subscribed.store(false, Ordering::Release);
                 state_watch_subscribed.store(false, Ordering::Release);
@@ -822,6 +846,7 @@ fn run_connected_session(
     started_at: Instant,
     consumed_tokens: &mut HashSet<String>,
     reconnect: &mut ReconnectMachine,
+    attempted_auto_start: &mut bool,
 ) -> SessionExit {
     let version = env!("CARGO_PKG_VERSION").to_owned();
     let pid = std::process::id();
@@ -887,6 +912,13 @@ fn run_connected_session(
     };
     if client.call("register", reg_params).is_err() {
         return SessionExit::Disconnected;
+    }
+
+    if config.auto_start_installed_components && !*attempted_auto_start {
+        *attempted_auto_start = true;
+        if let Err(exit) = auto_start_installed_components(&mut client, shutdown) {
+            return exit;
+        }
     }
 
     let subscribe = EventSubscribeParams {
@@ -1095,6 +1127,108 @@ fn run_connected_session(
     }
 
     SessionExit::Shutdown
+}
+
+fn auto_start_installed_components(
+    client: &mut CtlClient<UnixStream>,
+    shutdown: &AtomicBool,
+) -> Result<(), SessionExit> {
+    let list_params = ComponentListParams {
+        include_stopped: true,
+    };
+    let Ok(Value::Object(list_map)) = serde_json::to_value(&list_params) else {
+        return Ok(());
+    };
+    let list_res_map = match client.call("component.list", list_map) {
+        Ok(map) => map,
+        Err(CtlError::Io { .. } | CtlError::Timeout(_) | CtlError::InvalidFrame(_)) => {
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Warn,
+                "owod_client",
+                None,
+                None,
+                "owo-mux: owod component.list transport error; reconnecting",
+            );
+            return Err(SessionExit::Disconnected);
+        }
+        Err(err) => {
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Warn,
+                "owod_client",
+                None,
+                None,
+                &format!("owo-mux: owod component.list failed ({err}); skipping auto-start"),
+            );
+            return Ok(());
+        }
+    };
+    let parsed_list = match serde_json::from_value::<ComponentListResult>(Value::Object(list_res_map))
+    {
+        Ok(list) if list.validate().is_ok() => list,
+        Ok(_) => {
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Warn,
+                "owod_client",
+                None,
+                None,
+                "owo-mux: owod component.list response failed validation; skipping auto-start",
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Warn,
+                "owod_client",
+                None,
+                None,
+                &format!("owo-mux: owod component.list response malformed ({err}); skipping auto-start"),
+            );
+            return Ok(());
+        }
+    };
+
+    for service_id in select_auto_start_components(&parsed_list.components) {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err(SessionExit::Shutdown);
+        }
+        let mut start_map = Map::new();
+        start_map.insert("service_id".into(), Value::String(service_id.clone()));
+        match client.call("component.start", start_map) {
+            Ok(_) => {
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Info,
+                    "owod_client",
+                    None,
+                    None,
+                    &format!("owo-mux: owod auto-started installed component '{service_id}'"),
+                );
+            }
+            Err(CtlError::Io { .. } | CtlError::Timeout(_) | CtlError::InvalidFrame(_)) => {
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Warn,
+                    "owod_client",
+                    None,
+                    None,
+                    &format!(
+                        "owo-mux: owod component.start transport error for '{service_id}'; reconnecting"
+                    ),
+                );
+                return Err(SessionExit::Disconnected);
+            }
+            Err(err) => {
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Warn,
+                    "owod_client",
+                    None,
+                    None,
+                    &format!(
+                        "owo-mux: owod component.start failed for '{service_id}' ({err}); continuing"
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Action returned by inbound frame processing.

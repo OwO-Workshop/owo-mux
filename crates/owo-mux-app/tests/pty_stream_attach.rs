@@ -147,6 +147,7 @@ fn bind_test_listener(
         None,
         None,
         None,
+        false,
         |_cmd| Ok(JsonValue::Null),
     )?;
     Ok((listener, socket_path, approvals_dir))
