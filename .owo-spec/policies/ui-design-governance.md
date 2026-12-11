@@ -6,14 +6,14 @@ This policy is enforceable across every UI-bearing repository in **The OwO Line*
 
 ## 1. North Star: Figma Master File
 
-The canonical visual source of truth for **The OwO Line** is the **Figma Master File** (`fileKey: vEAXvPK7qIWqYlbe8EB2Zc`, **20 Pages · 67 Frames**):
+The canonical visual source of truth for **The OwO Line** is the **Figma Master File** (`fileKey: vEAXvPK7qIWqYlbe8EB2Zc`, **19 Pages · 65 Frames**):
 
 - **Master File:** `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc`
 - **Canonical Spec Companion:** [`../design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md)
-- **Offline Frame Archive:** [`../design/figma/manifest.json`](../design/figma/manifest.json) (versioned PNG snapshots of all 20 pages / 67 frames for offline review and agent inspection)
+- **Offline Frame Archive:** [`../design/figma/manifest.json`](../design/figma/manifest.json) (versioned PNG snapshots of all 19 pages / 65 frames for offline review and agent inspection)
 - **Pre-Overhaul Baseline Archive:** `OwO-Workshop/old-design-ui` baseline archive (reference snapshot only; never re-introduce retired chrome).
 
-### All 20 Locked Figma Pages
+### All 19 Locked Figma Pages
 
 | Page | Scope | Frames | Canonical URL |
 |---|---|---:|---|
@@ -24,7 +24,7 @@ The canonical visual source of truth for **The OwO Line** is the **Figma Master 
 | `05` | OwO Mux (PTY & Monitor) | 2 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-6` |
 | `06` | OwO Print | 4 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-7` |
 | `07` | OwO Control | 6 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-8` |
-| `08` | OwO Speak | 4 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-9` |
+| `08` | OwO Speak | 5 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-9` |
 | `09` | OwO Maker | 3 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-10` |
 | `10` | OwO Pixel | 1 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-11` |
 | `11` | OwO Engine | 3 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-12` |
@@ -36,7 +36,6 @@ The canonical visual source of truth for **The OwO Line** is the **Figma Master 
 | `17` | Iconography, Flourishes & Design Rules | 4 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=78-2` |
 | `18` | Bottom Bar Contexts (Row 3 · 26px) | 3 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=157-93` |
 | `19` | Tickets & Kanban Board | 3 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=160-93` |
-| `20` | Installed Product Dock (Sessions Panel Footer) | 3 | `https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=164-93` |
 
 ### Canonical Figma Component Library (Page 17 — 24 Components)
 
@@ -95,5 +94,19 @@ Both the **Global OwO Helper** and **coupled Browser Driver Agent Terminals** in
 Opening any installed OwO tool or multi-tool workspace suite stays 2-keystroke fast with 100% Agent-User Action Parity:
 
 - **`⌘K` Omni-Search (`>` Actions):** `> Open OwO <Tool>` opens or focuses any installed product WebView session; `> Launch Suite` spawns a named `[suites.<slug>]` workspace folder (or built-in default suite).
-- **`+` Sub-Bar Picker:** Clicking `+` in `◈ Sessions` offers a compact Quick-Open picker for New Terminal, installed OwO Tools, and configured Suites without adding extra sidebar chrome.
+- **`+` Sub-Bar Picker:** Clicking `+` in `◈ Sessions` offers a compact Quick-Open picker for New Terminal, installed OwO Tools, and Suites without adding extra sidebar chrome.
 - **CLI & MCP Parity:** `owo open <tool|suite>` and `owo_mux_open_suite` (`mux.open_suite`) invoke the exact same core launcher path.
+
+---
+
+## 6. Destructive Action Confirmation (Click-and-Hold Mandate)
+
+Every destructive **cancel**, **delete**, or **bulk-close/clear** action across **all OwO products** — both native GPUI/SwiftUI shells and WebView `owo-ui` surfaces — **MUST require click-and-hold confirmation**. Single-click or accidental double-click execution of destructive actions is forbidden.
+
+1. **Hold duration & visual feedback:** Hold duration MUST be **`>= 800 ms`** with a continuous visual progress fill sweeping across the button background (or crimson radial ring on compact icon buttons).
+2. **Fail-safe cancellation:** Releasing the pointer/key early, dragging the pointer off the button, blurring focus, or pressing `Escape` MUST cancel immediately with **zero side effects**.
+3. **Accessible keyboard parity:** Every hold-to-confirm control MUST support holding `Space` or `Enter` (ignoring key-repeat events) for the same `>= 800 ms` duration, and respect `prefers-reduced-motion` while keeping the full hold timer enforced.
+4. **Shared WebView implementation:** WebView `owo-ui` surfaces MUST use `.owo-hold-btn` (`ui-kit/owo-ui.css`) and `OwOUI.bindHoldAction(el, onConfirm, opts)` (`ui-kit/owo-ui.js`) rather than ad-hoc timers or `window.confirm()`.
+5. **Scope & explicit exemptions:**
+   - **Requires click-and-hold:** Cancelling a running job, print, build, recording, or active session; deleting presets, files, recordings, layers, keys, or workspaces; bulk-closing tabs/sessions or clearing history, logs, queues, or caches.
+   - **Exempt (single-click allowed):** Non-destructive modal/drawer dismiss ("Cancel" or `Esc` that discards nothing or closes a read-only dialog/inspector).

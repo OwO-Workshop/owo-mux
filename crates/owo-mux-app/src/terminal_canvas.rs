@@ -29,8 +29,8 @@ use crate::theme::{
     srgb_channel_to_linear, terminal_selection_colors_with_overrides, wcag_contrast_ratio,
 };
 
-/// Default monospace font family on macOS for terminal cells.
-pub const TERMINAL_FONT_FAMILY: &str = "Menlo";
+/// Default monospace font family for terminal cells (re-exported from `owo-mux-core`).
+pub use owo_mux_core::DEFAULT_TERMINAL_FONT_FAMILY as TERMINAL_FONT_FAMILY;
 /// Terminal font size in logical pixels (standard crisp Retina terminal size).
 pub const TERMINAL_FONT_SIZE_PX: f32 = DEFAULT_TERMINAL_FONT_SIZE_PX as f32;
 /// Terminal line height in logical pixels (~1.46x font size for comfortable line spacing).
@@ -120,7 +120,7 @@ const ACHROMATIC_CHROMA_THRESHOLD: u8 = 24;
 /// Complete per-frame terminal typography, padding, cursor, contrast, and color-override configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TerminalRenderConfig {
-    /// Monospace font family name (default `"Menlo"`).
+    /// Monospace font family name (default `"0xProto"`).
     pub font_family: SharedString,
     /// Active terminal font size in logical pixels.
     pub font_size_px: f32,

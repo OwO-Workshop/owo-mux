@@ -11,8 +11,8 @@ use crate::theme::{ThemeColors, format_hex_rgb_color, parse_hex_rgb_color};
 pub const ANSI_PALETTE_LEN: usize = 16;
 /// Total number of indexed colors (0..=255) in an xterm-256 / Ghostty terminal palette.
 pub const FULL_PALETTE_LEN: usize = 256;
-/// Default monospace font family used by the terminal renderer on macOS.
-pub const DEFAULT_TERMINAL_FONT_FAMILY: &str = "Menlo";
+/// Default monospace font family used by the terminal renderer (`0xProto`, bundled OFL-1.1).
+pub const DEFAULT_TERMINAL_FONT_FAMILY: &str = "0xProto";
 /// Maximum character length accepted for `TerminalSettings::font_family`.
 pub const MAX_TERMINAL_FONT_FAMILY_CHARS: usize = 128;
 /// Default terminal line-height percentage (`146%` maps `13 px` to `19 px`).
@@ -683,7 +683,7 @@ pub fn sanitize_font_features(features: &[(String, u32)]) -> Vec<(String, u32)> 
 /// Complete Ghostty-compatible terminal typography, color scheme, cursor, layout, and input settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalSettings {
-    /// Monospace font family name (`1..=128` non-control chars, default `"Menlo"`).
+    /// Monospace font family name (`1..=128` non-control chars, default `"0xProto"`).
     pub font_family: String,
     /// Terminal font size in logical pixels (`9..=28`, default `13`).
     pub font_size_px: u8,

@@ -9,9 +9,9 @@ use gpui::{
     relative, rgb, rgba,
 };
 use owo_mux_core::{
-    CockpitController, ContextUsageLevel, EcosystemStatusBadge, HostId, HostKind, PanelSlot,
-    Session, SessionId, SessionIndicator, SessionStatus, SidebarMenuItem, SidebarMenuTarget,
-    ThemeColors, parse_hex_rgb_color,
+    CockpitController, ContextUsageLevel, DEFAULT_TERMINAL_FONT_FAMILY, EcosystemStatusBadge,
+    HostId, HostKind, PanelSlot, Session, SessionId, SessionIndicator, SessionStatus,
+    SidebarMenuItem, SidebarMenuTarget, ThemeColors, parse_hex_rgb_color,
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
@@ -2920,7 +2920,7 @@ pub(crate) fn render_sidebar_panel(
                             })
                             .child(
                                 div()
-                                    .font_family("Menlo")
+                                    .font_family(DEFAULT_TERMINAL_FONT_FAMILY)
                                     .text_size(px(FOLDER_COUNT_FONT_PX))
                                     .text_color(rgb(colors.text_muted))
                                     .child(format!("{child_count}")),
@@ -3196,7 +3196,7 @@ pub(crate) fn render_sidebar_panel(
                 )
                 .child(
                     div()
-                        .font_family("Menlo")
+                        .font_family(DEFAULT_TERMINAL_FONT_FAMILY)
                         .text_size(px(10.5))
                         .text_color(rgb(colors.text_muted))
                         .whitespace_nowrap()
@@ -5069,7 +5069,7 @@ mod tests {
         );
         assert!(
             count_block.contains("format!(\"{visible_session_count}\")")
-                && count_block.contains(".font_family(\"Menlo\")")
+                && count_block.contains(".font_family(DEFAULT_TERMINAL_FONT_FAMILY)")
                 && !count_block.contains("format!(\"({visible_session_count})\")"),
             "Sessions sub-bar count must render in muted monospace without parentheses"
         );

@@ -2401,7 +2401,7 @@ impl CockpitShell {
                                 el.child(
                                     div()
                                         .flex_shrink_0()
-                                        .font_family("Menlo")
+                                        .font_family(owo_mux_core::DEFAULT_TERMINAL_FONT_FAMILY)
                                         .text_size(px(10.0))
                                         .text_color(rgb(colors.text_muted))
                                         .child(hint),

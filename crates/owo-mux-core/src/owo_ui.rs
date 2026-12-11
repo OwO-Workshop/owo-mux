@@ -1775,7 +1775,7 @@ main {{ min-height: 100%; display: flex; align-items: center; justify-content: c
 h1 {{ margin: 0 0 8px 0; font-size: 18px; font-weight: 600; color: {text_primary}; }}\n\
 p {{ margin: 0 0 12px 0; font-size: 13px; line-height: 1.5; color: {text_secondary}; }}\n\
 .reason {{ font-size: 12px; color: {text_muted}; padding: 10px 12px; background: {bg_window}; border: 1px solid {border_subtle}; border-radius: 6px; margin-bottom: 14px; word-break: break-word; }}\n\
-code {{ font-family: ui-monospace, \"SF Mono\", Menlo, monospace; font-size: 12px; color: {text_primary}; }}\n\
+code {{ font-family: var(--owo-font-mono, '0xProto', ui-monospace, \"SF Mono\", Menlo, monospace); font-size: 12px; color: {text_primary}; }}\n\
 .hint {{ font-size: 12px; color: {text_muted}; margin-bottom: 0; }}\n\
 </style>\n\
 </head>\n\
@@ -3579,7 +3579,7 @@ button {{ background: var(--owo-bg-surface); color: var(--owo-text-primary); bor
 button:hover {{ background: var(--owo-bg-surface-hover); border-color: var(--owo-border-accent); }}\n\
 .card {{ background: var(--owo-bg-surface); border: 1px solid var(--owo-border-subtle); border-radius: 10px; padding: 16px 20px; }}\n\
 .status {{ font-size: 12px; color: var(--owo-text-secondary); margin: 0 0 10px 0; }}\n\
-pre {{ margin: 0; padding: 12px; background: var(--owo-bg-panel); border: 1px solid var(--owo-border-subtle); border-radius: 6px; font-family: ui-monospace, \"SF Mono\", Menlo, monospace; font-size: 12px; color: var(--owo-text-secondary); overflow: auto; max-height: 60vh; white-space: pre-wrap; word-break: break-word; }}\n\
+pre {{ margin: 0; padding: 12px; background: var(--owo-bg-panel); border: 1px solid var(--owo-border-subtle); border-radius: 6px; font-family: var(--owo-font-mono, '0xProto', ui-monospace, \"SF Mono\", Menlo, monospace); font-size: 12px; color: var(--owo-text-secondary); overflow: auto; max-height: 60vh; white-space: pre-wrap; word-break: break-word; }}\n\
 </style>\n\
 </head>\n\
 <body data-owo-surface=\"{slug}\">\n\
@@ -3720,7 +3720,7 @@ button.subtle:hover { background: var(--owo-bg-surface-hover); color: var(--owo-
 .card:hover { background: var(--owo-bg-surface-hover); border-color: var(--owo-border-accent); }
 .card.selected { background: var(--owo-bg-surface-active); border-color: var(--owo-accent-primary); }
 .card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.card-id { font-size: 11px; font-weight: 600; color: var(--owo-text-secondary); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+.card-id { font-size: 11px; font-weight: 600; color: var(--owo-text-secondary); font-family: var(--owo-font-mono, '0xProto', ui-monospace, "SF Mono", Menlo, monospace); }
 .card-repo { font-size: 10px; color: var(--owo-text-muted); margin-left: 5px; }
 .card-title { font-size: 13px; font-weight: 500; line-height: 1.35; color: var(--owo-text-primary); word-break: break-word; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -4937,7 +4937,7 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
   border-color: var(--owo-border-accent);
 }
 .badge.session-id {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--owo-font-mono, '0xProto', ui-monospace, "SF Mono", Menlo, monospace);
   font-weight: 500;
   color: var(--owo-text-secondary);
 }
@@ -5856,7 +5856,7 @@ button.keep-alive-on { color: var(--owo-status-running); border-color: var(--owo
   display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px;
 }
 .gauge-label { font-weight: 500; color: var(--owo-text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.gauge-val { flex-shrink: 0; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11.5px; color: var(--owo-text-secondary); }
+.gauge-val { flex-shrink: 0; font-family: var(--owo-font-mono, '0xProto', ui-monospace, "SF Mono", Menlo, monospace); font-size: 11.5px; color: var(--owo-text-secondary); }
 .track {
   width: 100%; height: 8px; border-radius: 4px; overflow: hidden;
   background: var(--owo-bg-window); border: 1px solid var(--owo-border-subtle);
@@ -5872,10 +5872,10 @@ button.keep-alive-on { color: var(--owo-status-running); border-color: var(--owo
 .cores { display: grid; grid-template-columns: 1fr; gap: 5px; }
 .cores.two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px; }
 .core-row, .proc-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
-.core-idx { width: 20px; flex-shrink: 0; text-align: right; color: var(--owo-text-muted); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
-.core-pct { width: 42px; flex-shrink: 0; text-align: right; color: var(--owo-text-secondary); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+.core-idx { width: 20px; flex-shrink: 0; text-align: right; color: var(--owo-text-muted); font-family: var(--owo-font-mono, '0xProto', ui-monospace, "SF Mono", Menlo, monospace); }
+.core-pct { width: 42px; flex-shrink: 0; text-align: right; color: var(--owo-text-secondary); font-family: var(--owo-font-mono, '0xProto', ui-monospace, "SF Mono", Menlo, monospace); }
 .proc-name { width: 132px; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--owo-text-primary); }
-.proc-rss { width: 96px; flex-shrink: 0; text-align: right; color: var(--owo-text-secondary); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+.proc-rss { width: 96px; flex-shrink: 0; text-align: right; color: var(--owo-text-secondary); font-family: var(--owo-font-mono, '0xProto', ui-monospace, "SF Mono", Menlo, monospace); }
 .bar-wrap { flex: 1; min-width: 0; }
 .pace-row {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;

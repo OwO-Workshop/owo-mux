@@ -190,10 +190,13 @@ pub const fn is_launchd_socket_activation_peer(peer_uid: u32, peer_pid: i32) -> 
 
 /// Pure validation helper for a candidate macOS `launchd` socket-activation peer.
 ///
-/// Permits `(peer_uid, peer_pid)` on the client side (`allow_launchd_activation == true`)
-/// only when `is_launchd_socket_activation_peer(peer_uid, peer_pid)` holds,
-/// `!policy.verify_code_signing`, and `audit_token` passes [`validate_audit_token_fields`]
-/// for `(euid = 0, egid = peer_gid, pid = 1)`.
+/// Permits `(peer_uid, peer_pid)` on the client side (`allow_launchd_activation == true`) in
+/// two `launchd` socket-activation cases on a pre-verified user-owned `0600` socket:
+/// - Cold `launchd` (`peer_uid == 0`, `peer_pid == 1`): requires `!policy.verify_code_signing`
+///   and `audit_token` matching `(euid = 0, egid = peer_gid, pid = 1)`.
+/// - Warm `launchd` handoff (`peer_uid == 0`, `peer_pid > 1`): `getpeereid()` remains `0` from
+///   `launchd`'s `listen()`, while `audit_token` proves `(euid = expected_uid, pid = peer_pid)`.
+///   Callers still enforce `policy.verify_code_signing` against `audit_token` when enabled.
 ///
 /// Server-side callers (`allow_launchd_activation == false`) ALWAYS fail closed with
 /// [`CtlError::PeerUidMismatch`] whenever `peer_uid != expected_uid`.
@@ -215,11 +218,19 @@ fn validate_launchd_activation_peer(
             Some(peer_pid),
         );
     }
-    if allow_launchd_activation
-        && !policy.verify_code_signing
-        && is_launchd_socket_activation_peer(peer_uid, peer_pid)
-    {
-        return validate_audit_token_fields(audit_token, 0, Some(peer_gid), Some(peer_pid));
+    if allow_launchd_activation && peer_uid == 0 {
+        if is_launchd_socket_activation_peer(peer_uid, peer_pid) {
+            if !policy.verify_code_signing {
+                return validate_audit_token_fields(
+                    audit_token,
+                    0,
+                    Some(peer_gid),
+                    Some(peer_pid),
+                );
+            }
+        } else if peer_pid > 1 {
+            return validate_audit_token_fields(audit_token, expected_uid, None, Some(peer_pid));
+        }
     }
     Err(CtlError::PeerUidMismatch {
         peer_uid,
@@ -265,10 +276,16 @@ pub fn verify_peer_with_policy(
 /// parent dir, `0600` user-owned `S_IFSOCK`).
 ///
 /// On macOS, `launchd` (UID 0, PID 1) creates and `listen()`s on LaunchAgent `SockPathName`
-/// sockets (`owod.sock`), so connecting clients observe `peer_euid == 0` and `LOCAL_PEERPID == 1`.
-/// This helper permits `peer_euid == 0` ONLY when `LOCAL_PEERPID == 1` and `LOCAL_PEERTOKEN`
-/// matches `(euid = 0, egid = peer_gid, pid = 1)` (never for non-PID-1 UID 0 peers, and never
-/// when `policy.verify_code_signing` is enabled).
+/// sockets (`owod.sock`), so connecting clients observe `peer_euid == 0` from `getpeereid()`
+/// both during cold activation (`LOCAL_PEERPID == 1`) and after warm handoff to the user-UID
+/// daemon (`LOCAL_PEERPID > 1`, `LOCAL_PEERTOKEN` owned by `expected_uid`).
+///
+/// This helper permits `peer_euid == 0` ONLY when:
+/// - Cold `launchd`: `LOCAL_PEERPID == 1`, `!policy.verify_code_signing`, and `LOCAL_PEERTOKEN`
+///   matches `(euid = 0, egid = peer_gid, pid = 1)`.
+/// - Warm `launchd` handoff: `LOCAL_PEERPID > 1`, `LOCAL_PEERTOKEN` matches
+///   `(euid = expected_uid, pid = LOCAL_PEERPID)`, and `policy.verify_code_signing` passes when
+///   enabled.
 pub fn verify_client_peer_with_policy(
     fd: RawFd,
     policy: &PeerAuthPolicy,
@@ -279,9 +296,7 @@ pub fn verify_client_peer_with_policy(
         Err(CtlError::PeerUidMismatch {
             peer_uid: 0,
             expected_uid,
-        }) if !policy.verify_code_signing => {
-            macos::verify_launchd_peer_macos(fd, expected_uid, policy)
-        }
+        }) => macos::verify_launchd_peer_macos(fd, expected_uid, policy),
         Err(err) => Err(err),
     }
 }
@@ -786,7 +801,8 @@ mod macos {
         })
     }
 
-    /// macOS-only client-side verification for `launchd` (UID 0, PID 1) socket-activated listeners.
+    /// macOS-only client-side verification for cold (`pid == 1`) and warm (`pid > 1`)
+    /// `launchd` socket-activated listeners.
     pub(super) fn verify_launchd_peer_macos(
         fd: RawFd,
         expected_uid: u32,
@@ -827,6 +843,12 @@ mod macos {
                 std::io::Error::last_os_error()
             )));
         }
+        if peer_uid != 0 {
+            return Err(CtlError::PeerUidMismatch {
+                peer_uid,
+                expected_uid,
+            });
+        }
         if pid_rc != 0
             || pid_len as usize != std::mem::size_of::<libc::pid_t>()
             || pid_val <= 0
@@ -836,17 +858,16 @@ mod macos {
                 std::io::Error::last_os_error()
             )));
         }
-        if !is_launchd_socket_activation_peer(peer_uid, pid_val) {
-            return Err(CtlError::PeerUidMismatch {
-                peer_uid,
-                expected_uid,
-            });
-        }
         if tok_rc != 0 || token_len as usize != std::mem::size_of::<AuditToken>() {
             return Err(CtlError::PeerAuth(format!(
                 "mandatory LOCAL_PEERTOKEN failed: {}",
                 std::io::Error::last_os_error()
             )));
+        }
+        if token_val.iter().all(|&w| w == 0) {
+            return Err(CtlError::PeerAuth(
+                "rejected all-zero LOCAL_PEERTOKEN audit token".into(),
+            ));
         }
         if token_val == INVALID_AUDIT_TOKEN {
             return Err(CtlError::PeerAuth(
@@ -861,23 +882,56 @@ mod macos {
         let bsm_pid = unsafe { audit_token_to_pid(bsm) };
         let bsm_pidversion = unsafe { audit_token_to_pidversion(bsm) };
 
-        if bsm_euid != peer_uid {
-            return Err(CtlError::PeerUidMismatch {
-                peer_uid: bsm_euid,
-                expected_uid: peer_uid,
-            });
-        }
-        if bsm_egid != peer_gid {
-            return Err(CtlError::PeerAuth(format!(
-                "libbsm egid {bsm_egid} != getpeereid egid {peer_gid}"
-            )));
-        }
         if bsm_pid != pid_val {
             return Err(CtlError::PeerAuth(format!(
                 "libbsm pid {bsm_pid} != LOCAL_PEERPID {pid_val}"
             )));
         }
 
+        if is_launchd_socket_activation_peer(peer_uid, pid_val) {
+            if policy.verify_code_signing {
+                return Err(CtlError::PeerUidMismatch {
+                    peer_uid,
+                    expected_uid,
+                });
+            }
+            if bsm_euid != peer_uid {
+                return Err(CtlError::PeerUidMismatch {
+                    peer_uid: bsm_euid,
+                    expected_uid: peer_uid,
+                });
+            }
+            if bsm_egid != peer_gid {
+                return Err(CtlError::PeerAuth(format!(
+                    "libbsm egid {bsm_egid} != getpeereid egid {peer_gid}"
+                )));
+            }
+            validate_launchd_activation_peer(
+                peer_uid,
+                peer_gid,
+                pid_val,
+                expected_uid,
+                &token_val,
+                policy,
+                true,
+            )?;
+            return Ok(VerifiedPeer {
+                euid: peer_uid,
+                egid: peer_gid,
+                pid: pid_val,
+                pidversion: bsm_pidversion,
+                audit_token: token_val,
+                code_signing: None,
+                origin: CallerOrigin::LocalCli,
+            });
+        }
+
+        if bsm_euid != expected_uid {
+            return Err(CtlError::PeerUidMismatch {
+                peer_uid: bsm_euid,
+                expected_uid,
+            });
+        }
         validate_launchd_activation_peer(
             peer_uid,
             peer_gid,
@@ -888,13 +942,22 @@ mod macos {
             true,
         )?;
 
+        let code_signing = if policy.verify_code_signing {
+            let self_id = query_self_code_signing()?;
+            let peer_id = query_peer_code_signing(token_val)?;
+            validate_peer_code_signing(&self_id, &peer_id, policy.required_team_id.as_deref())?;
+            Some(peer_id)
+        } else {
+            None
+        };
+
         Ok(VerifiedPeer {
-            euid: peer_uid,
-            egid: peer_gid,
+            euid: expected_uid,
+            egid: bsm_egid,
             pid: pid_val,
             pidversion: bsm_pidversion,
             audit_token: token_val,
-            code_signing: None,
+            code_signing,
             origin: CallerOrigin::LocalCli,
         })
     }
@@ -1123,6 +1186,58 @@ mod tests {
         let policy = PeerAuthPolicy::default();
         let token = make_audit_token(0, 0, 1);
         let err = validate_launchd_activation_peer(0, 0, 1, 501, &token, &policy, false);
+        assert!(matches!(
+            err,
+            Err(CtlError::PeerUidMismatch {
+                peer_uid: 0,
+                expected_uid: 501,
+            })
+        ));
+    }
+
+    #[test]
+    fn client_side_accepts_warm_launchd_handoff_with_expected_uid_token() -> Result<(), CtlError> {
+        let default_policy = PeerAuthPolicy::default();
+        let signing_policy = PeerAuthPolicy {
+            verify_code_signing: true,
+            ..PeerAuthPolicy::default()
+        };
+        let token = make_audit_token(501, 20, 4242);
+        validate_launchd_activation_peer(0, 0, 4242, 501, &token, &default_policy, true)?;
+        validate_launchd_activation_peer(0, 0, 4242, 501, &token, &signing_policy, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn client_side_rejects_warm_launchd_handoff_with_invalid_or_mismatched_token() {
+        let policy = PeerAuthPolicy::default();
+        assert!(
+            validate_launchd_activation_peer(0, 0, 4242, 501, &[0u32; 8], &policy, true).is_err()
+        );
+        assert!(
+            validate_launchd_activation_peer(0, 0, 4242, 501, &INVALID_AUDIT_TOKEN, &policy, true)
+                .is_err()
+        );
+        let wrong_pid = make_audit_token(501, 20, 9999);
+        assert!(
+            validate_launchd_activation_peer(0, 0, 4242, 501, &wrong_pid, &policy, true).is_err()
+        );
+        let other_user = make_audit_token(502, 20, 4242);
+        let err = validate_launchd_activation_peer(0, 0, 4242, 501, &other_user, &policy, true);
+        assert!(matches!(
+            err,
+            Err(CtlError::PeerUidMismatch {
+                peer_uid: 502,
+                expected_uid: 501,
+            })
+        ));
+    }
+
+    #[test]
+    fn server_side_always_rejects_warm_launchd_handoff() {
+        let policy = PeerAuthPolicy::default();
+        let token = make_audit_token(501, 20, 4242);
+        let err = validate_launchd_activation_peer(0, 0, 4242, 501, &token, &policy, false);
         assert!(matches!(
             err,
             Err(CtlError::PeerUidMismatch {
