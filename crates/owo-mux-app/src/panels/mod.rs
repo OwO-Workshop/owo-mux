@@ -473,6 +473,7 @@ pub(crate) fn render_right_drawer(
         helper_session.is_some_and(|session| session.status == SessionStatus::Error);
     let coupled_driver = props.helper_panel.coupled_driver.clone();
     let is_coupled_browser = coupled_driver.is_some();
+    let helper_focused = props.helper_panel.pane.read(cx).is_focused();
 
     let top_card: gpui::AnyElement = if let Some(driver) = coupled_driver.as_ref() {
         render_coupled_driver_top_card(driver, helper_status, colors).into_any_element()
@@ -661,6 +662,7 @@ pub(crate) fn render_right_drawer(
                         .border_color(gpui::rgba(right_drawer_body_card_border_rgba(
                             is_coupled_browser,
                             &props.active_plugin,
+                            helper_focused,
                             colors,
                         )))
                         .bg(rgb(colors.bg_panel))
@@ -931,13 +933,22 @@ fn render_context_plugin_icon(kind: ContextTileIconKind, color: u32) -> gpui::An
 /// Brass (`--accent-border`) when coupled to a Browser session, Blue for `Tickets`, Pink/Rose for
 /// `Artifacts`, Emerald/Green (`--status-running`) for `Dictation`, Purple (`--purple-border`) for
 /// `Helper`, and neutral `--border-subtle` for WASM plugins.
+///
+/// When `helper_focused` is true, elevates the rounded card border to full-strength (`0xFF`)
+/// `accent_primary` (coupled browser driver) or `helper_accent` (`Helper` tab); other tabs stay
+/// unaffected.
 const fn right_drawer_body_card_border_rgba(
     is_coupled_browser: bool,
     active_plugin: &ContextPluginId,
+    helper_focused: bool,
     colors: ThemeColors,
 ) -> u32 {
     if is_coupled_browser {
-        right_column_card_border_rgba(true, colors)
+        if helper_focused {
+            theme::rgba_with_alpha(colors.accent_primary, 0xFF)
+        } else {
+            right_column_card_border_rgba(true, colors)
+        }
     } else {
         match active_plugin {
             ContextPluginId::Tickets => {
@@ -949,7 +960,13 @@ const fn right_drawer_body_card_border_rgba(
             ContextPluginId::Dictation => {
                 theme::rgba_with_alpha(colors.status_running, ROLE_TINT_BORDER_ALPHA)
             }
-            ContextPluginId::Helper => right_column_card_border_rgba(false, colors),
+            ContextPluginId::Helper => {
+                if helper_focused {
+                    theme::rgba_with_alpha(colors.helper_accent, 0xFF)
+                } else {
+                    right_column_card_border_rgba(false, colors)
+                }
+            }
             ContextPluginId::Wasm(_) => theme::rgba_with_alpha(colors.border_subtle, 0xFF),
         }
     }
@@ -1763,7 +1780,11 @@ mod tests {
             assert_eq!(tickets_tile.icon_color, tickets_rgb);
             assert_eq!(tickets_tile.hover_border_rgb, tickets_rgb);
             assert_eq!(
-                right_drawer_body_card_border_rgba(false, &ContextPluginId::Tickets, colors),
+                right_drawer_body_card_border_rgba(false, &ContextPluginId::Tickets, false, colors),
+                theme::rgba_with_alpha(tickets_rgb, ROLE_TINT_BORDER_ALPHA)
+            );
+            assert_eq!(
+                right_drawer_body_card_border_rgba(false, &ContextPluginId::Tickets, true, colors),
                 theme::rgba_with_alpha(tickets_rgb, ROLE_TINT_BORDER_ALPHA)
             );
 
@@ -1780,7 +1801,21 @@ mod tests {
             assert_eq!(artifacts_tile.icon_color, artifacts_rgb);
             assert_eq!(artifacts_tile.hover_border_rgb, artifacts_rgb);
             assert_eq!(
-                right_drawer_body_card_border_rgba(false, &ContextPluginId::Artifacts, colors),
+                right_drawer_body_card_border_rgba(
+                    false,
+                    &ContextPluginId::Artifacts,
+                    false,
+                    colors
+                ),
+                theme::rgba_with_alpha(artifacts_rgb, ROLE_TINT_BORDER_ALPHA)
+            );
+            assert_eq!(
+                right_drawer_body_card_border_rgba(
+                    false,
+                    &ContextPluginId::Artifacts,
+                    true,
+                    colors
+                ),
                 theme::rgba_with_alpha(artifacts_rgb, ROLE_TINT_BORDER_ALPHA)
             );
 
@@ -1797,7 +1832,21 @@ mod tests {
             assert_eq!(dictation_tile.icon_color, dictation_rgb);
             assert_eq!(dictation_tile.hover_border_rgb, dictation_rgb);
             assert_eq!(
-                right_drawer_body_card_border_rgba(false, &ContextPluginId::Dictation, colors),
+                right_drawer_body_card_border_rgba(
+                    false,
+                    &ContextPluginId::Dictation,
+                    false,
+                    colors
+                ),
+                theme::rgba_with_alpha(dictation_rgb, ROLE_TINT_BORDER_ALPHA)
+            );
+            assert_eq!(
+                right_drawer_body_card_border_rgba(
+                    false,
+                    &ContextPluginId::Dictation,
+                    true,
+                    colors
+                ),
                 theme::rgba_with_alpha(dictation_rgb, ROLE_TINT_BORDER_ALPHA)
             );
 
@@ -1808,8 +1857,12 @@ mod tests {
             assert_eq!(helper_tile.icon_color, colors.helper_text);
             assert_eq!(helper_tile.hover_border_rgb, colors.helper_accent);
             assert_eq!(
-                right_drawer_body_card_border_rgba(false, &ContextPluginId::Helper, colors),
+                right_drawer_body_card_border_rgba(false, &ContextPluginId::Helper, false, colors),
                 purple_border
+            );
+            assert_eq!(
+                right_drawer_body_card_border_rgba(false, &ContextPluginId::Helper, true, colors),
+                theme::rgba_with_alpha(colors.helper_accent, 0xFF)
             );
 
             let wasm_id = ContextPluginId::Wasm("perf-hud".into());
@@ -1818,7 +1871,11 @@ mod tests {
             assert_eq!(wasm_tile.border_rgba, neutral_border);
             assert_eq!(wasm_tile.hover_border_rgb, colors.border_subtle);
             assert_eq!(
-                right_drawer_body_card_border_rgba(false, &wasm_id, colors),
+                right_drawer_body_card_border_rgba(false, &wasm_id, false, colors),
+                neutral_border
+            );
+            assert_eq!(
+                right_drawer_body_card_border_rgba(false, &wasm_id, true, colors),
                 neutral_border
             );
 
@@ -1836,8 +1893,12 @@ mod tests {
             }
 
             assert_eq!(
-                right_drawer_body_card_border_rgba(true, &ContextPluginId::Tickets, colors),
+                right_drawer_body_card_border_rgba(true, &ContextPluginId::Tickets, false, colors),
                 theme::accent_card_border_rgba(colors)
+            );
+            assert_eq!(
+                right_drawer_body_card_border_rgba(true, &ContextPluginId::Tickets, true, colors),
+                theme::rgba_with_alpha(colors.accent_primary, 0xFF)
             );
         }
     }
