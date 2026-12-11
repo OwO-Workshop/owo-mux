@@ -639,6 +639,7 @@ pub(super) fn build_sidebar_context_menu_entries(
 }
 
 /// Estimates the floating Sidebar context menu height in logical pixels for viewport clamping (`RULE-027`).
+#[cfg(test)]
 pub(super) fn estimate_sidebar_context_menu_height(entries: &[SidebarContextMenuEntry]) -> f32 {
     let mut item_count = 0usize;
     let mut divider_count = 0usize;
@@ -649,6 +650,167 @@ pub(super) fn estimate_sidebar_context_menu_height(entries: &[SidebarContextMenu
         }
     }
     estimate_terminal_context_menu_height(item_count, divider_count)
+}
+
+/// Minimum logical width in pixels for polished Sidebar popovers so icons, labels, and right-aligned keyboard hints never truncate.
+const SIDEBAR_POPOVER_MIN_WIDTH_PX: f32 = 228.0;
+/// Logical height in pixels of one subtle uppercase section header row inside a Sidebar popover.
+const SIDEBAR_POPOVER_SECTION_HEADER_HEIGHT_PX: f32 = 20.0;
+/// Logical height in pixels of one action row inside a Sidebar popover.
+const SIDEBAR_POPOVER_ACTION_ROW_HEIGHT_PX: f32 = 28.0;
+/// Fixed horizontal slot width in logical pixels for leading action icons inside Sidebar popovers.
+const SIDEBAR_POPOVER_ICON_SLOT_PX: f32 = 14.0;
+/// Alpha channel byte (`0.68 * 255 ≈ 0xAD`) for Figma Level 3 Modal/Popover drop shadow (`0 20px 48px rgba(0, 0, 0, 0.68)`).
+const POPOVER_LEVEL_3_SHADOW_RGBA: u32 = 0x0000_00AD;
+
+/// Builds the Figma Level 3 Modal/Popover drop shadow (`0 20px 48px rgba(0, 0, 0, 0.68)`).
+pub(super) fn popover_level_3_shadow() -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow {
+        color: gpui::rgba(POPOVER_LEVEL_3_SHADOW_RGBA).into(),
+        offset: gpui::point(px(0.0), px(20.0)),
+        blur_radius: px(48.0),
+        spread_radius: px(0.0),
+    }]
+}
+
+/// Visual row projected for the Level 3 Sidebar popover (`QuickOpenLauncher` and right-click menus, `RULE-024`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SidebarPopoverRow {
+    /// Subtle uppercase section label grouping related popover actions.
+    SectionHeader(&'static str),
+    /// Horizontal hairline separating popover groups.
+    Divider,
+    /// Interactive popover row with leading icon, clean label, and optional right-aligned keyboard hint.
+    Action {
+        id: &'static str,
+        icon: &'static str,
+        label: String,
+        shortcut: Option<&'static str>,
+        destructive: bool,
+        action: SidebarContextMenuAction,
+    },
+}
+
+/// Maps a `SidebarContextMenuAction` to its compact leading icon glyph (`RULE-024`).
+const fn sidebar_popover_action_icon(action: &SidebarContextMenuAction) -> &'static str {
+    match action {
+        SidebarContextMenuAction::CreateSession
+        | SidebarContextMenuAction::CreateSessionInFolder(_) => "❯",
+        SidebarContextMenuAction::NewBrowser => "◎",
+        SidebarContextMenuAction::LaunchSuite(_) => "❖",
+        SidebarContextMenuAction::OpenUiSurface(_) => "◈",
+        SidebarContextMenuAction::CreateAgent { .. } => "✦",
+        SidebarContextMenuAction::CreateFolder
+        | SidebarContextMenuAction::CreateFolderWithSession(_)
+        | SidebarContextMenuAction::MoveSessionToFolder(_, Some(_)) => "⊞",
+        SidebarContextMenuAction::MoveSessionToFolder(_, None)
+        | SidebarContextMenuAction::UngroupFolder(_) => "⊟",
+        SidebarContextMenuAction::RenameSession(_)
+        | SidebarContextMenuAction::RenameFolder(_) => "✎",
+        SidebarContextMenuAction::ToggleFolderCollapsed(_) => "↕",
+        SidebarContextMenuAction::CloseSession(_) => "×",
+    }
+}
+
+/// Splits an inline shortcut suffix (such as `" (⌘N)"`) into a clean display label and right-aligned keyboard hint (`RULE-024`).
+fn split_popover_label_and_shortcut(
+    label: &str,
+    action: &SidebarContextMenuAction,
+) -> (String, Option<&'static str>) {
+    if let Some(stripped) = label.strip_suffix(" (⌘N)") {
+        return (stripped.to_string(), Some("⌘N"));
+    }
+    let shortcut = match action {
+        SidebarContextMenuAction::CreateSession => Some("⌘N"),
+        _ => None,
+    };
+    (label.to_string(), shortcut)
+}
+
+/// Resolves the subtle uppercase section header for `section_index` within `target` (`RULE-024`).
+const fn sidebar_popover_section_title(
+    target: &SidebarContextMenuTarget,
+    section_index: usize,
+) -> Option<&'static str> {
+    match (target, section_index) {
+        (SidebarContextMenuTarget::QuickOpenLauncher, 0) => Some("CREATE"),
+        (SidebarContextMenuTarget::QuickOpenLauncher, 1) => Some("SUITES"),
+        (SidebarContextMenuTarget::QuickOpenLauncher, 2) => Some("OWO TOOLS"),
+        (SidebarContextMenuTarget::PanelBackground, 0) => Some("NEW"),
+        (SidebarContextMenuTarget::PanelBackground, 1) => Some("AGENTS"),
+        (SidebarContextMenuTarget::Folder(_), 0) => Some("FOLDER"),
+        (SidebarContextMenuTarget::Session(_), 0) => Some("SESSION"),
+        (SidebarContextMenuTarget::Session(_), 1) => Some("FOLDERS"),
+        (SidebarContextMenuTarget::Session(_), 2) => Some("NEW"),
+        _ => None,
+    }
+}
+
+/// Projects raw `SidebarContextMenuEntry` items into structured Level 3 popover rows with section headers,
+/// leading icons, and right-aligned keyboard hints (`RULE-024`).
+pub(super) fn build_sidebar_popover_rows(
+    target: &SidebarContextMenuTarget,
+    entries: &[SidebarContextMenuEntry],
+) -> Vec<SidebarPopoverRow> {
+    let mut rows = Vec::with_capacity(entries.len().saturating_add(4));
+    let mut section_index = 0usize;
+    let mut section_header_pending = !entries.is_empty();
+
+    for entry in entries {
+        match entry {
+            SidebarContextMenuEntry::Divider => {
+                rows.push(SidebarPopoverRow::Divider);
+                section_index = section_index.saturating_add(1);
+                section_header_pending = true;
+            }
+            SidebarContextMenuEntry::Action {
+                id,
+                label,
+                destructive,
+                action,
+            } => {
+                if section_header_pending {
+                    if let Some(title) = sidebar_popover_section_title(target, section_index) {
+                        rows.push(SidebarPopoverRow::SectionHeader(title));
+                    }
+                    section_header_pending = false;
+                }
+                let (clean_label, shortcut) = split_popover_label_and_shortcut(label, action);
+                rows.push(SidebarPopoverRow::Action {
+                    id,
+                    icon: sidebar_popover_action_icon(action),
+                    label: clean_label,
+                    shortcut,
+                    destructive: *destructive,
+                    action: action.clone(),
+                });
+            }
+        }
+    }
+
+    rows
+}
+
+/// Estimates the rendered height in logical pixels of `rows` for viewport clamping (`RULE-024`).
+pub(super) fn estimate_sidebar_popover_height(rows: &[SidebarPopoverRow]) -> f32 {
+    let mut action_count = 0usize;
+    let mut divider_count = 0usize;
+    let mut section_header_count = 0usize;
+    for row in rows {
+        match row {
+            SidebarPopoverRow::SectionHeader(_) => {
+                section_header_count = section_header_count.saturating_add(1);
+            }
+            SidebarPopoverRow::Divider => divider_count = divider_count.saturating_add(1),
+            SidebarPopoverRow::Action { .. } => action_count = action_count.saturating_add(1),
+        }
+    }
+    let extra_row_padding = (SIDEBAR_POPOVER_ACTION_ROW_HEIGHT_PX
+        - crate::theme::TERMINAL_CONTEXT_MENU_ROW_HEIGHT_PX)
+        .max(0.0);
+    estimate_terminal_context_menu_height(action_count, divider_count)
+        + (action_count as f32) * extra_row_padding
+        + (section_header_count as f32) * SIDEBAR_POPOVER_SECTION_HEADER_HEIGHT_PX
 }
 
 /// Returns `true` when `drag` still references a live, draggable Session or Folder in `controller` (`RULE-027`).
@@ -1985,13 +2147,15 @@ impl CockpitShell {
             &default_agent,
             &self.tickets.installed_agents,
         );
+        let popover_rows = build_sidebar_popover_rows(&target, &entries);
+        let menu_width_px = SIDEBAR_CONTEXT_MENU_WIDTH_PX.max(SIDEBAR_POPOVER_MIN_WIDTH_PX);
         let max_menu_height_px = (f32::from(viewport_size.height) - 24.0).max(160.0);
         let menu_height_px =
-            estimate_sidebar_context_menu_height(&entries).min(max_menu_height_px);
+            estimate_sidebar_popover_height(&popover_rows).min(max_menu_height_px);
         let (menu_x, menu_y) = clamp_menu_origin(
             f32::from(click_position.x),
             f32::from(click_position.y),
-            SIDEBAR_CONTEXT_MENU_WIDTH_PX,
+            menu_width_px,
             menu_height_px,
             f32::from(viewport_size.width),
             f32::from(viewport_size.height),
@@ -2004,15 +2168,15 @@ impl CockpitShell {
             .absolute()
             .left(px(menu_x))
             .top(px(menu_y))
-            .w(px(SIDEBAR_CONTEXT_MENU_WIDTH_PX))
+            .w(px(menu_width_px))
             .max_h(px(max_menu_height_px))
             .overflow_y_scroll()
-            .py_1()
-            .rounded_md()
+            .p_1()
+            .rounded_lg()
             .bg(rgb(colors.bg_panel))
             .border_1()
             .border_color(rgb(colors.border_subtle))
-            .shadow_md()
+            .shadow(popover_level_3_shadow())
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2025,14 +2189,28 @@ impl CockpitShell {
                 cx.stop_propagation();
             });
 
-        for (entry_index, entry) in entries.into_iter().enumerate() {
-            match entry {
-                SidebarContextMenuEntry::Divider => {
-                    menu = menu.child(div().h_px().my_1().bg(rgb(colors.border_subtle)));
+        for (entry_index, row) in popover_rows.into_iter().enumerate() {
+            match row {
+                SidebarPopoverRow::SectionHeader(title) => {
+                    menu = menu.child(
+                        div()
+                            .px_2()
+                            .pt_1p5()
+                            .pb_0p5()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(colors.text_muted))
+                            .child(title),
+                    );
                 }
-                SidebarContextMenuEntry::Action {
+                SidebarPopoverRow::Divider => {
+                    menu = menu.child(div().h_px().mx_1().my_1().bg(rgb(colors.border_subtle)));
+                }
+                SidebarPopoverRow::Action {
                     id,
+                    icon,
                     label,
+                    shortcut,
                     destructive,
                     action,
                 } => {
@@ -2041,15 +2219,22 @@ impl CockpitShell {
                     } else {
                         colors.text_primary
                     };
+                    let icon_color = if destructive {
+                        colors.status_error
+                    } else {
+                        colors.text_muted
+                    };
                     let element_id = gpui::SharedString::from(format!("{id}-{entry_index}"));
                     menu = menu.child(
                         div()
                             .id(element_id)
-                            .px_3()
+                            .px_2()
                             .py_1()
+                            .rounded(px(6.0))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .text_xs()
                             .text_color(rgb(text_color))
                             .cursor_pointer()
@@ -2171,11 +2356,40 @@ impl CockpitShell {
                             )
                             .child(
                                 div()
+                                    .flex_1()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(label),
-                            ),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(SIDEBAR_POPOVER_ICON_SLOT_PX))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(icon_color))
+                                            .child(icon),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(label),
+                                    ),
+                            )
+                            .when_some(shortcut, |el, hint| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family("Menlo")
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(colors.text_muted))
+                                        .child(hint),
+                                )
+                            }),
                     );
                 }
             }
@@ -2192,5 +2406,42 @@ impl CockpitShell {
         for session_id in user_session_ids {
             backend.mark_force_kill_on_close(session_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod popover_tests {
+    use super::*;
+
+    #[test]
+    fn quick_open_popover_projects_section_headers_icons_and_right_aligned_shortcuts() {
+        let controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let entries = build_sidebar_context_menu_entries(
+            &SidebarContextMenuTarget::QuickOpenLauncher,
+            &controller,
+            AgentRegistry::builtin_ref(),
+            "claude",
+            &HashSet::new(),
+        );
+        let rows = build_sidebar_popover_rows(&SidebarContextMenuTarget::QuickOpenLauncher, &entries);
+
+        assert_eq!(rows.first(), Some(&SidebarPopoverRow::SectionHeader("CREATE")));
+        assert!(rows.contains(&SidebarPopoverRow::SectionHeader("SUITES")));
+        assert!(rows.contains(&SidebarPopoverRow::SectionHeader("OWO TOOLS")));
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            SidebarPopoverRow::Action {
+                label,
+                shortcut: Some("⌘N"),
+                icon: "❯",
+                action: SidebarContextMenuAction::CreateSession,
+                ..
+            } if label == "New Terminal"
+        )));
+        assert!(estimate_sidebar_popover_height(&rows) > estimate_sidebar_context_menu_height(&entries));
+        let shadows = popover_level_3_shadow();
+        assert_eq!(shadows.len(), 1);
+        assert_eq!(f32::from(shadows[0].offset.y), 20.0);
+        assert_eq!(f32::from(shadows[0].blur_radius), 48.0);
     }
 }
