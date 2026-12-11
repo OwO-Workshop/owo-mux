@@ -887,6 +887,7 @@ impl CockpitShell {
         if adopted_any || pruned_any || spawned_fallback_shell {
             outcome.chrome_dirty = true;
             self.sync_helper_session_ids();
+            self.tickets.rebuild_grouped(self.runtime.controller());
             self.persist_sessions_now();
         }
         if self.runtime.controller().active_session_id() != active_before {
@@ -1056,14 +1057,16 @@ impl CockpitShell {
         })
     }
 
-    pub(super) fn check_sessions_cwd_dirty(&mut self, now_ms: u64) {
+    pub(super) fn check_sessions_cwd_dirty(&mut self, now_ms: u64) -> bool {
         let next_hash = self.sessions_cwd_hash();
         if next_hash != self.last_sessions_cwd_hash {
             self.last_sessions_cwd_hash = next_hash;
             if self.sessions_cwd_dirty_since_ms.is_none() {
                 self.sessions_cwd_dirty_since_ms = Some(now_ms);
             }
+            return true;
         }
+        false
     }
 
     /// Flushes debounced working-directory and title changes to `sessions.json` once `SESSIONS_CWD_SAVE_DEBOUNCE_MS` has elapsed.

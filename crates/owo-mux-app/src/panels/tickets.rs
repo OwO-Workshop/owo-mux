@@ -1313,10 +1313,12 @@ pub(crate) fn render_tickets_tab_content(
                 ));
             }
             if show_top_config_error && let Some(config_err) = &state.config_error {
-                banner_stack = banner_stack.child(render_error_banner(config_err, colors));
+                banner_stack =
+                    banner_stack.child(render_error_banner(config_err, false, colors, cx));
             }
             if show_top_status_error && let Some(status_err) = &state.status_error {
-                banner_stack = banner_stack.child(render_error_banner(status_err, colors));
+                banner_stack =
+                    banner_stack.child(render_error_banner(status_err, true, colors, cx));
             }
             content = content.child(banner_stack);
         } else {
@@ -1332,10 +1334,10 @@ pub(crate) fn render_tickets_tab_content(
                 ));
             }
             if show_top_config_error && let Some(config_err) = &state.config_error {
-                content = content.child(render_error_banner(config_err, colors));
+                content = content.child(render_error_banner(config_err, false, colors, cx));
             }
             if show_top_status_error && let Some(status_err) = &state.status_error {
-                content = content.child(render_error_banner(status_err, colors));
+                content = content.child(render_error_banner(status_err, true, colors, cx));
             }
         }
     }
@@ -1612,8 +1614,14 @@ pub(crate) fn render_tickets_tab_content(
         .child(content)
 }
 
-/// Renders a bordered error banner inside the Tickets Panel for config or `gh` sync errors.
-fn render_error_banner(message: &str, colors: ThemeColors) -> impl IntoElement {
+/// Renders a bordered error banner inside the Tickets Panel for config or `gh` sync errors,
+/// with an optional subtle `Retry` action for recoverable sync errors.
+fn render_error_banner(
+    message: &str,
+    show_retry: bool,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
     div()
         .w_full()
         .min_w_0()
@@ -1623,9 +1631,46 @@ fn render_error_banner(message: &str, colors: ThemeColors) -> impl IntoElement {
         .bg(rgb(colors.bg_surface))
         .border_1()
         .border_color(rgb(colors.status_error))
-        .text_xs()
-        .text_color(rgb(colors.status_error))
-        .child(message.to_string())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(rgb(colors.status_error))
+                .child(message.to_string()),
+        )
+        .when(show_retry, |banner| {
+            banner.child(
+                div()
+                    .id("tickets-error-banner-retry")
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .hover(|style| {
+                        style
+                            .bg(rgb(colors.bg_surface_hover))
+                            .text_color(rgb(colors.text_primary))
+                    })
+                    .text_size(px(10.5))
+                    .text_color(rgb(colors.text_secondary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, _window, cx| {
+                            cx.stop_propagation();
+                            shell.refresh_tickets(cx);
+                        }),
+                    )
+                    .child("Retry"),
+            )
+        })
 }
 
 /// Renders a dismissible inline status banner for coordinated active-session Dispatch notices (`RULE-027`).

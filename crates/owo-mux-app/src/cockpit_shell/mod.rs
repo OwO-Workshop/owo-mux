@@ -47,7 +47,8 @@ use owo_mux_core::{
     SessionStatus, SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem,
     SettingsStateSnapshot, SettingsTab, SidebarMenuTarget, SidebarMode, SmartCopyTarget,
     SpeakBridgeError, SpeakBridgePort, SpeakRefreshDecision, SpeakStoreFingerprint, SpeakTabMode,
-    StatusBarAuditPill, StatusBarInput, StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
+    StaleTicketsAutoRefreshInput, StatusBarAuditPill, StatusBarInput, StatusBarSettingsUpdate,
+    TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
     TerminalKeyInput, TerminalLinkSpan, TerminalMouseAction, TerminalMouseButton,
     TerminalMouseEvent, TerminalMouseSurface, TerminalScroll, TerminalSettings,
@@ -64,7 +65,8 @@ use owo_mux_core::{
     build_terminal_text_palette_items, build_ticket_dispatch_prompt,
     capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
     center_view_for_session, clamp_terminal_font_size_px, clear_dismissed_remote_pane,
-    current_epoch_ms, debug_hud_next_deadline_ms, decode_working_directory_path,
+    collect_unprobed_session_dirs, current_epoch_ms, debug_hud_next_deadline_ms,
+    decode_working_directory_path,
     default_ambient_state_path, default_assets_dir, default_owo_config_dir,
     default_session_history_path, default_sessions_state_path, default_settings_path,
     detect_owo_speak_installed, encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick,
@@ -72,7 +74,7 @@ use owo_mux_core::{
     expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
     find_matching_session_for_configured_app, format_dropped_paths, format_shell_path,
     group_tickets, is_generic_shell_title, is_safe_openable_url, is_ticket_sync_stale,
-    is_unsafe_paste,
+    is_tickets_drawer_visible, is_unsafe_paste,
     is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
     load_default_configured_mux_apps, load_default_mcp_policy, load_session_history,
     load_sessions_state, load_theme_preset_from_config_dir, match_configured_repo_for_dir,
@@ -100,7 +102,8 @@ use owo_mux_core::{
     serialize_send_toast_payload, serialize_session_history, serialize_sessions_state,
     serialize_settings_state_payload, serialize_terminal_themes_payload, serialize_tickets_payload,
     serialize_tickets_state_payload, session_id_to_json, should_auto_adopt_discovered_remote_pane,
-    should_auto_refresh_visible_tickets, should_probe_speak_bridge, speak_next_deadline_ms,
+    should_auto_refresh_stale_tickets, should_auto_refresh_visible_tickets,
+    should_probe_speak_bridge, speak_next_deadline_ms,
     tickets_next_deadline_ms, validate_font_family,
 };
 
@@ -1039,6 +1042,7 @@ impl CockpitShell {
         if self.runtime.is_active_artifact_viewport_scan_due(now_ms) {
             self.invalidate_pane_snapshot(TerminalPaneRole::Center, cx);
         }
+        let mut sessions_cwd_changed = false;
         match self.poll_and_adopt_remote_events(now_ms) {
             Ok(outcome) => {
                 if self.app_settings.debug_mode
@@ -1065,14 +1069,14 @@ impl CockpitShell {
                     inputs.chrome_dirty = true;
                 }
                 if outcome.needs_ui_repaint() {
-                    self.check_sessions_cwd_dirty(now_ms);
+                    sessions_cwd_changed = self.check_sessions_cwd_dirty(now_ms);
                 }
             }
             Err(err) => {
                 self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
                 self.set_last_error("pump_runtime_and_side_effects", err.to_string());
                 inputs.error_changed = true;
-                self.check_sessions_cwd_dirty(now_ms);
+                sessions_cwd_changed = self.check_sessions_cwd_dirty(now_ms);
             }
         }
 
@@ -1082,7 +1086,14 @@ impl CockpitShell {
             self.clipboard_writer.write(clipboard_text);
         }
 
-        if self.sync_active_session_repo_if_cwd_changed(cx) {
+        let active_repo_changed = self.sync_active_session_repo_if_cwd_changed(cx);
+        let unprobed_started = if active_repo_changed || inputs.chrome_dirty || sessions_cwd_changed
+        {
+            self.sync_unprobed_session_repos(cx)
+        } else {
+            false
+        };
+        if active_repo_changed || unprobed_started {
             inputs.repo_sync_changed = true;
         } else if inputs.chrome_dirty && self.status_bar_usage_poll_target_changed() {
             self.sync_status_bar_usage_poll_task(cx);
@@ -1418,13 +1429,15 @@ impl CockpitShell {
         self.tick_speak_live_refresh(now_ms, cx);
 
         let tickets_visible = self.is_tickets_visible();
+        let has_ticket_refresh_targets =
+            self.tickets.has_watched_repos() || !self.collect_discovery_targets().is_empty();
         if should_auto_refresh_visible_tickets(
             self.window_is_active,
             tickets_visible,
             &self.tickets.sync_phase,
             self.tickets.effective_last_synced_at_ms(),
             self.tickets.status_error.is_some(),
-            self.tickets.has_watched_repos(),
+            has_ticket_refresh_targets,
             now_ms,
         ) {
             self.refresh_tickets(cx);
