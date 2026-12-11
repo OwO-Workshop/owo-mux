@@ -3527,7 +3527,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
     );
     assert_eq!(
         initial.get("ambient_visible").and_then(JsonValue::as_bool),
-        Some(false)
+        Some(true)
     );
     assert_eq!(
         initial.get("ambient_preset").and_then(JsonValue::as_str),

@@ -536,7 +536,11 @@ mod tests {
     #[test]
     fn host_schedules_24fps_strictly_while_active_and_drops_to_zero_hz_when_idle() -> TestResult {
         let interval = u64::from(AMBIENT_FRAME_INTERVAL_MS);
-        let mut host = AmbientSliverHost::new(AmbientSliverState::default(), true);
+        assert!(AmbientSliverState::default().is_visible());
+        let mut host = AmbientSliverHost::new(
+            AmbientSliverState::new(false, AmbientPreset::default()),
+            true,
+        );
 
         assert!(!host.is_visible());
         assert!(!host.should_animate_now());
