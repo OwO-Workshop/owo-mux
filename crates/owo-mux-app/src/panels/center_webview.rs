@@ -44,11 +44,74 @@ use crate::panels::{
 /// Fixed logical height in pixels of the Row 2 Col 2 Active Session sub-bar (`40px`, mirrored across all 3 columns).
 pub(crate) const CENTER_STAGE_HEADER_HEIGHT_PX: f32 = crate::theme::ROW2_SUB_BAR_HEIGHT_PX;
 
+/// Resolved Row 2 Col 2 sub-bar title, subtitle, and WebView action visibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CenterSubBarSpec {
+    /// Primary label rendered after the `◆` glyph.
+    pub(crate) title: String,
+    /// Optional muted secondary label (local artifact path or navigated URL when a custom title is set).
+    pub(crate) subtitle: Option<String>,
+    /// URI or path shown inside the sim-mode / error placeholder card.
+    pub(crate) placeholder_subtitle: String,
+    /// Whether the right-side WebView action trio (`↗ ↻ ×`) renders (`false` for native PTY terminals).
+    pub(crate) show_webview_actions: bool,
+    /// Whether the `↗` (Pop Out) button renders alongside `↻` and `×`.
+    pub(crate) show_pop_out: bool,
+    /// Whether the active surface is a local HTML artifact tab.
+    pub(crate) is_artifact: bool,
+}
+
 /// Returns `true` when the Row 2 Col 2 sub-bar should render WebView actions (`↗ ↻ ×`).
 ///
 /// Native PTY terminals always return `false` (empty right action slot per `ui-grid-and-chrome.md` §3).
-pub(crate) const fn center_sub_bar_shows_webview_actions(view: &CenterStageView) -> bool {
-    !matches!(view, CenterStageView::Terminal)
+pub(crate) const fn center_sub_bar_shows_webview_actions(
+    view: &CenterStageView,
+    has_browser_url: bool,
+) -> bool {
+    !matches!(view, CenterStageView::Terminal) || has_browser_url
+}
+
+/// Resolves the Row 2 Col 2 sub-bar display metadata and action visibility for the active Center Stage state.
+pub(crate) fn resolve_center_sub_bar_spec(
+    view: &CenterStageView,
+    browser_url_title: Option<&(String, String)>,
+) -> CenterSubBarSpec {
+    if matches!(view, CenterStageView::Terminal)
+        && let Some((url, raw_title)) = browser_url_title
+    {
+        let trimmed_title = raw_title.trim();
+        let title = if trimmed_title.is_empty() {
+            url.clone()
+        } else {
+            trimmed_title.to_string()
+        };
+        let subtitle = (title != *url).then(|| url.clone());
+        return CenterSubBarSpec {
+            title,
+            subtitle,
+            placeholder_subtitle: url.clone(),
+            show_webview_actions: true,
+            show_pop_out: true,
+            is_artifact: false,
+        };
+    }
+
+    let placeholder_subtitle = match view {
+        CenterStageView::Terminal => String::new(),
+        CenterStageView::WebViewSession { target, .. } => target.uri(),
+        CenterStageView::BuiltInWebViewSession { surface, .. } => surface.uri(),
+        CenterStageView::Artifact { path, .. } => path.display().to_string(),
+    };
+    let is_artifact = view.artifact_path().is_some();
+    let show_webview_actions = center_sub_bar_shows_webview_actions(view, false);
+    CenterSubBarSpec {
+        title: view.title(),
+        subtitle: is_artifact.then(|| placeholder_subtitle.clone()),
+        placeholder_subtitle,
+        show_webview_actions,
+        show_pop_out: show_webview_actions,
+        is_artifact,
+    }
 }
 /// Maximum file size in bytes served by `owo-artifact://` from a validated local artifact directory (`16 MiB`).
 const MAX_LOCAL_ARTIFACT_ASSET_BYTES: usize = 16 * 1024 * 1024;
@@ -907,6 +970,11 @@ impl CenterStageWebViewHost {
             .or(self.active_uri.as_deref())
     }
 
+    /// Returns the active arbitrary Browser `(url, title)` pair when an `http(s)://` / `about:blank` page is loaded.
+    pub(crate) fn browser_url_title(&self) -> Option<&(String, String)> {
+        self.browser_url_title.as_ref()
+    }
+
     /// Returns the active arbitrary Browser title when an `http(s)://` / `about:blank` page is loaded.
     #[cfg(test)]
     pub(crate) fn active_browser_title(&self) -> Option<&str> {
@@ -1502,8 +1570,13 @@ impl CenterStageWebViewHost {
         was_active
     }
 
-    /// Closes the active artifact tab, returning to `Terminal` and releasing the WebView if no tabs remain.
+    /// Closes the active artifact tab or arbitrary Browser URL, returning to `Terminal` and releasing the WebView if no tabs remain.
     pub(crate) fn close_active_tab(&mut self) -> bool {
+        if self.browser_url_title.is_some() {
+            self.show_terminal();
+            self.teardown_webview_if_no_tabs_remain();
+            return true;
+        }
         if self.active_view.artifact_path().is_none() {
             return false;
         }
@@ -2011,29 +2084,26 @@ fn current_macos_cursor_style() -> Option<CursorStyle> {
     None
 }
 
-/// Renders the Center Stage `WKWebView` container: slim `30 px` header bar + native WebView viewport slot.
+/// Renders the Center Stage `WKWebView` container: `40 px` sub-bar + native WebView viewport slot.
 pub(crate) fn render_center_stage_webview_panel(
-    view: &CenterStageView,
-    error_message: Option<&str>,
+    host: &CenterStageWebViewHost,
     is_sharing_artifact: bool,
     sim_mode: bool,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
-    let title = view.title();
-    let placeholder_subtitle = match view {
-        CenterStageView::Terminal => String::new(),
-        CenterStageView::WebViewSession { target, .. } => target.uri(),
-        CenterStageView::BuiltInWebViewSession { surface, .. } => surface.uri(),
-        CenterStageView::Artifact { path, .. } => path.display().to_string(),
-    };
+    let view = host.active_view();
+    let spec = resolve_center_sub_bar_spec(view, host.browser_url_title());
+    let title = spec.title;
+    let placeholder_subtitle = spec.placeholder_subtitle;
     let artifact_browser_path = view.artifact_path().map(Path::to_path_buf);
-    let is_artifact = artifact_browser_path.is_some();
-    let header_subtitle = is_artifact.then(|| placeholder_subtitle.clone());
-    let error_banner = error_message.map(ToOwned::to_owned);
+    let is_artifact = spec.is_artifact;
+    let header_subtitle = spec.subtitle;
+    let error_banner = host.last_error().map(ToOwned::to_owned);
     let shell_entity = cx.entity().clone();
 
-    let show_webview_actions = center_sub_bar_shows_webview_actions(view);
+    let show_webview_actions = spec.show_webview_actions;
+    let show_pop_out = spec.show_pop_out;
     let status_dot_color = if error_banner.is_some() {
         colors.status_error
     } else {
@@ -2171,7 +2241,9 @@ pub(crate) fn render_center_stage_webview_panel(
                                     .child(share_label),
                             )
                         })
-                        .child(
+                    })
+                    .when(show_pop_out, |el| {
+                        el.child(
                             div()
                                 .id("center-stage-open-browser")
                                 .flex_shrink_0()
@@ -2200,9 +2272,9 @@ pub(crate) fn render_center_stage_webview_panel(
                                 .whitespace_nowrap()
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |shell, _, _window, cx| {
+                                    cx.listener(|shell, _, _window, cx| {
                                         cx.stop_propagation();
-                                        shell.open_center_artifact_in_external_browser(&path, cx);
+                                        shell.pop_out_active_center_stage_view(cx);
                                     }),
                                 )
                                 .child(render_pop_out_icon(colors.text_secondary, 13.0)),
@@ -2377,8 +2449,6 @@ pub(crate) fn render_center_stage_webview_panel(
         .min_w_0()
         .min_h_0()
         .bg(rgb(colors.bg_window))
-        .border_1()
-        .border_color(rgb(colors.border_accent))
         .flex()
         .flex_col()
         .child(header)
@@ -3010,27 +3080,96 @@ mod tests {
     }
 
     #[test]
-    fn webview_header_background_and_live_theme_sync_script_match_contract() {
+    fn webview_header_background_and_live_theme_sync_script_match_contract()
+    -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             CENTER_STAGE_HEADER_HEIGHT_PX,
             crate::theme::ROW2_SUB_BAR_HEIGHT_PX
         );
         assert_eq!(CENTER_STAGE_HEADER_HEIGHT_PX, 40.0);
         assert!(!super::center_sub_bar_shows_webview_actions(
-            &CenterStageView::Terminal
+            &CenterStageView::Terminal,
+            false,
+        ));
+        assert!(super::center_sub_bar_shows_webview_actions(
+            &CenterStageView::Terminal,
+            true,
         ));
         assert!(super::center_sub_bar_shows_webview_actions(
             &CenterStageView::BuiltInWebViewSession {
                 session_id: SessionId::new(1),
                 surface: MuxBuiltInSurface::SystemMonitor,
-            }
+            },
+            false,
         ));
         assert!(super::center_sub_bar_shows_webview_actions(
             &CenterStageView::Artifact {
                 path: PathBuf::from("/tmp/demo.html"),
                 title: "demo.html".into(),
-            }
+            },
+            false,
         ));
+
+        let term_spec = super::resolve_center_sub_bar_spec(&CenterStageView::Terminal, None);
+        assert_eq!(term_spec.title, "Terminal");
+        assert!(!term_spec.show_webview_actions);
+        assert!(!term_spec.show_pop_out);
+
+        let browser_named = super::resolve_center_sub_bar_spec(
+            &CenterStageView::Terminal,
+            Some(&("https://example.com/".into(), "Example Docs".into())),
+        );
+        assert_eq!(browser_named.title, "Example Docs");
+        assert_eq!(
+            browser_named.subtitle.as_deref(),
+            Some("https://example.com/")
+        );
+        assert!(browser_named.show_webview_actions);
+        assert!(browser_named.show_pop_out);
+        assert!(!browser_named.is_artifact);
+
+        let browser_url_only = super::resolve_center_sub_bar_spec(
+            &CenterStageView::Terminal,
+            Some(&("https://example.com/".into(), "https://example.com/".into())),
+        );
+        assert_eq!(browser_url_only.title, "https://example.com/");
+        assert_eq!(browser_url_only.subtitle, None);
+        assert!(browser_url_only.show_webview_actions);
+        assert!(browser_url_only.show_pop_out);
+
+        let builtin_spec = super::resolve_center_sub_bar_spec(
+            &CenterStageView::BuiltInWebViewSession {
+                session_id: SessionId::new(2),
+                surface: MuxBuiltInSurface::SystemMonitor,
+            },
+            None,
+        );
+        assert_eq!(builtin_spec.title, "System Monitor");
+        assert!(builtin_spec.show_webview_actions);
+        assert!(builtin_spec.show_pop_out);
+
+        let owo_ui_spec = super::resolve_center_sub_bar_spec(
+            &CenterStageView::WebViewSession {
+                session_id: SessionId::new(3),
+                target: OwOUiWebViewTarget::new(OwOUiSurface::Mux, Some("settings"))?,
+            },
+            None,
+        );
+        assert!(owo_ui_spec.show_webview_actions);
+        assert!(owo_ui_spec.show_pop_out);
+
+        let artifact_spec = super::resolve_center_sub_bar_spec(
+            &CenterStageView::Artifact {
+                path: PathBuf::from("/tmp/demo.html"),
+                title: "demo.html".into(),
+            },
+            None,
+        );
+        assert_eq!(artifact_spec.title, "demo.html");
+        assert_eq!(artifact_spec.subtitle.as_deref(), Some("/tmp/demo.html"));
+        assert!(artifact_spec.show_webview_actions);
+        assert!(artifact_spec.show_pop_out);
+        assert!(artifact_spec.is_artifact);
 
         let dark = ThemeColors::from_preset(owo_mux_core::ThemePreset::OwoBrass);
         assert_eq!(webview_background_rgba(dark), (0x10, 0x11, 0x13, 0xFF));
@@ -3050,6 +3189,7 @@ mod tests {
         assert_eq!(host.protocol_state.current_theme(), dark);
         host.set_theme(light);
         assert_eq!(host.protocol_state.current_theme(), light);
+        Ok(())
     }
 
     #[test]
@@ -3131,8 +3271,9 @@ mod tests {
             fwd.get("url").and_then(JsonValue::as_str),
             Some("https://example.com/")
         );
-        assert!(host.show_terminal());
+        assert!(host.close_active_tab());
         assert!(host.is_terminal());
+        assert!(!host.close_active_tab());
         Ok(())
     }
 }
