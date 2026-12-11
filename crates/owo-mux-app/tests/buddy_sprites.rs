@@ -257,31 +257,29 @@ fn markers_strip_and_all_16_svg_masters_match_owo_spec_manifest_v2_1() -> TestRe
         let svg_path = spec_buddies_dir.join(&expected_svg_rel);
         let svg = fs::read_to_string(&svg_path)?;
         assert!(
-            svg.contains("viewBox=\"0 0 16 16\""),
-            "{} must declare viewBox=\"0 0 16 16\"",
+            svg.contains("viewBox=\"0 0 44 44\""),
+            "{} must declare viewBox=\"0 0 44 44\"",
+            svg_path.display()
+        );
+        let expected_group = format!("id=\"buddy/{}\"", buddy.slug());
+        assert!(
+            svg.contains(&expected_group),
+            "{} must contain canonical Figma group {expected_group}",
             svg_path.display()
         );
         assert!(
-            svg.contains("shape-rendering=\"crispEdges\""),
-            "{} must declare shape-rendering=\"crispEdges\"",
+            svg.contains("fill=\"url(#paint"),
+            "{} must use anodized linear-gradient body fills",
             svg_path.display()
         );
-
-        let mut fills = HashSet::new();
-        let mut cursor = svg.as_str();
-        while let Some(pos) = cursor.find("fill=\"") {
-            let rest = &cursor[pos + 6..];
-            let Some(end) = rest.find('"') else {
-                break;
-            };
-            fills.insert(rest[..end].to_ascii_uppercase());
-            cursor = &rest[end + 1..];
-        }
-        let expected_fills = HashSet::from([expected_sig_hex, "#FFFFFF".to_string()]);
-        assert_eq!(
-            fills,
-            expected_fills,
-            "{} must use strictly 2 fill colors",
+        assert!(
+            svg.contains("fill=\"white\"") && svg.contains("opacity=\"0.22\""),
+            "{} must include warm-white eyes and 0.22 specular highlight",
+            svg_path.display()
+        );
+        assert!(
+            !svg.contains("shape-rendering=\"crispEdges\""),
+            "{} must be a smooth Figma Page 17.2 vector SVG, not 16x16 crispEdges pixel art",
             svg_path.display()
         );
     }

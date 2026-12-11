@@ -4,9 +4,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, FontWeight, ImageSource,
-    MouseButton, PathBuilder, SharedString, Window, canvas, div, img, point, prelude::*,
-    pulsating_between, px, relative, rgb, rgba,
+    Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, FontWeight, MouseButton,
+    PathBuilder, SharedString, Window, canvas, div, point, prelude::*, pulsating_between, px,
+    relative, rgb, rgba,
 };
 use owo_mux_core::{
     CockpitController, ContextUsageLevel, EcosystemStatusBadge, HostId, HostKind, PanelSlot,
@@ -17,7 +17,8 @@ use owo_mux_core::{
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
 use crate::cockpit_shell::{CloseHoldTarget, CockpitShell};
 use crate::panels::buddies_sliver::{
-    render_condensed_sidebar_footer_controls, resolve_buddy_sprite_source,
+    ResolvedBuddyVisual, render_buddy_visual, render_condensed_sidebar_footer_controls,
+    resolve_buddy_visual,
 };
 use crate::panels::{
     BuddiesSliverState, STATUS_BAR_HEIGHT_PX, context_usage_color, simple_tooltip_builder,
@@ -984,15 +985,12 @@ fn render_close_hold_radial_ring(fill_fraction: f32, stroke_color: u32) -> AnyEl
 /// Renders the lifted `1.5 px` brass-bordered ghost card tracking the pointer during Sidebar drag-to-reorder (`#678`).
 fn render_drag_ghost_card(
     label: SharedString,
-    sprite_source: Option<ImageSource>,
+    buddy_visual: Option<ResolvedBuddyVisual>,
     top_y_px: f32,
     colors: ThemeColors,
 ) -> AnyElement {
-    let leading: AnyElement = match sprite_source {
-        Some(source) => img(source)
-            .size(px(BUDDY_SPRITE_LOGICAL_PX))
-            .flex_shrink_0()
-            .into_any_element(),
+    let leading: AnyElement = match buddy_visual {
+        Some(visual) => render_buddy_visual(&visual, BUDDY_SPRITE_LOGICAL_PX, colors),
         None => div()
             .flex_shrink_0()
             .text_size(px(FOLDER_CHEVRON_FONT_PX))
@@ -1896,15 +1894,13 @@ fn render_inline_buddy_sprite(
     session_id: SessionId,
     status: SessionStatus,
     indicator: SessionIndicator,
-    sprite_source: Option<ImageSource>,
+    buddy_visual: Option<ResolvedBuddyVisual>,
     row_bg_hex: u32,
     now_ms: u64,
     colors: ThemeColors,
 ) -> AnyElement {
-    let sprite_element = match sprite_source {
-        Some(source) => img(source)
-            .size(px(BUDDY_SPRITE_LOGICAL_PX))
-            .into_any_element(),
+    let sprite_element = match buddy_visual {
+        Some(visual) => render_buddy_visual(&visual, BUDDY_SPRITE_LOGICAL_PX, colors),
         None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
     };
 
@@ -2545,12 +2541,12 @@ fn render_condensed_sidebar_panel(
         let tile_content: AnyElement =
             match resolve_sidebar_avatar_content(matching_buddy.is_some(), &session.title) {
                 SidebarAvatarContent::VectorBuddy => {
-                    let sprite_source = matching_buddy
-                        .and_then(|buddy| resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites));
-                    let sprite_element = match sprite_source {
-                        Some(source) => img(source)
-                            .size(px(BUDDY_SPRITE_LOGICAL_PX))
-                            .into_any_element(),
+                    let buddy_visual = matching_buddy
+                        .and_then(|buddy| resolve_buddy_visual(buddy, &mut buddies_state.sprites));
+                    let sprite_element = match buddy_visual {
+                        Some(visual) => {
+                            render_buddy_visual(&visual, BUDDY_SPRITE_LOGICAL_PX, colors)
+                        }
                         None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
                     };
                     div()
@@ -3334,13 +3330,13 @@ pub(crate) fn render_sidebar_panel(
         let leading_indicator =
             match resolve_sidebar_avatar_content(matching_buddy.is_some(), &session.title) {
                 SidebarAvatarContent::VectorBuddy => {
-                    let sprite_source = matching_buddy
-                        .and_then(|buddy| resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites));
+                    let buddy_visual = matching_buddy
+                        .and_then(|buddy| resolve_buddy_visual(buddy, &mut buddies_state.sprites));
                     render_inline_buddy_sprite(
                         session_id,
                         session.status,
                         session.indicator,
-                        sprite_source,
+                        buddy_visual,
                         row_bg_hex,
                         now_ms,
                         colors,
@@ -4233,13 +4229,13 @@ pub(crate) fn render_sidebar_panel(
         match &drag.source {
             SidebarDragSource::Session(session_id) => {
                 let session = controller.session(*session_id)?;
-                let sprite_source = projected_buddies
+                let buddy_visual = projected_buddies
                     .iter()
                     .find(|buddy| buddy.session_id == *session_id)
-                    .and_then(|buddy| resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites));
+                    .and_then(|buddy| resolve_buddy_visual(buddy, &mut buddies_state.sprites));
                 Some(render_drag_ghost_card(
                     SharedString::from(session.title.clone()),
-                    sprite_source,
+                    buddy_visual,
                     top_y_px,
                     colors,
                 ))

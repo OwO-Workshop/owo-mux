@@ -1,11 +1,12 @@
-use gpui::{Context, FontWeight, ImageSource, MouseButton, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, FontWeight, ImageSource, MouseButton, div, img, prelude::*, px, rgb};
 use owo_mux_core::{
     BuddyIconId, BuddyPose, BuddyStateController, BuddyViewState, CockpitController, PanelSlot,
-    ThemeColors,
+    StandardBuddy, ThemeColors,
 };
 
 use crate::buddy_sprites::BuddySpriteAtlas;
 use crate::cockpit_shell::CockpitShell;
+use crate::panels::buddy_vector::render_vector_buddy;
 use crate::panels::sidebar::{CMD_B_HIDDEN_DRAWER_TOOLTIP, resolve_cmd_b_breathing_colors};
 use crate::panels::simple_tooltip_builder;
 use crate::theme;
@@ -109,6 +110,81 @@ impl BuddiesSliverState {
     }
 }
 
+/// Resolved Buddy avatar visual ready to paint natively in GPUI (`#736`).
+#[derive(Clone)]
+pub(crate) enum ResolvedBuddyVisual {
+    /// Canonical Figma Page 17.2 Row C Vector Buddy painted directly via GPUI `canvas` + `PathBuilder`.
+    Vector {
+        buddy: StandardBuddy,
+        pose: BuddyPose,
+        frame_index: usize,
+    },
+    /// Raster BGRA8 `ImageSource::Render` used for Agent (Auto) icons and custom PNG sprites.
+    Sprite(ImageSource),
+}
+
+/// Renders a `ResolvedBuddyVisual` at `size_px` harmonized to `colors`.
+pub(crate) fn render_buddy_visual(
+    visual: &ResolvedBuddyVisual,
+    size_px: f32,
+    colors: ThemeColors,
+) -> AnyElement {
+    match visual {
+        ResolvedBuddyVisual::Vector {
+            buddy,
+            pose,
+            frame_index,
+        } => render_vector_buddy(*buddy, *pose, *frame_index, size_px, colors),
+        ResolvedBuddyVisual::Sprite(source) => img(source.clone())
+            .flex_shrink_0()
+            .size(px(size_px))
+            .into_any_element(),
+    }
+}
+
+/// Resolves a registered `BuddyIconId` into either a native GPUI Vector Buddy or a cached BGRA8 sprite.
+pub(crate) fn resolve_icon_visual(
+    icon: BuddyIconId,
+    pose: BuddyPose,
+    frame_index: usize,
+    sprite_atlas: &mut BuddySpriteAtlas,
+) -> Option<ResolvedBuddyVisual> {
+    match icon {
+        BuddyIconId::OwOStandard(buddy) => Some(ResolvedBuddyVisual::Vector {
+            buddy,
+            pose,
+            frame_index,
+        }),
+        BuddyIconId::Agent(_) => {
+            resolve_icon_sprite_source(icon, pose, frame_index, sprite_atlas)
+                .map(ResolvedBuddyVisual::Sprite)
+        }
+    }
+}
+
+/// Resolves a Session's built-in Vector Buddy, Agent icon, or custom PNG sprite into a `ResolvedBuddyVisual`.
+pub(super) fn resolve_buddy_visual(
+    buddy: &BuddyViewState,
+    sprite_atlas: &mut BuddySpriteAtlas,
+) -> Option<ResolvedBuddyVisual> {
+    if let Some(custom_grid) = buddy.custom_sprite.as_ref() {
+        match sprite_atlas.custom_image(custom_grid) {
+            Ok(render_image) => {
+                return Some(ResolvedBuddyVisual::Sprite(ImageSource::Render(
+                    render_image,
+                )));
+            }
+            Err(err) => {
+                eprintln!(
+                    "owo-mux failed to build custom buddy sprite for {}: {err}",
+                    buddy.session_id
+                );
+            }
+        }
+    }
+    resolve_icon_visual(buddy.icon, buddy.pose, buddy.frame_index, sprite_atlas)
+}
+
 /// Resolves and pre-warms any registered pack's BGRA8 `RenderImage` frame into a synchronous GPUI `ImageSource::Render` (`RULE-027`).
 pub(crate) fn resolve_icon_sprite_source(
     icon: BuddyIconId,
@@ -133,25 +209,6 @@ pub(crate) fn resolve_icon_sprite_source(
             None
         }
     }
-}
-
-/// Resolves the synchronous BGRA8 GPUI `ImageSource::Render` for a Session's built-in or custom Buddy sprite.
-pub(super) fn resolve_buddy_sprite_source(
-    buddy: &BuddyViewState,
-    sprite_atlas: &mut BuddySpriteAtlas,
-) -> Option<ImageSource> {
-    if let Some(custom_grid) = buddy.custom_sprite.as_ref() {
-        match sprite_atlas.custom_image(custom_grid) {
-            Ok(render_image) => return Some(ImageSource::Render(render_image)),
-            Err(err) => {
-                eprintln!(
-                    "owo-mux failed to build custom buddy sprite for {}: {err}",
-                    buddy.session_id
-                );
-            }
-        }
-    }
-    resolve_icon_sprite_source(buddy.icon, buddy.pose, buddy.frame_index, sprite_atlas)
 }
 
 /// Action triggered by clicking one of the Condensed Left Sessions Sidebar footer icon buttons (`RULE-027`).
