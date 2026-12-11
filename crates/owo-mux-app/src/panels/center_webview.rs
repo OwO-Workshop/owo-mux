@@ -37,8 +37,9 @@ use wry::{Rect, WebView, WebViewBuilder};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::{
-    render_close_icon, render_link_icon, render_pop_out_icon, render_refresh_icon,
-    simple_tooltip_builder,
+    render_close_icon, render_document_page_vector_icon, render_link_icon, render_pop_out_icon,
+    render_refresh_icon, render_session_app_icon, render_session_browser_icon,
+    render_session_terminal_icon, simple_tooltip_builder,
 };
 
 /// Fixed logical height in pixels of the Row 2 Col 2 Active Session sub-bar (`40px`, mirrored across all 3 columns).
@@ -60,10 +61,21 @@ fn webview_bounds_to_rect(bounds: WebViewBounds) -> Rect {
     }
 }
 
+/// Canonical Figma Page 17.2 session-type icon rendered at the start of the Row 2 Col 2 sub-bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CenterSubBarIcon {
+    Terminal,
+    Browser,
+    App,
+    Artifact,
+}
+
 /// Resolved Row 2 Col 2 sub-bar title, subtitle, and WebView action visibility.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CenterSubBarSpec {
-    /// Primary label rendered after the `◆` glyph.
+    /// Session-type icon rendered before `title`.
+    pub(crate) icon: CenterSubBarIcon,
+    /// Primary label rendered after the session-type icon.
     pub(crate) title: String,
     /// Optional muted secondary label (local artifact path or navigated URL when a custom title is set).
     pub(crate) subtitle: Option<String>,
@@ -103,6 +115,7 @@ pub(crate) fn resolve_center_sub_bar_spec(
         };
         let subtitle = (title != *url).then(|| url.clone());
         return CenterSubBarSpec {
+            icon: CenterSubBarIcon::Browser,
             title,
             subtitle,
             placeholder_subtitle: url.clone(),
@@ -112,15 +125,20 @@ pub(crate) fn resolve_center_sub_bar_spec(
         };
     }
 
-    let placeholder_subtitle = match view {
-        CenterStageView::Terminal => String::new(),
-        CenterStageView::WebViewSession { target, .. } => target.uri(),
-        CenterStageView::BuiltInWebViewSession { surface, .. } => surface.uri(),
-        CenterStageView::Artifact { path, .. } => path.display().to_string(),
+    let (icon, placeholder_subtitle) = match view {
+        CenterStageView::Terminal => (CenterSubBarIcon::Terminal, String::new()),
+        CenterStageView::WebViewSession { target, .. } => (CenterSubBarIcon::App, target.uri()),
+        CenterStageView::BuiltInWebViewSession { surface, .. } => {
+            (CenterSubBarIcon::App, surface.uri())
+        }
+        CenterStageView::Artifact { path, .. } => {
+            (CenterSubBarIcon::Artifact, path.display().to_string())
+        }
     };
     let is_artifact = view.artifact_path().is_some();
     let show_webview_actions = center_sub_bar_shows_webview_actions(view, false);
     CenterSubBarSpec {
+        icon,
         title: view.title(),
         subtitle: is_artifact.then(|| placeholder_subtitle.clone()),
         placeholder_subtitle,
@@ -2193,14 +2211,18 @@ pub(crate) fn render_center_stage_webview_panel(
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(colors.accent_primary))
-                        .child("\u{25C6}"),
-                )
+                .child(match spec.icon {
+                    CenterSubBarIcon::Terminal => {
+                        render_session_terminal_icon(colors.accent_primary, 14.0)
+                    }
+                    CenterSubBarIcon::Browser => {
+                        render_session_browser_icon(colors.accent_primary, 14.0)
+                    }
+                    CenterSubBarIcon::App => render_session_app_icon(colors.accent_primary, 14.0),
+                    CenterSubBarIcon::Artifact => {
+                        render_document_page_vector_icon(colors.accent_primary, 14.0)
+                    }
+                })
                 .child(
                     div()
                         .flex_shrink_0()
@@ -3174,6 +3196,7 @@ mod tests {
         ));
 
         let term_spec = super::resolve_center_sub_bar_spec(&CenterStageView::Terminal, None);
+        assert_eq!(term_spec.icon, super::CenterSubBarIcon::Terminal);
         assert_eq!(term_spec.title, "Terminal");
         assert!(!term_spec.show_webview_actions);
         assert!(!term_spec.show_pop_out);
@@ -3182,6 +3205,7 @@ mod tests {
             &CenterStageView::Terminal,
             Some(&("https://example.com/".into(), "Example Docs".into())),
         );
+        assert_eq!(browser_named.icon, super::CenterSubBarIcon::Browser);
         assert_eq!(browser_named.title, "Example Docs");
         assert_eq!(
             browser_named.subtitle.as_deref(),
@@ -3195,6 +3219,7 @@ mod tests {
             &CenterStageView::Terminal,
             Some(&("https://example.com/".into(), "https://example.com/".into())),
         );
+        assert_eq!(browser_url_only.icon, super::CenterSubBarIcon::Browser);
         assert_eq!(browser_url_only.title, "https://example.com/");
         assert_eq!(browser_url_only.subtitle, None);
         assert!(browser_url_only.show_webview_actions);
@@ -3207,6 +3232,7 @@ mod tests {
             },
             None,
         );
+        assert_eq!(builtin_spec.icon, super::CenterSubBarIcon::App);
         assert_eq!(builtin_spec.title, "System Monitor");
         assert!(builtin_spec.show_webview_actions);
         assert!(builtin_spec.show_pop_out);
@@ -3218,6 +3244,7 @@ mod tests {
             },
             None,
         );
+        assert_eq!(owo_ui_spec.icon, super::CenterSubBarIcon::App);
         assert!(owo_ui_spec.show_webview_actions);
         assert!(owo_ui_spec.show_pop_out);
 
@@ -3228,6 +3255,7 @@ mod tests {
             },
             None,
         );
+        assert_eq!(artifact_spec.icon, super::CenterSubBarIcon::Artifact);
         assert_eq!(artifact_spec.title, "demo.html");
         assert_eq!(artifact_spec.subtitle.as_deref(), Some("/tmp/demo.html"));
         assert!(artifact_spec.show_webview_actions);

@@ -88,7 +88,8 @@ pub(crate) use transcripts::{
 pub(crate) use vector_icons::{
     render_close_icon, render_document_page_vector_icon, render_helper_terminal_sparkle_icon,
     render_link_icon, render_microphone_icon, render_pop_out_icon, render_refresh_icon,
-    render_ticket_stub_icon,
+    render_session_app_icon, render_session_browser_icon, render_session_remote_icon,
+    render_session_terminal_icon, render_sessions_icon, render_ticket_stub_icon,
 };
 
 /// Fixed height in logical pixels of each icon-only Context Drawer plugin tile (`30px` in Row 1 Col 3 4-up grid).

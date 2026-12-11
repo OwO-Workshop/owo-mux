@@ -21,7 +21,7 @@ use crate::panels::buddies_sliver::{
 };
 use crate::panels::{
     BuddiesSliverState, STATUS_BAR_HEIGHT_PX, context_usage_color, render_close_icon,
-    simple_tooltip_builder, status_color,
+    render_sessions_icon, simple_tooltip_builder, status_color,
 };
 use crate::sidebar_rename::{InlineSidebarRename, SidebarRenameTarget};
 use crate::theme::{self, session_status_label};
@@ -3150,14 +3150,7 @@ pub(crate) fn render_sidebar_panel(
                 .gap_1p5()
                 .min_w_0()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(colors.accent_primary))
-                        .child("\u{25C8}"),
-                )
+                .child(render_sessions_icon(colors.accent_primary, 14.0))
                 .child(
                     div()
                         .text_xs()
