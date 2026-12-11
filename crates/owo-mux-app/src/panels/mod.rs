@@ -107,6 +107,10 @@ const CONTEXT_TILE_HEIGHT_PX: f32 = 30.0;
 const CONTEXT_TILE_ICON_SIZE_PX: f32 = 15.0;
 /// Font size in logical pixels for micro-labels such as the WASM plugin revision badge.
 const CONTEXT_MICRO_LABEL_FONT_PX: f32 = 10.5;
+/// Alpha byte (`0.14 * 255`) for the active listening Dictation tile soft `--status-running` background tint.
+const DICTATION_LISTENING_SOFT_ALPHA: u8 = 0x24;
+/// Alpha byte (`0.44 * 255`) for the active listening Dictation tile and body card `--status-running` border tint.
+const DICTATION_LISTENING_BORDER_ALPHA: u8 = 0x70;
 /// Canonical OwO Mux product icon embedded from `.owo-spec/assets/product-icons/png/owo-mux.png`
 /// (1024×1024 Retina rasterization of `.owo-spec/assets/product-icons/svg/owo-mux.svg`).
 /// shortcut: GPUI 0.2.2 `ImageFormat::Svg` skips RGBA→BGRA swizzle on macOS Metal (`platform.rs:1779`),
@@ -448,6 +452,7 @@ pub(crate) fn render_right_drawer(
     let artifacts_loading = props.artifact_list.loading_status.is_some();
     let transcripts_loading = props.transcripts.loading;
     let dictation_connected = props.transcripts.status.is_some();
+    let dictation_listening = props.transcripts.listening;
     let dictation_has_error = props.transcripts.security_error.is_some();
     let dictation_installed = props.addons.is_installed(OwOAddonId::Speak);
     let helper_session = controller
@@ -513,7 +518,12 @@ pub(crate) fn render_right_drawer(
             let slot_count = range.len();
             for slot_index in range {
                 if let Some(tile) = tiles.get(slot_index) {
-                    row = row.child(render_context_plugin_tile(tile, colors, cx));
+                    row = row.child(render_context_plugin_tile(
+                        tile,
+                        dictation_listening,
+                        colors,
+                        cx,
+                    ));
                 }
             }
             for _ in slot_count..cols {
@@ -639,8 +649,10 @@ pub(crate) fn render_right_drawer(
                         .min_w_0()
                         .rounded(px(theme::INSET_CARD_RADIUS_PX))
                         .border_1()
-                        .border_color(gpui::rgba(right_column_card_border_rgba(
+                        .border_color(gpui::rgba(right_drawer_body_card_border_rgba(
                             is_coupled_browser,
+                            &props.active_plugin,
+                            dictation_listening,
                             colors,
                         )))
                         .bg(rgb(colors.bg_panel))
@@ -850,23 +862,127 @@ fn render_context_plugin_icon(kind: ContextTileIconKind, color: u32) -> gpui::An
     }
 }
 
+/// Resolves the Row 2 Col 3 body-card border RGBA (`0xRRGGBBAA`):
+/// Brass (`--accent-border`) when coupled to a Browser session, Purple (`--purple-border`)
+/// strictly for `ContextPluginId::Helper`, subtle `--status-running` tint for active listening
+/// `ContextPluginId::Dictation`, and neutral `--border-subtle` for Tickets, Artifacts, idle
+/// Dictation, and WASM plugins.
+const fn right_drawer_body_card_border_rgba(
+    is_coupled_browser: bool,
+    active_plugin: &ContextPluginId,
+    dictation_listening: bool,
+    colors: ThemeColors,
+) -> u32 {
+    if is_coupled_browser {
+        right_column_card_border_rgba(true, colors)
+    } else {
+        match active_plugin {
+            ContextPluginId::Helper => right_column_card_border_rgba(false, colors),
+            ContextPluginId::Dictation if dictation_listening => {
+                theme::rgba_with_alpha(colors.status_running, DICTATION_LISTENING_BORDER_ALPHA)
+            }
+            ContextPluginId::Tickets
+            | ContextPluginId::Artifacts
+            | ContextPluginId::Dictation
+            | ContextPluginId::Wasm(_) => theme::rgba_with_alpha(colors.border_subtle, 0xFF),
+        }
+    }
+}
+
+/// Resolved role-scoped colors for one Row 1 Col 3 Context Drawer plugin tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContextPluginTileStyle {
+    /// Tile background RGBA (`0xRRGGBBAA`).
+    bg_rgba: u32,
+    /// Tile border RGBA (`0xRRGGBBAA`).
+    border_rgba: u32,
+    /// Tile hover border RGB (`0xRRGGBB`).
+    hover_border_rgb: u32,
+    /// Vector icon RGB (`0xRRGGBB`).
+    icon_color: u32,
+    /// Optional numeric badge RGB (`0xRRGGBB`).
+    count_color: u32,
+}
+
+/// Resolves role-scoped colors for a Row 1 Col 3 Context Drawer plugin tile.
+///
+/// Purple (`--purple-soft` / `--purple-border`) is strictly scoped to `ContextPluginId::Helper`.
+/// Active Dictation uses a subtle `--status-running` tint while listening; Tickets, Artifacts,
+/// idle Dictation, and WASM plugins use neutral `bg_surface_active` + `--border-subtle`.
+fn resolve_context_plugin_tile_style(
+    plugin_id: &ContextPluginId,
+    selected: bool,
+    dictation_listening: bool,
+    colors: ThemeColors,
+) -> ContextPluginTileStyle {
+    let hover_border_rgb = match plugin_id {
+        ContextPluginId::Helper => colors.helper_accent,
+        ContextPluginId::Dictation if dictation_listening => colors.status_running,
+        ContextPluginId::Tickets
+        | ContextPluginId::Artifacts
+        | ContextPluginId::Dictation
+        | ContextPluginId::Wasm(_) => colors.border_subtle,
+    };
+
+    if !selected {
+        let (icon_color, count_color) = context_plugin_tile_colors(false, colors);
+        return ContextPluginTileStyle {
+            bg_rgba: theme::rgba_with_alpha(colors.bg_surface, 0xFF),
+            border_rgba: theme::rgba_with_alpha(colors.border_subtle, 0xFF),
+            hover_border_rgb,
+            icon_color,
+            count_color,
+        };
+    }
+
+    match plugin_id {
+        ContextPluginId::Helper => ContextPluginTileStyle {
+            bg_rgba: theme::helper_soft_rgba(colors),
+            border_rgba: theme::helper_card_border_rgba(colors),
+            hover_border_rgb,
+            icon_color: colors.helper_text,
+            count_color: colors.helper_text,
+        },
+        ContextPluginId::Dictation if dictation_listening => ContextPluginTileStyle {
+            bg_rgba: theme::rgba_with_alpha(colors.status_running, DICTATION_LISTENING_SOFT_ALPHA),
+            border_rgba: theme::rgba_with_alpha(
+                colors.status_running,
+                DICTATION_LISTENING_BORDER_ALPHA,
+            ),
+            hover_border_rgb,
+            icon_color: colors.status_running,
+            count_color: colors.text_primary,
+        },
+        ContextPluginId::Tickets
+        | ContextPluginId::Artifacts
+        | ContextPluginId::Dictation
+        | ContextPluginId::Wasm(_) => {
+            let (icon_color, count_color) = context_plugin_tile_colors(true, colors);
+            ContextPluginTileStyle {
+                bg_rgba: theme::rgba_with_alpha(colors.bg_surface_active, 0xFF),
+                border_rgba: theme::rgba_with_alpha(colors.border_subtle, 0xFF),
+                hover_border_rgb,
+                icon_color,
+                count_color,
+            }
+        }
+    }
+}
+
 /// Renders one uniform icon-first plugin tile button with hover tooltip inside the pinned Context Drawer grid.
 fn render_context_plugin_tile(
     tile: &ContextPluginTile,
+    dictation_listening: bool,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let element_id = context_plugin_tile_element_id(&tile.id);
     let plugin_id = tile.id.clone();
-    let selected = tile.selected;
+    let tile_style =
+        resolve_context_plugin_tile_style(&tile.id, tile.selected, dictation_listening, colors);
     let dot_color = tile
         .status_dot
         .map(|dot| plugin_status_dot_color(dot, colors));
-    let (icon_color, count_color) = if selected {
-        (colors.helper_text, colors.helper_text)
-    } else {
-        context_plugin_tile_colors(false, colors)
-    };
 
     div()
         .id(element_id)
@@ -882,20 +998,12 @@ fn render_context_plugin_tile(
         .items_center()
         .justify_center()
         .gap_1p5()
-        .bg(if selected {
-            gpui::rgba(theme::helper_soft_rgba(colors))
-        } else {
-            rgb(colors.bg_surface)
-        })
-        .border_color(if selected {
-            gpui::rgba(theme::helper_card_border_rgba(colors))
-        } else {
-            rgb(colors.border_subtle)
-        })
-        .hover(|style| {
+        .bg(gpui::rgba(tile_style.bg_rgba))
+        .border_color(gpui::rgba(tile_style.border_rgba))
+        .hover(move |style| {
             style
                 .bg(rgb(colors.bg_surface_hover))
-                .border_color(rgb(colors.helper_accent))
+                .border_color(rgb(tile_style.hover_border_rgb))
         })
         .tooltip(simple_tooltip_builder(tile.tooltip.clone(), colors))
         .on_mouse_down(
@@ -916,7 +1024,7 @@ fn render_context_plugin_tile(
         })
         .child(render_context_plugin_icon(
             context_tile_icon_kind(&tile.id),
-            icon_color,
+            tile_style.icon_color,
         ))
         .when_some(tile.count, |el, count| {
             el.child(
@@ -924,7 +1032,7 @@ fn render_context_plugin_tile(
                     .flex_shrink_0()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(count_color))
+                    .text_color(rgb(tile_style.count_color))
                     .child(format!("{count}")),
             )
         })
@@ -1168,9 +1276,11 @@ mod tests {
 
     use super::{
         CONTEXT_TILE_HEIGHT_PX, CONTEXT_TILE_ICON_SIZE_PX, ContextTileIconKind,
-        PRODUCT_LOGO_SIZE_PX, RightDrawerFooterInputs, SimpleTooltip, cached_product_logo_image,
+        DICTATION_LISTENING_BORDER_ALPHA, DICTATION_LISTENING_SOFT_ALPHA, PRODUCT_LOGO_SIZE_PX,
+        RightDrawerFooterInputs, SimpleTooltip, cached_product_logo_image,
         context_plugin_tile_colors, context_plugin_tile_element_id, context_tile_icon_kind,
-        resolve_right_drawer_footer_labels, vector_icons,
+        resolve_context_plugin_tile_style, resolve_right_drawer_footer_labels,
+        right_drawer_body_card_border_rgba, vector_icons,
     };
 
     #[test]
@@ -1526,5 +1636,71 @@ mod tests {
         assert!(helper_prod.contains("render_empty_state_panel("));
         assert!(helper_prod.contains("\"Launch Helper\""));
         Ok(())
+    }
+
+    #[test]
+    fn right_drawer_purple_role_tint_is_scoped_strictly_to_helper() {
+        for preset in ThemePreset::ALL {
+            let colors = ThemeColors::from_preset(preset);
+            let purple_soft = theme::helper_soft_rgba(colors);
+            let purple_border = theme::helper_card_border_rgba(colors);
+            let neutral_surface_active = theme::rgba_with_alpha(colors.bg_surface_active, 0xFF);
+            let neutral_border = theme::rgba_with_alpha(colors.border_subtle, 0xFF);
+            let listening_soft =
+                theme::rgba_with_alpha(colors.status_running, DICTATION_LISTENING_SOFT_ALPHA);
+            let listening_border =
+                theme::rgba_with_alpha(colors.status_running, DICTATION_LISTENING_BORDER_ALPHA);
+
+            let helper_tile =
+                resolve_context_plugin_tile_style(&ContextPluginId::Helper, true, false, colors);
+            assert_eq!(helper_tile.bg_rgba, purple_soft);
+            assert_eq!(helper_tile.border_rgba, purple_border);
+            assert_eq!(helper_tile.icon_color, colors.helper_text);
+            assert_eq!(helper_tile.count_color, colors.helper_text);
+            assert_eq!(helper_tile.hover_border_rgb, colors.helper_accent);
+            assert_eq!(
+                right_drawer_body_card_border_rgba(false, &ContextPluginId::Helper, false, colors),
+                purple_border
+            );
+
+            for plugin in [
+                ContextPluginId::Tickets,
+                ContextPluginId::Artifacts,
+                ContextPluginId::Dictation,
+                ContextPluginId::Wasm("perf-hud".into()),
+            ] {
+                let active_tile = resolve_context_plugin_tile_style(&plugin, true, false, colors);
+                assert_eq!(active_tile.bg_rgba, neutral_surface_active);
+                assert_eq!(active_tile.border_rgba, neutral_border);
+                assert_eq!(active_tile.hover_border_rgb, colors.border_subtle);
+                assert_ne!(active_tile.bg_rgba, purple_soft);
+                assert_ne!(active_tile.border_rgba, purple_border);
+                assert_eq!(
+                    right_drawer_body_card_border_rgba(false, &plugin, false, colors),
+                    neutral_border
+                );
+            }
+
+            let listening_tile =
+                resolve_context_plugin_tile_style(&ContextPluginId::Dictation, true, true, colors);
+            assert_eq!(listening_tile.bg_rgba, listening_soft);
+            assert_eq!(listening_tile.border_rgba, listening_border);
+            assert_eq!(listening_tile.icon_color, colors.status_running);
+            assert_eq!(listening_tile.hover_border_rgb, colors.status_running);
+            assert_eq!(
+                right_drawer_body_card_border_rgba(
+                    false,
+                    &ContextPluginId::Dictation,
+                    true,
+                    colors
+                ),
+                listening_border
+            );
+
+            assert_eq!(
+                right_drawer_body_card_border_rgba(true, &ContextPluginId::Tickets, false, colors),
+                theme::accent_card_border_rgba(colors)
+            );
+        }
     }
 }
