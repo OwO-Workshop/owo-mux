@@ -112,11 +112,15 @@ pub enum OwOUiSurface {
     Print,
     /// OwO Room collaborative session surface (`owo-ui://room/`).
     Room,
+    /// OwO Pixel canvas and sprite studio surface (`owo-ui://pixel/`).
+    Pixel,
+    /// OwO Engine game and simulation studio surface (`owo-ui://engine/`).
+    Engine,
 }
 
 impl OwOUiSurface {
     /// Canonical ordered list of every allowed `owo ui` surface.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Config,
         Self::Mux,
         Self::Speak,
@@ -128,9 +132,11 @@ impl OwOUiSurface {
         Self::Approve,
         Self::Print,
         Self::Room,
+        Self::Pixel,
+        Self::Engine,
     ];
 
-    /// Parses a canonical surface slug (`config|mux|speak|hardware|macros|maker|harness|install|approve|print|room`), rejecting arbitrary values.
+    /// Parses a canonical surface slug (`config|mux|speak|hardware|macros|maker|harness|install|approve|print|room|pixel|engine`), rejecting arbitrary values.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "config" => Some(Self::Config),
@@ -144,6 +150,8 @@ impl OwOUiSurface {
             "approve" => Some(Self::Approve),
             "print" => Some(Self::Print),
             "room" => Some(Self::Room),
+            "pixel" => Some(Self::Pixel),
+            "engine" => Some(Self::Engine),
             _ => None,
         }
     }
@@ -162,6 +170,8 @@ impl OwOUiSurface {
             Self::Approve => "approve",
             Self::Print => "print",
             Self::Room => "room",
+            Self::Pixel => "pixel",
+            Self::Engine => "engine",
         }
     }
 
@@ -179,6 +189,8 @@ impl OwOUiSurface {
             Self::Approve => "Approvals",
             Self::Print => "OwO Print",
             Self::Room => "OwO Room",
+            Self::Pixel => "OwO Pixel",
+            Self::Engine => "OwO Engine",
         }
     }
 

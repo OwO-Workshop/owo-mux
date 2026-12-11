@@ -823,6 +823,7 @@ mod tests {
             args: Vec::new(),
             working_directory: Some("/workspace/alpha".into()),
             initial_size: size,
+            extra_env: Default::default(),
         })?;
         session_backend.write_input(session_id, b"status\n")?;
         let sim_ref = session_backend

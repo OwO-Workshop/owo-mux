@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::agent_detect::DetectedAgentKind;
 use crate::agents::is_valid_agent_id;
@@ -64,6 +64,8 @@ pub struct CockpitController {
     next_entity_raw_id: u64,
     /// Next numeric suffix considered when allocating a new deterministic `folder-<N>` identifier.
     next_folder_seq: u64,
+    /// 1:1 mapping from a Browser / Product `SessionId` to its dedicated coupled Agent PTY `SessionId`.
+    coupled_driver_by_session: BTreeMap<SessionId, SessionId>,
 }
 
 impl CockpitController {
@@ -121,6 +123,7 @@ impl CockpitController {
             debug_mode: false,
             next_entity_raw_id: INITIAL_ENTITY_ID,
             next_folder_seq: INITIAL_ENTITY_ID,
+            coupled_driver_by_session: BTreeMap::new(),
         }
     }
 
@@ -1041,6 +1044,9 @@ impl CockpitController {
 
         self.sessions.remove(position);
         self.buddies.retain(|buddy| buddy.session_id != session_id);
+        self.coupled_driver_by_session.remove(&session_id);
+        self.coupled_driver_by_session
+            .retain(|_, driver_id| *driver_id != session_id);
         for ticket in &mut self.tickets {
             if ticket.linked_session_id == Some(session_id) {
                 ticket.linked_session_id = None;
@@ -1418,15 +1424,83 @@ impl CockpitController {
         self.active_session_id = None;
     }
 
-    /// Returns the first live (non-exited PTY) OwO Helper Session identifier, if one is currently running.
-    pub fn helper_session_id(&self) -> Option<SessionId> {
-        self.sessions
-            .iter()
-            .find(|session| session.is_helper && !session.pty_exited)
+    /// Binds `driver_session_id` as the dedicated 1:1 coupled Agent PTY for `parent_session_id`,
+    /// marking the driver as a hidden `is_helper` Session and returning any previously bound driver.
+    pub fn bind_coupled_driver(
+        &mut self,
+        parent_session_id: SessionId,
+        driver_session_id: SessionId,
+    ) -> Result<Option<SessionId>, CoreError> {
+        if self.session(parent_session_id).is_none() {
+            return Err(CoreError::UnknownSession(parent_session_id));
+        }
+        if self.session(driver_session_id).is_none() {
+            return Err(CoreError::UnknownSession(driver_session_id));
+        }
+        self.set_session_helper(driver_session_id, true)?;
+        let previous = self
+            .coupled_driver_by_session
+            .insert(parent_session_id, driver_session_id);
+        Ok(previous.filter(|prev| *prev != driver_session_id))
+    }
+
+    /// Removes and returns the coupled Agent PTY `SessionId` paired with `parent_session_id`, if any.
+    pub fn unbind_coupled_driver(&mut self, parent_session_id: SessionId) -> Option<SessionId> {
+        self.coupled_driver_by_session.remove(&parent_session_id)
+    }
+
+    /// Returns the live (non-exited PTY) coupled Agent PTY `SessionId` bound to `parent_session_id`.
+    pub fn coupled_driver_session_id(&self, parent_session_id: SessionId) -> Option<SessionId> {
+        let driver_id = *self.coupled_driver_by_session.get(&parent_session_id)?;
+        self.session(driver_id)
+            .filter(|session| session.is_helper && !session.pty_exited)
             .map(|session| session.id)
     }
 
-    /// Returns the set of all live (non-exited PTY) OwO Helper Session identifiers for `LOCAL_PEERPID` peer authorization.
+    /// Returns the parent Browser / Product `SessionId` that owns `driver_session_id`, if any.
+    pub fn coupled_driver_parent_session_id(
+        &self,
+        driver_session_id: SessionId,
+    ) -> Option<SessionId> {
+        self.coupled_driver_by_session
+            .iter()
+            .find_map(|(parent_id, driver_id)| {
+                (*driver_id == driver_session_id).then_some(*parent_id)
+            })
+    }
+
+    /// Returns `true` when `session_id` is currently bound as a 1:1 coupled Agent PTY for any Browser / Product session.
+    pub fn is_coupled_driver_session(&self, session_id: SessionId) -> bool {
+        self.coupled_driver_parent_session_id(session_id).is_some()
+    }
+
+    /// Returns the first live (non-exited PTY) global OwO Helper Session identifier (excluding per-session coupled drivers).
+    pub fn global_helper_session_id(&self) -> Option<SessionId> {
+        self.sessions
+            .iter()
+            .find(|session| {
+                session.is_helper
+                    && !session.pty_exited
+                    && !self.is_coupled_driver_session(session.id)
+            })
+            .map(|session| session.id)
+    }
+
+    /// Returns the active right-panel Agent / Helper Session identifier: when the active Center Stage
+    /// session is a Browser / Product session (or has a bound coupled driver), returns its dedicated
+    /// 1:1 coupled driver PTY; otherwise returns the global OwO Helper Session.
+    pub fn helper_session_id(&self) -> Option<SessionId> {
+        if let Some(active_id) = self.active_session_id
+            && let Some(active) = self.session(active_id)
+            && (active.is_browser_session()
+                || self.coupled_driver_by_session.contains_key(&active_id))
+        {
+            return self.coupled_driver_session_id(active_id);
+        }
+        self.global_helper_session_id()
+    }
+
+    /// Returns the set of all live (non-exited PTY) OwO Helper and Coupled Driver Session identifiers for `LOCAL_PEERPID` peer authorization.
     pub fn helper_session_ids(&self) -> HashSet<SessionId> {
         self.sessions
             .iter()

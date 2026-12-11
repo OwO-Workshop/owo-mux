@@ -657,6 +657,7 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
             args: Vec::new(),
             working_directory: Some("/tmp/repo".into()),
             initial_size: TerminalSize::new(80, 24, 8, 16)?,
+            extra_env: Default::default(),
         })?;
     runtime.session_backend_mut().set_liveness(
         s2,

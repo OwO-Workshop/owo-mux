@@ -5361,6 +5361,7 @@ mod tests {
             args: Vec::new(),
             working_directory: None,
             initial_size: TerminalSize::new(80, 24, 8, 16)?,
+            extra_env: Default::default(),
         })
     }
 

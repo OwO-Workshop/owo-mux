@@ -1,6 +1,5 @@
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -241,6 +240,7 @@ mod ambient_theme;
 mod artifacts;
 mod command_palette;
 mod control;
+mod coupled_driver;
 mod power;
 mod room_join;
 mod sessions;

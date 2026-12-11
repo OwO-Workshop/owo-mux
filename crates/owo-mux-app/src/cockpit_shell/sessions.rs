@@ -521,7 +521,11 @@ pub(super) fn finalize_docked_helper_spawn(
         .controller()
         .sessions()
         .iter()
-        .filter(|s| s.is_helper && s.id != session_id)
+        .filter(|s| {
+            s.is_helper
+                && !runtime.controller().is_coupled_driver_session(s.id)
+                && s.id != session_id
+        })
         .map(|s| s.id)
         .collect();
     for stale_id in stale_helper_ids {
@@ -1154,7 +1158,23 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Option<SessionId> {
-        let helper_id = if let Some(existing_id) = self.runtime.controller().helper_session_id() {
+        if let Some(active_id) = self.runtime.controller().active_session_id()
+            && self.coupled_driver_context_for_session(active_id).is_some()
+        {
+            let driver_id = self.ensure_coupled_driver_for_session(active_id, cx)?;
+            if let Some(window) = window {
+                self.focus_docked_helper_pane(window, cx);
+            }
+            self.sync_terminal_drop_bridge_acceptance(cx);
+            self.notify_panels(
+                PanelDirtyMask::RIGHT_DRAWER
+                    .union(PanelDirtyMask::TERMINAL)
+                    .union(PanelDirtyMask::SIDEBAR),
+                cx,
+            );
+            return Some(driver_id);
+        }
+        let helper_id = if let Some(existing_id) = self.runtime.controller().global_helper_session_id() {
             existing_id
         } else {
             match self.spawn_docked_helper_session_inner() {
@@ -1198,24 +1218,7 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Option<SessionId> {
-        let existing_helpers: Vec<SessionId> = self
-            .runtime
-            .controller()
-            .sessions()
-            .iter()
-            .filter(|session| session.is_helper)
-            .map(|session| session.id)
-            .collect();
-        for helper_id in existing_helpers {
-            if let Err(err) = self.close_session_inner(helper_id, None, false, cx) {
-                eprintln!("owo-mux failed to close previous OwO Helper session: {err}");
-            }
-        }
-        self.helper_terminal_pane.update(cx, |pane, _| {
-            pane.reset_for_session_change();
-            pane.selection.clear();
-        });
-        self.ensure_docked_helper_session_inner(window, cx)
+        self.restart_coupled_or_global_helper_session_inner(window, cx)
     }
 
     /// Routes keyboard focus into the docked Right Panel OwO Helper PTY via its native GPUI `FocusHandle`
@@ -1405,8 +1408,17 @@ impl CockpitShell {
             },
         );
         let closed_pane_info = self.runtime.session_backend().session_pane_info(session_id);
+        let paired_coupled_driver = self.runtime.unbind_coupled_driver(session_id);
         let close_result = self.runtime.close_session(session_id);
         let removed_from_controller = self.runtime.controller().session(session_id).is_none();
+        if removed_from_controller && let Some(driver_id) = paired_coupled_driver {
+            if let Err(err) = self.close_session_inner(driver_id, None, false, cx) {
+                eprintln!(
+                    "owo-mux failed to tear down coupled Agent PTY {driver_id} for closed session {session_id}: {err}"
+                );
+            }
+            self.sync_helper_session_ids();
+        }
         self.buddies
             .controller
             .prune_closed_sessions(self.runtime.controller().sessions());
@@ -1449,6 +1461,7 @@ impl CockpitShell {
             });
             self.user_switched_session = true;
             self.sync_center_stage_to_active_session(cx);
+            self.sync_coupled_agent_driver_for_browser_session(cx);
             self.persist_sessions_now();
             self.sync_stage_rect_sessions();
             self.sync_active_session_repo(cx);

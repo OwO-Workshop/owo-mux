@@ -110,6 +110,7 @@ fn runtime_adopt_session_registers_state_detector_for_layer2_liveness() -> Resul
             args: Vec::new(),
             working_directory: None,
             initial_size: size,
+            extra_env: Default::default(),
         })?;
 
     runtime.session_backend_mut().set_liveness(

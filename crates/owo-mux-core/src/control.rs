@@ -8821,7 +8821,22 @@ pub fn execute_list_sessions(
             let buddy_view = projected
                 .iter()
                 .find(|buddy| buddy.session_id == session.id);
-            serialize_session_payload(session, active_id, buddy_view)
+            let mut entry = serialize_session_payload(session, active_id, buddy_view);
+            if let JsonValue::Object(ref mut map) = entry {
+                if let Some(driver_id) = controller.coupled_driver_session_id(session.id) {
+                    map.insert(
+                        "coupled_driver_session_id".into(),
+                        session_id_to_json(driver_id),
+                    );
+                }
+                if let Some(parent_id) = controller.coupled_driver_parent_session_id(session.id) {
+                    map.insert(
+                        "coupled_parent_session_id".into(),
+                        session_id_to_json(parent_id),
+                    );
+                }
+            }
+            entry
         })
         .collect();
     let mut out = BTreeMap::new();
@@ -8850,11 +8865,26 @@ pub fn execute_get_session_status(
     let buddy_view = projected
         .iter()
         .find(|buddy| buddy.session_id == session_id);
-    Ok(serialize_session_payload(
+    let mut entry = serialize_session_payload(
         session,
         controller.active_session_id(),
         buddy_view,
-    ))
+    );
+    if let JsonValue::Object(ref mut map) = entry {
+        if let Some(driver_id) = controller.coupled_driver_session_id(session.id) {
+            map.insert(
+                "coupled_driver_session_id".into(),
+                session_id_to_json(driver_id),
+            );
+        }
+        if let Some(parent_id) = controller.coupled_driver_parent_session_id(session.id) {
+            map.insert(
+                "coupled_parent_session_id".into(),
+                session_id_to_json(parent_id),
+            );
+        }
+    }
+    Ok(entry)
 }
 
 /// Resolves an optional `SessionId` against `controller`, defaulting to the active Session.

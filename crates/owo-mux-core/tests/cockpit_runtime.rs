@@ -298,6 +298,7 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
             args: Vec::new(),
             working_directory: None,
             initial_size: viewport_size,
+            extra_env: Default::default(),
         })?;
 
     runtime
@@ -2000,6 +2001,7 @@ fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_err
                 args: Vec::new(),
                 working_directory: None,
                 initial_size: viewport_size,
+                extra_env: Default::default(),
             })?;
         runtime.session_backend_mut().set_liveness(
             session_id,

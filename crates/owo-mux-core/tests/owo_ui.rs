@@ -50,7 +50,13 @@ impl Drop for TempDir {
 
 #[test]
 fn surface_enum_roundtrips_all_eleven_variants_and_rejects_unknowns() {
-    assert_eq!(OwOUiSurface::ALL.len(), 11);
+    assert_eq!(OwOUiSurface::ALL.len(), 13);
+    assert_eq!(OwOUiSurface::parse("pixel"), Some(OwOUiSurface::Pixel));
+    assert_eq!(OwOUiSurface::Pixel.label(), "OwO Pixel");
+    assert_eq!(OwOUiSurface::Pixel.uri(), "owo-ui://pixel/");
+    assert_eq!(OwOUiSurface::parse("engine"), Some(OwOUiSurface::Engine));
+    assert_eq!(OwOUiSurface::Engine.label(), "OwO Engine");
+    assert_eq!(OwOUiSurface::Engine.uri(), "owo-ui://engine/");
     assert_eq!(OwOUiSurface::parse("macros"), Some(OwOUiSurface::Macros));
     assert_eq!(OwOUiSurface::Macros.label(), "OwO Macros");
     assert_eq!(OwOUiSurface::parse("maker"), Some(OwOUiSurface::Maker));
