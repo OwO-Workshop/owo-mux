@@ -22,7 +22,10 @@ use crate::artifact_server::materialize_sample_wasm_artifact;
 use crate::artifact_server::{ArtifactHotReloadHandle, ArtifactServer};
 use crate::artifact_share::{discovered_artifact_share_key, is_shareable_discovered_artifact};
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::{STATUS_BAR_HEIGHT_PX, SessionSectionCollapseState, simple_tooltip_builder};
+use crate::panels::{
+    STATUS_BAR_HEIGHT_PX, SessionSectionCollapseState, render_link_icon, render_pop_out_icon,
+    render_refresh_icon, simple_tooltip_builder,
+};
 #[cfg(test)]
 use crate::remote_artifact::{
     FetchedRemoteArtifact, RemoteArtifactRequest, lookup_cached_remote_artifact,
@@ -1157,7 +1160,11 @@ pub(crate) fn render_artifact_tab_content(
                                 shell.refresh_discovered_artifacts(cx);
                             }),
                         )
-                        .child(if list.is_refreshing { "…" } else { "↻" }),
+                        .child(if list.is_refreshing {
+                            div().child("…").into_any_element()
+                        } else {
+                            render_refresh_icon(colors.text_secondary, 13.0)
+                        }),
                 ),
         )
         .when(has_status_banner, |el| {
@@ -1778,6 +1785,9 @@ fn render_discovered_artifact_row(
                             } else {
                                 colors.text_primary
                             }))
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |shell, _, _window, cx| {
@@ -1785,6 +1795,14 @@ fn render_discovered_artifact_row(
                                     shell.share_discovered_artifact(item_for_share.clone(), cx);
                                 }),
                             )
+                            .child(render_link_icon(
+                                if is_sharing {
+                                    colors.text_muted
+                                } else {
+                                    colors.text_primary
+                                },
+                                11.0,
+                            ))
                             .child(share_label),
                     )
                 })
@@ -1810,7 +1828,7 @@ fn render_discovered_artifact_row(
                                 shell.open_discovered_artifact(item_for_button.clone(), window, cx);
                             }),
                         )
-                        .child("↗"),
+                        .child(render_pop_out_icon(colors.text_primary, 12.0)),
                 ),
         )
 }

@@ -2,7 +2,9 @@ use gpui::{Context, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, r
 use owo_mux_core::{CockpitController, SessionStatus, ThemeColors};
 
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::{TerminalPane, simple_tooltip_builder, status_color};
+use crate::panels::{
+    TerminalPane, render_helper_terminal_sparkle_icon, simple_tooltip_builder, status_color,
+};
 use crate::theme;
 
 /// Context metadata for a Brass+Brass Coupled Browser Driver terminal (`#679`).
@@ -171,14 +173,8 @@ pub(crate) fn render_helper_context_panel(
         .overflow_hidden()
         .whitespace_nowrap();
     if !is_coupled {
-        header_left = header_left.child(
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(colors.helper_accent))
-                .child("\u{2726}"),
-        );
+        header_left =
+            header_left.child(render_helper_terminal_sparkle_icon(colors.helper_accent, 14.0));
     }
     header_left = header_left
         .child(

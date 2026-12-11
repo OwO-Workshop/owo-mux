@@ -26,7 +26,8 @@ use owo_mux_core::{
 use crate::cockpit_shell::CockpitShell;
 use crate::gh_tickets::GhTicketSource;
 use crate::panels::{
-    STATUS_BAR_HEIGHT_PX, SessionSectionCollapseState, simple_tooltip_builder, status_color,
+    STATUS_BAR_HEIGHT_PX, SessionSectionCollapseState, render_close_icon, render_refresh_icon,
+    simple_tooltip_builder, status_color,
 };
 use crate::theme;
 
@@ -1818,7 +1819,11 @@ pub(crate) fn render_tickets_tab_content(
                                         shell.refresh_tickets(cx);
                                     }),
                                 )
-                                .child(if state.loading { "…" } else { "↻" }),
+                                .child(if state.loading {
+                                    div().child("…").into_any_element()
+                                } else {
+                                    render_refresh_icon(colors.text_secondary, 13.0)
+                                }),
                         ),
                 ),
         )
@@ -2031,7 +2036,7 @@ fn render_dispatch_notice_banner(
                         shell.dismiss_ticket_dispatch_notice(cx);
                     }),
                 )
-                .child("×"),
+                .child(render_close_icon(colors.text_muted, 11.0)),
         )
 }
 
@@ -3160,7 +3165,7 @@ pub(crate) fn render_runbook_step_popover(
                                         shell.dismiss_runbook_popover(cx);
                                     }),
                                 )
-                                .child("×"),
+                                .child(render_close_icon(colors.text_secondary, 12.0)),
                         ),
                 )
                 .child(

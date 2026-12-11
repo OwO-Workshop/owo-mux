@@ -118,20 +118,33 @@ fn all_16_vector_buddies_reharmonize_across_all_9_themes_with_warm_white_eyes_an
     let owo_brass = ThemeColors::from_preset(ThemePreset::OwoBrass);
     let slate_light = ThemeColors::from_preset(ThemePreset::SlateLight);
 
-    for buddy in StandardBuddy::ALL {
-        assert!(
-            matches!(
-                buddy.semantic_slot_name(),
-                "accent_primary"
-                    | "border_accent"
-                    | "helper_accent"
-                    | "status_running"
-                    | "status_attention"
-                    | "status_error"
-                    | "text_muted"
-            ),
-            "{buddy:?} must bind to a canonical semantic slot"
+    let expected_slots: [(StandardBuddy, &str); 16] = [
+        (StandardBuddy::Pincer, "states.alert"),
+        (StandardBuddy::OwoBot, "brand.starlight"),
+        (StandardBuddy::Neko, "states.idle"),
+        (StandardBuddy::Clack, "brand.brass"),
+        (StandardBuddy::Pip, "states.happy"),
+        (StandardBuddy::Hex, "states.thinking"),
+        (StandardBuddy::Spark, "states.working"),
+        (StandardBuddy::Wisp, "brand.keycapGray"),
+        (StandardBuddy::Hoot, "brand.brass"),
+        (StandardBuddy::Squid, "states.thinking"),
+        (StandardBuddy::Sprout, "states.happy"),
+        (StandardBuddy::Byte, "states.alert"),
+        (StandardBuddy::Moth, "states.idle"),
+        (StandardBuddy::Bolt, "states.working"),
+        (StandardBuddy::Shell, "brand.starlight"),
+        (StandardBuddy::Cloud, "brand.keycapGray"),
+    ];
+    for (buddy, expected_slot) in expected_slots {
+        assert_eq!(
+            buddy.semantic_slot_name(),
+            expected_slot,
+            "{buddy:?} must bind to Figma Page 17.2 semantic slot {expected_slot}"
         );
+    }
+
+    for buddy in StandardBuddy::ALL {
 
         let brass_frame =
             render_standard_buddy_themed_bgra(buddy, BuddyPose::Typing, 0, &owo_brass)?;

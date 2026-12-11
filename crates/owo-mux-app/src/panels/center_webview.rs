@@ -36,7 +36,10 @@ use wry::http::{Request, Response, StatusCode, header};
 use wry::{Rect, WebView, WebViewBuilder};
 
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::simple_tooltip_builder;
+use crate::panels::{
+    render_close_icon, render_link_icon, render_pop_out_icon, render_refresh_icon,
+    simple_tooltip_builder,
+};
 
 /// Fixed logical height in pixels of the Row 2 Col 2 Active Session sub-bar (`40px`, mirrored across all 3 columns).
 pub(crate) const CENTER_STAGE_HEADER_HEIGHT_PX: f32 = crate::theme::ROW2_SUB_BAR_HEIGHT_PX;
@@ -2128,6 +2131,7 @@ pub(crate) fn render_center_stage_webview_panel(
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .gap_1()
                                     .cursor_pointer()
                                     .bg(rgb(colors.bg_surface))
                                     .border_1()
@@ -2156,6 +2160,14 @@ pub(crate) fn render_center_stage_webview_panel(
                                             );
                                         }),
                                     )
+                                    .child(render_link_icon(
+                                        if is_sharing_artifact {
+                                            colors.text_muted
+                                        } else {
+                                            colors.text_secondary
+                                        },
+                                        12.0,
+                                    ))
                                     .child(share_label),
                             )
                         })
@@ -2193,7 +2205,7 @@ pub(crate) fn render_center_stage_webview_panel(
                                         shell.open_center_artifact_in_external_browser(&path, cx);
                                     }),
                                 )
-                                .child("\u{2197}"),
+                                .child(render_pop_out_icon(colors.text_secondary, 13.0)),
                         )
                     })
                     .child(
@@ -2227,7 +2239,7 @@ pub(crate) fn render_center_stage_webview_panel(
                                     shell.reload_center_stage_view(cx);
                                 }),
                             )
-                            .child("\u{21BB}"),
+                            .child(render_refresh_icon(colors.text_secondary, 13.0)),
                     )
                     .child(
                         div()
@@ -2267,7 +2279,7 @@ pub(crate) fn render_center_stage_webview_panel(
                                     shell.close_active_center_stage_tab(window, cx);
                                 }),
                             )
-                            .child("\u{00D7}"),
+                            .child(render_close_icon(colors.text_secondary, 12.0)),
                     ),
             )
         });

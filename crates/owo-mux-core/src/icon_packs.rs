@@ -292,28 +292,30 @@ impl StandardBuddy {
         }
     }
 
-    /// Canonical semantic theme color-slot key from `themes/themes.json` (`buddySlotMap`).
+    /// Canonical Figma Page 17.2 semantic theme color-slot key (`states.*` / `brand.*`).
     pub const fn semantic_slot_name(self) -> &'static str {
         match self {
-            Self::OwoBot | Self::Neko => "accent_primary",
-            Self::Hoot | Self::Byte | Self::Cloud => "border_accent",
-            Self::Hex | Self::Moth | Self::Squid => "helper_accent",
-            Self::Pip | Self::Sprout | Self::Wisp => "status_running",
-            Self::Bolt | Self::Spark => "status_attention",
-            Self::Pincer => "status_error",
-            Self::Clack | Self::Shell => "text_muted",
+            Self::Pincer | Self::Byte => "states.alert",
+            Self::OwoBot | Self::Shell => "brand.starlight",
+            Self::Neko | Self::Moth => "states.idle",
+            Self::Clack | Self::Hoot => "brand.brass",
+            Self::Pip | Self::Sprout => "states.happy",
+            Self::Hex | Self::Squid => "states.thinking",
+            Self::Spark | Self::Bolt => "states.working",
+            Self::Wisp | Self::Cloud => "brand.keycapGray",
         }
     }
 
     /// Resolves this Buddy's matte primary body RGB from the active `ThemeColors` semantic slot (zero hardcoded body hexes).
     pub fn theme_body_rgb(self, colors: &ThemeColors) -> [u8; 3] {
         match self.semantic_slot_name() {
-            "accent_primary" => rgb_u32_to_bytes(colors.accent_primary),
-            "border_accent" => rgb_u32_to_bytes(colors.border_accent),
-            "helper_accent" => resolve_helper_accent_rgb(colors),
-            "status_running" => rgb_u32_to_bytes(colors.status_running),
-            "status_attention" => rgb_u32_to_bytes(colors.status_attention),
-            "status_error" => rgb_u32_to_bytes(colors.status_error),
+            "states.alert" => rgb_u32_to_bytes(colors.status_error),
+            "brand.starlight" => rgb_u32_to_bytes(colors.border_accent),
+            "states.idle" => rgb_u32_to_bytes(colors.status_stopped),
+            "brand.brass" => rgb_u32_to_bytes(colors.accent_primary),
+            "states.happy" => rgb_u32_to_bytes(colors.status_running),
+            "states.thinking" => resolve_thinking_accent_rgb(colors),
+            "states.working" => rgb_u32_to_bytes(colors.status_attention),
             _ => rgb_u32_to_bytes(colors.text_muted),
         }
     }
@@ -448,8 +450,8 @@ const fn rgb_u32_to_bytes(color: u32) -> [u8; 3] {
     ]
 }
 
-/// Resolves the canonical `--owo-helper-accent` (`--purple`) RGB token for `colors`, falling back to `status_stopped` for custom palettes.
-fn resolve_helper_accent_rgb(colors: &ThemeColors) -> [u8; 3] {
+/// Resolves the canonical `states.thinking` cyan/teal RGB token for `colors`, falling back to `border_accent` for custom palettes.
+fn resolve_thinking_accent_rgb(colors: &ThemeColors) -> [u8; 3] {
     for preset in ThemePreset::ALL {
         let base = ThemeColors::from_preset(preset);
         if base.bg_window == colors.bg_window
@@ -458,19 +460,19 @@ fn resolve_helper_accent_rgb(colors: &ThemeColors) -> [u8; 3] {
             && base.border_accent == colors.border_accent
         {
             return match preset {
-                ThemePreset::OwoBrass => [0x9B, 0x6B, 0xFF],
-                ThemePreset::Midnight => [0xA7, 0x8B, 0xFA],
-                ThemePreset::Nord => [0xB4, 0x8E, 0xAD],
-                ThemePreset::Gruvbox => [0xD3, 0x86, 0x9B],
-                ThemePreset::Catppuccin => [0xCB, 0xA6, 0xF7],
-                ThemePreset::TokyoNight => [0xBB, 0x9A, 0xF7],
+                ThemePreset::OwoBrass => [0x39, 0xC5, 0xCF],
+                ThemePreset::Midnight => [0x38, 0xBD, 0xF8],
+                ThemePreset::Nord => [0x88, 0xC0, 0xD0],
+                ThemePreset::Gruvbox => [0x8E, 0xC0, 0x7C],
+                ThemePreset::Catppuccin => [0x94, 0xE2, 0xD5],
+                ThemePreset::TokyoNight => [0x7D, 0xCF, 0xFF],
                 ThemePreset::MonochromeDark => [0xB3, 0xB3, 0xB3],
-                ThemePreset::SlateLight => [0x7C, 0x3A, 0xED],
+                ThemePreset::SlateLight => [0x0E, 0x74, 0x90],
                 ThemePreset::MonochromeLight => [0x40, 0x40, 0x40],
             };
         }
     }
-    rgb_u32_to_bytes(colors.status_stopped)
+    rgb_u32_to_bytes(colors.border_accent)
 }
 
 /// Strips common identifier punctuation and lowercases ASCII for forgiving name parsing (`RULE-027`).
