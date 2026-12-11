@@ -19,7 +19,7 @@ fn macos_application_menu_includes_settings_services_and_separators() {
     assert_eq!(APP_DISPLAY_NAME, "OwO Mux");
 
     let menus = build_app_menus();
-    assert_eq!(menus.len(), 2);
+    assert_eq!(menus.len(), 3);
     let app_menu = &menus[0];
     assert_eq!(app_menu.name.as_ref(), "OwO Mux");
     assert_eq!(app_menu.items.len(), 11);
@@ -62,7 +62,15 @@ fn macos_application_menu_includes_settings_services_and_separators() {
         MenuItem::Action { name, .. } if name.as_ref() == "Quit OwO Mux"
     ));
 
-    let edit_menu = &menus[1];
+    let file_menu = &menus[1];
+    assert_eq!(file_menu.name.as_ref(), "File");
+    assert_eq!(file_menu.items.len(), 1);
+    assert!(matches!(
+        &file_menu.items[0],
+        MenuItem::Submenu(sub) if sub.name.as_ref() == "Open Workspace" && sub.items.len() == 2
+    ));
+
+    let edit_menu = &menus[2];
     assert_eq!(edit_menu.name.as_ref(), "Edit");
     assert_eq!(edit_menu.items.len(), 8);
     assert!(matches!(
@@ -113,39 +121,52 @@ fn build_app_menus_with_workspaces_populates_presets_and_manage_actions() -> Tes
     ];
 
     let menus = build_app_menus_with_workspaces(&presets);
+    assert_eq!(menus.len(), 3);
+    assert_eq!(menus[0].name.as_ref(), "OwO Mux");
+    assert_eq!(menus[1].name.as_ref(), "File");
+    assert_eq!(menus[2].name.as_ref(), "Edit");
+
     let MenuItem::Submenu(workspaces) = &menus[0].items[3] else {
         return Err("expected Workspaces submenu at index 3".into());
     };
     assert_eq!(workspaces.name.as_ref(), "Workspaces");
     assert_eq!(workspaces.items.len(), 5);
 
-    match &workspaces.items[0] {
-        MenuItem::Action { name, action, .. } => {
-            assert_eq!(name.as_ref(), "Default Workspace");
-            assert!(action.partial_eq(&LaunchWorkspacePresetAction {
-                slug: "default".into(),
-            }));
+    let MenuItem::Submenu(open_workspace) = &menus[1].items[0] else {
+        return Err("expected Open Workspace submenu at File menu index 0".into());
+    };
+    assert_eq!(open_workspace.name.as_ref(), "Open Workspace");
+    assert_eq!(open_workspace.items.len(), 5);
+
+    for submenu in [workspaces, open_workspace] {
+        match &submenu.items[0] {
+            MenuItem::Action { name, action, .. } => {
+                assert_eq!(name.as_ref(), "Default Workspace");
+                assert!(action.partial_eq(&LaunchWorkspacePresetAction {
+                    slug: "default".into(),
+                }));
+            }
+            _ => return Err("expected preset action at index 0".into()),
         }
-        _ => return Err("expected preset action at index 0".into()),
-    }
-    match &workspaces.items[1] {
-        MenuItem::Action { name, action, .. } => {
-            assert_eq!(name.as_ref(), "OwO Work");
-            assert!(action.partial_eq(&LaunchWorkspacePresetAction {
-                slug: "owo-work".into(),
-            }));
+        match &submenu.items[1] {
+            MenuItem::Action { name, action, .. } => {
+                assert_eq!(name.as_ref(), "OwO Work");
+                assert!(action.partial_eq(&LaunchWorkspacePresetAction {
+                    slug: "owo-work".into(),
+                }));
+            }
+            _ => return Err("expected preset action at index 1".into()),
         }
-        _ => return Err("expected preset action at index 1".into()),
+        assert!(matches!(&submenu.items[2], MenuItem::Separator));
+        assert!(matches!(
+            &submenu.items[3],
+            MenuItem::Action { name, .. } if name.as_ref() == "Save Current Workspace"
+        ));
+        assert!(matches!(
+            &submenu.items[4],
+            MenuItem::Action { name, .. } if name.as_ref() == "Manage Workspaces & History…"
+        ));
     }
-    assert!(matches!(&workspaces.items[2], MenuItem::Separator));
-    assert!(matches!(
-        &workspaces.items[3],
-        MenuItem::Action { name, .. } if name.as_ref() == "Save Current Workspace"
-    ));
-    assert!(matches!(
-        &workspaces.items[4],
-        MenuItem::Action { name, .. } if name.as_ref() == "Manage Workspaces & History…"
-    ));
     Ok(())
 }
 

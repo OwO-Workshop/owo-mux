@@ -4783,11 +4783,29 @@ button.primary {
 }
 button.danger { color: var(--owo-status-error); }
 button.danger:hover { border-color: var(--owo-status-error); }
-button.danger.confirming {
+button.hold-action {
+  position: relative;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  --hold-progress: 0%;
+}
+button.hold-action::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: var(--hold-progress);
   background: var(--owo-status-error);
+  opacity: 0.30;
+  pointer-events: none;
+}
+button.hold-action.holding {
   border-color: var(--owo-status-error);
-  color: var(--owo-bg-window);
-  font-weight: 600;
+  color: var(--owo-text-primary);
+}
+button.hold-action.holding::before {
+  opacity: 0.42;
 }
 button:disabled { opacity: 0.45; cursor: default; }
 button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--owo-border-subtle); }
@@ -4976,8 +4994,8 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
     </div>
     <div class="top-actions">
       <button id="refresh-btn" type="button">Refresh</button>
-      <button id="clear-all-sessions-btn" class="danger" type="button">Clear All Sessions</button>
-      <button id="clear-history-btn" class="danger" type="button">Clear History</button>
+      <button id="clear-all-sessions-btn" class="danger hold-action" type="button" title="Hold to Clear All Sessions">Clear All Sessions</button>
+      <button id="clear-history-btn" class="danger hold-action" type="button" title="Hold to Clear History">Clear History</button>
       <button id="close-btn" type="button">Close</button>
     </div>
   </header>
@@ -5009,18 +5027,114 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
   let searchQuery = "";
   let selectedIndex = 0;
   let visibleActions = [];
-  let confirmClearAll = false;
-  let confirmClearAllTimer = null;
+  const HOLD_CONFIRM_MS = 850;
+  let activeHoldCancel = null;
 
-  function resetClearAllConfirm() {
-    if (confirmClearAllTimer !== null) {
-      clearTimeout(confirmClearAllTimer);
-      confirmClearAllTimer = null;
+  function cancelActiveHold() {
+    if (typeof activeHoldCancel === "function") {
+      const cancel = activeHoldCancel;
+      activeHoldCancel = null;
+      cancel();
     }
-    confirmClearAll = false;
-    clearAllSessionsBtn.classList.remove("confirming");
-    clearAllSessionsBtn.textContent = "Clear All Sessions";
   }
+
+  function attachHoldAction(btn, onConfirm, label) {
+    btn.classList.add("hold-action");
+    btn.dataset.holdMs = String(HOLD_CONFIRM_MS);
+    if (label && !btn.title) {
+      btn.title = "Hold to " + label;
+    }
+
+    let holdActive = false;
+    let holdStart = 0;
+    let holdRaf = null;
+    let holdKey = null;
+
+    function cancelHold() {
+      if (holdRaf !== null) {
+        cancelAnimationFrame(holdRaf);
+        holdRaf = null;
+      }
+      holdKey = null;
+      holdActive = false;
+      if (activeHoldCancel === cancelHold) {
+        activeHoldCancel = null;
+      }
+      btn.classList.remove("holding");
+      btn.style.setProperty("--hold-progress", "0%");
+    }
+
+    function tick(now) {
+      if (!holdActive || btn.disabled || !btn.isConnected) {
+        cancelHold();
+        return;
+      }
+      const elapsed = now - holdStart;
+      const pct = Math.min(100, Math.max(0, (elapsed / HOLD_CONFIRM_MS) * 100));
+      btn.style.setProperty("--hold-progress", pct.toFixed(1) + "%");
+      if (elapsed >= HOLD_CONFIRM_MS) {
+        cancelHold();
+        onConfirm();
+        return;
+      }
+      holdRaf = requestAnimationFrame(tick);
+    }
+
+    function startHold(key) {
+      if (btn.disabled || holdActive) return;
+      cancelActiveHold();
+      holdActive = true;
+      holdStart = performance.now();
+      holdKey = key;
+      activeHoldCancel = cancelHold;
+      btn.classList.add("holding");
+      btn.style.setProperty("--hold-progress", "0%");
+      holdRaf = requestAnimationFrame(tick);
+    }
+
+    btn.addEventListener("pointerdown", function(e) {
+      e.stopPropagation();
+      if (e.button !== 0 || btn.disabled) return;
+      e.preventDefault();
+      startHold(null);
+    });
+    btn.addEventListener("pointerup", function(e) {
+      e.stopPropagation();
+      cancelHold();
+    });
+    btn.addEventListener("pointerleave", cancelHold);
+    btn.addEventListener("pointercancel", cancelHold);
+    btn.addEventListener("blur", cancelHold);
+    btn.addEventListener("click", function(e) {
+      e.stopPropagation();
+      e.preventDefault();
+    });
+    btn.addEventListener("keydown", function(e) {
+      if (e.key === " " || e.key === "Enter") {
+        e.stopPropagation();
+        e.preventDefault();
+        if (!e.repeat && !holdActive) {
+          startHold(e.key);
+        }
+      } else if (e.key === "Escape" && holdActive) {
+        e.stopPropagation();
+        cancelHold();
+      }
+    });
+    btn.addEventListener("keyup", function(e) {
+      if (holdKey !== null && e.key === holdKey) {
+        e.stopPropagation();
+        cancelHold();
+      }
+    });
+
+    return cancelHold;
+  }
+
+  window.addEventListener("blur", cancelActiveHold);
+  document.addEventListener("visibilitychange", function() {
+    if (document.hidden) cancelActiveHold();
+  });
 
   function postIpc(msg) {
     if (window.ipc && typeof window.ipc.postMessage === "function") {
@@ -5170,13 +5284,11 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
 
     if (opts.onDelete) {
       const delBtn = document.createElement("button");
+      const delLabel = opts.deleteLabel || "Remove";
       delBtn.type = "button";
-      delBtn.className = "danger";
-      delBtn.textContent = opts.deleteLabel || "Remove";
-      delBtn.addEventListener("click", function(e) {
-        e.stopPropagation();
-        opts.onDelete();
-      });
+      delBtn.className = "danger hold-action";
+      delBtn.textContent = delLabel;
+      attachHoldAction(delBtn, opts.onDelete, delLabel);
       actions.appendChild(delBtn);
     }
 
@@ -5345,10 +5457,13 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
 
     renderTabs(counts);
     clearAllSessionsBtn.disabled = counts.active === 0;
-    if (counts.active === 0 && confirmClearAll) {
-      resetClearAllConfirm();
+    if (counts.active === 0) {
+      cancelClearAllHold();
     }
     clearHistoryBtn.disabled = counts.history === 0;
+    if (counts.history === 0) {
+      cancelClearHistoryHold();
+    }
     footerCountsEl.textContent = folders.length + " folders · " + workspaces.length + " presets · " + counts.active + " active · " + counts.history + " history";
     subtitleEl.textContent = counts.workspaces + " workspaces · " + counts.active + " active · " + counts.history + " history";
 
@@ -5577,21 +5692,12 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
   refreshBtn.addEventListener("click", function() {
     postIpc({ type: "request_refresh", surface: SURFACE });
   });
-  clearAllSessionsBtn.addEventListener("click", function() {
-    if (clearAllSessionsBtn.disabled) return;
-    if (!confirmClearAll) {
-      confirmClearAll = true;
-      clearAllSessionsBtn.classList.add("confirming");
-      clearAllSessionsBtn.textContent = "Confirm Clear All?";
-      confirmClearAllTimer = setTimeout(resetClearAllConfirm, 3000);
-      return;
-    }
-    resetClearAllConfirm();
+  const cancelClearAllHold = attachHoldAction(clearAllSessionsBtn, function() {
     postAction("clear_all_sessions", null);
-  });
-  clearHistoryBtn.addEventListener("click", function() {
+  }, "Clear All Sessions");
+  const cancelClearHistoryHold = attachHoldAction(clearHistoryBtn, function() {
     postAction("clear_history", null);
-  });
+  }, "Clear History");
   closeBtn.addEventListener("click", function() {
     postIpc({ type: "close_surface", surface: SURFACE });
   });

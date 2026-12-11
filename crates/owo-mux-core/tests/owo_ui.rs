@@ -1755,7 +1755,15 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
     assert!(html.contains("clear-all-sessions-btn"));
     assert!(html.contains("clear_all_sessions"));
     assert!(html.contains("Clear All Sessions"));
-    assert!(html.contains("Confirm Clear All?"));
+    assert!(html.contains("Hold to Clear All Sessions"));
+    assert!(!html.contains("Confirm Clear All?"));
+    assert!(html.contains("HOLD_CONFIRM_MS"));
+    assert!(html.contains("attachHoldAction"));
+    assert!(html.contains("--hold-progress"));
+    assert!(html.contains("pointerdown"));
+    assert!(html.contains("pointerup"));
+    assert!(html.contains("pointerleave"));
+    assert!(html.contains("pointercancel"));
     assert!(html.contains("launch_workspace_preset"));
     assert!(html.contains("save_workspace_preset"));
     assert!(html.contains("delete_workspace_preset"));
@@ -2132,4 +2140,48 @@ fn parse_owo_room_join_url_enforces_strict_host_query_and_secret_hygiene() -> Re
         ))
     );
     Ok(())
+}
+
+#[test]
+fn session_tracker_destructive_controls_use_click_and_hold_with_clean_cancel() {
+    use owo_mux_core::{MuxBuiltInSurface, ThemeColors, ThemePreset, render_built_in_surface_html};
+
+    let html = render_built_in_surface_html(
+        MuxBuiltInSurface::SessionTracker,
+        ThemeColors::from_preset(ThemePreset::Midnight),
+    );
+
+    // Hold duration and CSS progress fill layer exist.
+    assert!(html.contains("const HOLD_CONFIRM_MS = 850;"));
+    assert!(html.contains("button.hold-action"));
+    assert!(html.contains("width: var(--hold-progress);"));
+    assert!(html.contains("button.hold-action.holding"));
+
+    // Destructive header controls and row delete buttons are wired via attachHoldAction.
+    assert!(html.contains("attachHoldAction(clearAllSessionsBtn"));
+    assert!(html.contains("attachHoldAction(clearHistoryBtn"));
+    assert!(html.contains("attachHoldAction(delBtn"));
+
+    // Early release, pointer leave, pointer cancel, blur, and keyboard hold/cancel are handled.
+    for required in [
+        "pointerdown",
+        "pointerup",
+        "pointerleave",
+        "pointercancel",
+        "blur",
+        "keydown",
+        "keyup",
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+        "visibilitychange",
+    ] {
+        assert!(
+            html.contains(required),
+            "expected Session Tracker click-and-hold script to handle `{required}`"
+        );
+    }
+
+    // Legacy 2-click confirm state is removed.
+    assert!(!html.contains("confirmClearAll"));
+    assert!(!html.contains("Confirm Clear All?"));
 }
