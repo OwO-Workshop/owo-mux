@@ -1437,11 +1437,12 @@ pub fn validate_owo_ui_socket_path_before_connect(socket_path: &Path) -> Result<
     Ok(())
 }
 
-/// Verifies the connected Unix socket peer's effective UID (`getpeereid(3)`), `LOCAL_PEERTOKEN`
-/// `audit_token_t`, and `Security.framework` code-signing identity.
+/// Verifies the connected `ui.sock` server peer's effective UID (`getpeereid(3)`),
+/// `LOCAL_PEERTOKEN` `audit_token_t`, and `Security.framework` code-signing identity (accepting
+/// same-UID peers and macOS `launchd` PID 1 socket activation on the pre-validated `0600` socket).
 #[cfg(unix)]
 fn verify_owo_ui_peer_euid(stream: &UnixStream) -> Result<(), CoreError> {
-    crate::peer_auth::verify_peer_credentials(stream)
+    crate::peer_auth::verify_server_peer_credentials(stream)
         .map(|_| ())
         .map_err(|err| CoreError::backend(OWO_UI_SOCKET_SECURITY_CONTEXT, err))
 }

@@ -392,15 +392,18 @@ pub use palette::{
     parse_palette_query, rank_palette_items,
 };
 pub use peer_auth::{
-    AUDIT_TOKEN_EUID_INDEX, AUDIT_TOKEN_PID_INDEX, AuditToken, PeerCodeSigningIdentity,
-    VerifiedPeerCredentials, validate_audit_token_fields, validate_peer_code_signing,
+    AUDIT_TOKEN_EUID_INDEX, AUDIT_TOKEN_PID_INDEX, AuditToken, LAUNCHD_PID,
+    LAUNCHD_SIGNING_IDENTIFIER, PeerCodeSigningIdentity, VerifiedPeerCredentials,
+    validate_audit_token_fields, validate_launchd_server_peer, validate_peer_code_signing,
+    validate_same_peer_uid,
 };
 #[cfg(target_os = "macos")]
 pub use peer_auth::{inspect_peer_code_signing_by_audit_token, query_peer_audit_token_raw_fd};
 #[cfg(unix)]
 pub use peer_auth::{
     verify_peer_code_signing_raw_fd, verify_peer_credentials, verify_peer_credentials_raw_fd,
-    verify_peer_uid, verify_peer_uid_raw_fd,
+    verify_peer_uid, verify_peer_uid_raw_fd, verify_server_peer_credentials,
+    verify_server_peer_credentials_raw_fd,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use power::SimPowerAssertion;

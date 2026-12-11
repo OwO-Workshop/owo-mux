@@ -27,6 +27,10 @@ pub type AuditToken = [u32; 8];
 pub const AUDIT_TOKEN_EUID_INDEX: usize = 1;
 /// Index of process ID (`pid`) inside Darwin `audit_token_t.val[8]`.
 pub const AUDIT_TOKEN_PID_INDEX: usize = 5;
+/// Expected macOS `launchd` PID for socket-activated user daemons.
+pub const LAUNCHD_PID: u32 = 1;
+/// Expected Apple code-signing identifier for macOS `launchd`.
+pub const LAUNCHD_SIGNING_IDENTIFIER: &str = "com.apple.xpc.launchd";
 
 /// Code-signing identity attributes inspected via macOS `Security.framework`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +48,8 @@ pub struct PeerCodeSigningIdentity {
 /// Verified credentials extracted from a connected macOS `AF_UNIX` stream socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedPeerCredentials {
-    /// Verified peer effective UID (guaranteed equal to `geteuid()`).
+    /// Verified peer effective UID (`geteuid()`, or `0` for macOS `launchd` socket activation
+    /// when verified via `verify_server_peer_credentials`).
     pub uid: u32,
     /// Peer process ID from `LOCAL_PEERPID`, when available.
     pub pid: Option<u32>,
@@ -52,6 +57,51 @@ pub struct VerifiedPeerCredentials {
     pub audit_token: AuditToken,
     /// Verified `Security.framework` code-signing identity of the peer process.
     pub code_signing: PeerCodeSigningIdentity,
+}
+
+/// Validates strict same-UID equality (`peer_uid == self_uid`) for server-side incoming peers.
+pub fn validate_same_peer_uid(peer_uid: u32, self_uid: u32) -> Result<u32, String> {
+    if peer_uid != self_uid {
+        return Err(format!(
+            "rejected peer uid {peer_uid} (expected {self_uid})"
+        ));
+    }
+    Ok(peer_uid)
+}
+
+/// Validates that a UID 0 server peer on a pre-validated user-owned `0600` socket is macOS
+/// `launchd` (`pid == 1`, consistent `LOCAL_PEERTOKEN`, valid non-ad-hoc
+/// `com.apple.xpc.launchd` code signature).
+pub fn validate_launchd_server_peer(
+    peer_uid: u32,
+    peer_pid: Option<u32>,
+    audit_token: &AuditToken,
+    peer_identity: &PeerCodeSigningIdentity,
+) -> Result<(), String> {
+    if peer_uid != 0 {
+        return Err(format!(
+            "rejected non-root uid {peer_uid} in launchd socket-activation check"
+        ));
+    }
+    if peer_pid != Some(LAUNCHD_PID) {
+        return Err(format!(
+            "rejected uid 0 peer with pid {peer_pid:?} (expected launchd pid {LAUNCHD_PID})"
+        ));
+    }
+    validate_audit_token_fields(audit_token, 0, Some(LAUNCHD_PID))?;
+    if !peer_identity.is_valid {
+        return Err("rejected uid 0 launchd peer with invalid code signature".into());
+    }
+    if peer_identity.is_adhoc {
+        return Err("rejected uid 0 launchd peer with ad-hoc code signature".into());
+    }
+    if peer_identity.signing_identifier.as_deref() != Some(LAUNCHD_SIGNING_IDENTIFIER) {
+        return Err(format!(
+            "rejected uid 0 peer with signing identifier {:?} (expected {LAUNCHD_SIGNING_IDENTIFIER:?})",
+            peer_identity.signing_identifier
+        ));
+    }
+    Ok(())
 }
 
 /// Validates that a `LOCAL_PEERTOKEN` `audit_token_t` is non-zero and consistent with `expected_euid`
@@ -529,11 +579,11 @@ mod macos {
         Ok(token)
     }
 
-    /// Verifies `getpeereid(3)` effective UID equality against `geteuid()` on `fd`.
+    /// Queries `(peer_uid, self_uid)` via `getpeereid(3)` and `geteuid(2)` on `fd`.
     ///
     /// SAFETY: `peer_uid` and `peer_gid` are aligned stack outputs; `getpeereid` validates `fd`
     /// and fails closed on invalid descriptors; `geteuid()` is thread-safe and infallible on macOS.
-    pub fn verify_peer_uid_raw_fd(fd: RawFd) -> Result<u32, String> {
+    fn query_peer_uid_and_self_raw_fd(fd: RawFd) -> Result<(u32, u32), String> {
         if fd < 0 {
             return Err("invalid Unix socket file descriptor".into());
         }
@@ -544,22 +594,14 @@ mod macos {
             return Err(format!("getpeereid failed: {}", io::Error::last_os_error()));
         }
         let self_uid = unsafe { geteuid() };
-        if peer_uid != self_uid {
-            return Err(format!(
-                "rejected peer uid {peer_uid} (expected {self_uid})"
-            ));
-        }
-        Ok(peer_uid)
+        Ok((peer_uid, self_uid))
     }
 
-    /// Verifies `getpeereid(3)`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, and `Security.framework`
-    /// code-signing identity on `fd` (enforced when `verify_peer_token == true`).
+    /// Queries the peer process ID via `getsockopt(SOL_LOCAL, LOCAL_PEERPID)`.
     ///
     /// SAFETY: `peer_pid_raw` and `pid_len` are aligned stack outputs; `getsockopt` validates `fd`
     /// and fails closed on invalid descriptors.
-    pub fn verify_peer_code_signing_raw_fd(fd: RawFd) -> Result<VerifiedPeerCredentials, String> {
-        let peer_uid = verify_peer_uid_raw_fd(fd)?;
-
+    fn query_peer_pid_raw_fd(fd: RawFd) -> Result<Option<u32>, String> {
         let mut peer_pid_raw: c_int = 0;
         let mut pid_len = u32::try_from(std::mem::size_of::<c_int>())
             .map_err(|_| "pid_t size overflow".to_string())?;
@@ -572,15 +614,22 @@ mod macos {
                 &mut pid_len,
             )
         };
-        let pid = if pid_rc == 0
+        if pid_rc == 0
             && usize::try_from(pid_len).ok() == Some(std::mem::size_of::<c_int>())
             && peer_pid_raw > 0
         {
-            u32::try_from(peer_pid_raw).ok()
+            Ok(u32::try_from(peer_pid_raw).ok())
         } else {
-            None
-        };
+            Ok(None)
+        }
+    }
 
+    /// Verifies `LOCAL_PEERTOKEN` and `Security.framework` code-signing identity for a same-UID peer.
+    fn verify_same_uid_code_signing_raw_fd(
+        fd: RawFd,
+        peer_uid: u32,
+        pid: Option<u32>,
+    ) -> Result<VerifiedPeerCredentials, String> {
         let audit_token = query_peer_audit_token_raw_fd(fd)?;
         validate_audit_token_fields(&audit_token, peer_uid, pid)?;
 
@@ -596,9 +645,56 @@ mod macos {
         })
     }
 
+    /// Verifies `getpeereid(3)` effective UID equality against `geteuid()` on `fd`.
+    pub fn verify_peer_uid_raw_fd(fd: RawFd) -> Result<u32, String> {
+        let (peer_uid, self_uid) = query_peer_uid_and_self_raw_fd(fd)?;
+        validate_same_peer_uid(peer_uid, self_uid)
+    }
+
+    /// Verifies `getpeereid(3)`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, and `Security.framework`
+    /// code-signing identity on `fd` (enforced when `verify_peer_token == true`).
+    pub fn verify_peer_code_signing_raw_fd(fd: RawFd) -> Result<VerifiedPeerCredentials, String> {
+        let peer_uid = verify_peer_uid_raw_fd(fd)?;
+        let pid = query_peer_pid_raw_fd(fd)?;
+        verify_same_uid_code_signing_raw_fd(fd, peer_uid, pid)
+    }
+
     /// Verifies full `getpeereid(3)` + `LOCAL_PEERTOKEN` + `Security.framework` credentials on `fd`.
     pub fn verify_peer_credentials_raw_fd(fd: RawFd) -> Result<VerifiedPeerCredentials, String> {
         verify_peer_code_signing_raw_fd(fd)
+    }
+
+    /// Client-side peer credential verifier for connecting to a pre-validated user-owned `0600`
+    /// Unix socket: accepts same-UID peers via the standard code-signing policy and macOS `launchd`
+    /// socket activation (`uid == 0`, `pid == 1`, valid non-ad-hoc `com.apple.xpc.launchd`).
+    pub fn verify_server_peer_credentials_raw_fd(
+        fd: RawFd,
+    ) -> Result<VerifiedPeerCredentials, String> {
+        let (peer_uid, self_uid) = query_peer_uid_and_self_raw_fd(fd)?;
+        let pid = query_peer_pid_raw_fd(fd)?;
+        if peer_uid == self_uid {
+            return verify_same_uid_code_signing_raw_fd(fd, peer_uid, pid);
+        }
+        if peer_uid == 0 {
+            if pid != Some(LAUNCHD_PID) {
+                return Err(format!(
+                    "rejected peer uid 0 with pid {pid:?} (expected {self_uid} or launchd pid {LAUNCHD_PID})"
+                ));
+            }
+            let audit_token = query_peer_audit_token_raw_fd(fd)?;
+            validate_audit_token_fields(&audit_token, 0, Some(LAUNCHD_PID))?;
+            let peer_identity = inspect_peer_code_signing_by_audit_token(&audit_token)?;
+            validate_launchd_server_peer(peer_uid, pid, &audit_token, &peer_identity)?;
+            return Ok(VerifiedPeerCredentials {
+                uid: peer_uid,
+                pid,
+                audit_token,
+                code_signing: peer_identity,
+            });
+        }
+        Err(format!(
+            "rejected peer uid {peer_uid} (expected {self_uid})"
+        ))
     }
 }
 
@@ -606,6 +702,7 @@ mod macos {
 pub use macos::{
     inspect_peer_code_signing_by_audit_token, query_peer_audit_token_raw_fd,
     verify_peer_code_signing_raw_fd, verify_peer_credentials_raw_fd, verify_peer_uid_raw_fd,
+    verify_server_peer_credentials_raw_fd,
 };
 
 /// Non-macOS fail-closed stub for raw-FD peer UID verification.
@@ -626,6 +723,14 @@ pub fn verify_peer_credentials_raw_fd(_fd: RawFd) -> Result<VerifiedPeerCredenti
     Err("peer UID and LOCAL_PEERTOKEN verification requires macOS".into())
 }
 
+/// Non-macOS fail-closed stub for client-side raw-FD server peer credential verification.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn verify_server_peer_credentials_raw_fd(
+    _fd: RawFd,
+) -> Result<VerifiedPeerCredentials, String> {
+    Err("peer UID and LOCAL_PEERTOKEN verification requires macOS".into())
+}
+
 /// Verifies `getpeereid()` effective UID equality on a connected `UnixStream`.
 #[cfg(unix)]
 pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32, String> {
@@ -637,6 +742,15 @@ pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32, String> {
 #[cfg(unix)]
 pub fn verify_peer_credentials(stream: &UnixStream) -> Result<VerifiedPeerCredentials, String> {
     verify_peer_code_signing_raw_fd(stream.as_raw_fd())
+}
+
+/// Client-side verifier for connecting to a pre-validated user-owned `0600` Unix socket,
+/// accepting same-UID peers and macOS `launchd` socket activation (`pid == 1`, `com.apple.xpc.launchd`).
+#[cfg(unix)]
+pub fn verify_server_peer_credentials(
+    stream: &UnixStream,
+) -> Result<VerifiedPeerCredentials, String> {
+    verify_server_peer_credentials_raw_fd(stream.as_raw_fd())
 }
 
 #[cfg(test)]
@@ -752,6 +866,103 @@ mod tests {
 
         let bogus_token: AuditToken = [0xFFFF_FFFF; 8];
         assert!(inspect_peer_code_signing_by_audit_token(&bogus_token).is_err());
+
+        let server_creds = verify_server_peer_credentials(&stream_a)?;
+        assert_eq!(server_creds.uid, creds.uid);
+        assert_eq!(server_creds.pid, creds.pid);
+        assert!(verify_server_peer_credentials_raw_fd(-1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_launchd_server_peer_accepts_pid1_launchd_and_fails_closed_otherwise() {
+        let launchd_token: AuditToken = [0, 0, 0, 0, 0, LAUNCHD_PID, 100_000, 1];
+        let launchd_identity = PeerCodeSigningIdentity {
+            signing_identifier: Some(LAUNCHD_SIGNING_IDENTIFIER.into()),
+            team_identifier: None,
+            is_adhoc: false,
+            is_valid: true,
+        };
+
+        assert!(
+            validate_launchd_server_peer(0, Some(LAUNCHD_PID), &launchd_token, &launchd_identity)
+                .is_ok()
+        );
+
+        assert!(
+            validate_launchd_server_peer(501, Some(LAUNCHD_PID), &launchd_token, &launchd_identity)
+                .is_err()
+        );
+        assert!(
+            validate_launchd_server_peer(0, Some(2), &launchd_token, &launchd_identity).is_err()
+        );
+        assert!(validate_launchd_server_peer(0, None, &launchd_token, &launchd_identity).is_err());
+
+        let wrong_pid_token: AuditToken = [0, 0, 0, 0, 0, 2, 100_000, 1];
+        assert!(
+            validate_launchd_server_peer(0, Some(LAUNCHD_PID), &wrong_pid_token, &launchd_identity)
+                .is_err()
+        );
+        let wrong_euid_token: AuditToken = [0, 501, 0, 0, 0, LAUNCHD_PID, 100_000, 1];
+        assert!(
+            validate_launchd_server_peer(
+                0,
+                Some(LAUNCHD_PID),
+                &wrong_euid_token,
+                &launchd_identity
+            )
+            .is_err()
+        );
+        let zero_token: AuditToken = [0; 8];
+        assert!(
+            validate_launchd_server_peer(0, Some(LAUNCHD_PID), &zero_token, &launchd_identity)
+                .is_err()
+        );
+
+        let adhoc_launchd = PeerCodeSigningIdentity {
+            is_adhoc: true,
+            ..launchd_identity.clone()
+        };
+        assert!(
+            validate_launchd_server_peer(0, Some(LAUNCHD_PID), &launchd_token, &adhoc_launchd)
+                .is_err()
+        );
+
+        let invalid_launchd = PeerCodeSigningIdentity {
+            is_valid: false,
+            ..launchd_identity.clone()
+        };
+        assert!(
+            validate_launchd_server_peer(0, Some(LAUNCHD_PID), &launchd_token, &invalid_launchd)
+                .is_err()
+        );
+
+        let wrong_id = PeerCodeSigningIdentity {
+            signing_identifier: Some("com.apple.other".into()),
+            ..launchd_identity.clone()
+        };
+        assert!(
+            validate_launchd_server_peer(0, Some(LAUNCHD_PID), &launchd_token, &wrong_id).is_err()
+        );
+
+        let missing_id = PeerCodeSigningIdentity {
+            signing_identifier: None,
+            ..launchd_identity
+        };
+        assert!(
+            validate_launchd_server_peer(0, Some(LAUNCHD_PID), &launchd_token, &missing_id)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn server_side_peer_uid_validation_rejects_uid_zero_for_non_root_process() -> Result<(), String>
+    {
+        assert_eq!(validate_same_peer_uid(501, 501), Ok(501));
+        let Err(err) = validate_same_peer_uid(0, 501) else {
+            return Err("expected server-side peer UID validation to reject uid 0".into());
+        };
+        assert!(err.contains("rejected peer uid 0 (expected 501)"), "{err}");
         Ok(())
     }
 }
