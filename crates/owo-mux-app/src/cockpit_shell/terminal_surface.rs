@@ -816,6 +816,18 @@ impl CockpitShell {
                     }),
             );
 
+        let shell_for_drop_bounds = cx.entity().clone();
+        let center_drop_bounds_tracker = canvas(
+            move |bounds, _window, cx| {
+                shell_for_drop_bounds.update(cx, |shell, cx| {
+                    shell.record_center_drop_bounds(bounds, cx);
+                });
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0();
+
         div()
             .id("center-terminal-panel")
             .relative()
@@ -830,6 +842,7 @@ impl CockpitShell {
                 el.border_2().border_color(rgb(colors.border_accent))
             })
             .overflow_hidden()
+            .child(center_drop_bounds_tracker)
             .child(center_sub_bar)
             .on_mouse_down(
                 MouseButton::Left,

@@ -1900,6 +1900,7 @@ impl CockpitShell {
                     self.set_last_error("cockpit.sidebar", err.to_string());
                 }
                 self.sync_modal_webview_occlusion();
+                self.sync_terminal_drop_bridge_acceptance(cx);
                 self.notify_panels(
                     PanelDirtyMask::SIDEBAR
                         .union(PanelDirtyMask::TERMINAL)
@@ -1928,6 +1929,7 @@ impl CockpitShell {
     ) {
         if self.center_webview.close_tab(&target) {
             self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
+            self.sync_terminal_drop_bridge_acceptance(cx);
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
                     .union(PanelDirtyMask::TERMINAL)

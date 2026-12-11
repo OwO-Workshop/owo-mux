@@ -853,6 +853,7 @@ impl CockpitShell {
                     || self.active_wasm_panel_id.is_some();
                 self.artifact_panel.close();
                 if self.center_webview.close_artifact_tabs() {
+                    self.sync_terminal_drop_bridge_acceptance(cx);
                     self.notify_panels(
                         PanelDirtyMask::SIDEBAR
                             .union(PanelDirtyMask::TERMINAL)
@@ -900,6 +901,7 @@ impl CockpitShell {
                     let _ = self
                         .center_webview
                         .open_local_artifact(local_html, display_title.clone());
+                    self.sync_terminal_drop_bridge_acceptance(cx);
                 }
                 self.sync_artifact_hot_reload_task(cx);
                 self.artifact_panel.set_custom_title(title);
@@ -987,6 +989,9 @@ impl CockpitShell {
                 if all {
                     let had_artifact_panel = self.artifact_panel.active_artifact().is_some();
                     let closed_artifact_tabs = self.center_webview.close_artifact_tabs();
+                    if closed_artifact_tabs {
+                        self.sync_terminal_drop_bridge_acceptance(cx);
+                    }
                     self.artifact_panel.close();
                     self.remote_artifact_fetch.invalidate();
                     self.sync_artifact_hot_reload_task(cx);
@@ -1104,6 +1109,7 @@ impl CockpitShell {
                             || self.center_webview.show_terminal()
                     }
                 };
+                self.sync_terminal_drop_bridge_acceptance(cx);
                 self.pending_terminal_focus = true;
                 self.notify_panels(
                     PanelDirtyMask::SIDEBAR
