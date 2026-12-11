@@ -2227,8 +2227,7 @@ impl Render for CockpitShell {
                         .contains(&center_artifact_share_key(path))
                 });
             render_center_stage_webview_panel(
-                self.center_webview.active_view(),
-                self.center_webview.last_error(),
+                &self.center_webview,
                 is_sharing_artifact,
                 self.sim_mode,
                 colors,

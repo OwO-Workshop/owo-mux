@@ -612,9 +612,11 @@ impl CockpitShell {
         }
     }
 
-    /// Points Center Stage at the active Session's webview (or the Terminal), leaving an open artifact tab alone.
+    /// Points Center Stage at the active Session's webview (or the Terminal), leaving an open artifact tab or arbitrary Browser URL alone.
     pub(super) fn sync_center_stage_to_active_session(&mut self, cx: &mut Context<Self>) {
-        if self.center_webview.active_view().artifact_path().is_some() {
+        if self.center_webview.active_view().artifact_path().is_some()
+            || self.center_webview.browser_url_title().is_some()
+        {
             return;
         }
         let controller = self.runtime.controller();
@@ -703,6 +705,28 @@ impl CockpitShell {
             self.set_last_error("cockpit.webviews", err.to_string());
         }
         cx.notify();
+    }
+
+    /// Pops out the active Center Stage WebView/Browser/Artifact surface into the external system
+    /// browser when a local artifact path or `http(s)://` URL applies, or copies the in-app surface URI.
+    pub(crate) fn pop_out_active_center_stage_view(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.center_webview.active_view().artifact_path() {
+            let path = path.to_path_buf();
+            self.open_center_artifact_in_external_browser(&path, cx);
+            return;
+        }
+        if let Some(url) = self.center_webview.active_browser_url().map(str::to_owned) {
+            let lower = url.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                cx.open_url(&url);
+                return;
+            }
+            self.copy_text_to_clipboard(url.clone(), cx);
+            let _ = self.push_toast(
+                ToastRequest::new(ToastKind::Info, "Copied in-app surface URI").with_body(url),
+                cx,
+            );
+        }
     }
 
     /// Syncs GPUI Center Stage viewport slot bounds into the pooled native `WKWebView` and preserves
