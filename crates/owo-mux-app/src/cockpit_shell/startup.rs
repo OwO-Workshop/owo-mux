@@ -1345,8 +1345,12 @@ impl CockpitShell {
             shell.reschedule_deadline_timer(cx);
             cx.notify();
         });
-        let window_bounds_subscription = cx.observe_window_bounds(window, |shell, window, _cx| {
+        let window_bounds_subscription = cx.observe_window_bounds(window, |shell, window, cx| {
             shell.sync_stage_rect_from_window(window);
+            shell.notify_panels(
+                PanelDirtyMask::TERMINAL.union(PanelDirtyMask::RIGHT_DRAWER),
+                cx,
+            );
         });
 
         let pty_wakeup_for_task = pty_wakeup_signal.clone();

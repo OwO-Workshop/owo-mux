@@ -347,6 +347,7 @@ impl CockpitShell {
         self.helper_terminal_pane.update(cx, |pane, _| {
             pane.reset_for_session_change();
         });
+        self.sync_terminal_drop_bridge_acceptance(cx);
         if self.runtime.controller().active_right_drawer_tab().is_some() {
             self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
         }
