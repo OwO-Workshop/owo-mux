@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use owo_mux_core::{
-    AgentRegistry, CoreError, CoupledDriverContext, CoupledSurfaceKind, Host, HostKind,
-    OpenSuiteOutcome, OwoSuitesConfig, SessionId, build_coupled_driver_spawn_spec,
-    load_suites_config_from_config_dir,
+    AgentRegistry, BuddyIconId, BuddyPose, CoreError, CoupledDriverContext, CoupledSurfaceKind,
+    Host, HostKind, MuxBuiltInSurface, OpenSuiteOutcome, OwoSuitesConfig, Session, SessionId,
+    StandardBuddy, build_coupled_driver_spawn_spec, load_suites_config_from_config_dir,
 };
 
 use super::sessions::{
@@ -120,6 +120,22 @@ pub(super) fn resolve_coupled_driver_spawn_command(
     (Some(profile.id.clone()), spawn)
 }
 
+/// Resolves the user-facing coupled surface title, normalizing the built-in Manage surface (`#723`).
+pub(super) fn resolve_coupled_session_display_title(session: Option<&Session>) -> String {
+    let Some(session) = session else {
+        return "Browser".to_string();
+    };
+    if session.built_in_webview == Some(MuxBuiltInSurface::SessionTracker) {
+        return "Manage".to_string();
+    }
+    let normalized = CoupledBrowserDriverProps::normalize_surface_title(&session.title);
+    if normalized.is_empty() {
+        "Browser".to_string()
+    } else {
+        normalized.to_string()
+    }
+}
+
 impl CockpitShell {
     /// Builds Brass+Brass Coupled Browser Driver props when a Unified Browser (`WKWebView`) session is active.
     pub(super) fn active_coupled_browser_driver_props(&self) -> Option<CoupledBrowserDriverProps> {
@@ -127,21 +143,39 @@ impl CockpitShell {
             return None;
         }
         let controller = self.runtime.controller();
-        let session_title = controller
+        let active_session = controller
             .active_session_id()
-            .and_then(|id| controller.session(id))
-            .map(|session| session.title.clone())
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| "Browser".to_string());
+            .and_then(|id| controller.session(id));
+        let session_title = resolve_coupled_session_display_title(active_session);
         let driver_label = self
             .shared_defaults
             .default_coding_agent
             .clone()
             .or_else(|| self.tickets.config.helper_agent.clone())
             .unwrap_or_else(|| self.tickets.resolved_default_agent());
+        let projected_buddy = active_session.and_then(|session| {
+            self.buddies
+                .controller
+                .project_buddies(controller, self.elapsed_ms())
+                .into_iter()
+                .find(|view| view.session_id == session.id)
+        });
+        let (buddy_icon, buddy_pose, buddy_frame_index, custom_sprite) = match projected_buddy {
+            Some(view) => (view.icon, view.pose, view.frame_index, view.custom_sprite),
+            None => (
+                BuddyIconId::OwOStandard(StandardBuddy::Spark),
+                BuddyPose::Typing,
+                0,
+                None,
+            ),
+        };
         Some(CoupledBrowserDriverProps {
             session_title,
             driver_label,
+            buddy_icon,
+            buddy_pose,
+            buddy_frame_index,
+            custom_sprite,
         })
     }
 
@@ -203,7 +237,7 @@ impl CockpitShell {
             surface,
             url,
             control_socket_path: self.coupled_driver_control_socket_path(),
-            session_title: session.title.clone(),
+            session_title: resolve_coupled_session_display_title(Some(session)),
             session_cwd: session.working_directory.clone(),
             product_workspace: None,
         })
@@ -598,5 +632,30 @@ mod tests {
                 "missing `{expected}` in + Quick-Open launcher picker"
             );
         }
+    }
+
+    #[test]
+    fn coupled_session_display_title_maps_manage_surface_and_legacy_tracker_name()
+    -> Result<(), CoreError> {
+        assert_eq!(resolve_coupled_session_display_title(None), "Browser");
+
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let (manage_id, _) = controller.open_built_in_webview_session(
+            &HostId::new("local"),
+            MuxBuiltInSurface::SessionTracker,
+        )?;
+        let manage_session = controller.session(manage_id);
+        assert_eq!(
+            resolve_coupled_session_display_title(manage_session),
+            "Manage"
+        );
+
+        let engine_id =
+            controller.create_session(&HostId::new("local"), "OwO Engine".into(), None)?;
+        assert_eq!(
+            resolve_coupled_session_display_title(controller.session(engine_id)),
+            "OwO Engine"
+        );
+        Ok(())
     }
 }
