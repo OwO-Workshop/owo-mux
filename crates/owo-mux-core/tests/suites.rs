@@ -79,13 +79,13 @@ lazy_start_coupled_driver = true
 [suites.game]
 label = "Indie Studio"
 folder_name = "My Game"
-workspace = "/Volumes/Tabletop/Games/demo"
+workspace = "/Volumes/Data/Games/demo"
 sessions = ["terminal", "pixel", "engine", "monitor"]
 
 [suites.robotics]
 label = "Robotics Bench"
 sessions = ["terminal", "hardware", "maker"]
-workspace = "/Volumes/Tabletop/Office/robotics"
+workspace = "/Volumes/Data/Office/robotics"
 "#,
     )?;
 
@@ -93,7 +93,7 @@ workspace = "/Volumes/Tabletop/Office/robotics"
     let game = parsed.resolve("game").ok_or("missing game suite")?;
     assert_eq!(game.label, "Indie Studio");
     assert_eq!(game.folder_name, "My Game");
-    assert_eq!(game.workspace.as_deref(), Some("/Volumes/Tabletop/Games/demo"));
+    assert_eq!(game.workspace.as_deref(), Some("/Volumes/Data/Games/demo"));
     assert_eq!(game.sessions.len(), 4);
 
     let robotics = parsed.resolve("robotics").ok_or("missing robotics suite")?;
@@ -172,7 +172,7 @@ fn open_suite_rpc_creates_folder_binds_workspace_and_binds_folder_driver_without
     args.insert("suite".into(), JsonValue::String("game".into()));
     args.insert(
         "workspace".into(),
-        JsonValue::String("/Volumes/Tabletop/Games/demo".into()),
+        JsonValue::String("/Volumes/Data/Games/demo".into()),
     );
     let cmd = ControlCommand::from_tool_call("open_suite", &JsonValue::Object(args))?;
     assert_eq!(cmd.tier(), CapabilityTier::Orchestrate);
@@ -188,7 +188,7 @@ fn open_suite_rpc_creates_folder_binds_workspace_and_binds_folder_driver_without
     );
     assert_eq!(
         obj.get("workspace").and_then(JsonValue::as_str),
-        Some("/Volumes/Tabletop/Games/demo")
+        Some("/Volumes/Data/Games/demo")
     );
     let session_ids = obj
         .get("session_ids")
@@ -228,7 +228,7 @@ fn open_suite_rpc_creates_folder_binds_workspace_and_binds_folder_driver_without
             .ok_or("missing suite session")?;
         assert_eq!(
             session.working_directory.as_deref(),
-            Some("/Volumes/Tabletop/Games/demo")
+            Some("/Volumes/Data/Games/demo")
         );
     }
 

@@ -2353,7 +2353,6 @@ mod tests {
         assert!(!groups[1].is_active);
         assert_eq!(groups[1].items.len(), 1);
 
-        // Switching to a helper/non-artifact session never blanks out other open sessions' artifacts.
         controller.focus_session(s_helper)?;
         let groups_on_helper = super::group_artifacts_by_session(&controller, &items);
         assert_eq!(groups_on_helper.len(), 2);
@@ -2362,7 +2361,6 @@ mod tests {
         assert_eq!(groups_on_helper[1].session_id, s2);
         assert!(!groups_on_helper[1].is_active);
 
-        // Collapse/expand state defaults active expanded, inactive collapsed, and toggles cleanly.
         let mut collapse = super::SessionSectionCollapseState::default();
         assert!(collapse.is_expanded(s2, true));
         assert!(!collapse.is_expanded(s1, false));
