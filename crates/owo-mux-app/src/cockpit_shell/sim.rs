@@ -263,6 +263,13 @@ impl CockpitShell {
             }
             shell.notify_all_cached_panels(cx);
         });
+        let window_bounds_subscription = cx.observe_window_bounds(window, |shell, window, cx| {
+            shell.sync_stage_rect_from_window(window);
+            shell.notify_panels(
+                PanelDirtyMask::TERMINAL.union(PanelDirtyMask::RIGHT_DRAWER),
+                cx,
+            );
+        });
         if runtime.controller().active_session_id().is_some() {
             center_terminal_pane.read(cx).focus_handle().focus(window);
         }
@@ -413,7 +420,7 @@ impl CockpitShell {
             helper_session_ids: Arc::new(Mutex::new(HashSet::new())),
             stage_rect_hub: sim_stage_rect_hub,
             _stage_workspace_observer: None,
-            _window_bounds_subscription: None,
+            _window_bounds_subscription: Some(window_bounds_subscription),
             borderless_fullscreen: None,
             started_at: Instant::now(),
             _activation_subscription: activation_subscription,
@@ -1145,6 +1152,11 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.focus_session_by_id_with_activation(session_id, false, window, cx);
+    }
+
+    /// Returns the currently active right-column terminal `SessionId` (session-scoped Coupled Driver or global Helper).
+    pub fn sim_helper_session_id(&self) -> Option<SessionId> {
+        self.runtime.controller().helper_session_id()
     }
 
     /// Ensures a docked Helper session exists without opening the Helper panel and returns its `SessionId` (`#666`).

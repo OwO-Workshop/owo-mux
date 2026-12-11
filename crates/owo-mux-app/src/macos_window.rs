@@ -978,6 +978,16 @@ impl TerminalDropBridge {
         (guard.can_accept_center_drop, guard.can_accept_helper_drop)
     }
 
+    /// Returns `(center_bounds, helper_bounds)` for headless DnD regression tests.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn drop_bounds(&self) -> (StageLocalBounds, StageLocalBounds) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.center_bounds, guard.helper_bounds)
+    }
+
     /// Returns which eligible terminal target contains `(local_x, local_y)`, if any.
     pub fn hit_test_target(&self, local_x: f32, local_y: f32) -> Option<TerminalDropTarget> {
         let guard = self
@@ -2708,7 +2718,8 @@ mod macos_ffi {
         if is_entry {
             let _ = record_drag_update_transition(this, accepted, hit_target);
             if accepted {
-                owo_mux_core::log_session_error(
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Debug,
                     source,
                     None,
                     None,
@@ -2730,7 +2741,8 @@ mod macos_ffi {
                 log_drag_hover_entry_rejection(&reason);
             }
         } else if record_drag_update_transition(this, accepted, hit_target) {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 source,
                 None,
                 None,
@@ -2811,7 +2823,8 @@ mod macos_ffi {
             .and_then(|(x, y)| bridge.hit_test_target(x, y))
             .is_none()
         {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.prepare_drop",
                 None,
                 None,
@@ -2852,7 +2865,8 @@ mod macos_ffi {
         bridge.set_drag_hover_target(None);
         let location = unsafe { drag_location_in_view_top_left(this, dragging_info) };
         let Some(target) = location.and_then(|(x, y)| bridge.hit_test_target(x, y)) else {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Debug,
                 "dnd.perform_drop",
                 None,
                 None,
@@ -2878,7 +2892,8 @@ mod macos_ffi {
                 file_url_paths.clone(),
             ) {
                 Ok(true) => {
-                    owo_mux_core::log_session_error(
+                    owo_mux_core::log_event(
+                        owo_mux_core::LogLevel::Info,
                         "dnd.perform_drop",
                         None,
                         None,
@@ -2910,7 +2925,8 @@ mod macos_ffi {
         }
 
         if !file_url_paths.is_empty() {
-            owo_mux_core::log_session_error(
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Info,
                 "dnd.perform_drop",
                 None,
                 None,
@@ -2922,7 +2938,8 @@ mod macos_ffi {
 
         match materialize_pasteboard_images(&pasteboard, &bridge) {
             Ok(image_paths) if !image_paths.is_empty() => {
-                owo_mux_core::log_session_error(
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Info,
                     "dnd.perform_drop",
                     None,
                     None,

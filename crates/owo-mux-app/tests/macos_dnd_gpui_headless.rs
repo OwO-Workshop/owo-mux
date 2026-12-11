@@ -810,6 +810,231 @@ fn main() {
                     drop(right_drawer_webview);
                 }
 
+                // -----------------------------------------------------------------------
+                // Scenario 6: Helper Terminal drop + horizontal window resize (`#701`)
+                // Proves `AnyView::cached` `right_drawer_view` & `terminal_view` re-prepaint
+                // fresh window-local drop bounds on window resize so HelperTerminal moves to
+                // the new Right Column and no longer overlaps CenterTerminal at the old X.
+                // -----------------------------------------------------------------------
+                {
+                    let helper_session_id = window_handle
+                        .update(cx, |shell, window, cx| {
+                            let id = shell
+                                .sim_open_and_focus_helper(window, cx)
+                                .ok_or_else(|| "Scenario 6: sim_open_and_focus_helper returned None".to_owned())?;
+                            window.refresh();
+                            Ok::<_, String>(id)
+                        })
+                        .map_err(|e| format!("Scenario 6 open helper failed: {e}"))??;
+
+                    capture_ns_view_png(ns_view)
+                        .map_err(|err| format!("Scenario 6 initial helper frame draw failed: {err}"))?;
+
+                    let drain_session_pty =
+                        |session_id: owo_mux_core::SessionId,
+                         cx: &mut gpui::AsyncApp|
+                         -> Result<String, String> {
+                            window_handle
+                                .update(cx, |shell, _window, cx| {
+                                    shell.sim_drain_native_file_drops(cx);
+                                    let bytes = shell.sim_written_input(session_id);
+                                    String::from_utf8_lossy(&bytes).into_owned()
+                                })
+                                .map_err(|err| format!("drain_session_pty failed: {err}"))
+                        };
+
+                    let path_ns = NSString::from_str(&fixture_ref_canon.to_string_lossy());
+                    let file_url_str = NSURL::fileURLWithPath(&path_ns)
+                        .absoluteString()
+                        .ok_or("Scenario 6: file URL must have absoluteString")?;
+
+                    // 6a: Pre-resize (1200x800): x=1020, y=400 is inside Right Column HelperTerminal.
+                    let old_helper_gpui = (1020.0_f64, 400.0_f64);
+                    if bridge.hit_test_target(old_helper_gpui.0 as f32, old_helper_gpui.1 as f32)
+                        != Some(TerminalDropTarget::HelperTerminal)
+                    {
+                        return Err(format!(
+                            "Scenario 6a: expected HelperTerminal at {old_helper_gpui:?} before resize, got {:?}",
+                            bridge.hit_test_target(old_helper_gpui.0 as f32, old_helper_gpui.1 as f32)
+                        ));
+                    }
+                    let helper_before_6a = drain_session_pty(helper_session_id, cx)?;
+                    let pt_old_helper =
+                        gpui_top_left_to_window_point(ns_view, old_helper_gpui.0, old_helper_gpui.1);
+                    let pb = make_file_url_pasteboard(&file_url_str)?;
+                    let info = MockDraggingInfo::new(pt_old_helper, NSDragOperation::Copy, Retained::clone(&pb));
+                    if send_entered(&info) != NSDragOperation::Copy
+                        || send_updated(&info) != NSDragOperation::Copy
+                        || !send_prepare(&info).as_bool()
+                        || !send_perform(&info).as_bool()
+                    {
+                        return Err("Scenario 6a: HelperTerminal drop failed before resize".into());
+                    }
+                    send_conclude(&info);
+                    send_ended(&info);
+                    release_pasteboard(&pb);
+                    let helper_after_6a = drain_session_pty(helper_session_id, cx)?;
+                    if helper_after_6a.len() <= helper_before_6a.len() {
+                        return Err("Scenario 6a: expected PTY delivery into HelperTerminal before resize".into());
+                    }
+
+                    // 6b: Resize window horizontally from 1200x800 -> 1000x800 via NSWindow::setContentSize.
+                    // Right drawer width stays fixed; its origin.x shifts left by 200px.
+                    let bounds_before = bridge.drop_bounds();
+                    {
+                        let ns_view_ref = unsafe { &*(ns_view.cast::<NSView>()) };
+                        if let Some(ns_win) = ns_view_ref.window() {
+                            ns_win.setContentSize(objc2_foundation::NSSize::new(1000.0, 800.0));
+                        }
+                    }
+                    for _ in 0..5 {
+                        let until = NSDate::dateWithTimeIntervalSinceNow(0.01);
+                        NSRunLoop::currentRunLoop().runUntilDate(&until);
+                    }
+                    let vp_after_resize = window_handle
+                        .update(cx, |_shell, window, _cx| {
+                            window.refresh();
+                            window.viewport_size()
+                        })
+                        .map_err(|e| format!("Scenario 6b viewport read failed: {e}"))?;
+                    capture_ns_view_png(ns_view)
+                        .map_err(|err| format!("Scenario 6b post-resize frame draw failed: {err}"))?;
+                    let bounds_after = bridge.drop_bounds();
+
+                    // After shrinking from 1200x800 -> 1000x800, HelperTerminal moves from x≈896..1190
+                    // to x≈696..990, so (800, 400) is now HelperTerminal (was CenterTerminal) and
+                    // (1020, 400) is now outside the window (None).
+                    let new_helper_gpui = (800.0_f64, 400.0_f64);
+                    if bridge.hit_test_target(new_helper_gpui.0 as f32, new_helper_gpui.1 as f32)
+                        != Some(TerminalDropTarget::HelperTerminal)
+                    {
+                        return Err(format!(
+                            "Scenario 6b: expected HelperTerminal at {new_helper_gpui:?} after resize to 1000x800, got {:?} (vp={vp_after_resize:?}, before={bounds_before:?}, after={bounds_after:?})",
+                            bridge.hit_test_target(new_helper_gpui.0 as f32, new_helper_gpui.1 as f32)
+                        ));
+                    }
+                    if bridge.hit_test_target(old_helper_gpui.0 as f32, old_helper_gpui.1 as f32).is_some()
+                    {
+                        return Err(format!(
+                            "Scenario 6b: old helper coord {old_helper_gpui:?} must be None after shrinking to 1000x800, got {:?}",
+                            bridge.hit_test_target(old_helper_gpui.0 as f32, old_helper_gpui.1 as f32)
+                        ));
+                    }
+
+                    // Drop onto new HelperTerminal position -> Helper PTY.
+                    let helper_before_6b = drain_session_pty(helper_session_id, cx)?;
+                    let pt_new_helper =
+                        gpui_top_left_to_window_point(ns_view, new_helper_gpui.0, new_helper_gpui.1);
+                    let pb = make_file_url_pasteboard(&file_url_str)?;
+                    let info = MockDraggingInfo::new(pt_new_helper, NSDragOperation::Copy, Retained::clone(&pb));
+                    if send_entered(&info) != NSDragOperation::Copy
+                        || send_updated(&info) != NSDragOperation::Copy
+                        || !send_prepare(&info).as_bool()
+                        || !send_perform(&info).as_bool()
+                    {
+                        return Err("Scenario 6b: HelperTerminal drop failed after resize".into());
+                    }
+                    send_conclude(&info);
+                    send_ended(&info);
+                    release_pasteboard(&pb);
+                    let helper_after_6b = drain_session_pty(helper_session_id, cx)?;
+                    if helper_after_6b.len() <= helper_before_6b.len() {
+                        return Err("Scenario 6b: expected PTY delivery into HelperTerminal after resize".into());
+                    }
+
+                    // Drop onto CenterTerminal inside the resized 1000x800 window -> Center PTY.
+                    let center_resized_gpui = (450.0_f64, 400.0_f64);
+                    let center_before_6b = drain_session_pty(active_session_id, cx)?;
+                    let pt_now_center =
+                        gpui_top_left_to_window_point(ns_view, center_resized_gpui.0, center_resized_gpui.1);
+                    let pb = make_file_url_pasteboard(&file_url_str)?;
+                    let info = MockDraggingInfo::new(pt_now_center, NSDragOperation::Copy, Retained::clone(&pb));
+                    if send_entered(&info) != NSDragOperation::Copy
+                        || send_updated(&info) != NSDragOperation::Copy
+                        || !send_prepare(&info).as_bool()
+                        || !send_perform(&info).as_bool()
+                    {
+                        return Err("Scenario 6b: CenterTerminal drop after resize failed".into());
+                    }
+                    send_conclude(&info);
+                    send_ended(&info);
+                    release_pasteboard(&pb);
+                    let center_after_6b = drain_session_pty(active_session_id, cx)?;
+                    if center_after_6b.len() <= center_before_6b.len() {
+                        return Err("Scenario 6b: expected PTY delivery into CenterTerminal after resize".into());
+                    }
+
+                    // Verify chrome-entry -> chrome-update (op=0) -> CenterTerminal (op=1) -> HelperTerminal (op=1)
+                    // transition sequence matching real macOS screenshot thumbnail drags (`#701`).
+                    {
+                        let pb = make_file_url_pasteboard(&file_url_str)?;
+                        let pt_chrome = gpui_top_left_to_window_point(ns_view, 995.0, 795.0);
+                        let info_chrome = MockDraggingInfo::new(pt_chrome, NSDragOperation::Copy, Retained::clone(&pb));
+                        if send_entered(&info_chrome) != NSDragOperation::Copy {
+                            return Err("Scenario 6b: chrome entry must return Copy so AppKit continues draggingUpdated".into());
+                        }
+                        if send_updated(&info_chrome) != NSDragOperation::None {
+                            return Err("Scenario 6b: chrome update outside terminal/helper must return None".into());
+                        }
+                        let info_center = MockDraggingInfo::new(pt_now_center, NSDragOperation::Copy, Retained::clone(&pb));
+                        if send_updated(&info_center) != NSDragOperation::Copy {
+                            return Err("Scenario 6b: draggingUpdated into CenterTerminal must return Copy".into());
+                        }
+                        let info_helper = MockDraggingInfo::new(pt_new_helper, NSDragOperation::Copy, Retained::clone(&pb));
+                        if send_updated(&info_helper) != NSDragOperation::Copy {
+                            return Err("Scenario 6b: draggingUpdated into HelperTerminal must return Copy".into());
+                        }
+                        send_ended(&info_helper);
+                        release_pasteboard(&pb);
+                    }
+
+                    // 6c: Coupled Browser Driver mode (Tickets tab selected + Center WebView active):
+                    // HelperTerminal MUST accept drops into the active coupled driver PTY while CenterTerminal is blocked.
+                    let coupled_driver_id = window_handle
+                        .update(cx, |shell, window, cx| {
+                            shell.sim_select_tickets_drawer(cx);
+                            shell
+                                .sim_open_ui_surface(OwOUiSurface::Mux, cx)
+                                .map_err(|e| format!("Scenario 6c: sim_open_ui_surface failed: {e}"))?;
+                            window.refresh();
+                            shell
+                                .sim_helper_session_id()
+                                .ok_or_else(|| "Scenario 6c: expected active coupled driver session id".to_owned())
+                        })
+                        .map_err(|e| format!("Scenario 6c update failed: {e}"))??;
+                    capture_ns_view_png(ns_view)
+                        .map_err(|err| format!("Scenario 6c frame draw failed: {err}"))?;
+
+                    if bridge.hit_test_target(new_helper_gpui.0 as f32, new_helper_gpui.1 as f32)
+                        != Some(TerminalDropTarget::HelperTerminal)
+                    {
+                        return Err(format!(
+                            "Scenario 6c: expected Coupled Browser Driver HelperTerminal hit at {new_helper_gpui:?}, got {:?}",
+                            bridge.hit_test_target(new_helper_gpui.0 as f32, new_helper_gpui.1 as f32)
+                        ));
+                    }
+                    if bridge.hit_test_target(center_resized_gpui.0 as f32, center_resized_gpui.1 as f32).is_some() {
+                        return Err("Scenario 6c: CenterTerminal MUST be blocked while Center WebView is active".into());
+                    }
+                    let helper_before_6c = drain_session_pty(coupled_driver_id, cx)?;
+                    let pb = make_file_url_pasteboard(&file_url_str)?;
+                    let info = MockDraggingInfo::new(pt_new_helper, NSDragOperation::Copy, Retained::clone(&pb));
+                    if send_entered(&info) != NSDragOperation::Copy
+                        || send_updated(&info) != NSDragOperation::Copy
+                        || !send_prepare(&info).as_bool()
+                        || !send_perform(&info).as_bool()
+                    {
+                        return Err("Scenario 6c: Coupled Browser Driver HelperTerminal drop failed".into());
+                    }
+                    send_conclude(&info);
+                    send_ended(&info);
+                    release_pasteboard(&pb);
+                    let helper_after_6c = drain_session_pty(coupled_driver_id, cx)?;
+                    if helper_after_6c.len() <= helper_before_6c.len() {
+                        return Err("Scenario 6c: expected PTY delivery into Coupled Browser Driver HelperTerminal".into());
+                    }
+                }
+
                 let _ = std::fs::remove_file(&fixture_ref_file);
                 let _ = std::fs::remove_file(&fixture_mix_file);
                 Ok(())
