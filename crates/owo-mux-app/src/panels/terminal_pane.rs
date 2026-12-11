@@ -782,8 +782,6 @@ impl Render for TerminalPane {
                     .when(share_accent.is_none(), |el| {
                         el.border_1().border_color(rgb(if props.native_drag_hover {
                             colors.border_accent
-                        } else if is_focused {
-                            colors.helper_accent
                         } else {
                             props.effective_terminal_bg
                         }))
@@ -1746,5 +1744,34 @@ mod tests {
             ),
             Some(colors.status_error)
         );
+    }
+
+    #[test]
+    fn helper_terminal_surface_has_no_inner_focus_border() -> Result<(), owo_mux_core::CoreError> {
+        let prod = include_str!("terminal_pane.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing prod section"))?;
+        let helper_start = prod
+            .find(".when(role == TerminalPaneRole::Helper, |el| {")
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing helper render block"))?;
+        let cursor_start = prod[helper_start..]
+            .find(".cursor(")
+            .map(|offset| helper_start + offset)
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing cursor block"))?;
+        let helper_block = &prod[helper_start..cursor_start];
+
+        assert!(
+            !helper_block.contains("colors.helper_accent"),
+            "Helper terminal surface must not draw an inner square focus border"
+        );
+        assert!(
+            !helper_block.contains("is_focused"),
+            "Helper terminal focus highlight belongs on the rounded right-drawer-body-card"
+        );
+        assert!(helper_block.contains("share_accent"));
+        assert!(helper_block.contains("props.native_drag_hover"));
+        assert!(helper_block.contains("colors.border_accent"));
+        Ok(())
     }
 }
