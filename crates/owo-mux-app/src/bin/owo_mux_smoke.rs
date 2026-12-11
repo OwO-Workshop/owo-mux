@@ -68,7 +68,7 @@ struct SmokeShotSpec {
     verification: SmokeShotVerification,
 }
 
-/// Canonical visual coverage plan spanning layout modes, drawers, modals, popovers, desktop Artifact hover preview, live terminal styling + Assembly Line ambient bar, and auto-detected OwO Speak Dictation tab.
+/// Canonical visual coverage plan spanning layout modes, drawers, modals, popovers, desktop Artifact hover preview, live terminal styling + Topographic Isolines ambient bar, and auto-detected OwO Speak Dictation tab.
 const SMOKE_SHOT_PLAN: &[SmokeShotSpec] = &[
     SmokeShotSpec {
         id: SmokeShotId::DefaultExpanded,

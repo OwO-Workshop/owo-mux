@@ -874,7 +874,7 @@ pub(super) fn restore_startup_settings(path: Option<&Path>) -> AppSettings {
     settings
 }
 
-/// Loads persisted ambient sliver visibility and preset on startup, defaulting to hidden Aurora Drift.
+/// Loads persisted ambient sliver visibility and preset on startup, defaulting to visible Harmonic Ribbons.
 pub(super) fn restore_startup_ambient_state(path: Option<&Path>) -> AmbientSliverState {
     let Some(path) = path else {
         return AmbientSliverState::default();
