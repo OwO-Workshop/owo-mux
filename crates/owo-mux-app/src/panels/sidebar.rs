@@ -66,6 +66,12 @@ const DROP_INDICATOR_HALO_SPREAD_PX: f32 = 1.0;
 const DROP_TARGET_BORDER_PX: f32 = 1.5;
 /// Border width in logical pixels of the floating brass-bordered drag ghost card (`#678`).
 const DRAG_GHOST_BORDER_PX: f32 = 1.5;
+/// Vertical offset in logical pixels placing the drag ghost card strictly below the pointer (`#777`).
+const DRAG_GHOST_CURSOR_Y_OFFSET_PX: f32 = 22.0;
+/// Left inset in logical pixels shifting the drag ghost card right so drop targets stay readable (`#777`).
+const DRAG_GHOST_LEFT_OFFSET_PX: f32 = 24.0;
+/// Translucent opacity of the floating drag ghost card so target rows and badges remain visible (`#777`).
+const DRAG_GHOST_OPACITY: f32 = 0.85;
 /// Blend factor (22%) of `colors.accent_primary` over `colors.bg_surface_active` for active drop-target backgrounds.
 const DROP_TARGET_BG_TINT_ALPHA: f32 = 0.22;
 /// Dimmed opacity applied to the dragged Session row, Folder header, or Condensed tile while drag-reordering is active.
@@ -973,6 +979,11 @@ fn render_close_hold_radial_ring(fill_fraction: f32, stroke_color: u32) -> AnyEl
     .into_any_element()
 }
 
+/// Returns the list-local top Y coordinate for the drag ghost card, offset strictly below the cursor and clamped non-negative (`#777`).
+fn drag_ghost_top_y_px(current_y_px: f32, list_origin_y: f32) -> f32 {
+    (current_y_px - list_origin_y + DRAG_GHOST_CURSOR_Y_OFFSET_PX).max(0.0)
+}
+
 /// Renders the lifted `1.5 px` brass-bordered ghost card tracking the pointer during Sidebar drag-to-reorder (`#678`).
 fn render_drag_ghost_card(
     label: SharedString,
@@ -992,7 +1003,7 @@ fn render_drag_ghost_card(
     div()
         .id("sidebar-drag-ghost-card")
         .absolute()
-        .left_2()
+        .left(px(DRAG_GHOST_LEFT_OFFSET_PX))
         .right_2()
         .top(px(top_y_px.max(0.0)))
         .px_2()
@@ -1002,7 +1013,7 @@ fn render_drag_ghost_card(
         .border_color(rgb(colors.accent_primary))
         .bg(rgb(colors.bg_surface_active))
         .shadow_md()
-        .opacity(0.95)
+        .opacity(DRAG_GHOST_OPACITY)
         .flex()
         .items_center()
         .justify_between()
@@ -3207,7 +3218,7 @@ pub(crate) fn render_sidebar_panel(
         );
 
     let drag_ghost_card = active_visual_drag.and_then(|drag| {
-        let top_y_px = drag.current_y_px - previous_list_origin_y - 18.0;
+        let top_y_px = drag_ghost_top_y_px(drag.current_y_px, previous_list_origin_y);
         match &drag.source {
             SidebarDragSource::Session(session_id) => {
                 let session = controller.session(*session_id)?;
@@ -4880,6 +4891,32 @@ mod tests {
             "Active drags must render a floating 1.5 px brass-bordered ghost card"
         );
         Ok(())
+    }
+
+    #[test]
+    fn drag_ghost_top_y_px_sits_strictly_below_cursor_and_clamps_non_negative() {
+        let list_origin_y = 80.0;
+        let cursor_y = 200.0;
+        let cursor_local_y = cursor_y - list_origin_y;
+        let top_y = super::drag_ghost_top_y_px(cursor_y, list_origin_y);
+        assert!(
+            top_y > cursor_local_y,
+            "ghost card top ({top_y}) must sit strictly below cursor local Y ({cursor_local_y}) so drop targets stay visible"
+        );
+        assert_eq!(top_y, cursor_local_y + super::DRAG_GHOST_CURSOR_Y_OFFSET_PX);
+
+        let at_top_edge = super::drag_ghost_top_y_px(list_origin_y, list_origin_y);
+        assert!(at_top_edge > 0.0);
+        assert_eq!(at_top_edge, super::DRAG_GHOST_CURSOR_Y_OFFSET_PX);
+
+        let above_origin = super::drag_ghost_top_y_px(list_origin_y - 100.0, list_origin_y);
+        assert_eq!(above_origin, 0.0);
+
+        const {
+            assert!(super::DRAG_GHOST_CURSOR_Y_OFFSET_PX > 0.0);
+            assert!(super::DRAG_GHOST_LEFT_OFFSET_PX > 0.0);
+            assert!(super::DRAG_GHOST_OPACITY > 0.0 && super::DRAG_GHOST_OPACITY < 0.95);
+        }
     }
 
     #[test]
