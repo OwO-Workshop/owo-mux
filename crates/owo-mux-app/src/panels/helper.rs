@@ -352,51 +352,7 @@ pub(crate) fn render_helper_context_panel(
             )
             .child("+");
 
-        let open_control_button = div()
-            .id("helper-panel-open-control")
-            .flex_shrink_0()
-            .h(px(24.0))
-            .px_2()
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .bg(rgb(colors.bg_surface))
-            .border_1()
-            .border_color(rgb(colors.border_subtle))
-            .text_color(rgb(colors.text_secondary))
-            .hover(|style| {
-                style
-                    .bg(rgb(colors.bg_surface_hover))
-                    .border_color(rgb(colors.helper_accent))
-                    .text_color(rgb(colors.text_primary))
-            })
-            .tooltip(simple_tooltip_builder(
-                "Open OwO Control (`owo ui config`)",
-                colors,
-            ))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|shell, _, window, cx| {
-                    cx.stop_propagation();
-                    shell.open_owo_control_webview(Some(window), cx);
-                }),
-            )
-            .child("Open Control");
-
-        header = header.child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(new_session_button)
-                .child(open_control_button),
-        );
+        header = header.child(new_session_button);
     }
 
     let body = if helper_running {
@@ -585,6 +541,26 @@ mod tests {
         assert_eq!(
             format_helper_empty_state_copy(Some(errored)),
             "OwO Helper exited with an error:\nProcess exited with code 127"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn helper_sub_bar_keeps_plus_button_and_omits_retired_open_control_button()
+    -> Result<(), owo_mux_core::CoreError> {
+        let helper_src = include_str!("helper.rs");
+        let helper_prod = helper_src
+            .split("#[cfg(test)]")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing prod section"))?;
+        assert!(
+            helper_prod.contains("\"helper-panel-new-session\""),
+            "Col 3 OwO Helper sub-bar must keep the + button"
+        );
+        assert!(
+            !helper_prod.contains("\"helper-panel-open-control\"")
+                && !helper_prod.contains("\"Open Control\""),
+            "Col 3 OwO Helper sub-bar must not render the retired Open Control button (open via ⌘K)"
         );
         Ok(())
     }

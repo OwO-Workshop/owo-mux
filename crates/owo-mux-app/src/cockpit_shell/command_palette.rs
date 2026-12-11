@@ -1,6 +1,10 @@
 use super::*;
 
 /// Formats a Command Palette Session item's `(subtitle, keywords)` without emitting `"needs input"` text (`RULE-027`).
+const MANAGE_ACTION_TITLE: &str = "Manage Workspaces & History";
+const MANAGE_ACTION_KEYWORDS: &str =
+    "manage workspaces history reopen attach tracker session recent closed tmux";
+
 pub(super) fn format_command_palette_session_meta(
     host_id: &str,
     status: SessionStatus,
@@ -419,9 +423,9 @@ impl CockpitShell {
             },
             QuickActionSpec {
                 id: "action:session-tracker",
-                title: "Session Tracker / History",
+                title: MANAGE_ACTION_TITLE,
                 subtitle: "Browse and reopen closed Sessions or unattached live panes".into(),
-                keywords: "history reopen attach tracker recent closed tmux",
+                keywords: MANAGE_ACTION_KEYWORDS,
                 shortcut: Some("⌘⇧S"),
                 kind: PaletteActionKind::OpenSessionTracker,
             },
@@ -1081,5 +1085,66 @@ impl CockpitShell {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MANAGE_ACTION_KEYWORDS, MANAGE_ACTION_TITLE};
+    use crate::panels::CommandPaletteState;
+    use owo_mux_core::{
+        OwOUiSurface, PaletteActionKind, PaletteCategory, PaletteItem, PaletteItemKind,
+    };
+
+    #[test]
+    fn command_palette_exposes_manage_and_open_owo_control() {
+        let mut items = vec![PaletteItem {
+            id: "action:session-tracker".into(),
+            category: PaletteCategory::Action,
+            title: MANAGE_ACTION_TITLE.into(),
+            subtitle: "Browse and reopen closed Sessions or unattached live panes".into(),
+            keywords: MANAGE_ACTION_KEYWORDS.into(),
+            shortcut: Some("⌘⇧S"),
+            default_priority: 0,
+            kind: PaletteItemKind::Action(PaletteActionKind::OpenSessionTracker),
+        }];
+        for (idx, tool) in owo_mux_core::OWO_QUICK_OPEN_TOOLS.iter().enumerate() {
+            items.push(PaletteItem {
+                id: format!("action:open-ui-{}", tool.slug),
+                category: PaletteCategory::Action,
+                title: format!("Open {}", tool.label),
+                subtitle: format!(
+                    "Open {} inside Center Stage ({})",
+                    tool.label,
+                    tool.surface.uri()
+                ),
+                keywords: tool.keywords.into(),
+                shortcut: None,
+                default_priority: (idx as u32).saturating_add(1),
+                kind: PaletteItemKind::Action(PaletteActionKind::OpenUiSurface(tool.surface)),
+            });
+        }
+
+        let mut palette = CommandPaletteState::new(items);
+
+        palette.input.set_query("manage");
+        palette.refresh_ranking();
+        assert!(
+            palette.ranked_results().iter().any(|result| matches!(
+                result.item.kind,
+                PaletteItemKind::Action(PaletteActionKind::OpenSessionTracker)
+            )),
+            "⌘K Omni-Search must expose Manage (OpenSessionTracker) when querying 'manage'"
+        );
+
+        palette.input.set_query("open control");
+        palette.refresh_ranking();
+        assert!(
+            palette.ranked_results().iter().any(|result| matches!(
+                result.item.kind,
+                PaletteItemKind::Action(PaletteActionKind::OpenUiSurface(OwOUiSurface::Config))
+            )),
+            "⌘K Omni-Search must expose Open OwO Control when querying 'open control'"
+        );
     }
 }
