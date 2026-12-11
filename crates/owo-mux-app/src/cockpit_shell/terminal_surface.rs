@@ -762,6 +762,8 @@ impl CockpitShell {
         let active_session_title = active_session
             .map(|session| session.title.clone())
             .unwrap_or_else(|| "Terminal".to_string());
+        let active_session_is_remote = active_session
+            .is_some_and(|session| session.host_id != *self.runtime.local_host_id());
         let active_session_status = active_session.map(|session| session.status);
         let center_sub_bar = div()
             .id("center-session-sub-bar")
@@ -786,14 +788,11 @@ impl CockpitShell {
                     .items_center()
                     .gap_1p5()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(colors.accent_primary))
-                            .child("\u{25C6}"),
-                    )
+                    .child(if active_session_is_remote {
+                        crate::panels::render_session_remote_icon(colors.accent_primary, 14.0)
+                    } else {
+                        crate::panels::render_session_terminal_icon(colors.accent_primary, 14.0)
+                    })
                     .child(
                         div()
                             .min_w_0()

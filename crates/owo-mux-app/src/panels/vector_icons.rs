@@ -29,6 +29,15 @@ const REFRESH_SVG: &str = include_str!("../../../../.owo-spec/assets/ui-icons/sv
 const EXTERNAL_LINK_SVG: &str =
     include_str!("../../../../.owo-spec/assets/ui-icons/svg/external-link.svg");
 const LINK_SVG: &str = include_str!("../../../../.owo-spec/assets/ui-icons/svg/link.svg");
+const SESSIONS_SVG: &str = include_str!("../../../../.owo-spec/assets/ui-icons/svg/sessions.svg");
+const SESSION_TERMINAL_SVG: &str =
+    include_str!("../../../../.owo-spec/assets/ui-icons/svg/session-terminal.svg");
+const SESSION_REMOTE_SVG: &str =
+    include_str!("../../../../.owo-spec/assets/ui-icons/svg/session-remote.svg");
+const SESSION_BROWSER_SVG: &str =
+    include_str!("../../../../.owo-spec/assets/ui-icons/svg/session-browser.svg");
+const SESSION_APP_SVG: &str =
+    include_str!("../../../../.owo-spec/assets/ui-icons/svg/session-app.svg");
 
 static TICKETS_ICON: OnceLock<ParsedSvgIcon> = OnceLock::new();
 static ARTIFACTS_ICON: OnceLock<ParsedSvgIcon> = OnceLock::new();
@@ -38,6 +47,11 @@ static CLOSE_ICON: OnceLock<ParsedSvgIcon> = OnceLock::new();
 static REFRESH_ICON: OnceLock<ParsedSvgIcon> = OnceLock::new();
 static EXTERNAL_LINK_ICON: OnceLock<ParsedSvgIcon> = OnceLock::new();
 static LINK_ICON: OnceLock<ParsedSvgIcon> = OnceLock::new();
+static SESSIONS_ICON: OnceLock<ParsedSvgIcon> = OnceLock::new();
+static SESSION_TERMINAL_ICON: OnceLock<ParsedSvgIcon> = OnceLock::new();
+static SESSION_REMOTE_ICON: OnceLock<ParsedSvgIcon> = OnceLock::new();
+static SESSION_BROWSER_ICON: OnceLock<ParsedSvgIcon> = OnceLock::new();
+static SESSION_APP_ICON: OnceLock<ParsedSvgIcon> = OnceLock::new();
 
 /// Paint color source parsed from an SVG `fill` or `stroke` attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +483,31 @@ fn link_icon() -> &'static ParsedSvgIcon {
     LINK_ICON.get_or_init(|| parse_svg_icon(LINK_SVG))
 }
 
+/// Returns the lazily parsed canonical `sessions.svg` icon.
+fn sessions_icon() -> &'static ParsedSvgIcon {
+    SESSIONS_ICON.get_or_init(|| parse_svg_icon(SESSIONS_SVG))
+}
+
+/// Returns the lazily parsed canonical `session-terminal.svg` icon.
+fn session_terminal_icon() -> &'static ParsedSvgIcon {
+    SESSION_TERMINAL_ICON.get_or_init(|| parse_svg_icon(SESSION_TERMINAL_SVG))
+}
+
+/// Returns the lazily parsed canonical `session-remote.svg` icon.
+fn session_remote_icon() -> &'static ParsedSvgIcon {
+    SESSION_REMOTE_ICON.get_or_init(|| parse_svg_icon(SESSION_REMOTE_SVG))
+}
+
+/// Returns the lazily parsed canonical `session-browser.svg` icon.
+fn session_browser_icon() -> &'static ParsedSvgIcon {
+    SESSION_BROWSER_ICON.get_or_init(|| parse_svg_icon(SESSION_BROWSER_SVG))
+}
+
+/// Returns the lazily parsed canonical `session-app.svg` icon.
+fn session_app_icon() -> &'static ParsedSvgIcon {
+    SESSION_APP_ICON.get_or_init(|| parse_svg_icon(SESSION_APP_SVG))
+}
+
 /// Renders the Figma Page 17.2 `Tickets` vector ticket-stub icon from `.owo-spec/assets/ui-icons/svg/tickets.svg`.
 pub(crate) fn render_ticket_stub_icon(color: u32, size_px: f32) -> AnyElement {
     paint_svg_icon(tickets_icon(), color, size_px)
@@ -509,6 +548,31 @@ pub(crate) fn render_link_icon(color: u32, size_px: f32) -> AnyElement {
     paint_svg_icon(link_icon(), color, size_px)
 }
 
+/// Renders the Figma Page 17.2 canonical `icon/sessions` icon from `.owo-spec/assets/ui-icons/svg/sessions.svg`.
+pub(crate) fn render_sessions_icon(color: u32, size_px: f32) -> AnyElement {
+    paint_svg_icon(sessions_icon(), color, size_px)
+}
+
+/// Renders the Figma Page 17.2 canonical `icon/session-terminal` icon from `.owo-spec/assets/ui-icons/svg/session-terminal.svg`.
+pub(crate) fn render_session_terminal_icon(color: u32, size_px: f32) -> AnyElement {
+    paint_svg_icon(session_terminal_icon(), color, size_px)
+}
+
+/// Renders the Figma Page 17.2 canonical `icon/session-remote` icon from `.owo-spec/assets/ui-icons/svg/session-remote.svg`.
+pub(crate) fn render_session_remote_icon(color: u32, size_px: f32) -> AnyElement {
+    paint_svg_icon(session_remote_icon(), color, size_px)
+}
+
+/// Renders the Figma Page 17.2 canonical `icon/session-browser` icon from `.owo-spec/assets/ui-icons/svg/session-browser.svg`.
+pub(crate) fn render_session_browser_icon(color: u32, size_px: f32) -> AnyElement {
+    paint_svg_icon(session_browser_icon(), color, size_px)
+}
+
+/// Renders the Figma Page 17.2 canonical `icon/session-app` icon from `.owo-spec/assets/ui-icons/svg/session-app.svg`.
+pub(crate) fn render_session_app_icon(color: u32, size_px: f32) -> AnyElement {
+    paint_svg_icon(session_app_icon(), color, size_px)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,8 +587,8 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_embedded_figma_svgs_parse_with_non_empty_in_bounds_geometry() {
-        let icons: [(&str, &ParsedSvgIcon, usize); 8] = [
+    fn all_thirteen_embedded_figma_svgs_parse_with_non_empty_in_bounds_geometry() {
+        let icons: [(&str, &ParsedSvgIcon, usize); 13] = [
             ("tickets", tickets_icon(), 4),
             ("artifacts", artifacts_icon(), 3),
             ("dictation", dictation_icon(), 4),
@@ -533,6 +597,11 @@ mod tests {
             ("refresh", refresh_icon(), 2),
             ("external-link", external_link_icon(), 2),
             ("link", link_icon(), 3),
+            ("sessions", sessions_icon(), 3),
+            ("session-terminal", session_terminal_icon(), 3),
+            ("session-remote", session_remote_icon(), 3),
+            ("session-browser", session_browser_icon(), 4),
+            ("session-app", session_app_icon(), 4),
         ];
 
         for (name, icon, expected_paths) in icons {
