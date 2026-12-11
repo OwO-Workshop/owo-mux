@@ -1580,3 +1580,123 @@ fn auto_discovers_antigravity_brain_markdown_artifacts_and_ignores_generic_markd
     ));
     Ok(())
 }
+
+#[test]
+fn scan_all_session_artifact_viewports_discovers_wrapped_paths_in_background_sessions()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime(40, 8)?;
+    let background = runtime.spawn_local_session("bg-session".into(), None)?;
+    let foreground = runtime.spawn_local_session("fg-session".into(), None)?;
+    runtime.focus_session(foreground)?;
+    runtime.set_window_focused(true)?;
+
+    runtime.session_backend_mut().push_output(
+        background,
+        b"Saved ~/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/plan-report.md"
+            .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+    runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
+
+    let before = runtime.session_artifacts(background);
+    assert!(
+        !before.iter().any(|item| {
+            item.target
+                == DiscoveredArtifactTarget::FilePath(
+                    "~/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/plan-report.md"
+                        .into(),
+                )
+        }),
+        "periodic active-only viewport scan should not have scanned background session: {before:?}"
+    );
+
+    let updated = runtime.scan_all_session_artifact_viewports()?;
+    assert!(updated);
+    let after = runtime.session_artifacts(background);
+    assert!(
+        after.iter().any(|item| {
+            item.kind == DiscoveredArtifactKind::Markdown
+                && item.target
+                    == DiscoveredArtifactTarget::FilePath(
+                        "~/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/plan-report.md"
+                            .into(),
+                    )
+        }),
+        "scan_all_session_artifact_viewports must reconstruct wrapped background paths: {after:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn index_local_artifact_store_prefers_owo_artifacts_falls_back_to_context_and_deduplicates()
+-> Result<(), Box<dyn std::error::Error>> {
+    let unique = format!(
+        "owo-mux-test-local-store-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    );
+    let fake_home = std::env::temp_dir().join(unique);
+    let owo_dir = fake_home.join(".owo/artifacts");
+    let legacy_dir = fake_home.join("context/artifacts");
+    std::fs::create_dir_all(&owo_dir)?;
+    std::fs::create_dir_all(&legacy_dir)?;
+
+    let owo_report = owo_dir.join("fresh-report.html");
+    let owo_latest = owo_dir.join("latest.html");
+    let owo_ignored = owo_dir.join("notes.txt");
+    let legacy_report = legacy_dir.join("legacy-audit.html");
+    std::fs::write(&owo_report, b"<html>Fresh</html>")?;
+    std::fs::write(&owo_latest, b"<html>Latest</html>")?;
+    std::fs::write(&owo_ignored, b"plain text")?;
+    std::fs::write(&legacy_report, b"<html>Legacy</html>")?;
+
+    let mut runtime = build_sim_runtime(80, 24)?;
+    runtime.register_host(Host::remote_ssh(
+        HostId::new("devbox"),
+        "Dev Box",
+        "devbox",
+    ))?;
+    let local = runtime.spawn_local_session("local-main".into(), None)?;
+    let remote = runtime.spawn_session(
+        &HostId::new("devbox"),
+        "remote-main".into(),
+        None,
+        Vec::new(),
+        None,
+    )?;
+    runtime.focus_session(remote)?;
+
+    assert!(runtime.index_local_artifact_store_in(&fake_home));
+    assert!(
+        runtime.session_artifacts(remote).is_empty(),
+        "local store artifacts must never be attributed to a remote session"
+    );
+    let local_items = runtime.session_artifacts(local);
+    assert_eq!(local_items.len(), 1, "unexpected local items: {local_items:?}");
+    assert_eq!(
+        local_items[0].target,
+        DiscoveredArtifactTarget::FilePath(owo_report.to_string_lossy().into_owned())
+    );
+    assert!(!local_items[0].is_remote_file);
+
+    // Repeating index is idempotent and does not duplicate across local sessions.
+    let local_two = runtime.spawn_local_session("local-second".into(), None)?;
+    runtime.focus_session(local_two)?;
+    assert!(!runtime.index_local_artifact_store_in(&fake_home));
+    assert!(runtime.session_artifacts(local_two).is_empty());
+
+    // Removing ~/.owo/artifacts triggers fallback to ~/context/artifacts.
+    std::fs::remove_dir_all(&owo_dir)?;
+    assert!(runtime.index_local_artifact_store_in(&fake_home));
+    let fallback_items = runtime.session_artifacts(local_two);
+    assert_eq!(fallback_items.len(), 1);
+    assert_eq!(
+        fallback_items[0].target,
+        DiscoveredArtifactTarget::FilePath(legacy_report.to_string_lossy().into_owned())
+    );
+
+    let _ = std::fs::remove_dir_all(&fake_home);
+    Ok(())
+}

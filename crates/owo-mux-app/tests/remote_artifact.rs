@@ -306,7 +306,7 @@ fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_and_
         missing,
         Err(RemoteArtifactError::RemoteNotFound {
             host: "devbox".into(),
-            target: "devbox:~/context/artifacts/still-missing.html".into(),
+            target: "devbox:~/.owo/artifacts/still-missing.html".into(),
         })
     );
 
@@ -668,7 +668,7 @@ fn remote_file_normalizes_home_env_vars_and_artifact_pull_resolves_symlinks_and_
         dangling,
         Err(RemoteArtifactError::RemoteNotFound {
             host: "devbox".into(),
-            target: "devbox:~/context/artifacts/latest.html".into(),
+            target: "devbox:~/.owo/artifacts/latest.html".into(),
         })
     );
 
@@ -934,7 +934,147 @@ fn remote_pull_falls_back_to_session_allowlisted_host_when_alias_is_unconfigured
     );
     assert_eq!(
         fetched.display_target,
-        "devbox:~/context/artifacts/owo-mux-audits.html"
+        "devbox:~/.owo/artifacts/owo-mux-audits.html"
+    );
+    Ok(())
+}
+
+#[test]
+fn artifact_pull_prefers_owo_artifacts_over_legacy_context_artifacts_for_fetch_and_probe()
+-> Result<(), Box<dyn std::error::Error>> {
+    let configs = configured_hosts()?;
+    let fake_home = TempDirGuard::new("owo-precedence-home")?;
+    let owo_dir = fake_home.path.join(".owo/artifacts");
+    let legacy_dir = fake_home.path.join("context/artifacts");
+    fs::create_dir_all(&owo_dir)?;
+    fs::create_dir_all(&legacy_dir)?;
+
+    fs::write(
+        owo_dir.join("q4-audit.html"),
+        b"<html><body>From Owo Store</body></html>",
+    )?;
+    fs::write(
+        legacy_dir.join("q4-audit.html"),
+        b"<html><body>From Legacy Store</body></html>",
+    )?;
+    fs::write(
+        owo_dir.join("only-owo.html"),
+        b"<html><body>Only Owo</body></html>",
+    )?;
+    fs::write(
+        legacy_dir.join("only-legacy.html"),
+        b"<html><body>Only Legacy</body></html>",
+    )?;
+    fs::write(
+        owo_dir.join("latest.html"),
+        b"<html><body>Latest Owo</body></html>",
+    )?;
+    fs::write(
+        legacy_dir.join("latest.html"),
+        b"<html><body>Latest Legacy</body></html>",
+    )?;
+
+    let cache = RemoteArtifactCache::new()?;
+    let run_remote_sh = local_sh_executor(fake_home.path.clone());
+
+    let preferred = fetch_remote_artifact_with_executor(
+        &RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: Some("Q4 Audit".into()),
+        },
+        &configs,
+        &cache,
+        MAX_REMOTE_ARTIFACT_BYTES,
+        run_remote_sh.clone(),
+    )?;
+    assert_eq!(
+        fs::read_to_string(&preferred.local_path)?,
+        "<html><body>From Owo Store</body></html>"
+    );
+    assert_eq!(
+        preferred.display_target,
+        "devbox:~/.owo/artifacts/q4-audit.html"
+    );
+
+    let legacy_named = fetch_remote_artifact_with_executor(
+        &RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: Some("Only Legacy".into()),
+        },
+        &configs,
+        &cache,
+        MAX_REMOTE_ARTIFACT_BYTES,
+        run_remote_sh.clone(),
+    )?;
+    assert_eq!(
+        fs::read_to_string(&legacy_named.local_path)?,
+        "<html><body>Only Legacy</body></html>"
+    );
+
+    let latest_owo = fetch_remote_artifact_with_executor(
+        &RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: None,
+        },
+        &configs,
+        &cache,
+        MAX_REMOTE_ARTIFACT_BYTES,
+        run_remote_sh.clone(),
+    )?;
+    assert_eq!(
+        fs::read_to_string(&latest_owo.local_path)?,
+        "<html><body>Latest Owo</body></html>"
+    );
+
+    fs::remove_file(owo_dir.join("latest.html"))?;
+    let latest_legacy = fetch_remote_artifact_with_executor(
+        &RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: None,
+        },
+        &configs,
+        &cache,
+        MAX_REMOTE_ARTIFACT_BYTES,
+        run_remote_sh.clone(),
+    )?;
+    assert_eq!(
+        fs::read_to_string(&latest_legacy.local_path)?,
+        "<html><body>Latest Legacy</body></html>"
+    );
+
+    fs::remove_file(legacy_dir.join("latest.html"))?;
+    let probe_requests = vec![
+        RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: Some("Only Owo".into()),
+        },
+        RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: Some("Only Legacy".into()),
+        },
+        RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: Some("Nowhere".into()),
+        },
+        RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: None,
+        },
+    ];
+    let statuses = probe_remote_artifacts_existence_with_executor(
+        "devbox",
+        &probe_requests,
+        &configs,
+        run_remote_sh,
+    )?;
+    assert_eq!(
+        statuses,
+        vec![
+            Some(RemoteArtifactExistence::Exists),
+            Some(RemoteArtifactExistence::Exists),
+            Some(RemoteArtifactExistence::Missing),
+            Some(RemoteArtifactExistence::Missing),
+        ]
     );
     Ok(())
 }

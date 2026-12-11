@@ -28,8 +28,10 @@ pub const MAX_REMOTE_ARTIFACT_BYTES: usize = 32 * BYTES_PER_MIB;
 pub const MAX_REMOTE_ARTIFACT_PATH_BYTES: usize = 4_096;
 /// Prefix used for process-scoped `0o700` remote Artifact temporary cache directories under `std::env::temp_dir()`.
 const REMOTE_ARTIFACT_CACHE_DIR_PREFIX: &str = "owo-mux-remote-artifacts";
-/// Home-relative directory where `artifact.sh` stores HTML artifacts on remote Hosts.
-const REMOTE_ARTIFACT_STORE_REL_DIR: &str = "context/artifacts";
+/// Primary home-relative directory where `artifact.sh` stores HTML artifacts on remote Hosts.
+const REMOTE_ARTIFACT_STORE_REL_DIR: &str = ".owo/artifacts";
+/// Legacy home-relative directory checked as a fallback for pre-migration remote Hosts.
+const LEGACY_REMOTE_ARTIFACT_STORE_REL_DIR: &str = "context/artifacts";
 /// Pointer filename maintained by `artifact.sh` for the most recently opened HTML artifact on a remote Host.
 const REMOTE_ARTIFACT_LATEST_FILENAME: &str = "latest.html";
 /// Fallback local filename stem when a remote path has no ASCII stem after sanitization.
@@ -462,7 +464,7 @@ pub fn resolve_remote_artifact_request<'a>(
     Ok((host_config, normalized))
 }
 
-/// Returns the home-relative `artifact.sh` store filename and relative path for an optional explicit title (`RULE-027`).
+/// Returns the home-relative `artifact.sh` store filename and primary relative path for an optional explicit title (`RULE-027`).
 fn remote_artifact_pull_rel_path(title: Option<&str>) -> (String, String) {
     let trimmed_title = title.map(str::trim).filter(|val| !val.is_empty());
     let filename = match trimmed_title {
@@ -473,7 +475,17 @@ fn remote_artifact_pull_rel_path(title: Option<&str>) -> (String, String) {
     (filename, rel_path)
 }
 
-/// Returns the home-prefixed remote `artifact.sh` store path (`~/context/artifacts/<stem>.html` or `latest.html`) (`RULE-027`).
+/// Returns ordered POSIX `"$HOME"/...` candidate expressions for `filename` checking `~/.owo/artifacts` before legacy `~/context/artifacts`.
+fn remote_artifact_store_candidates(filename: &str) -> [String; 2] {
+    let primary_rel = format!("{REMOTE_ARTIFACT_STORE_REL_DIR}/{filename}");
+    let legacy_rel = format!("{LEGACY_REMOTE_ARTIFACT_STORE_REL_DIR}/{filename}");
+    [
+        format!("\"$HOME\"/{}", shell_single_quote(&primary_rel)),
+        format!("\"$HOME\"/{}", shell_single_quote(&legacy_rel)),
+    ]
+}
+
+/// Returns the home-prefixed remote `artifact.sh` store path (`~/.owo/artifacts/<stem>.html` or `latest.html`) (`RULE-027`).
 pub fn remote_artifact_pull_display_path(title: Option<&str>) -> String {
     let (_, rel_path) = remote_artifact_pull_rel_path(title);
     format!("~/{rel_path}")
@@ -488,21 +500,12 @@ pub enum RemoteArtifactExistence {
     Missing,
 }
 
-/// Validated POSIX shell target expression(s) shared by remote fetch and batched existence probes (`RULE-027`).
-enum PlannedRemoteTarget {
-    /// Single remote file expression (`RemoteFile` or untitled `ArtifactPull`).
-    Single {
-        expr: String,
-        local_filename: String,
-        display_target: String,
-    },
-    /// Primary named `artifact.sh` path with `latest.html` fallback (`ArtifactPull` with explicit title).
-    PrimaryWithFallback {
-        primary_expr: String,
-        fallback_expr: String,
-        local_filename: String,
-        display_target: String,
-    },
+/// Validated POSIX shell target expressions shared by remote fetch and batched existence probes (`RULE-027`).
+struct PlannedRemoteTarget {
+    /// Ordered POSIX shell path expressions checked first-match-wins on the remote Host.
+    candidates: Vec<String>,
+    local_filename: String,
+    display_target: String,
 }
 
 /// Validates `request` and computes the shared POSIX shell path expression(s) used by fetch and existence probes (`PROG-064`, `RULE-027`).
@@ -517,22 +520,23 @@ fn plan_remote_target(
                 .map(str::trim)
                 .filter(|val| !val.is_empty());
             let (fallback_filename, fallback_rel) = remote_artifact_pull_rel_path(None);
-            let fallback_expr = format!("\"$HOME\"/{}", shell_single_quote(&fallback_rel));
+            let latest_candidates = remote_artifact_store_candidates(&fallback_filename);
 
             match trimmed_title {
                 Some(explicit_title) => {
                     let (primary_filename, primary_rel) =
                         remote_artifact_pull_rel_path(Some(explicit_title));
-                    let primary_expr = format!("\"$HOME\"/{}", shell_single_quote(&primary_rel));
-                    Ok(PlannedRemoteTarget::PrimaryWithFallback {
-                        primary_expr,
-                        fallback_expr,
+                    let mut candidates = Vec::with_capacity(4);
+                    candidates.extend(remote_artifact_store_candidates(&primary_filename));
+                    candidates.extend(latest_candidates);
+                    Ok(PlannedRemoteTarget {
+                        candidates,
                         local_filename: primary_filename,
                         display_target: format!("{trimmed_host}:~/{primary_rel}"),
                     })
                 }
-                None => Ok(PlannedRemoteTarget::Single {
-                    expr: fallback_expr,
+                None => Ok(PlannedRemoteTarget {
+                    candidates: latest_candidates.into_iter().collect(),
                     local_filename: fallback_filename,
                     display_target: format!("{trimmed_host}:~/{fallback_rel}"),
                 }),
@@ -547,8 +551,8 @@ fn plan_remote_target(
             } else {
                 shell_single_quote(validated_path.as_ref())
             };
-            Ok(PlannedRemoteTarget::Single {
-                expr,
+            Ok(PlannedRemoteTarget {
+                candidates: vec![expr],
                 local_filename,
                 display_target: format!("{trimmed_host}:{validated_path}"),
             })
@@ -563,42 +567,26 @@ fn plan_remote_target(
 pub fn build_remote_artifact_fetch_command(
     request: &RemoteArtifactRequest,
 ) -> Result<RemoteFetchCommandPlan, RemoteArtifactError> {
-    match plan_remote_target(request)? {
-        PlannedRemoteTarget::PrimaryWithFallback {
-            primary_expr,
-            fallback_expr,
-            local_filename,
-            display_target,
-        } => {
-            let remote_command = format!(
-                "p={primary_expr}; f={fallback_expr}; \
-                 if [ -f \"$p\" ]; then exec cat -- \"$p\"; \
-                 elif [ -f \"$f\" ]; then exec cat -- \"$f\"; \
-                 else printf '%s\\n' '{REMOTE_NOT_FOUND_MARKER}' >&2; exit {REMOTE_NOT_FOUND_EXIT_CODE}; fi"
-            );
-            Ok(RemoteFetchCommandPlan {
-                remote_command,
-                local_filename,
-                display_target,
-            })
+    let target = plan_remote_target(request)?;
+    let remote_command = match target.candidates.as_slice() {
+        [single] => format!(
+            "target={single}; \
+             if [ -f \"$target\" ]; then exec cat -- \"$target\"; \
+             else printf '%s\\n' '{REMOTE_NOT_FOUND_MARKER}' >&2; exit {REMOTE_NOT_FOUND_EXIT_CODE}; fi"
+        ),
+        many => {
+            let list = many.join(" ");
+            format!(
+                "for p in {list}; do if [ -f \"$p\" ]; then exec cat -- \"$p\"; fi; done; \
+                 printf '%s\\n' '{REMOTE_NOT_FOUND_MARKER}' >&2; exit {REMOTE_NOT_FOUND_EXIT_CODE}"
+            )
         }
-        PlannedRemoteTarget::Single {
-            expr,
-            local_filename,
-            display_target,
-        } => {
-            let remote_command = format!(
-                "target={expr}; \
-                 if [ -f \"$target\" ]; then exec cat -- \"$target\"; \
-                 else printf '%s\\n' '{REMOTE_NOT_FOUND_MARKER}' >&2; exit {REMOTE_NOT_FOUND_EXIT_CODE}; fi"
-            );
-            Ok(RemoteFetchCommandPlan {
-                remote_command,
-                local_filename,
-                display_target,
-            })
-        }
-    }
+    };
+    Ok(RemoteFetchCommandPlan {
+        remote_command,
+        local_filename: target.local_filename,
+        display_target: target.display_target,
+    })
 }
 
 /// Plans one batched POSIX shell existence probe for `requests`, emitting `<index>\tEXISTS` or `<index>\tMISSING` plus `REMOTE_PROBE_DONE_MARKER` (`PROG-064`, `RULE-027`).
@@ -607,21 +595,17 @@ pub fn build_remote_artifact_existence_probe_command(
 ) -> Result<String, RemoteArtifactError> {
     let mut parts = Vec::with_capacity(requests.len().saturating_add(1));
     for (index, request) in requests.iter().enumerate() {
-        let check = match plan_remote_target(request)? {
-            PlannedRemoteTarget::Single { expr, .. } => format!(
-                "if [ -f {expr} ]; then printf '%d\\t{REMOTE_PROBE_EXISTS_TAG}\\n' {index}; \
-                 else printf '%d\\t{REMOTE_PROBE_MISSING_TAG}\\n' {index}; fi"
-            ),
-            PlannedRemoteTarget::PrimaryWithFallback {
-                primary_expr,
-                fallback_expr,
-                ..
-            } => format!(
-                "if [ -f {primary_expr} ] || [ -f {fallback_expr} ]; then \
-                 printf '%d\\t{REMOTE_PROBE_EXISTS_TAG}\\n' {index}; \
-                 else printf '%d\\t{REMOTE_PROBE_MISSING_TAG}\\n' {index}; fi"
-            ),
-        };
+        let target = plan_remote_target(request)?;
+        let test_expr = target
+            .candidates
+            .iter()
+            .map(|expr| format!("[ -f {expr} ]"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        let check = format!(
+            "if {test_expr}; then printf '%d\\t{REMOTE_PROBE_EXISTS_TAG}\\n' {index}; \
+             else printf '%d\\t{REMOTE_PROBE_MISSING_TAG}\\n' {index}; fi"
+        );
         parts.push(check);
     }
     parts.push(format!("printf '%s\\n' '{REMOTE_PROBE_DONE_MARKER}'"));

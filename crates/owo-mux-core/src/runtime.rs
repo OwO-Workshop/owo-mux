@@ -1,14 +1,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::agent_detect::{DetectedAgentKind, SessionAgentDetector};
 use crate::artifact_discovery::{
-    ArtifactStreamScanner, DiscoveredArtifact, DiscoveryContext, RawArtifactCandidate,
-    SessionArtifacts, parse_osc8_artifact_candidate, scan_snapshot_wrapped_artifacts,
+    ArtifactStreamScanner, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
+    DiscoveredArtifactTarget, DiscoveryContext, RawArtifactCandidate, SessionArtifacts,
+    parse_osc8_artifact_candidate, scan_snapshot_wrapped_artifacts,
 };
+use crate::artifacts::{RenderableFileCategory, classify_renderable_extension};
 use crate::control::PtyStreamMode;
 use crate::controller::{CockpitController, ExternalAppReleaseOutcome};
 use crate::domain::{
@@ -56,6 +60,14 @@ const GENERIC_SHELL_TITLES: [&str; 12] = [
     "zsh", "bash", "sh", "fish", "tcsh", "dash", "ksh", "csh", "tmux", "login", "shell",
     "terminal",
 ];
+/// Primary home-relative local artifact store directory indexed on drawer open/refresh (`#749`).
+const LOCAL_ARTIFACT_STORE_PRIMARY_REL_DIR: &str = ".owo/artifacts";
+/// Legacy home-relative local artifact store directory checked as a fallback when primary has no renderable files (`#749`).
+const LOCAL_ARTIFACT_STORE_LEGACY_REL_DIR: &str = "context/artifacts";
+/// Pointer filename maintained by `artifact.sh` that is skipped during directory indexing to avoid duplicating the target artifact.
+const LOCAL_ARTIFACT_LATEST_FILENAME: &str = "latest.html";
+/// Maximum number of recent renderable files indexed from the local artifact store per refresh (`PROG-051`).
+const MAX_LOCAL_STORE_INDEXED_ARTIFACTS: usize = 16;
 
 /// Default bounded per-subscriber queue capacity for `PtyStreamHub` (`PROG-051`).
 pub const PTY_STREAM_SUBSCRIBER_QUEUE_CAPACITY: usize = 256;
@@ -3212,6 +3224,82 @@ where
         Ok(telemetry_changed || active_work_changed || agent_changed)
     }
 
+    /// Runs Layer 2 soft-wrapped viewport artifact scanning across every open Session (`#749`).
+    pub fn scan_all_session_artifact_viewports(&mut self) -> Result<bool, CoreError> {
+        let session_ids: Vec<SessionId> = self
+            .controller
+            .sessions()
+            .iter()
+            .map(|session| session.id)
+            .collect();
+        let mut changed = false;
+        let mut first_error = None;
+        for session_id in session_ids {
+            self.artifact_dirty_sessions.remove(&session_id);
+            match self.scan_session_artifact_viewport(session_id) {
+                Ok(updated) => changed |= updated,
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(changed),
+        }
+    }
+
+    /// Indexes recent renderable local artifacts from `~/.owo/artifacts` (falling back to `~/context/artifacts`) into a local Session (`#749`).
+    pub fn index_local_artifact_store(&mut self) -> bool {
+        let Some(home_dir) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return false;
+        };
+        self.index_local_artifact_store_in(&home_dir)
+    }
+
+    /// Indexes recent renderable local artifacts under `home_dir/.owo/artifacts` (fallback `home_dir/context/artifacts`) into a local Session (`#749`).
+    pub fn index_local_artifact_store_in(&mut self, home_dir: &Path) -> bool {
+        let target_session_id = self
+            .controller
+            .active_session_id()
+            .filter(|&id| {
+                self.controller
+                    .session(id)
+                    .is_some_and(|session| session.host_id == self.local_host_id)
+            })
+            .or_else(|| {
+                self.controller
+                    .sessions()
+                    .iter()
+                    .find(|session| session.host_id == self.local_host_id)
+                    .map(|session| session.id)
+            });
+        let Some(session_id) = target_session_id else {
+            return false;
+        };
+        let candidates =
+            collect_local_artifact_store_candidates(home_dir, MAX_LOCAL_STORE_INDEXED_ARTIFACTS);
+        if candidates.is_empty() {
+            return false;
+        }
+        let filtered: Vec<RawArtifactCandidate> = candidates
+            .into_iter()
+            .filter(|candidate| {
+                let DiscoveredArtifactTarget::FilePath(path) = &candidate.target else {
+                    return true;
+                };
+                let dedup_key = format!("file:{path}");
+                !self.discovered_artifacts.iter().any(|(&other_id, store)| {
+                    other_id != session_id
+                        && store.items().iter().any(|item| item.dedup_key == dedup_key)
+                })
+            })
+            .collect();
+        if filtered.is_empty() {
+            return false;
+        }
+        self.record_discovered_candidates(session_id, filtered, false)
+    }
+
     /// Scans soft-wrapped logical viewport lines of a dirty focused active Session for Layer 2 chat artifacts.
     fn poll_session_artifact_viewport(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
         if !self.window_focused
@@ -3220,6 +3308,11 @@ where
         {
             return Ok(false);
         }
+        self.scan_session_artifact_viewport(session_id)
+    }
+
+    /// Scans soft-wrapped logical viewport lines of `session_id` for Layer 2 chat artifacts.
+    fn scan_session_artifact_viewport(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
         let Some(terminal) = self.terminals.get_mut(&session_id) else {
             return Ok(false);
         };
@@ -3616,4 +3709,87 @@ fn is_root_or_home_directory(normalized: &str, home_dir: Option<&str>) -> bool {
         }
     }
     false
+}
+
+/// Scans `home_dir/.owo/artifacts` first and falls back to `home_dir/context/artifacts`, returning up to `limit`
+/// recent renderable file candidates ordered oldest-first so newest files receive the highest sequence numbers (`#749`).
+fn collect_local_artifact_store_candidates(
+    home_dir: &Path,
+    limit: usize,
+) -> Vec<RawArtifactCandidate> {
+    let primary_dir = home_dir.join(LOCAL_ARTIFACT_STORE_PRIMARY_REL_DIR);
+    let primary = collect_renderable_store_dir_candidates(&primary_dir, limit);
+    if !primary.is_empty() {
+        return primary;
+    }
+    let legacy_dir = home_dir.join(LOCAL_ARTIFACT_STORE_LEGACY_REL_DIR);
+    collect_renderable_store_dir_candidates(&legacy_dir, limit)
+}
+
+/// Collects up to `limit` recent renderable files directly inside `store_dir`, skipping `latest.html` and non-files.
+fn collect_renderable_store_dir_candidates(
+    store_dir: &Path,
+    limit: usize,
+) -> Vec<RawArtifactCandidate> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(store_dir) else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(SystemTime, String, DiscoveredArtifactKind, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.eq_ignore_ascii_case(LOCAL_ARTIFACT_LATEST_FILENAME) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Some(kind) = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(classify_renderable_extension)
+            .map(renderable_category_to_discovered_kind)
+        else {
+            continue;
+        };
+        let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+        let Some(path_str) = path.to_str() else {
+            continue;
+        };
+        ranked.push((modified, name_str.to_string(), kind, path_str.to_string()));
+    }
+    ranked.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    ranked.truncate(limit);
+    ranked
+        .into_iter()
+        .rev()
+        .map(|(_, _, kind, path_str)| RawArtifactCandidate {
+            kind,
+            source: DiscoveredArtifactSource::Text,
+            title: None,
+            target: DiscoveredArtifactTarget::FilePath(path_str),
+        })
+        .collect()
+}
+
+/// Maps a `RenderableFileCategory` to its corresponding `DiscoveredArtifactKind`.
+const fn renderable_category_to_discovered_kind(
+    category: RenderableFileCategory,
+) -> DiscoveredArtifactKind {
+    match category {
+        RenderableFileCategory::Html => DiscoveredArtifactKind::Html,
+        RenderableFileCategory::Svg => DiscoveredArtifactKind::Svg,
+        RenderableFileCategory::Image => DiscoveredArtifactKind::Image,
+        RenderableFileCategory::Pdf => DiscoveredArtifactKind::Pdf,
+        RenderableFileCategory::Markdown => DiscoveredArtifactKind::Markdown,
+    }
 }
