@@ -202,7 +202,7 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     }
   ],
   "settings": {
-    "ambient_preset": "aurora_drift",
+    "ambient_preset": "harmonic_ribbons",
     "ambient_visible": false,
     "attention_color": null,
     "confirm_close_session": true,
@@ -386,7 +386,7 @@ owo mux buddies use <id> (--session <id> | --all)
 - `palettes list` -> `{"active_is_custom": false, "active_palette": "owo-brass", "built_in": [...], "custom": [...]}`
 - `palettes create` -> `{"activated": true, "palette": {"colors": {...}, "id": "<id>", "label": "...", "version": 1}}` (appears immediately in Settings and selectable via `theme set <id>` or `settings set --theme <id>`)
 - `palettes delete <id>` -> `{"deleted": "<id>", "reset_to_builtin": false}` (falls back cleanly to the built-in theme preset if active)
-- `ambients list` -> `{"active_ambient": "aurora_drift", "active_is_custom": false, "built_in": [...], "custom": [...]}`
+- `ambients list` -> `{"active_ambient": "harmonic_ribbons", "active_is_custom": false, "built_in": [...], "custom": [...]}`
 - `ambients create` -> `{"activated": true, "ambient": {"gradient": [...], "id": "<id>", "label": "...", "version": 1, ...}}` (renders natively via the ambient engine including NV12 `CVPixelBuffer` & BGRA8, and appears immediately in the ambient picker popover and Settings)
 - `ambients delete <id>` -> `{"deleted": "<id>", "reset_to_builtin": false}`
 - `buddies list` -> `{"active_workspace_buddy_id": "<id>" | null, "buddies": [...]}`
@@ -480,7 +480,7 @@ owo mux settings set \
   [--terminal-json <json>] \
   [--reset-terminal] \
   [--ambient-visible <true|false>] \
-  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|corridor_crawl|torchlit_dungeon|custom_id>] \
+  [--ambient-preset <harmonic_ribbons|topographic_isolines|constellation_telemetry|precision_oscilloscope|architectural_horizon|watchmaker_orbital_arcs|custom_id>] \
   [--dangerously-skip-permissions <true|false>] \
   [--confirm-close-session <true|false>] \
   [--keep-alive <true|false>] \
@@ -512,7 +512,7 @@ owo mux settings terminal-themes
 
 ```json
 {
-  "ambient_preset": "lava_flow",
+  "ambient_preset": "precision_oscilloscope",
   "ambient_visible": true,
   "attention_color": "#22D3EE",
   "confirm_close_session": true,

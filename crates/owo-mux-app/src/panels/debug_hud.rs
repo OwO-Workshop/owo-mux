@@ -663,7 +663,7 @@ mod tests {
             active_sessions_count: 1,
             remote_latency_ms: None,
             echo_latency: None,
-            ambient_preset_label: "Aurora Drift".into(),
+            ambient_preset_label: "Harmonic Ribbons".into(),
             ambient_hz: 24,
             center_stage_kind: "Terminal".into(),
             right_drawer_plugin: "Tickets".into(),

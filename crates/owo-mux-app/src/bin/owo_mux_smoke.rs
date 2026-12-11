@@ -376,7 +376,7 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                 shell
                     .sim_apply_terminal_settings(styled_update, cx)
                     .map_err(|err| format!("failed to apply styled terminal settings: {err}"))?;
-                shell.sim_set_ambient_preset(AmbientPreset::AssemblyLine, cx);
+                shell.sim_set_ambient_preset(AmbientPreset::TopographicIsolines, cx);
                 Ok(())
             }
             SmokeShotId::SpeakDictationTab => {

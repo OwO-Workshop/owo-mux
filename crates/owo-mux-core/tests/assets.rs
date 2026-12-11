@@ -581,7 +581,7 @@ fn ambient_crud_and_declarative_renderer_produce_consistent_rgba_bgra_and_nv12()
     assert!(y_plane.iter().any(|&v| v > 0));
     assert!(cbcr_plane.iter().any(|&v| v != 128));
 
-    let state = AmbientSliverState::new(true, AmbientPreset::Space)
+    let state = AmbientSliverState::new(true, AmbientPreset::WatchmakerOrbitalArcs)
         .with_custom_ambient_id(Some("sunset_tide".into()));
     let encoded_state = serialize_ambient_state(&state);
     let parsed_state = parse_ambient_state(&encoded_state)?;
