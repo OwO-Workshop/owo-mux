@@ -1502,6 +1502,7 @@ impl CockpitShell {
                     pane.selection.clear();
                 }
             });
+            self.center_webview.evict_session(session_id);
             self.user_switched_session = true;
             self.sync_center_stage_to_active_session(cx);
             self.sync_coupled_agent_driver_for_browser_session(cx);

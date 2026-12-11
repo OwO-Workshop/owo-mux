@@ -1083,30 +1083,370 @@ fn handle_owo_artifact_protocol_request(
     }
 }
 
-/// Manages the single pooled native macOS `WKWebView` occupying the Center Stage pane when a non-Terminal view is active.
+/// Maximum number of warm native `WKWebView` instances retained in the Center Stage LRU pool.
+pub(crate) const MAX_POOLED_WEBVIEWS: usize = 8;
+
+/// Pool slot key identifying a warm native `WKWebView` in [`CenterStageWebViewHost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum WebViewPoolKey {
+    /// Dedicated warm `WKWebView` slot for a `WebViewSession` or `BuiltInWebViewSession`.
+    Session(SessionId),
+    /// Shared slot for ephemeral local HTML `Artifact` and arbitrary `Browser` (`http(s)://`) views.
+    Ephemeral,
+}
+
+/// Outcome of activating a [`WebViewPoolKey`] in [`WebViewSlotPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotActivationOutcome {
+    /// Slot already held a warm `WKWebView` at the exact same URI; no `load_url` was issued.
+    WarmHit,
+    /// Slot held a warm `WKWebView` at a different URI (or reload was forced); `load_url` was issued.
+    Reloaded,
+    /// Slot is not mounted yet and will be lazily created on the next `sync_bounds`.
+    Cold,
+}
+
+/// Minimal native WebView operations required by [`WebViewSlotPool`], enabling deterministic
+/// pure-Rust unit tests without spawning a real AppKit `WKWebView`.
+trait PooledWebView {
+    fn load_url(&self, uri: &str) -> Result<(), String>;
+    fn reload(&self) -> Result<(), String>;
+    fn set_bounds(&self, bounds: WebViewBounds) -> Result<(), String>;
+    fn set_visible(&self, visible: bool) -> Result<(), String>;
+    fn focus_parent(&self) -> Result<(), String>;
+    fn set_background_color(&self, rgba: (u8, u8, u8, u8)) -> Result<(), String>;
+    fn evaluate_script(&self, script: &str) -> Result<(), String>;
+}
+
+impl PooledWebView for WebView {
+    fn load_url(&self, uri: &str) -> Result<(), String> {
+        WebView::load_url(self, uri).map_err(|err| err.to_string())
+    }
+
+    fn reload(&self) -> Result<(), String> {
+        WebView::reload(self).map_err(|err| err.to_string())
+    }
+
+    fn set_bounds(&self, bounds: WebViewBounds) -> Result<(), String> {
+        WebView::set_bounds(self, webview_bounds_to_rect(bounds)).map_err(|err| err.to_string())
+    }
+
+    fn set_visible(&self, visible: bool) -> Result<(), String> {
+        WebView::set_visible(self, visible).map_err(|err| err.to_string())
+    }
+
+    fn focus_parent(&self) -> Result<(), String> {
+        WebView::focus_parent(self).map_err(|err| err.to_string())
+    }
+
+    fn set_background_color(&self, rgba: (u8, u8, u8, u8)) -> Result<(), String> {
+        WebView::set_background_color(self, rgba).map_err(|err| err.to_string())
+    }
+
+    fn evaluate_script(&self, script: &str) -> Result<(), String> {
+        WebView::evaluate_script(self, script).map_err(|err| err.to_string())
+    }
+}
+
+/// Per-slot metadata tracked for each warm pooled `WKWebView`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WebViewSlotMeta {
+    loaded_uri: String,
+    last_used_seq: u64,
+    synced_bounds: Option<WebViewBounds>,
+    hidden: bool,
+}
+
+struct WebViewSlotEntry<W> {
+    webview: W,
+    meta: WebViewSlotMeta,
+}
+
+/// Bounded LRU pool of warm `WKWebView` instances keyed by [`WebViewPoolKey`].
+struct WebViewSlotPool<W> {
+    entries: HashMap<WebViewPoolKey, WebViewSlotEntry<W>>,
+    capacity: usize,
+    next_seq: u64,
+}
+
+impl<W> WebViewSlotPool<W> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity: capacity.max(1),
+            next_seq: 0,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+
+    fn contains(&self, key: WebViewPoolKey) -> bool {
+        self.entries.contains_key(&key)
+    }
+
+    fn get(&self, key: WebViewPoolKey) -> Option<&W> {
+        self.entries.get(&key).map(|entry| &entry.webview)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn meta(&self, key: WebViewPoolKey) -> Option<&WebViewSlotMeta> {
+        self.entries.get(&key).map(|entry| &entry.meta)
+    }
+}
+
+impl<W: PooledWebView> WebViewSlotPool<W> {
+    /// Hides a single entry if currently visible, collapsing it to `0×0` so AppKit/`CoreDrag`
+    /// cannot intercept Center Stage drops over terminals.
+    fn hide_entry(
+        entry: &mut WebViewSlotEntry<W>,
+        restore_parent_focus: bool,
+    ) -> Option<String> {
+        if entry.meta.hidden {
+            return None;
+        }
+        let mut last_error = None;
+        match entry.webview.set_visible(false) {
+            Ok(()) => {
+                entry.meta.hidden = true;
+                entry.meta.synced_bounds = None;
+                if let Err(err) = entry.webview.set_bounds(COLLAPSED_WEBVIEW_BOUNDS) {
+                    last_error = Some(format!(
+                        "failed to collapse hidden center webview bounds: {err}"
+                    ));
+                }
+                if restore_parent_focus && let Err(err) = entry.webview.focus_parent() {
+                    last_error = Some(format!(
+                        "failed to restore parent focus after hiding center webview: {err}"
+                    ));
+                }
+            }
+            Err(err) => {
+                last_error = Some(format!("failed to toggle center webview visibility: {err}"));
+            }
+        }
+        last_error
+    }
+
+    /// Hides every currently visible pooled entry except `keep_key`.
+    fn hide_others(&mut self, keep_key: WebViewPoolKey) -> Option<String> {
+        let mut last_error = None;
+        for (&key, entry) in &mut self.entries {
+            if key != keep_key
+                && let Some(err) = Self::hide_entry(entry, false)
+            {
+                last_error = Some(err);
+            }
+        }
+        last_error
+    }
+
+    /// Hides every currently visible pooled entry, optionally restoring parent focus once.
+    fn hide_all(&mut self, restore_parent_focus: bool) -> Option<String> {
+        let mut last_error = None;
+        let mut focused_parent = false;
+        for entry in self.entries.values_mut() {
+            if !entry.meta.hidden {
+                let want_focus = restore_parent_focus && !focused_parent;
+                if let Some(err) = Self::hide_entry(entry, want_focus) {
+                    last_error = Some(err);
+                }
+                if want_focus {
+                    focused_parent = true;
+                }
+            }
+        }
+        last_error
+    }
+
+    /// Switches active attention to `key` for `uri`.
+    ///
+    /// Hides any other visible pooled WebView. On a warm hit with matching URI (and `!force_reload`),
+    /// skips `load_url` entirely so DOM/scroll state is preserved with zero flicker.
+    fn activate_slot(
+        &mut self,
+        key: WebViewPoolKey,
+        uri: &str,
+        force_reload: bool,
+    ) -> Result<SlotActivationOutcome, String> {
+        let _ = self.hide_others(key);
+        let seq = self.next_seq();
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Ok(SlotActivationOutcome::Cold);
+        };
+        entry.meta.last_used_seq = seq;
+        if !force_reload && entry.meta.loaded_uri == uri {
+            return Ok(SlotActivationOutcome::WarmHit);
+        }
+        entry.webview.load_url(uri)?;
+        entry.meta.loaded_uri = uri.to_string();
+        Ok(SlotActivationOutcome::Reloaded)
+    }
+
+    /// Inserts a newly mounted `webview` into `key`, evicting the least-recently-used non-active
+    /// entry first if the pool is at capacity.
+    fn insert_mounted(
+        &mut self,
+        key: WebViewPoolKey,
+        webview: W,
+        loaded_uri: String,
+        bounds: WebViewBounds,
+    ) -> Option<WebViewPoolKey> {
+        let mut evicted = None;
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.capacity
+            && let Some(victim_key) = self
+                .entries
+                .iter()
+                .filter(|(k, _)| **k != key)
+                .min_by_key(|(_, entry)| entry.meta.last_used_seq)
+                .map(|(k, _)| *k)
+        {
+            self.entries.remove(&victim_key);
+            evicted = Some(victim_key);
+        }
+        let seq = self.next_seq();
+        self.entries.insert(
+            key,
+            WebViewSlotEntry {
+                webview,
+                meta: WebViewSlotMeta {
+                    loaded_uri,
+                    last_used_seq: seq,
+                    synced_bounds: Some(bounds),
+                    hidden: false,
+                },
+            },
+        );
+        evicted
+    }
+
+    /// Syncs logical bounds and visibility for `active_key`, hiding all other pooled entries.
+    fn sync_active_bounds(
+        &mut self,
+        active_key: Option<WebViewPoolKey>,
+        should_show: bool,
+        bounds: WebViewBounds,
+    ) -> Result<(), String> {
+        if !should_show || bounds.width == 0 || bounds.height == 0 {
+            if let Some(err) = self.hide_all(true) {
+                return Err(err);
+            }
+            return Ok(());
+        }
+        let Some(key) = active_key else {
+            if let Some(err) = self.hide_all(true) {
+                return Err(err);
+            }
+            return Ok(());
+        };
+        let _ = self.hide_others(key);
+        let seq = self.next_seq();
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Ok(());
+        };
+        entry.meta.last_used_seq = seq;
+        if entry.meta.synced_bounds != Some(bounds) {
+            entry
+                .webview
+                .set_bounds(bounds)
+                .map_err(|err| format!("failed to position center webview: {err}"))?;
+            entry.meta.synced_bounds = Some(bounds);
+        }
+        if entry.meta.hidden {
+            entry
+                .webview
+                .set_visible(true)
+                .map_err(|err| format!("failed to toggle center webview visibility: {err}"))?;
+            entry.meta.hidden = false;
+        }
+        Ok(())
+    }
+
+    /// Explicitly reloads the mounted entry at `key`, if present.
+    fn reload_slot(&mut self, key: WebViewPoolKey, uri: Option<&str>) -> Result<bool, String> {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Ok(false);
+        };
+        if let Some(target_uri) = uri {
+            entry.webview.load_url(target_uri)?;
+            entry.meta.loaded_uri = target_uri.to_string();
+        } else {
+            entry.webview.reload()?;
+        }
+        Ok(true)
+    }
+
+    /// Evicts and drops the pooled WebView for `key`, restoring parent focus if it was visible.
+    fn evict(&mut self, key: WebViewPoolKey, restore_parent_focus: bool) -> bool {
+        let Some(entry) = self.entries.remove(&key) else {
+            return false;
+        };
+        if restore_parent_focus && !entry.meta.hidden {
+            let _ = entry.webview.focus_parent();
+        }
+        true
+    }
+
+    /// Pushes background color and live CSS theme tokens across all warm pooled `WKWebView`s so
+    /// switching to a background tab never flashes the previous theme.
+    fn apply_theme_to_all(&self, theme: ThemeColors) {
+        let rgba = webview_background_rgba(theme);
+        let script = build_live_theme_sync_script(theme);
+        for entry in self.entries.values() {
+            if let Err(err) = entry.webview.set_background_color(rgba) {
+                eprintln!("owo-mux failed to update center webview background color: {err}");
+            }
+            if (entry.meta.loaded_uri.starts_with("owo-ui://")
+                || entry.meta.loaded_uri.starts_with("owo-mux://"))
+                && let Err(err) = entry.webview.evaluate_script(&script)
+            {
+                eprintln!("owo-mux failed to push live theme tokens to center webview: {err}");
+            }
+        }
+    }
+
+    /// Drops every pooled `WKWebView`, restoring parent focus if any was visible.
+    fn clear(&mut self) {
+        for entry in self.entries.values() {
+            if !entry.meta.hidden {
+                let _ = entry.webview.focus_parent();
+                break;
+            }
+        }
+        self.entries.clear();
+    }
+}
+
+/// Manages a bounded LRU pool of native macOS `WKWebView`s occupying the Center Stage pane when a non-Terminal view is active.
 pub(crate) struct CenterStageWebViewHost {
-    /// Active Center Stage view (`Terminal`, `WebViewSession`, or `Artifact`).
+    /// Active Center Stage view (`Terminal`, `WebViewSession`, `BuiltInWebViewSession`, or `Artifact`).
     active_view: CenterStageView,
     /// Ordered deduplicated list of currently open ephemeral artifact sidebar tabs.
     open_tabs: OpenCenterTabList,
-    /// Single pooled `wry::WebView` lazily mounted inside the main GPUI window on first non-Terminal open.
-    webview: Option<WebView>,
+    /// Bounded LRU pool of warm `wry::WebView`s keyed by session or ephemeral slot.
+    pool: WebViewSlotPool<WebView>,
     /// Shared protocol handler state (active theme + authorized local artifact root + spawn cooldown).
     protocol_state: Arc<CenterWebViewProtocolState>,
-    /// Active URI loaded or queued for loading into `webview`.
+    /// Active URI loaded or queued for loading into the active slot's `WKWebView`.
     active_uri: Option<String>,
-    /// Last logical window bounds synced to `webview`.
-    synced_bounds: Option<WebViewBounds>,
+    /// Last non-empty logical Center Stage viewport bounds reported by GPUI `sync_bounds`.
+    last_viewport_bounds: Option<WebViewBounds>,
     /// True while any modal or center-overlapping popover occludes the native `WKWebView`.
     occluded: bool,
-    /// Cached native `NSView` hidden flag mirroring the last successful `webview.set_visible` call.
-    webview_hidden: bool,
     /// True in headless `sim_mode` where GPUI chrome renders without spawning a real `WKWebView`.
     sim_mode: bool,
     /// Latest user-visible host error shown in the Center Stage chrome, if any.
     last_error: Option<String>,
-    /// Last JSON state snapshot pushed to the active built-in `owo-mux://` surface (for dedup & tests).
-    last_pushed_snapshot: Option<JsonValue>,
+    /// Per-slot last JSON state snapshot pushed to built-in `owo-mux://` surfaces (for dedup & tests).
+    last_pushed_snapshots: HashMap<WebViewPoolKey, JsonValue>,
     /// Active arbitrary Browser `(url, title)` when navigated to `http://`, `https://`, or `about:blank`.
     browser_url_title: Option<(String, String)>,
     /// Unified Browser navigation history stack for `browser.back` / `browser.forward`.
@@ -1121,19 +1461,34 @@ impl CenterStageWebViewHost {
         Self {
             active_view: CenterStageView::Terminal,
             open_tabs: OpenCenterTabList::new(),
-            webview: None,
+            pool: WebViewSlotPool::new(MAX_POOLED_WEBVIEWS),
             protocol_state: Arc::new(CenterWebViewProtocolState::new(theme)),
             active_uri: None,
-            synced_bounds: None,
+            last_viewport_bounds: None,
             occluded: false,
-            webview_hidden: true,
             sim_mode,
             last_error: None,
-            last_pushed_snapshot: None,
+            last_pushed_snapshots: HashMap::new(),
             browser_url_title: None,
             browser_history: Vec::new(),
             browser_history_index: None,
         }
+    }
+
+    /// Returns the pool slot key for the currently active non-Terminal view, or `None` for Terminal.
+    pub(crate) fn active_pool_key(&self) -> Option<WebViewPoolKey> {
+        if self.is_terminal() {
+            return None;
+        }
+        match self.active_view.webview_session_id() {
+            Some(session_id) => Some(WebViewPoolKey::Session(session_id)),
+            None => Some(WebViewPoolKey::Ephemeral),
+        }
+    }
+
+    fn active_webview(&self) -> Option<&WebView> {
+        let key = self.active_pool_key()?;
+        self.pool.get(key)
     }
 
     /// Registers a thread-safe wakeup callback triggered whenever JS posts a valid IPC message.
@@ -1146,10 +1501,11 @@ impl CenterStageWebViewHost {
         self.protocol_state.drain_ipc_messages()
     }
 
-    /// Returns the last JSON snapshot pushed to a built-in `owo-mux://` surface (for tests).
+    /// Returns the last JSON snapshot pushed to the active built-in `owo-mux://` surface (for tests).
     #[cfg(test)]
     pub(crate) fn last_pushed_snapshot(&self) -> Option<&JsonValue> {
-        self.last_pushed_snapshot.as_ref()
+        let key = self.active_pool_key()?;
+        self.last_pushed_snapshots.get(&key)
     }
 
     /// Returns the currently active `CenterStageView`.
@@ -1250,12 +1606,13 @@ impl CenterStageWebViewHost {
             self.active_view = CenterStageView::Terminal;
             self.browser_url_title = Some((trimmed.to_string(), display_title.clone()));
             self.active_uri = Some(trimmed.to_string());
-            self.synced_bounds = None;
             self.last_error = None;
-            self.last_pushed_snapshot = None;
+            self.last_pushed_snapshots
+                .remove(&WebViewPoolKey::Ephemeral);
             self.record_browser_history(trimmed.to_string());
-            if let Some(webview) = &self.webview
-                && let Err(err) = webview.load_url(trimmed)
+            if let Err(err) = self
+                .pool
+                .activate_slot(WebViewPoolKey::Ephemeral, trimmed, true)
             {
                 let msg = format!("failed to navigate browser to {trimmed}: {err}");
                 self.last_error = Some(msg.clone());
@@ -1335,8 +1692,8 @@ impl CenterStageWebViewHost {
         if is_http {
             self.browser_url_title = Some((uri.to_string(), uri.to_string()));
         }
-        if let Some(webview) = &self.webview
-            && let Err(err) = webview.load_url(uri)
+        if let Some(key) = self.active_pool_key()
+            && let Err(err) = self.pool.activate_slot(key, uri, true)
         {
             return Err(CoreError::backend(
                 "browser.history",
@@ -1381,7 +1738,7 @@ impl CenterStageWebViewHost {
         if self.is_terminal() {
             return Err(CoreError::backend(context, "no active browser session"));
         }
-        let Some(webview) = &self.webview else {
+        let Some(webview) = self.active_webview() else {
             return Err(CoreError::backend(
                 context,
                 "browser WKWebView is not mounted yet",
@@ -1525,7 +1882,7 @@ impl CenterStageWebViewHost {
             )));
             return;
         }
-        let Some(webview) = &self.webview else {
+        let Some(webview) = self.active_webview() else {
             on_done(Err(CoreError::backend(
                 "browser.screenshot",
                 "browser WKWebView is not mounted yet",
@@ -1599,26 +1956,13 @@ impl CenterStageWebViewHost {
         self.last_error.as_deref()
     }
 
-    /// Updates the theme palette used for offline fallback HTML rendering and live-syncs any mounted `owo-ui://`/`owo-mux://` `WKWebView`.
+    /// Updates the theme palette used for offline fallback HTML rendering and live-syncs every warm `owo-ui://`/`owo-mux://` `WKWebView` in the pool.
     pub(crate) fn set_theme(&mut self, theme: ThemeColors) {
         self.protocol_state.set_theme(theme);
-        if let Some(webview) = self.webview.as_ref() {
-            if let Err(err) = webview.set_background_color(webview_background_rgba(theme)) {
-                eprintln!("owo-mux failed to update center webview background color: {err}");
-            }
-            if !matches!(self.active_view, CenterStageView::Artifact { .. }) {
-                let script = build_live_theme_sync_script(theme);
-                if let Err(err) = webview.evaluate_script(&script) {
-                    eprintln!("owo-mux failed to push live theme tokens to center webview: {err}");
-                }
-            }
-        }
+        self.pool.apply_theme_to_all(theme);
     }
 
     /// Shows webview Session `session_id`'s `owo-ui://` page in Center Stage (no sidebar tab: the Session is its row).
-    ///
-    /// shortcut: one pooled `WKWebView` reloads on every switch, so page state is not kept per Session;
-    /// give each Session its own `WebView` if surfaces need to keep in-page state.
     pub(crate) fn show_webview_session(
         &mut self,
         session_id: SessionId,
@@ -1662,18 +2006,34 @@ impl CenterStageWebViewHost {
         self.active_view = view;
         self.active_uri = Some(uri.clone());
         self.record_browser_history(uri.clone());
-        self.synced_bounds = None;
         self.last_error = None;
-        self.last_pushed_snapshot = None;
-        if let Some(webview) = &self.webview
-            && let Err(err) = webview.load_url(&uri)
-        {
-            let msg = format!("failed to navigate center webview to {uri}: {err}");
-            self.last_error = Some(msg.clone());
-            return Err(CoreError::backend(error_context, msg));
+        if let Some(key) = self.active_pool_key() {
+            match self.pool.activate_slot(key, &uri, false) {
+                Ok(SlotActivationOutcome::WarmHit) => {}
+                Ok(SlotActivationOutcome::Reloaded | SlotActivationOutcome::Cold) => {
+                    self.last_pushed_snapshots.remove(&key);
+                }
+                Err(err) => {
+                    let msg = format!("failed to navigate center webview to {uri}: {err}");
+                    self.last_error = Some(msg.clone());
+                    return Err(CoreError::backend(error_context, msg));
+                }
+            }
         }
         self.apply_native_visibility();
         Ok(())
+    }
+
+    /// Evicts and drops the pooled `WKWebView` for closed Session `session_id`, if present.
+    pub(crate) fn evict_session(&mut self, session_id: SessionId) -> bool {
+        let key = WebViewPoolKey::Session(session_id);
+        self.last_pushed_snapshots.remove(&key);
+        let evicted = self.pool.evict(key, true);
+        if self.active_view.webview_session_id() == Some(session_id) {
+            self.active_view = CenterStageView::Terminal;
+            self.active_uri = None;
+        }
+        evicted
     }
 
     /// Pushes a JSON state snapshot into `window.__owoMuxUpdate(snapshot)` when a built-in `owo-mux://` surface is active.
@@ -1685,12 +2045,15 @@ impl CenterStageWebViewHost {
         if self.active_view.built_in_surface().is_none() {
             return Ok(false);
         }
-        if !force && self.last_pushed_snapshot.as_ref() == Some(snapshot) {
+        let Some(active_key) = self.active_pool_key() else {
+            return Ok(false);
+        };
+        if !force && self.last_pushed_snapshots.get(&active_key) == Some(snapshot) {
             return Ok(false);
         }
         let script = encode_built_in_webview_update_script(snapshot);
         if !self.sim_mode
-            && let Some(webview) = &self.webview
+            && let Some(webview) = self.pool.get(active_key)
             && let Err(err) = webview.evaluate_script(&script)
         {
             let msg = format!("failed to push built-in webview state: {err}");
@@ -1698,7 +2061,8 @@ impl CenterStageWebViewHost {
             return Err(CoreError::backend("push built-in webview state", msg));
         }
         self.last_error = None;
-        self.last_pushed_snapshot = Some(snapshot.clone());
+        self.last_pushed_snapshots
+            .insert(active_key, snapshot.clone());
         Ok(true)
     }
 
@@ -1745,11 +2109,12 @@ impl CenterStageWebViewHost {
         self.open_tabs.open(view.clone());
         self.active_view = view;
         self.active_uri = Some(uri.clone());
-        self.synced_bounds = None;
         self.last_error = None;
-        self.last_pushed_snapshot = None;
-        if let Some(webview) = &self.webview
-            && let Err(err) = webview.load_url(&uri)
+        self.last_pushed_snapshots
+            .remove(&WebViewPoolKey::Ephemeral);
+        if let Err(err) = self
+            .pool
+            .activate_slot(WebViewPoolKey::Ephemeral, &uri, true)
         {
             let msg = format!("failed to load artifact in center webview: {err}");
             self.last_error = Some(msg.clone());
@@ -1759,15 +2124,13 @@ impl CenterStageWebViewHost {
         Ok(())
     }
 
-    /// Switches Center Stage back to `CenterStageView::Terminal` and hides the native `WKWebView` while keeping open sidebar tabs.
+    /// Switches Center Stage back to `CenterStageView::Terminal` and hides all pooled native `WKWebView`s while keeping them warm.
     pub(crate) fn show_terminal(&mut self) -> bool {
         let was_active = !self.is_terminal();
         self.active_view = CenterStageView::Terminal;
         self.browser_url_title = None;
         self.active_uri = None;
-        self.synced_bounds = None;
         self.last_error = None;
-        self.last_pushed_snapshot = None;
         self.protocol_state.set_artifact_root(None);
         self.protocol_state.set_allow_http_navigation(false);
         self.protocol_state.clear_ipc_queue();
@@ -1815,16 +2178,10 @@ impl CenterStageWebViewHost {
     }
 
     fn teardown_webview_if_no_tabs_remain(&mut self) {
-        if self.open_tabs.is_empty() && self.active_view.is_terminal() {
-            if let Some(webview) = &self.webview
-                && let Err(err) = webview.focus_parent()
-            {
-                self.last_error = Some(format!(
-                    "failed to restore parent focus before center webview teardown: {err}"
-                ));
-            }
-            self.webview = None;
-            self.webview_hidden = true;
+        if self.open_tabs.is_empty() && self.browser_url_title.is_none() {
+            self.last_pushed_snapshots
+                .remove(&WebViewPoolKey::Ephemeral);
+            self.pool.evict(WebViewPoolKey::Ephemeral, true);
         }
     }
 
@@ -1833,21 +2190,15 @@ impl CenterStageWebViewHost {
         if self.is_terminal() {
             return Ok(());
         }
-        if let Some(webview) = &self.webview {
-            if let Some(uri) = &self.active_uri {
-                if let Err(err) = webview.load_url(uri) {
-                    let msg = format!("failed to reload center webview: {err}");
-                    self.last_error = Some(msg.clone());
-                    return Err(CoreError::backend("reload center webview", msg));
-                }
-            } else if let Err(err) = webview.reload() {
+        if let Some(key) = self.active_pool_key() {
+            if let Err(err) = self.pool.reload_slot(key, self.active_uri.as_deref()) {
                 let msg = format!("failed to reload center webview: {err}");
                 self.last_error = Some(msg.clone());
                 return Err(CoreError::backend("reload center webview", msg));
             }
+            self.last_pushed_snapshots.remove(&key);
         }
         self.last_error = None;
-        self.last_pushed_snapshot = None;
         self.protocol_state.clear_ipc_queue();
         Ok(())
     }
@@ -1879,15 +2230,13 @@ impl CenterStageWebViewHost {
         Ok(true)
     }
 
-    /// Updates modal/overlay occlusion state, immediately hiding the native `WKWebView` when occluded.
+    /// Updates modal/overlay occlusion state, immediately hiding all pooled `WKWebView`s when occluded
+    /// and restoring the active warm `WKWebView` without reloading when un-occluded.
     pub(crate) fn set_occluded(&mut self, occluded: bool) {
         if self.occluded == occluded {
             return;
         }
         self.occluded = occluded;
-        if !occluded {
-            self.synced_bounds = None;
-        }
         self.apply_native_visibility();
     }
 
@@ -1914,9 +2263,9 @@ impl CenterStageWebViewHost {
         current_macos_cursor_style()
     }
 
-    /// Eagerly mounts the pooled `WKWebView` inside `window` using current viewport dimensions so headless `browser.*` commands work before the first paint frame.
+    /// Eagerly mounts the active slot's `WKWebView` inside `window` using current viewport dimensions so headless `browser.*` commands work before the first paint frame.
     pub(crate) fn ensure_mounted_for_window(&mut self, window: &Window) {
-        if self.webview.is_some() || !self.should_show_native_webview() {
+        if self.active_webview().is_some() || !self.should_show_native_webview() {
             return;
         }
         let vp = window.viewport_size();
@@ -1946,135 +2295,73 @@ impl CenterStageWebViewHost {
         self.sync_bounds(bounds, window);
     }
 
-    /// Lazily mounts the single pooled `wry::WebView` inside `window` and syncs logical viewport bounds.
+    /// Lazily mounts the active slot's `wry::WebView` inside `window` and syncs logical viewport bounds.
     pub(crate) fn sync_bounds(&mut self, bounds: WebViewBounds, window: &Window) {
         if !self.should_show_native_webview() || bounds.width == 0 || bounds.height == 0 {
-            self.set_mounted_visible(false);
+            if let Some(err) = self.pool.hide_all(true) {
+                self.last_error = Some(err);
+            }
             return;
         }
-        if self.webview.is_none()
-            && let Err(err) = self.mount_pooled_webview(bounds, window)
-        {
-            self.last_error = Some(err.to_string());
-            return;
-        }
-        let Some(webview) = self.webview.take() else {
+        self.last_viewport_bounds = Some(bounds);
+        let Some(active_key) = self.active_pool_key() else {
+            if let Some(err) = self.pool.hide_all(true) {
+                self.last_error = Some(err);
+            }
             return;
         };
-        self.sync_mounted_bounds_with(
-            bounds,
-            |b| {
-                webview
-                    .set_bounds(webview_bounds_to_rect(b))
-                    .map_err(|err| err.to_string())
-            },
-            |v| webview.set_visible(v).map_err(|err| err.to_string()),
-            || webview.focus_parent().map_err(|err| err.to_string()),
-        );
-        self.webview = Some(webview);
-    }
-
-    fn sync_mounted_bounds_with(
-        &mut self,
-        bounds: WebViewBounds,
-        mut set_bounds: impl FnMut(WebViewBounds) -> Result<(), String>,
-        set_visible: impl FnOnce(bool) -> Result<(), String>,
-        focus_parent: impl FnOnce() -> Result<(), String>,
-    ) {
-        if !self.should_show_native_webview() || bounds.width == 0 || bounds.height == 0 {
-            self.apply_mounted_visibility_transition(false, set_visible, set_bounds, focus_parent);
+        if !self.pool.contains(active_key) {
+            if let Some(err) = self.pool.hide_others(active_key) {
+                self.last_error = Some(err);
+            }
+            if let Err(err) = self.mount_pooled_webview(active_key, bounds, window) {
+                self.last_error = Some(err.to_string());
+            }
             return;
         }
-        if self.synced_bounds != Some(bounds) {
-            if let Err(err) = set_bounds(bounds) {
-                self.last_error = Some(format!("failed to position center webview: {err}"));
-                return;
-            }
-            self.synced_bounds = Some(bounds);
+        if let Err(err) = self.pool.sync_active_bounds(Some(active_key), true, bounds) {
+            self.last_error = Some(err);
         }
-        self.apply_mounted_visibility_transition(true, set_visible, set_bounds, focus_parent);
     }
 
-    /// Tears down the native `WKWebView` and clears open sidebar tabs cleanly on app shutdown.
+    /// Tears down all pooled native `WKWebView`s and clears open sidebar tabs cleanly on app shutdown.
     pub(crate) fn shutdown(&mut self) {
-        if let Some(webview) = &self.webview {
-            let _ = webview.focus_parent();
-        }
-        self.webview = None;
+        self.pool.clear();
         self.open_tabs.clear();
         self.active_view = CenterStageView::Terminal;
         self.active_uri = None;
-        self.synced_bounds = None;
-        self.webview_hidden = true;
-        self.last_pushed_snapshot = None;
+        self.last_viewport_bounds = None;
+        self.last_pushed_snapshots.clear();
         self.protocol_state.set_artifact_root(None);
         self.protocol_state.clear_ipc_queue();
     }
 
     fn apply_native_visibility(&mut self) {
-        let visible = self.should_show_native_webview()
-            && self
-                .synced_bounds
-                .is_some_and(|b| b.width > 0 && b.height > 0);
-        self.set_mounted_visible(visible);
-    }
-
-    fn set_mounted_visible(&mut self, visible: bool) {
-        let Some(webview) = self.webview.take() else {
-            return;
-        };
-        self.apply_mounted_visibility_transition(
-            visible,
-            |v| webview.set_visible(v).map_err(|err| err.to_string()),
-            |b| {
-                webview
-                    .set_bounds(webview_bounds_to_rect(b))
-                    .map_err(|err| err.to_string())
-            },
-            || webview.focus_parent().map_err(|err| err.to_string()),
-        );
-        self.webview = Some(webview);
-    }
-
-    fn apply_mounted_visibility_transition(
-        &mut self,
-        visible: bool,
-        set_visible: impl FnOnce(bool) -> Result<(), String>,
-        set_bounds: impl FnOnce(WebViewBounds) -> Result<(), String>,
-        focus_parent: impl FnOnce() -> Result<(), String>,
-    ) {
-        let should_be_hidden = !visible;
-        if self.webview_hidden == should_be_hidden {
+        let active_key = self.active_pool_key();
+        if !self.should_show_native_webview() || active_key.is_none() {
+            if let Some(err) = self.pool.hide_all(true) {
+                self.last_error = Some(err);
+            }
             return;
         }
-        match set_visible(visible) {
-            Ok(()) => {
-                self.webview_hidden = should_be_hidden;
-                if should_be_hidden {
-                    // Collapse hidden WKWebView to 0x0 so AppKit/CoreDrag cannot intercept Center
-                    // Stage drops, and clear synced_bounds so sync_bounds restores it on re-show.
-                    self.synced_bounds = None;
-                    if let Err(err) = set_bounds(COLLAPSED_WEBVIEW_BOUNDS) {
-                        self.last_error = Some(format!(
-                            "failed to collapse hidden center webview bounds: {err}"
-                        ));
-                    }
-                    if let Err(err) = focus_parent() {
-                        self.last_error = Some(format!(
-                            "failed to restore parent focus after hiding center webview: {err}"
-                        ));
-                    }
-                }
+        if let Some(key) = active_key {
+            if let Some(err) = self.pool.hide_others(key) {
+                self.last_error = Some(err);
             }
-            Err(err) => {
-                self.last_error =
-                    Some(format!("failed to toggle center webview visibility: {err}"));
+            if let Some(bounds) = self.last_viewport_bounds
+                && bounds.width > 0
+                && bounds.height > 0
+                && self.pool.contains(key)
+                && let Err(err) = self.pool.sync_active_bounds(Some(key), true, bounds)
+            {
+                self.last_error = Some(err);
             }
         }
     }
 
     fn mount_pooled_webview(
         &mut self,
+        key: WebViewPoolKey,
         bounds: WebViewBounds,
         window: &Window,
     ) -> Result<(), CoreError> {
@@ -2088,10 +2375,7 @@ impl CenterStageWebViewHost {
         let ipc_state = Arc::clone(&self.protocol_state);
         let nav_state = Arc::clone(&self.protocol_state);
 
-        let rect = Rect {
-            position: LogicalPosition::new(bounds.x, bounds.y).into(),
-            size: LogicalSize::new(bounds.width, bounds.height).into(),
-        };
+        let rect = webview_bounds_to_rect(bounds);
 
         let initial_theme = self.protocol_state.current_theme();
         let webview = WebViewBuilder::new()
@@ -2140,11 +2424,11 @@ impl CenterStageWebViewHost {
                 )
             })?;
 
-        self.webview = Some(webview);
-        self.synced_bounds = Some(bounds);
-        self.webview_hidden = false;
+        if let Some(evicted_key) = self.pool.insert_mounted(key, webview, initial_url, bounds) {
+            self.last_pushed_snapshots.remove(&evicted_key);
+        }
         self.last_error = None;
-        self.last_pushed_snapshot = None;
+        self.last_pushed_snapshots.remove(&key);
         self.protocol_state.clear_ipc_queue();
         Ok(())
     }
@@ -3533,15 +3817,109 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Default)]
+    struct MockWebViewLog {
+        load_urls: Vec<String>,
+        reloads: usize,
+        bounds: Vec<super::WebViewBounds>,
+        visibility: Vec<bool>,
+        focus_parent_calls: usize,
+        background_colors: Vec<(u8, u8, u8, u8)>,
+        scripts: Vec<String>,
+        dropped: bool,
+    }
+
+    struct MockWebView {
+        log: Arc<std::sync::Mutex<MockWebViewLog>>,
+    }
+
+    impl MockWebView {
+        fn new() -> (Self, Arc<std::sync::Mutex<MockWebViewLog>>) {
+            let log = Arc::new(std::sync::Mutex::new(MockWebViewLog::default()));
+            (
+                Self {
+                    log: Arc::clone(&log),
+                },
+                log,
+            )
+        }
+    }
+
+    impl Drop for MockWebView {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.log.lock() {
+                guard.dropped = true;
+            }
+        }
+    }
+
+    impl super::PooledWebView for MockWebView {
+        fn load_url(&self, uri: &str) -> Result<(), String> {
+            self.log
+                .lock()
+                .map_err(|_| "lock poisoned".to_string())?
+                .load_urls
+                .push(uri.to_string());
+            Ok(())
+        }
+
+        fn reload(&self) -> Result<(), String> {
+            self.log
+                .lock()
+                .map_err(|_| "lock poisoned".to_string())?
+                .reloads += 1;
+            Ok(())
+        }
+
+        fn set_bounds(&self, bounds: super::WebViewBounds) -> Result<(), String> {
+            self.log
+                .lock()
+                .map_err(|_| "lock poisoned".to_string())?
+                .bounds
+                .push(bounds);
+            Ok(())
+        }
+
+        fn set_visible(&self, visible: bool) -> Result<(), String> {
+            self.log
+                .lock()
+                .map_err(|_| "lock poisoned".to_string())?
+                .visibility
+                .push(visible);
+            Ok(())
+        }
+
+        fn focus_parent(&self) -> Result<(), String> {
+            self.log
+                .lock()
+                .map_err(|_| "lock poisoned".to_string())?
+                .focus_parent_calls += 1;
+            Ok(())
+        }
+
+        fn set_background_color(&self, rgba: (u8, u8, u8, u8)) -> Result<(), String> {
+            self.log
+                .lock()
+                .map_err(|_| "lock poisoned".to_string())?
+                .background_colors
+                .push(rgba);
+            Ok(())
+        }
+
+        fn evaluate_script(&self, script: &str) -> Result<(), String> {
+            self.log
+                .lock()
+                .map_err(|_| "lock poisoned".to_string())?
+                .scripts
+                .push(script.to_string());
+            Ok(())
+        }
+    }
+
     #[test]
     fn hiding_center_webview_collapses_bounds_to_zero_and_restores_on_reshow()
     -> Result<(), Box<dyn std::error::Error>> {
-        use super::{COLLAPSED_WEBVIEW_BOUNDS, WebViewBounds};
-
-        let theme = ThemeColors::from_preset(owo_mux_core::ThemePreset::OwoBrass);
-        let mut host = CenterStageWebViewHost::new(theme, false);
-        let target = OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?;
-        host.show_webview_session(SessionId::new(42), target.clone())?;
+        use super::{COLLAPSED_WEBVIEW_BOUNDS, WebViewBounds, WebViewPoolKey, WebViewSlotPool};
 
         let center_bounds = WebViewBounds {
             x: 240,
@@ -3549,81 +3927,330 @@ mod tests {
             width: 960,
             height: 700,
         };
-        let mut recorded_bounds: Vec<WebViewBounds> = Vec::new();
-        let mut recorded_visibility: Vec<bool> = Vec::new();
-        let mut focus_parent_calls = 0usize;
-
-        // Initial show applies real Center Stage bounds and makes the pooled WKWebView visible.
-        host.sync_mounted_bounds_with(
-            center_bounds,
-            |b| {
-                recorded_bounds.push(b);
-                Ok(())
-            },
-            |v| {
-                recorded_visibility.push(v);
-                Ok(())
-            },
-            || {
-                focus_parent_calls += 1;
-                Ok(())
-            },
-        );
-        assert_eq!(recorded_bounds, vec![center_bounds]);
-        assert_eq!(recorded_visibility, vec![true]);
-        assert_eq!(host.synced_bounds, Some(center_bounds));
-        assert!(!host.webview_hidden);
-
-        // Switching back to terminal hides the WKWebView, collapses bounds to 0x0, clears synced_bounds,
-        // and restores parent focus.
-        host.active_view = CenterStageView::Terminal;
-        host.sync_mounted_bounds_with(
-            center_bounds,
-            |b| {
-                recorded_bounds.push(b);
-                Ok(())
-            },
-            |v| {
-                recorded_visibility.push(v);
-                Ok(())
-            },
-            || {
-                focus_parent_calls += 1;
-                Ok(())
-            },
-        );
-        assert_eq!(recorded_bounds, vec![center_bounds, COLLAPSED_WEBVIEW_BOUNDS]);
-        assert_eq!(recorded_visibility, vec![true, false]);
-        assert_eq!(host.synced_bounds, None);
-        assert!(host.webview_hidden);
-        assert_eq!(focus_parent_calls, 1);
-
-        // Re-showing the WebView with the exact same Center Stage bounds must re-apply real bounds
-        // because synced_bounds was cleared on hide.
-        host.show_webview_session(SessionId::new(42), target)?;
-        host.sync_mounted_bounds_with(
-            center_bounds,
-            |b| {
-                recorded_bounds.push(b);
-                Ok(())
-            },
-            |v| {
-                recorded_visibility.push(v);
-                Ok(())
-            },
-            || {
-                focus_parent_calls += 1;
-                Ok(())
-            },
+        let key = WebViewPoolKey::Session(SessionId::new(42));
+        let mut pool = WebViewSlotPool::new(super::MAX_POOLED_WEBVIEWS);
+        let (mock, log) = MockWebView::new();
+        assert_eq!(
+            pool.insert_mounted(key, mock, "owo-ui://mux/".into(), center_bounds),
+            None
         );
         assert_eq!(
-            recorded_bounds,
-            vec![center_bounds, COLLAPSED_WEBVIEW_BOUNDS, center_bounds]
+            pool.meta(key).and_then(|m| m.synced_bounds),
+            Some(center_bounds)
         );
-        assert_eq!(recorded_visibility, vec![true, false, true]);
-        assert_eq!(host.synced_bounds, Some(center_bounds));
-        assert!(!host.webview_hidden);
-        assert_eq!(focus_parent_calls, 1);
+        assert_eq!(pool.meta(key).map(|m| m.hidden), Some(false));
+
+        // Switching back to terminal hides the WKWebView, collapses bounds to 0x0, clears
+        // synced_bounds, and restores parent focus.
+        pool.sync_active_bounds(None, false, center_bounds)
+            .map_err(std::io::Error::other)?;
+        {
+            let guard = log.lock().map_err(|_| "lock poisoned")?;
+            assert_eq!(guard.bounds, vec![COLLAPSED_WEBVIEW_BOUNDS]);
+            assert_eq!(guard.visibility, vec![false]);
+            assert_eq!(guard.focus_parent_calls, 1);
+            assert!(guard.load_urls.is_empty());
+        }
+        assert_eq!(pool.meta(key).and_then(|m| m.synced_bounds), None);
+        assert_eq!(pool.meta(key).map(|m| m.hidden), Some(true));
+
+        // Re-showing the warm WebView with the exact same Center Stage bounds re-applies real
+        // bounds and reveals it without reloading.
+        assert_eq!(
+            pool.activate_slot(key, "owo-ui://mux/", false)
+                .map_err(std::io::Error::other)?,
+            super::SlotActivationOutcome::WarmHit
+        );
+        pool.sync_active_bounds(Some(key), true, center_bounds)
+            .map_err(std::io::Error::other)?;
+        {
+            let guard = log.lock().map_err(|_| "lock poisoned")?;
+            assert_eq!(guard.bounds, vec![COLLAPSED_WEBVIEW_BOUNDS, center_bounds]);
+            assert_eq!(guard.visibility, vec![false, true]);
+            assert_eq!(guard.focus_parent_calls, 1);
+            assert!(guard.load_urls.is_empty());
+        }
+        assert_eq!(
+            pool.meta(key).and_then(|m| m.synced_bounds),
+            Some(center_bounds)
+        );
+        assert_eq!(pool.meta(key).map(|m| m.hidden), Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn warm_pool_switch_between_sessions_and_terminal_never_reloads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            COLLAPSED_WEBVIEW_BOUNDS, SlotActivationOutcome, WebViewBounds, WebViewPoolKey,
+            WebViewSlotPool,
+        };
+
+        let bounds = WebViewBounds {
+            x: 240,
+            y: 88,
+            width: 960,
+            height: 700,
+        };
+        let key_a = WebViewPoolKey::Session(SessionId::new(1));
+        let key_b = WebViewPoolKey::Session(SessionId::new(2));
+        let mut pool = WebViewSlotPool::new(super::MAX_POOLED_WEBVIEWS);
+
+        // Cold mount Session A
+        assert_eq!(
+            pool.activate_slot(key_a, "owo-ui://mux/", false)
+                .map_err(std::io::Error::other)?,
+            SlotActivationOutcome::Cold
+        );
+        let (mock_a, log_a) = MockWebView::new();
+        pool.insert_mounted(key_a, mock_a, "owo-ui://mux/".into(), bounds);
+
+        // Switch to Session B (cold) -> A is hidden & collapsed
+        assert_eq!(
+            pool.activate_slot(key_b, "owo-mux://kanban/", false)
+                .map_err(std::io::Error::other)?,
+            SlotActivationOutcome::Cold
+        );
+        assert_eq!(pool.meta(key_a).map(|m| m.hidden), Some(true));
+        let (mock_b, log_b) = MockWebView::new();
+        pool.insert_mounted(key_b, mock_b, "owo-mux://kanban/".into(), bounds);
+
+        // Switch back to Session A (warm hit!) -> B hidden, A revealed, 0 load_url calls on A
+        assert_eq!(
+            pool.activate_slot(key_a, "owo-ui://mux/", false)
+                .map_err(std::io::Error::other)?,
+            SlotActivationOutcome::WarmHit
+        );
+        pool.sync_active_bounds(Some(key_a), true, bounds)
+            .map_err(std::io::Error::other)?;
+        assert_eq!(pool.meta(key_b).map(|m| m.hidden), Some(true));
+        assert_eq!(pool.meta(key_a).map(|m| m.hidden), Some(false));
+
+        // Switch A -> Terminal -> A -> still 0 load_url calls on A
+        pool.hide_all(true);
+        assert_eq!(pool.meta(key_a).map(|m| m.hidden), Some(true));
+        assert_eq!(
+            pool.activate_slot(key_a, "owo-ui://mux/", false)
+                .map_err(std::io::Error::other)?,
+            SlotActivationOutcome::WarmHit
+        );
+        pool.sync_active_bounds(Some(key_a), true, bounds)
+            .map_err(std::io::Error::other)?;
+
+        {
+            let a = log_a.lock().map_err(|_| "lock poisoned")?;
+            assert!(
+                a.load_urls.is_empty(),
+                "warm switch must never call load_url"
+            );
+            assert_eq!(
+                a.bounds,
+                vec![
+                    COLLAPSED_WEBVIEW_BOUNDS,
+                    bounds,
+                    COLLAPSED_WEBVIEW_BOUNDS,
+                    bounds
+                ]
+            );
+            assert_eq!(a.visibility, vec![false, true, false, true]);
+        }
+        {
+            let b = log_b.lock().map_err(|_| "lock poisoned")?;
+            assert!(b.load_urls.is_empty());
+            assert_eq!(b.bounds, vec![COLLAPSED_WEBVIEW_BOUNDS]);
+            assert_eq!(b.visibility, vec![false]);
+        }
+
+        // Explicit reload on active slot calls load_url once.
+        assert!(
+            pool.reload_slot(key_a, Some("owo-ui://mux/"))
+                .map_err(std::io::Error::other)?
+        );
+        let a = log_a.lock().map_err(|_| "lock poisoned")?;
+        assert_eq!(a.load_urls, vec!["owo-ui://mux/".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn pool_enforces_bounded_lru_cap_and_evicts_least_recently_used_non_active_slot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{MAX_POOLED_WEBVIEWS, WebViewBounds, WebViewPoolKey, WebViewSlotPool};
+
+        assert_eq!(MAX_POOLED_WEBVIEWS, 8);
+        let bounds = WebViewBounds {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let mut pool = WebViewSlotPool::new(MAX_POOLED_WEBVIEWS);
+        let mut logs = Vec::new();
+
+        for i in 1..=MAX_POOLED_WEBVIEWS as u64 {
+            let key = WebViewPoolKey::Session(SessionId::new(i));
+            let (mock, log) = MockWebView::new();
+            let evicted = pool.insert_mounted(key, mock, format!("owo-ui://mux/?s={i}"), bounds);
+            assert_eq!(evicted, None);
+            logs.push((i, log));
+        }
+        assert_eq!(pool.len(), MAX_POOLED_WEBVIEWS);
+
+        // Touch Session 1 so Session 2 becomes the least-recently-used entry.
+        let key_1 = WebViewPoolKey::Session(SessionId::new(1));
+        assert_eq!(
+            pool.activate_slot(key_1, "owo-ui://mux/?s=1", false)
+                .map_err(std::io::Error::other)?,
+            super::SlotActivationOutcome::WarmHit
+        );
+
+        // Mounting Session 9 must evict Session 2 (the LRU non-active slot) and drop its WebView.
+        let key_9 = WebViewPoolKey::Session(SessionId::new(9));
+        let (mock_9, _log_9) = MockWebView::new();
+        let evicted = pool.insert_mounted(key_9, mock_9, "owo-ui://mux/?s=9".into(), bounds);
+        assert_eq!(evicted, Some(WebViewPoolKey::Session(SessionId::new(2))));
+        assert_eq!(pool.len(), MAX_POOLED_WEBVIEWS);
+        assert!(pool.contains(key_1));
+        assert!(!pool.contains(WebViewPoolKey::Session(SessionId::new(2))));
+        assert!(pool.contains(key_9));
+
+        assert!(
+            logs[1]
+                .1
+                .lock()
+                .map_err(|_| "lock poisoned")?
+                .dropped,
+            "evicted LRU WKWebView must be dropped immediately"
+        );
+        assert!(
+            !logs[0]
+                .1
+                .lock()
+                .map_err(|_| "lock poisoned")?
+                .dropped,
+            "recently touched Session 1 must stay warm"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn evict_session_drops_webview_and_modal_occlusion_hides_and_restores_without_reload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{COLLAPSED_WEBVIEW_BOUNDS, WebViewBounds, WebViewPoolKey, WebViewSlotPool};
+
+        let bounds = WebViewBounds {
+            x: 100,
+            y: 50,
+            width: 900,
+            height: 600,
+        };
+        let key = WebViewPoolKey::Session(SessionId::new(77));
+        let mut pool = WebViewSlotPool::new(super::MAX_POOLED_WEBVIEWS);
+        let (mock, log) = MockWebView::new();
+        pool.insert_mounted(key, mock, "owo-mux://kanban/".into(), bounds);
+
+        // Modal occlusion hides and collapses without reloading.
+        assert!(pool.hide_all(true).is_none());
+        assert_eq!(pool.meta(key).map(|m| m.hidden), Some(true));
+        pool.sync_active_bounds(Some(key), true, bounds)
+            .map_err(std::io::Error::other)?;
+        assert_eq!(pool.meta(key).map(|m| m.hidden), Some(false));
+        {
+            let guard = log.lock().map_err(|_| "lock poisoned")?;
+            assert!(guard.load_urls.is_empty());
+            assert_eq!(guard.bounds, vec![COLLAPSED_WEBVIEW_BOUNDS, bounds]);
+            assert_eq!(guard.visibility, vec![false, true]);
+            assert_eq!(guard.focus_parent_calls, 1);
+            assert!(!guard.dropped);
+        }
+
+        // Closing the session evicts and drops the pooled WKWebView immediately.
+        assert!(pool.evict(key, true));
+        assert!(!pool.contains(key));
+        assert!(!pool.evict(key, true));
+        {
+            let guard = log.lock().map_err(|_| "lock poisoned")?;
+            assert!(guard.dropped);
+            assert_eq!(guard.focus_parent_calls, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn theme_updates_propagate_to_all_warm_owo_ui_and_owo_mux_slots_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{WebViewBounds, WebViewPoolKey, WebViewSlotPool};
+
+        let bounds = WebViewBounds {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let mut pool = WebViewSlotPool::new(super::MAX_POOLED_WEBVIEWS);
+
+        let (m_ui, log_ui) = MockWebView::new();
+        let (m_mux, log_mux) = MockWebView::new();
+        let (m_art, log_art) = MockWebView::new();
+        pool.insert_mounted(
+            WebViewPoolKey::Session(SessionId::new(1)),
+            m_ui,
+            "owo-ui://mux/".into(),
+            bounds,
+        );
+        pool.insert_mounted(
+            WebViewPoolKey::Session(SessionId::new(2)),
+            m_mux,
+            "owo-mux://kanban/".into(),
+            bounds,
+        );
+        pool.insert_mounted(
+            WebViewPoolKey::Ephemeral,
+            m_art,
+            "owo-artifact://local/report.html".into(),
+            bounds,
+        );
+
+        let theme = ThemeColors::from_preset(owo_mux_core::ThemePreset::OwoBrass);
+        pool.apply_theme_to_all(theme);
+
+        assert_eq!(log_ui.lock().map_err(|_| "lock")?.background_colors.len(), 1);
+        assert_eq!(log_ui.lock().map_err(|_| "lock")?.scripts.len(), 1);
+        assert_eq!(log_mux.lock().map_err(|_| "lock")?.background_colors.len(), 1);
+        assert_eq!(log_mux.lock().map_err(|_| "lock")?.scripts.len(), 1);
+        assert_eq!(log_art.lock().map_err(|_| "lock")?.background_colors.len(), 1);
+        assert_eq!(
+            log_art.lock().map_err(|_| "lock")?.scripts.len(),
+            0,
+            "artifact/external pages must not receive OwO CSS token injection"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn center_stage_host_evict_session_clears_active_view_and_per_slot_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let theme = ThemeColors::from_preset(owo_mux_core::ThemePreset::OwoBrass);
+        let mut host = CenterStageWebViewHost::new(theme, true);
+        let s1 = SessionId::new(101);
+        let s2 = SessionId::new(102);
+
+        host.show_built_in_webview_session(s1, MuxBuiltInSurface::Kanban)?;
+        assert_eq!(host.active_pool_key(), Some(super::WebViewPoolKey::Session(s1)));
+        let snap1 = JsonValue::String("snap-1".into());
+        assert!(host.push_built_in_state_snapshot(&snap1, false)?);
+        assert_eq!(host.last_pushed_snapshot(), Some(&snap1));
+
+        host.show_built_in_webview_session(s2, MuxBuiltInSurface::SystemMonitor)?;
+        assert_eq!(host.active_pool_key(), Some(super::WebViewPoolKey::Session(s2)));
+        let snap2 = JsonValue::String("snap-2".into());
+        assert!(host.push_built_in_state_snapshot(&snap2, false)?);
+        assert_eq!(host.last_pushed_snapshot(), Some(&snap2));
+
+        // Evicting active s2 returns host to Terminal and clears s2's snapshot.
+        host.evict_session(s2);
+        assert!(host.is_terminal());
+        assert_eq!(host.active_pool_key(), None);
+        assert_eq!(host.last_pushed_snapshot(), None);
         Ok(())
     }
 
