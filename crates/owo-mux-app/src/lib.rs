@@ -293,9 +293,31 @@ fn install_panic_log_hook() {
     });
 }
 
+/// Binds the canonical global application keymap (`Cmd+,`, `Cmd+Q`, `Cmd+K` / `Cmd+Shift+P`, `Cmd+Shift+K`, `Cmd+Option+S`, `Cmd+Shift+0`, and scoped `EditMenu` chords).
+///
+/// `cmd-k` is registered ahead of `cmd-shift-p` for `ToggleCommandPalette` so GPUI picks `⌘K` as the
+/// macOS `NSMenuItem` key equivalent and AppKit `performKeyEquivalent:` routes `Cmd+K` even when a `WKWebView` has focus.
+pub fn bind_app_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-k", ToggleCommandPalette, None),
+        KeyBinding::new("cmd-shift-p", ToggleCommandPalette, None),
+        KeyBinding::new("cmd-shift-k", ToggleTicketsKanban, None),
+        KeyBinding::new("cmd-alt-s", ToggleSystemMonitor, None),
+        KeyBinding::new("cmd-shift-0", ResetLayout, None),
+        // Scoped to an inactive context so GPUI populates NSMenuItem key equivalents (`Cmd+X/C/V/A`)
+        // without its own keymap swallowing chords before CockpitShell or AppKit's WKWebView responder chain.
+        KeyBinding::new("cmd-x", EditCut, Some("EditMenu")),
+        KeyBinding::new("cmd-c", EditCopy, Some("EditMenu")),
+        KeyBinding::new("cmd-v", EditPaste, Some("EditMenu")),
+        KeyBinding::new("cmd-a", EditSelectAll, Some("EditMenu")),
+    ]);
+}
+
 /// Launches the native macOS GPUI OwO Mux desktop window with explicit `LaunchOptions`.
 ///
-/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+Shift+P`, `Cmd+Shift+K`, `Cmd+Option+S`, `Cmd+Shift+0`), opens a centered
+/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+K`, `Cmd+Shift+K`, `Cmd+Option+S`, `Cmd+Shift+0`), opens a centered
 /// `CockpitShell` window, hooks
 /// `sessions.json` persistence, `tmux -C` client detach, remote artifact cache cleanup, and
 /// `control.sock` cleanup on app quit, and exits if window creation fails.
@@ -355,20 +377,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
         });
     }
     app.run(move |cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("cmd-,", OpenSettings, None),
-            KeyBinding::new("cmd-q", QuitApp, None),
-            KeyBinding::new("cmd-shift-p", ToggleCommandPalette, None),
-            KeyBinding::new("cmd-shift-k", ToggleTicketsKanban, None),
-            KeyBinding::new("cmd-alt-s", ToggleSystemMonitor, None),
-            KeyBinding::new("cmd-shift-0", ResetLayout, None),
-            // Scoped to an inactive context so GPUI populates NSMenuItem key equivalents (`Cmd+X/C/V/A`)
-            // without its own keymap swallowing chords before CockpitShell or AppKit's WKWebView responder chain.
-            KeyBinding::new("cmd-x", EditCut, Some("EditMenu")),
-            KeyBinding::new("cmd-c", EditCopy, Some("EditMenu")),
-            KeyBinding::new("cmd-v", EditPaste, Some("EditMenu")),
-            KeyBinding::new("cmd-a", EditSelectAll, Some("EditMenu")),
-        ]);
+        bind_app_keys(cx);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
         let initial_presets = owo_mux_core::default_workspace_presets_dir()
             .and_then(|dir| owo_mux_core::list_workspace_presets(&dir).ok())

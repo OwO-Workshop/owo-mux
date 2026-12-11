@@ -1738,18 +1738,12 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
         Some(PlainCommandShortcut::CyclePanelLayout)
     );
     assert_eq!(resolve_plain_command_shortcut("b", cmd_shift), None);
-    // Plain Cmd+M is un-hijacked for macOS Minimize; Cmd+K clears terminal scrollback.
+    // Plain Cmd+M is un-hijacked for macOS Minimize; Cmd+K is owned by global ToggleCommandPalette.
     assert_eq!(resolve_plain_command_shortcut("m", cmd_only), None);
     assert_eq!(resolve_plain_command_shortcut("M", cmd_only), None);
     assert_eq!(resolve_plain_command_shortcut("m", cmd_shift), None);
-    assert_eq!(
-        resolve_plain_command_shortcut("k", cmd_only),
-        Some(PlainCommandShortcut::ClearScrollback)
-    );
-    assert_eq!(
-        resolve_plain_command_shortcut("K", cmd_only),
-        Some(PlainCommandShortcut::ClearScrollback)
-    );
+    assert_eq!(resolve_plain_command_shortcut("k", cmd_only), None);
+    assert_eq!(resolve_plain_command_shortcut("K", cmd_only), None);
     assert_eq!(
         resolve_plain_command_shortcut("a", cmd_only),
         Some(PlainCommandShortcut::SelectAll)
@@ -1795,7 +1789,6 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
     );
 
     for edit_shortcut in [
-        PlainCommandShortcut::ClearScrollback,
         PlainCommandShortcut::SelectAll,
         PlainCommandShortcut::Copy,
         PlainCommandShortcut::Cut,

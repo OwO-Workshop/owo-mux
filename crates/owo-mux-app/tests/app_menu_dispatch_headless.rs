@@ -14,7 +14,7 @@ fn main() {
     use std::rc::Rc;
 
     use gpui::{
-        Action, Application, Bounds, Context, FocusHandle, Render, Window, WindowBounds,
+        Action, Application, Bounds, Context, FocusHandle, Keystroke, Render, Window, WindowBounds,
         WindowOptions, div, prelude::*, px, size,
     };
     use owo_mux_app::macos_capture::{
@@ -22,7 +22,7 @@ fn main() {
     };
     use owo_mux_app::{
         OpenSettings, ResetLayout, ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
-        on_window_action,
+        bind_app_keys, build_app_menus, on_window_action,
     };
 
     struct MenuDispatchTestView {
@@ -52,6 +52,9 @@ fn main() {
     }
 
     Application::headless().run(|cx| {
+        bind_app_keys(cx);
+        cx.set_menus(build_app_menus());
+
         let bounds = Bounds {
             origin: gpui::point(px(0.0), px(0.0)),
             size: size(px(320.0), px(200.0)),
@@ -129,6 +132,45 @@ fn main() {
                 if recorded_global != expected_global {
                     return Err(format!(
                         "global menu fallback actions did not execute: expected {expected_global:?}, got {recorded_global:?}"
+                    ));
+                }
+
+                events_for_task.borrow_mut().clear();
+                let expected_cmd_k = Keystroke::parse("cmd-k")
+                    .map_err(|err| format!("parse cmd-k failed: {err}"))?;
+                let expected_cmd_shift_p = Keystroke::parse("cmd-shift-p")
+                    .map_err(|err| format!("parse cmd-shift-p failed: {err}"))?;
+                let dispatched_cmd_k = window_handle
+                    .update(cx, |_view, window, cx| {
+                        let bindings = window.bindings_for_action(&ToggleCommandPalette);
+                        let first_is_cmd_k = bindings.first().is_some_and(|binding| {
+                            binding.keystrokes().len() == 1
+                                && binding.keystrokes()[0].inner() == &expected_cmd_k
+                        });
+                        if !first_is_cmd_k {
+                            return Err(format!(
+                                "ToggleCommandPalette primary binding must be cmd-k, got {bindings:?}"
+                            ));
+                        }
+                        let has_cmd_shift_p = bindings.iter().any(|binding| {
+                            binding.keystrokes().len() == 1
+                                && binding.keystrokes()[0].inner() == &expected_cmd_shift_p
+                        });
+                        if !has_cmd_shift_p {
+                            return Err(format!(
+                                "ToggleCommandPalette secondary alias cmd-shift-p missing: {bindings:?}"
+                            ));
+                        }
+                        Ok(window.dispatch_keystroke(expected_cmd_k.clone(), cx))
+                    })
+                    .map_err(|err| format!("cmd-k window update failed: {err}"))??;
+                if !dispatched_cmd_k {
+                    return Err("window.dispatch_keystroke(cmd-k) was not handled".into());
+                }
+                let recorded_cmd_k = events_for_task.borrow().clone();
+                if recorded_cmd_k != vec!["global:ToggleCommandPalette"] {
+                    return Err(format!(
+                        "cmd-k keystroke did not dispatch ToggleCommandPalette: got {recorded_cmd_k:?}"
                     ));
                 }
 
