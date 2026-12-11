@@ -239,14 +239,6 @@ pub(crate) fn render_transcripts_tab_content(
         return render_speak_install_card(addons, colors, cx).into_any_element();
     }
 
-    let status_dot_color = if state.security_error.is_some() {
-        colors.status_error
-    } else if state.listening || state.status.is_some() {
-        colors.status_running
-    } else {
-        colors.text_muted
-    };
-
     let sub_bar = div()
         .id("dictation-drawer-sub-bar")
         .flex_shrink_0()
@@ -272,13 +264,6 @@ pub(crate) fn render_transcripts_tab_content(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
                         .child("Dictation"),
-                )
-                .child(
-                    div()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(rgb(status_dot_color)),
                 ),
         )
         .child(
@@ -1540,6 +1525,28 @@ mod tests {
         assert!(
             !strip_block.contains("state.status.is_some()"),
             "Dictation/Meetings/Snippets filter strip must stay visible even when OwO Speak is disconnected"
+        );
+    }
+
+    #[test]
+    fn dictation_sub_bar_omits_redundant_status_dot() {
+        let source = include_str!("transcripts.rs");
+        let prod = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        let sub_bar_block = prod
+            .split("let sub_bar = ")
+            .nth(1)
+            .and_then(|rest| rest.split("let filter_strip = ").next())
+            .unwrap_or("");
+        assert!(
+            sub_bar_block.contains("\"dictation-drawer-sub-bar\""),
+            "Dictation drawer must mount dictation-drawer-sub-bar"
+        );
+        assert!(
+            !sub_bar_block.contains("size(px(6.0))") && !prod.contains("status_dot_color"),
+            "Col 3 Dictation sub-bar must not render the retired 6px status dot"
         );
     }
 }
