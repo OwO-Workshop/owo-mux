@@ -2167,11 +2167,6 @@ pub(crate) fn render_center_stage_webview_panel(
 
     let show_webview_actions = spec.show_webview_actions;
     let show_pop_out = spec.show_pop_out;
-    let status_dot_color = if error_banner.is_some() {
-        colors.status_error
-    } else {
-        colors.status_running
-    };
     let header = div()
         .id("center-stage-header")
         .flex_shrink_0()
@@ -2210,14 +2205,6 @@ pub(crate) fn render_center_stage_webview_panel(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .child(title.clone()),
-                )
-                .child(
-                    div()
-                        .id("center-stage-status-dot")
-                        .flex_shrink_0()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(rgb(status_dot_color)),
                 )
                 .when_some(header_subtitle, |el, sub| {
                     el.child(
@@ -3431,6 +3418,24 @@ mod tests {
         assert_eq!(host.synced_bounds, Some(center_bounds));
         assert!(!host.webview_hidden);
         assert_eq!(focus_parent_calls, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn center_stage_sub_bar_omits_redundant_status_dot() -> Result<(), owo_mux_core::CoreError> {
+        let src = include_str!("center_webview.rs");
+        let prod = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing prod section"))?;
+        assert!(
+            prod.contains("\"center-stage-header\""),
+            "Center Stage Row 2 sub-bar header must still render"
+        );
+        assert!(
+            !prod.contains("\"center-stage-status-dot\"") && !prod.contains("status_dot_color"),
+            "Center Stage Row 2 sub-bar must not render the retired 6px status dot"
+        );
         Ok(())
     }
 }

@@ -248,17 +248,11 @@ pub(crate) fn render_helper_context_panel(
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let helper_session = controller
+    let helper_running = controller
         .helper_session_id()
-        .and_then(|id| controller.session(id));
-    let helper_status = helper_session.map(|session| session.status);
-    let helper_running = helper_session.is_some();
+        .and_then(|id| controller.session(id))
+        .is_some();
     let is_coupled = props.coupled_driver.is_some();
-    let sub_bar_dot_color = if is_coupled {
-        Some(coupled_driver_status_dot_color(helper_status, colors))
-    } else {
-        helper_status.map(|status| status_color(status, colors))
-    };
 
     let mut header_left = div()
         .flex_1()
@@ -273,31 +267,20 @@ pub(crate) fn render_helper_context_panel(
         header_left =
             header_left.child(render_helper_terminal_sparkle_icon(colors.helper_accent, 14.0));
     }
-    header_left = header_left
-        .child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(colors.text_primary))
-                .child(if is_coupled {
-                    "Agent Terminal"
-                } else {
-                    "OwO Helper"
-                }),
-        )
-        .when_some(sub_bar_dot_color, |el, dot_color| {
-            el.child(
-                div()
-                    .id("helper-panel-status-dot")
-                    .flex_shrink_0()
-                    .size(px(6.0))
-                    .rounded_full()
-                    .bg(rgb(dot_color)),
-            )
-        });
+    header_left = header_left.child(
+        div()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(colors.text_primary))
+            .child(if is_coupled {
+                "Agent Terminal"
+            } else {
+                "OwO Helper"
+            }),
+    );
 
     let mut header = div()
         .id("right-drawer-helper-header")
@@ -561,6 +544,26 @@ mod tests {
             !helper_prod.contains("\"helper-panel-open-control\"")
                 && !helper_prod.contains("\"Open Control\""),
             "Col 3 OwO Helper sub-bar must not render the retired Open Control button (open via ⌘K)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn helper_sub_bar_omits_redundant_status_dot_and_keeps_coupled_buddy_dot()
+    -> Result<(), owo_mux_core::CoreError> {
+        let helper_src = include_str!("helper.rs");
+        let helper_prod = helper_src
+            .split("#[cfg(test)]")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing prod section"))?;
+        assert!(
+            !helper_prod.contains("\"helper-panel-status-dot\"")
+                && !helper_prod.contains("sub_bar_dot_color"),
+            "Col 3 OwO Helper / Agent Terminal sub-bar must not render the retired 6px status dot"
+        );
+        assert!(
+            helper_prod.contains("\"coupled-driver-buddy-status-dot\""),
+            "Row 1 Coupled Driver Buddy avatar must keep its status dot"
         );
         Ok(())
     }
