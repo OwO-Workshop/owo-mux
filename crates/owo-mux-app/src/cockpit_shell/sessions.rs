@@ -420,6 +420,49 @@ pub(super) fn build_helper_owo_mcp_config_json(owo_cli_binary: &Path) -> Option<
     Some(JsonValue::Object(root).to_json_string())
 }
 
+/// Resolves the OwO Helper agent profile and optional `--model` override.
+/// Explicit `[dispatch].helper_agent` / `[dispatch].helper_model` from `mux.toml` always take
+/// precedence over shared `owo.toml` `[defaults]` so helper-specific agent/model pairs stay aligned.
+pub(super) fn resolve_helper_agent_and_model<'a>(
+    tickets_config: &'a TicketsConfig,
+    shared_defaults: &'a OwoSharedDefaultsConfig,
+    fallback_agent: &str,
+) -> (String, Option<&'a str>) {
+    let helper_agent = tickets_config
+        .helper_agent
+        .clone()
+        .or_else(|| shared_defaults.default_coding_agent.clone())
+        .unwrap_or_else(|| fallback_agent.to_string());
+    let helper_model = resolve_helper_model(tickets_config, shared_defaults);
+    (helper_agent, helper_model)
+}
+
+/// Resolves the optional `--model` override for OwO Helper, preferring `[dispatch].helper_model`
+/// over `owo.toml` `[defaults].default_model`, and skipping `default_model` when
+/// `[dispatch].helper_agent` explicitly selects a different agent than `default_coding_agent`.
+pub(super) fn resolve_helper_model<'a>(
+    tickets_config: &'a TicketsConfig,
+    shared_defaults: &'a OwoSharedDefaultsConfig,
+) -> Option<&'a str> {
+    if let Some(model) = tickets_config.helper_model.as_deref() {
+        return Some(model);
+    }
+    let helper_overrides_agent = tickets_config
+        .helper_agent
+        .as_deref()
+        .is_some_and(|agent| {
+            shared_defaults
+                .default_coding_agent
+                .as_deref()
+                .is_none_or(|default_agent| !agent.eq_ignore_ascii_case(default_agent))
+        });
+    if helper_overrides_agent {
+        None
+    } else {
+        shared_defaults.default_model.as_deref()
+    }
+}
+
 /// Resolves the local spawn command for the dedicated OwO Helper session, launching the configured
 /// `[dispatch].helper_agent` (or default coding agent profile) with `/owo-harness:owo` pre-loaded,
 /// `--model` / `--effort` (defaulting to fast Neon on `agy` and `low` effort on `agy` and `claude`),
@@ -1105,17 +1148,12 @@ impl CockpitShell {
                 message: format!("unknown local host `{local_host_id}`"),
             });
         };
-        let helper_agent = self
-            .shared_defaults
-            .default_coding_agent
-            .clone()
-            .or_else(|| self.tickets.config.helper_agent.clone())
-            .unwrap_or_else(|| self.tickets.resolved_default_agent());
-        let helper_model = self
-            .shared_defaults
-            .default_model
-            .as_deref()
-            .or(self.tickets.config.helper_model.as_deref());
+        let fallback_agent = self.tickets.resolved_default_agent();
+        let (helper_agent, helper_model) = resolve_helper_agent_and_model(
+            &self.tickets.config,
+            &self.shared_defaults,
+            &fallback_agent,
+        );
         let login_shell = LocalPtySessionBackend::default_login_shell();
         let owo_cli_binary = resolve_owo_cli_binary();
         let (profile_id, spawn_command) = resolve_helper_session_spawn_command(

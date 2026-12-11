@@ -1219,10 +1219,7 @@ impl CockpitShell {
                 default_sidebar_mode: app_settings.default_sidebar_mode.to_sidebar_mode(),
                 agents: &tickets.config.agents,
                 dangerously_skip_permissions: app_settings.dangerously_skip_permissions,
-                helper_model: shared_defaults
-                    .default_model
-                    .as_deref()
-                    .or(tickets.config.helper_model.as_deref()),
+                helper_model: resolve_helper_model(&tickets.config, &shared_defaults),
                 helper_effort: tickets.config.helper_effort.as_deref(),
             },
             &mut last_error,
