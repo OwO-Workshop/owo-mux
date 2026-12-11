@@ -3663,7 +3663,6 @@ name = "owo-mux-app"
 version = "0.2.0"
 dependencies = [
  "block2",
- "core-video",
  "ghostty-vt",
  "gpui",
  "image",

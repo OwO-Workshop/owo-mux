@@ -105,6 +105,72 @@ impl AmbientCategory {
     }
 }
 
+/// Canonical 6 high-DPI native GPUI vector presets rendered in the 56 px Row 1 Col 2 Ambient Top Bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VectorAmbientPreset {
+    /// Multi-layer smooth bezier sine ribbons with translucent vertical gradient fills.
+    #[default]
+    HarmonicRibbons,
+    /// Drifting machined elevation contour curves spanning the full bar width.
+    TopographicIsolines,
+    /// Geometric agent telemetry nodes and distance-attenuated connecting hairlines.
+    ConstellationTelemetry,
+    /// Clean precision vector activity/voice oscilloscope trace over a subtle graticule.
+    PrecisionOscilloscope,
+    /// Vanishing-point perspective floor grid beneath a warm accent horizon line.
+    ArchitecturalHorizon,
+    /// Machined concentric horological elliptical arcs with sweeping orbital markers.
+    WatchmakerOrbitalArcs,
+}
+
+impl VectorAmbientPreset {
+    /// Canonical ordered list of all 6 built-in vector ambient presets.
+    pub const ALL: [Self; 6] = [
+        Self::HarmonicRibbons,
+        Self::TopographicIsolines,
+        Self::ConstellationTelemetry,
+        Self::PrecisionOscilloscope,
+        Self::ArchitecturalHorizon,
+        Self::WatchmakerOrbitalArcs,
+    ];
+
+    /// Maps an index modulo 6 into its canonical `VectorAmbientPreset`.
+    pub const fn from_index(index: u32) -> Self {
+        match index % 6 {
+            0 => Self::HarmonicRibbons,
+            1 => Self::TopographicIsolines,
+            2 => Self::ConstellationTelemetry,
+            3 => Self::PrecisionOscilloscope,
+            4 => Self::ArchitecturalHorizon,
+            _ => Self::WatchmakerOrbitalArcs,
+        }
+    }
+
+    /// Stable snake_case identifier for diagnostics and test assertions.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::HarmonicRibbons => "harmonic_ribbons",
+            Self::TopographicIsolines => "topographic_isolines",
+            Self::ConstellationTelemetry => "constellation_telemetry",
+            Self::PrecisionOscilloscope => "precision_oscilloscope",
+            Self::ArchitecturalHorizon => "architectural_horizon",
+            Self::WatchmakerOrbitalArcs => "watchmaker_orbital_arcs",
+        }
+    }
+
+    /// Human-readable display label for this vector ambient style.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HarmonicRibbons => "Harmonic Ribbons",
+            Self::TopographicIsolines => "Topographic Isolines",
+            Self::ConstellationTelemetry => "Constellation Telemetry",
+            Self::PrecisionOscilloscope => "Precision Oscilloscope",
+            Self::ArchitecturalHorizon => "Architectural Horizon",
+            Self::WatchmakerOrbitalArcs => "Watchmaker Orbital Arcs",
+        }
+    }
+}
+
 /// Slow, methodical ambient visualization presets rendered in the top-middle native GPUI bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AmbientPreset {
@@ -395,6 +461,11 @@ impl AmbientPreset {
             Self::AntColony => Self::ReactionDiffusion,
             Self::GravityOrbits => Self::AntColony,
         }
+    }
+
+    /// Maps any persisted `AmbientPreset` onto one of the 6 canonical high-DPI `VectorAmbientPreset` styles.
+    pub const fn vector_preset(self) -> VectorAmbientPreset {
+        VectorAmbientPreset::from_index(self.id())
     }
 
     /// Renders a theme-harmonized 6-state Vector Ambient BGRA8 frame driven solely by `colors` semantic slots.
