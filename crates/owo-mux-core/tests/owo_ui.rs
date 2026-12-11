@@ -1109,18 +1109,33 @@ fn ambient_webview_action_parses_valid_actions_and_rejects_invalid_inputs()
     );
 
     let mut preset_payload = BTreeMap::new();
-    preset_payload.insert("preset".into(), JsonValue::String("game_of_life".into()));
+    preset_payload.insert(
+        "preset".into(),
+        JsonValue::String("constellation_telemetry".into()),
+    );
     let preset_obj = JsonValue::Object(preset_payload);
     assert_eq!(
         AmbientWebViewAction::from_built_in_action("preview_preset", &preset_obj)?,
         AmbientWebViewAction::PreviewPreset {
-            preset: AmbientPreset::GameOfLife,
+            preset: AmbientPreset::ConstellationTelemetry,
         }
     );
     assert_eq!(
         AmbientWebViewAction::from_built_in_action("select_preset", &preset_obj)?,
         AmbientWebViewAction::SelectPreset {
-            preset: AmbientPreset::GameOfLife,
+            preset: AmbientPreset::ConstellationTelemetry,
+        }
+    );
+
+    let mut legacy_payload = BTreeMap::new();
+    legacy_payload.insert("preset".into(), JsonValue::String("game_of_life".into()));
+    assert_eq!(
+        AmbientWebViewAction::from_built_in_action(
+            "select_preset",
+            &JsonValue::Object(legacy_payload)
+        )?,
+        AmbientWebViewAction::SelectPreset {
+            preset: AmbientPreset::ConstellationTelemetry,
         }
     );
 
@@ -1189,7 +1204,7 @@ fn build_ambient_webview_snapshot_projects_categories_presets_and_custom_ambient
     let snapshot = build_ambient_webview_snapshot(&AmbientSnapshotInput {
         theme: "midnight",
         visible: true,
-        active_preset: AmbientPreset::KoiPond,
+        active_preset: AmbientPreset::ArchitecturalHorizon,
         active_custom_id: Some("sunset_tide"),
         custom_ambients: &custom,
     });
@@ -1202,7 +1217,7 @@ fn build_ambient_webview_snapshot_projects_categories_presets_and_custom_ambient
     assert_eq!(snapshot.get("visible").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(
         snapshot.get("active_preset").and_then(|v| v.as_str()),
-        Some("koi_pond")
+        Some("architectural_horizon")
     );
     assert_eq!(
         snapshot.get("active_custom_id").and_then(|v| v.as_str()),
@@ -1218,19 +1233,29 @@ fn build_ambient_webview_snapshot_projects_categories_presets_and_custom_ambient
         .iter()
         .filter_map(|c| c.get("slug").and_then(|v| v.as_str()))
         .collect();
-    assert_eq!(category_slugs, vec!["zen", "animation", "simulation"]);
+    assert_eq!(category_slugs, vec!["vector"]);
 
     let presets = snapshot
         .get("presets")
         .and_then(|v| v.as_array())
         .ok_or("missing presets array")?;
+    assert_eq!(presets.len(), 6);
     assert_eq!(presets.len(), AmbientPreset::ALL.len());
+    for preset in presets {
+        assert!(
+            preset
+                .get("description")
+                .and_then(|v| v.as_str())
+                .is_some_and(|d| !d.is_empty()),
+            "expected non-empty description for ambient preset"
+        );
+    }
     for category in AmbientCategory::ALL {
         let count = presets
             .iter()
             .filter(|p| p.get("category").and_then(|v| v.as_str()) == Some(category.slug()))
             .count();
-        assert_eq!(count, 7, "expected 7 presets in category {}", category.slug());
+        assert_eq!(count, 6, "expected 6 presets in category {}", category.slug());
     }
 
     let custom_out = snapshot

@@ -2850,6 +2850,10 @@ pub fn build_ambient_webview_snapshot(input: &AmbientSnapshotInput<'_>) -> JsonV
             let mut item = BTreeMap::new();
             item.insert("slug".into(), JsonValue::String(preset.slug().into()));
             item.insert("label".into(), JsonValue::String(preset.label().into()));
+            item.insert(
+                "description".into(),
+                JsonValue::String(preset.description().into()),
+            );
             item.insert("category".into(), JsonValue::String(category.slug().into()));
             item.insert(
                 "category_label".into(),
@@ -4349,6 +4353,11 @@ button.danger:hover {
   color: var(--owo-text-primary);
   line-height: 1.3;
 }
+.card-desc {
+  font-size: 11px;
+  color: var(--owo-text-muted);
+  line-height: 1.35;
+}
 .card-footer {
   display: flex;
   align-items: center;
@@ -4505,6 +4514,12 @@ button.danger:hover {
     }
 
     card.appendChild(top);
+    if (opts.description) {
+      const desc = document.createElement("div");
+      desc.className = "card-desc";
+      desc.textContent = opts.description;
+      card.appendChild(desc);
+    }
     card.appendChild(footer);
 
     card.addEventListener("mouseenter", function() {
@@ -4610,12 +4625,13 @@ button.danger:hover {
       for (let i = 0; i < catList.length; i++) {
         const cat = catList[i];
         const items = presets.filter(function(p) {
-          return p.category === cat.slug && (matchesQuery(p.label) || matchesQuery(p.slug) || matchesQuery(cat.label));
+          return p.category === cat.slug && (matchesQuery(p.label) || matchesQuery(p.slug) || matchesQuery(p.description || "") || matchesQuery(cat.label));
         });
         if (items.length > 0) {
           const cards = items.map(function(p) {
             return buildCard({
               label: p.label,
+              description: p.description || "",
               badge: p.category_label,
               isSelected: !activeCustomId && p.slug === activePreset,
               onPreview: function() { postAction("preview_preset", { preset: p.slug }); },

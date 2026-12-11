@@ -1791,13 +1791,13 @@ pub fn parse_attention_color_spec(
     }
 }
 
-/// Parses an `AmbientPreset` wire name (`aurora_drift`, `liquid_plasma`, `breathing_moire`, `lava_flow`, `aquarium`, `space`, `assembly_line`, `corridor_crawl`, `torchlit_dungeon`), normalizing hyphens and spaces (`RULE-027`).
+/// Parses an `AmbientPreset` wire name (`harmonic_ribbons`, `topographic_isolines`, `constellation_telemetry`, `precision_oscilloscope`, `architectural_horizon`, `watchmaker_orbital_arcs`, or legacy aliases), normalizing hyphens and spaces (`RULE-027`).
 pub fn parse_ambient_preset_arg(tool: &str, raw: &str) -> Result<AmbientPreset, ControlError> {
     let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     AmbientPreset::from_slug(&normalized).ok_or_else(|| ControlError::InvalidParams {
         tool: tool.into(),
         message: format!(
-            "unknown ambient preset `{raw}` (expected aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space, assembly_line, corridor_crawl, or torchlit_dungeon)"
+            "unknown ambient preset `{raw}` (expected harmonic_ribbons, topographic_isolines, constellation_telemetry, precision_oscilloscope, architectural_horizon, or watchmaker_orbital_arcs)"
         ),
     })
 }
@@ -12183,7 +12183,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "ambient_preset",
                         SchemaType::Scalar("string"),
-                        "Built-in ambient preset (aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space, assembly_line, corridor_crawl, torchlit_dungeon) or saved custom ambient id",
+                        "Built-in ambient preset (harmonic_ribbons, topographic_isolines, constellation_telemetry, precision_oscilloscope, architectural_horizon, watchmaker_orbital_arcs) or saved custom ambient id",
                     ),
                     (
                         "dangerously_skip_permissions",
@@ -15439,7 +15439,7 @@ impl ControlServer for SimControlServer {
                     return Err(ControlError::InvalidParams {
                         tool: "update_settings".into(),
                         message: format!(
-                            "unknown ambient preset `{custom_id}` (expected aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space, assembly_line, corridor_crawl, torchlit_dungeon, or a saved custom ambient id)"
+                            "unknown ambient preset `{custom_id}` (expected harmonic_ribbons, topographic_isolines, constellation_telemetry, precision_oscilloscope, architectural_horizon, watchmaker_orbital_arcs, or a saved custom ambient id)"
                         ),
                     });
                 }

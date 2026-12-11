@@ -1032,7 +1032,7 @@ pub enum ShotDeltaKind {
     AmbientStylePopover,
     /// Bottom-pinned full-desktop `1440×900` Artifact hover preview compared against `04-artifacts-tab` (`12`).
     ArtifactHoverPreview,
-    /// Live `TerminalSettingsUpdate` styling + `Assembly Line` Ambient preset compared against baseline (`13`).
+    /// Live `TerminalSettingsUpdate` styling + `Topographic Isolines` Ambient preset compared against baseline (`13`).
     TerminalStyling,
     /// Right Drawer switched to the auto-detected `OwO Speak` `Dictation` 3rd tab (`15`).
     SpeakDictationTab,

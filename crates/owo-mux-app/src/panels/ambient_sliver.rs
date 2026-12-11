@@ -614,25 +614,28 @@ mod tests {
         host.set_visible(true)?;
 
         let expected_first_six = [
-            (AmbientPreset::AuroraDrift, VectorAmbientPreset::HarmonicRibbons),
             (
-                AmbientPreset::LiquidPlasma,
+                AmbientPreset::HarmonicRibbons,
+                VectorAmbientPreset::HarmonicRibbons,
+            ),
+            (
+                AmbientPreset::TopographicIsolines,
                 VectorAmbientPreset::TopographicIsolines,
             ),
             (
-                AmbientPreset::BreathingMoire,
+                AmbientPreset::ConstellationTelemetry,
                 VectorAmbientPreset::ConstellationTelemetry,
             ),
             (
-                AmbientPreset::LavaFlow,
+                AmbientPreset::PrecisionOscilloscope,
                 VectorAmbientPreset::PrecisionOscilloscope,
             ),
             (
-                AmbientPreset::Aquarium,
+                AmbientPreset::ArchitecturalHorizon,
                 VectorAmbientPreset::ArchitecturalHorizon,
             ),
             (
-                AmbientPreset::Space,
+                AmbientPreset::WatchmakerOrbitalArcs,
                 VectorAmbientPreset::WatchmakerOrbitalArcs,
             ),
         ];
@@ -643,9 +646,9 @@ mod tests {
             assert_eq!(host.effective_vector_preset(), expected_vector);
         }
 
-        host.set_preset(AmbientPreset::AuroraDrift);
+        host.set_preset(AmbientPreset::HarmonicRibbons);
         host.set_preset(host.preset().prev());
-        assert_eq!(host.preset(), AmbientPreset::GravityOrbits);
+        assert_eq!(host.preset(), AmbientPreset::WatchmakerOrbitalArcs);
         Ok(())
     }
 
@@ -655,26 +658,29 @@ mod tests {
         let custom_spec = Arc::new(CustomAmbientSpec::parse_json(
             r##"{"version":1,"id":"sunset_waves","label":"Sunset Waves","speed":1.0,"gradient":[{"pos":0.0,"color":"#12091E"},{"pos":1.0,"color":"#3B1740"}],"layers":[{"kind":"wave","color":"#F97316","amplitude":0.4,"frequency":1.6,"speed":0.8,"opacity":0.55}],"particles":[],"events":[]}"##,
         )?);
-        let committed_state = AmbientSliverState::new(true, AmbientPreset::AuroraDrift);
+        let committed_state = AmbientSliverState::new(true, AmbientPreset::HarmonicRibbons);
         let mut host = AmbientSliverHost::new(committed_state.clone(), true);
 
         assert!(!host.is_previewing());
-        assert_eq!(host.effective_preset(), AmbientPreset::AuroraDrift);
+        assert_eq!(host.effective_preset(), AmbientPreset::HarmonicRibbons);
         assert!(host.effective_custom_spec().is_none());
 
-        assert!(host.set_preview_preset(AmbientPreset::Space));
+        assert!(host.set_preview_preset(AmbientPreset::WatchmakerOrbitalArcs));
         assert!(host.is_previewing());
-        assert_eq!(host.effective_preset(), AmbientPreset::Space);
+        assert_eq!(
+            host.effective_preset(),
+            AmbientPreset::WatchmakerOrbitalArcs
+        );
         assert_eq!(
             host.effective_vector_preset(),
             VectorAmbientPreset::WatchmakerOrbitalArcs
         );
-        assert_eq!(host.preset(), AmbientPreset::AuroraDrift);
+        assert_eq!(host.preset(), AmbientPreset::HarmonicRibbons);
         assert_eq!(host.state(), committed_state);
 
         assert!(host.clear_preview());
         assert!(!host.is_previewing());
-        assert_eq!(host.effective_preset(), AmbientPreset::AuroraDrift);
+        assert_eq!(host.effective_preset(), AmbientPreset::HarmonicRibbons);
 
         assert!(host.set_preview_custom_ambient(Arc::clone(&custom_spec)));
         assert!(host.is_previewing());
@@ -686,20 +692,23 @@ mod tests {
 
         host.set_custom_ambient(Arc::clone(&custom_spec));
         assert_eq!(host.custom_ambient_id(), Some("sunset_waves"));
-        assert!(host.set_preview_preset(AmbientPreset::LavaFlow));
+        assert!(host.set_preview_preset(AmbientPreset::PrecisionOscilloscope));
         assert!(host.effective_custom_spec().is_none());
-        assert_eq!(host.effective_preset(), AmbientPreset::LavaFlow);
+        assert_eq!(
+            host.effective_preset(),
+            AmbientPreset::PrecisionOscilloscope
+        );
 
-        host.set_preset(AmbientPreset::LavaFlow);
+        host.set_preset(AmbientPreset::PrecisionOscilloscope);
         assert!(!host.is_previewing());
         assert_eq!(host.custom_ambient_id(), None);
 
-        assert!(host.set_preview_preset(AmbientPreset::Aquarium));
+        assert!(host.set_preview_preset(AmbientPreset::ArchitecturalHorizon));
         host.set_occluded(true);
         assert!(!host.is_previewing());
         host.set_occluded(false);
 
-        assert!(host.set_preview_preset(AmbientPreset::Space));
+        assert!(host.set_preview_preset(AmbientPreset::WatchmakerOrbitalArcs));
         host.set_window_active(false);
         assert!(!host.is_previewing());
         Ok(())
@@ -712,7 +721,7 @@ mod tests {
 
         let slate_light = ThemeColors::from_preset(ThemePreset::SlateLight);
         let mut host = AmbientSliverHost::new(
-            AmbientSliverState::new(true, AmbientPreset::AuroraDrift),
+            AmbientSliverState::new(true, AmbientPreset::HarmonicRibbons),
             true,
         );
         host.prepare_frame_for_render(100);

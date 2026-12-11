@@ -549,7 +549,7 @@ impl SimFixture {
             tickets,
             session_history,
             system_metrics,
-            ambient_preset: AmbientPreset::AuroraDrift,
+            ambient_preset: AmbientPreset::HarmonicRibbons,
             ambient_visible: true,
             ambient_phase_ms: DEFAULT_SIM_AMBIENT_PHASE_MS,
             sidebar_mode: SidebarMode::Expanded,

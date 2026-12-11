@@ -496,7 +496,7 @@ impl CockpitShell {
                         Err(ControlError::InvalidParams {
                             tool: "update_settings".into(),
                             message: format!(
-                                "unknown ambient preset `{custom_id}` (expected aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space, assembly_line, corridor_crawl, torchlit_dungeon, or a saved custom ambient id)"
+                                "unknown ambient preset `{custom_id}` (expected harmonic_ribbons, topographic_isolines, constellation_telemetry, precision_oscilloscope, architectural_horizon, watchmaker_orbital_arcs, or a saved custom ambient id)"
                             ),
                         }),
                         false,

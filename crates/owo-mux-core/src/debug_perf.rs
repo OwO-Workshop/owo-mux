@@ -742,12 +742,12 @@ fn bench_palette_fuzzy_rank() -> DebugBenchmarkMetric {
     }
 }
 
-/// Benchmarks rendering one `160x18` RGBA frame of `AmbientPreset::CorridorCrawl`.
+/// Benchmarks rendering one `160x18` RGBA frame of `AmbientPreset::TopographicIsolines`.
 fn bench_ambient_frame_render() -> DebugBenchmarkMetric {
     let mut rgba = vec![0u8; AMBIENT_FRAME_WIDTH * AMBIENT_FRAME_HEIGHT * 4];
     let start = Instant::now();
     render_ambient_frame(
-        AmbientPreset::CorridorCrawl,
+        AmbientPreset::TopographicIsolines,
         AMBIENT_FRAME_WIDTH,
         AMBIENT_FRAME_HEIGHT,
         BENCH_AMBIENT_NOW_MS,
@@ -758,7 +758,7 @@ fn bench_ambient_frame_render() -> DebugBenchmarkMetric {
 
     DebugBenchmarkMetric {
         name: "ambient_frame_render".into(),
-        value_label: format!("{elapsed_us}us (CorridorCrawl)"),
+        value_label: format!("{elapsed_us}us (TopographicIsolines)"),
         elapsed_us,
         budget_us: BENCH_AMBIENT_BUDGET_US,
         passed: elapsed_us <= BENCH_AMBIENT_BUDGET_US,

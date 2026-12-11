@@ -3531,7 +3531,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
     );
     assert_eq!(
         initial.get("ambient_preset").and_then(JsonValue::as_str),
-        Some("aurora_drift")
+        Some("harmonic_ribbons")
     );
     assert_eq!(
         initial
@@ -3627,7 +3627,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
     );
     assert_eq!(
         updated.get("ambient_preset").and_then(JsonValue::as_str),
-        Some("lava_flow")
+        Some("precision_oscilloscope")
     );
 
     let mut aquarium_args = BTreeMap::new();
@@ -3652,7 +3652,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         aquarium_updated
             .get("ambient_preset")
             .and_then(JsonValue::as_str),
-        Some("aquarium")
+        Some("architectural_horizon")
     );
 
     let mut space_args = BTreeMap::new();
@@ -3674,7 +3674,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         space_updated
             .get("ambient_preset")
             .and_then(JsonValue::as_str),
-        Some("space")
+        Some("watchmaker_orbital_arcs")
     );
 
     let mut assembly_args = BTreeMap::new();
@@ -3699,7 +3699,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         assembly_updated
             .get("ambient_preset")
             .and_then(JsonValue::as_str),
-        Some("assembly_line")
+        Some("harmonic_ribbons")
     );
 
     let mut bad_ambient_args = BTreeMap::new();
@@ -3725,11 +3725,12 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         .and_then(|e| e.get("message"))
         .and_then(JsonValue::as_str)
         .unwrap_or("");
-    assert!(bad_ambient_msg.contains("aquarium"));
-    assert!(bad_ambient_msg.contains("space"));
-    assert!(bad_ambient_msg.contains("assembly_line"));
-    assert!(bad_ambient_msg.contains("corridor_crawl"));
-    assert!(bad_ambient_msg.contains("torchlit_dungeon"));
+    assert!(bad_ambient_msg.contains("harmonic_ribbons"));
+    assert!(bad_ambient_msg.contains("topographic_isolines"));
+    assert!(bad_ambient_msg.contains("constellation_telemetry"));
+    assert!(bad_ambient_msg.contains("precision_oscilloscope"));
+    assert!(bad_ambient_msg.contains("architectural_horizon"));
+    assert!(bad_ambient_msg.contains("watchmaker_orbital_arcs"));
 
     let mut dungeon_args = BTreeMap::new();
     dungeon_args.insert(
@@ -3746,7 +3747,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         dungeon_updated
             .get("ambient_preset")
             .and_then(JsonValue::as_str),
-        Some("torchlit_dungeon")
+        Some("constellation_telemetry")
     );
     let dungeon_ambients = extract_tool_payload(&call_tool(
         &mut server,
@@ -3754,19 +3755,19 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         "list_ambients",
         JsonValue::Object(BTreeMap::new()),
     )?)?;
-    let has_torchlit = dungeon_ambients
+    let built_in_ambients = dungeon_ambients
         .get("built_in")
         .and_then(JsonValue::as_array)
-        .is_some_and(|arr| {
-            arr.iter().any(|item| {
-                item.get("id").and_then(JsonValue::as_str) == Some("torchlit_dungeon")
-                    && item.get("label").and_then(JsonValue::as_str) == Some("Torchlit Dungeon")
-                    && item.get("active").and_then(JsonValue::as_bool) == Some(true)
-            })
-        });
+        .ok_or("expected built_in array")?;
+    assert_eq!(built_in_ambients.len(), 6);
+    let has_constellation = built_in_ambients.iter().any(|item| {
+        item.get("id").and_then(JsonValue::as_str) == Some("constellation_telemetry")
+            && item.get("label").and_then(JsonValue::as_str) == Some("Constellation Telemetry")
+            && item.get("active").and_then(JsonValue::as_bool) == Some(true)
+    });
     assert!(
-        has_torchlit,
-        "list_ambients should expose active Torchlit Dungeon built-in preset"
+        has_constellation,
+        "list_ambients should expose active Constellation Telemetry built-in preset"
     );
 
     let mut restore_assembly_args = BTreeMap::new();
@@ -3797,7 +3798,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         unchanged_ambient
             .get("ambient_preset")
             .and_then(JsonValue::as_str),
-        Some("assembly_line")
+        Some("harmonic_ribbons")
     );
 
     let mut restore_lava_args = BTreeMap::new();
@@ -10067,7 +10068,7 @@ fn mcp_action_parity_tool_catalog_and_ability_manifest_match_exact_counts()
         ControlCommand::RequestLidSleepApproval,
         ControlCommand::ListLocalBuddyPacks,
         ControlCommand::PreviewAmbient {
-            preset: Some(AmbientPreset::AuroraDrift),
+            preset: Some(AmbientPreset::HarmonicRibbons),
             custom_ambient_id: None,
         },
         ControlCommand::ClearAmbientPreview,

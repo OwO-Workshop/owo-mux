@@ -2953,7 +2953,7 @@ mod tests {
                 active_host_label: Some("Local"),
                 tickets_repo: Some("OwO-Workshop/owo-mux"),
                 tickets_has_error: false,
-                ambient_preset_label: "Warm Wave",
+                ambient_preset_label: "Harmonic Ribbons",
             }),
             None
         );
@@ -2970,7 +2970,7 @@ mod tests {
             active_host_label: Some("Local"),
             tickets_repo: None,
             tickets_has_error: false,
-            ambient_preset_label: "Warm Wave",
+            ambient_preset_label: "Harmonic Ribbons",
         })
         .ok_or("expected manage status bar view")?;
         assert_eq!(
@@ -2995,7 +2995,7 @@ mod tests {
             active_host_label: Some("Local"),
             tickets_repo: None,
             tickets_has_error: false,
-            ambient_preset_label: "Warm Wave",
+            ambient_preset_label: "Harmonic Ribbons",
         })
         .ok_or("expected settings status bar view")?;
         assert_eq!(settings.folder_name.as_deref(), Some("owo-ui://mux"));
@@ -3017,7 +3017,7 @@ mod tests {
             active_host_label: Some("Local"),
             tickets_repo: None,
             tickets_has_error: false,
-            ambient_preset_label: "Warm Wave",
+            ambient_preset_label: "Harmonic Ribbons",
         })
         .ok_or("expected web browser status bar view")?;
         assert_eq!(
@@ -3041,7 +3041,7 @@ mod tests {
             active_host_label: Some("Local"),
             tickets_repo: Some("OwO-Workshop/owo-mux"),
             tickets_has_error: true,
-            ambient_preset_label: "Warm Wave",
+            ambient_preset_label: "Harmonic Ribbons",
         })
         .ok_or("expected kanban status bar view")?;
         assert_eq!(
@@ -3066,7 +3066,7 @@ mod tests {
             active_host_label: Some("Local"),
             tickets_repo: None,
             tickets_has_error: false,
-            ambient_preset_label: "Warm Wave",
+            ambient_preset_label: "Harmonic Ribbons",
         })
         .ok_or("expected artifact status bar view")?;
         assert_eq!(
