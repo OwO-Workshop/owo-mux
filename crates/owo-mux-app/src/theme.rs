@@ -14,6 +14,8 @@ pub const TOOLTIP_MAX_WIDTH_PX: f32 = 240.0;
 pub const SIDEBAR_META_FONT_PX: f32 = 11.0;
 /// Line height in logical pixels for plain unbordered Sidebar Session status and inline telemetry text (14 px gives 3 px vertical breathing room).
 pub const SIDEBAR_META_LINE_HEIGHT_PX: f32 = 14.0;
+/// Fixed logical height in pixels for Expanded Sidebar Session rows and open center/artifact/app cards (`48px` fits 24 px avatar, 17+14 px title/subtitle, and 23+14 px inline rename without clipping).
+pub const SIDEBAR_SESSION_ROW_HEIGHT_PX: f32 = 48.0;
 /// Fixed Panel header height in logical pixels shared by Row 1 Brand Card, Ambient Bar, and Right Drawer tiles (`56px`).
 pub const PANEL_HEADER_HEIGHT_PX: f32 = 56.0;
 /// Fixed height in logical pixels of the optional top-middle native ambient visualization bar (matches `PANEL_HEADER_HEIGHT_PX` so Row 1 cards share one 56 px band).

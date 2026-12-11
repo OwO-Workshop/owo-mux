@@ -24,7 +24,7 @@ use crate::panels::{
     render_sessions_icon, simple_tooltip_builder, status_color,
 };
 use crate::sidebar_rename::{InlineSidebarRename, SidebarRenameTarget};
-use crate::theme::{self, session_status_label};
+use crate::theme::{self, SIDEBAR_SESSION_ROW_HEIGHT_PX, session_status_label};
 
 /// Logical width in pixels of the inline Session rename caret indicator.
 const INLINE_RENAME_CARET_WIDTH_PX: f32 = 1.5;
@@ -1706,7 +1706,7 @@ fn share_mode_badge_color(
     }
 }
 
-/// Renders the compact Sidebar `SHARED: WATCH · <peer>` (amber) / `SHARED: DRIVE · <peer>` (red) badge when shared.
+/// Renders the compact Sidebar `SHARED: WATCH · <peer>` (amber) / `SHARED: DRIVE · <peer>` (red) badge inline on the subtitle row.
 fn render_sidebar_share_badge(
     share_mode: &owo_mux_core::SessionShareMode,
     colors: ThemeColors,
@@ -1716,13 +1716,14 @@ fn render_sidebar_share_badge(
     let fg = theme::contrasting_foreground_for_bg(accent);
     Some(
         div()
-            .mt(px(2.0))
-            .px(px(5.0))
+            .flex_shrink_0()
+            .px(px(4.0))
             .py(px(1.0))
             .rounded(px(3.0))
             .bg(rgb(accent))
             .text_color(rgb(fg))
-            .text_size(px(11.0))
+            .text_size(px(10.0))
+            .line_height(px(12.0))
             .font_weight(FontWeight::SEMIBOLD)
             .overflow_hidden()
             .whitespace_nowrap()
@@ -1792,43 +1793,45 @@ fn render_inline_buddy_sprite(
         .into_any_element()
 }
 
-/// Renders crisp unbordered small status + `·`-separated telemetry text and an optional pre-truncated Buddy note beneath a Sidebar Session title.
-fn render_sidebar_row_subtitle(subtitle: SidebarRowSubtitle, colors: ThemeColors) -> AnyElement {
-    let mut container = div()
+/// Renders a single-line status, `·`-separated telemetry, optional share badge, and optional Buddy/error note beneath a Sidebar Session title.
+fn render_sidebar_row_subtitle(
+    subtitle: SidebarRowSubtitle,
+    share_badge: Option<AnyElement>,
+    colors: ThemeColors,
+) -> Option<AnyElement> {
+    if subtitle.segments.is_empty() && subtitle.note.is_none() && share_badge.is_none() {
+        return None;
+    }
+    let has_segments = !subtitle.segments.is_empty();
+    let mut status_row = div()
         .flex()
-        .flex_col()
+        .flex_nowrap()
+        .items_center()
+        .gap_x_1()
         .w_full()
         .min_w_0()
         .overflow_hidden()
+        .whitespace_nowrap()
         .text_size(px(theme::SIDEBAR_META_FONT_PX))
         .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX));
-    if !subtitle.segments.is_empty() {
-        let mut status_row = div()
-            .flex()
-            .flex_nowrap()
-            .items_center()
-            .gap_x_1()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .whitespace_nowrap();
-        for (i, segment) in subtitle.segments.into_iter().enumerate() {
-            if i > 0 {
-                status_row = status_row.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(rgb(colors.text_muted))
-                        .child(SIDEBAR_META_SEPARATOR),
-                );
-            }
+    if let Some(badge) = share_badge {
+        status_row = status_row.child(badge);
+    }
+    for (i, segment) in subtitle.segments.into_iter().enumerate() {
+        if i > 0 {
             status_row = status_row.child(
                 div()
                     .flex_shrink_0()
-                    .text_color(rgb(segment.color))
-                    .child(segment.text),
+                    .text_color(rgb(colors.text_muted))
+                    .child(SIDEBAR_META_SEPARATOR),
             );
         }
-        container = container.child(status_row);
+        status_row = status_row.child(
+            div()
+                .flex_shrink_0()
+                .text_color(rgb(segment.color))
+                .child(segment.text),
+        );
     }
     if let Some(note) = subtitle.note {
         let note_color = if subtitle.note_is_error {
@@ -1836,9 +1839,16 @@ fn render_sidebar_row_subtitle(subtitle: SidebarRowSubtitle, colors: ThemeColors
         } else {
             colors.text_secondary
         };
-        container = container.child(
+        if has_segments {
+            status_row = status_row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(rgb(colors.text_muted))
+                    .child(SIDEBAR_META_SEPARATOR),
+            );
+        }
+        status_row = status_row.child(
             div()
-                .w_full()
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -1846,7 +1856,7 @@ fn render_sidebar_row_subtitle(subtitle: SidebarRowSubtitle, colors: ThemeColors
                 .child(note),
         );
     }
-    container.into_any_element()
+    Some(status_row.into_any_element())
 }
 
 /// Renders the Row 3 Col 1 flush 5-column command bar (`[⌘↑↓][⌘N][⌘K][⌘B][⌘R]`) beneath the Sessions card (`RULE-027`).
@@ -2038,9 +2048,11 @@ fn render_expanded_sidebar_menu_card(
     div()
         .id(SharedString::from(item.id.clone()))
         .w_full()
+        .h(px(SIDEBAR_SESSION_ROW_HEIGHT_PX))
         .flex_shrink_0()
+        .overflow_hidden()
         .px_2()
-        .py_1p5()
+        .py_1()
         .rounded_md()
         .cursor_pointer()
         .border_1()
@@ -2433,6 +2445,11 @@ pub(crate) fn render_sidebar_panel(
                 .into_any_element()
         };
 
+        let subtitle_element = render_sidebar_row_subtitle(
+            subtitle,
+            render_sidebar_share_badge(&session.share_mode, colors),
+            colors,
+        );
         let title_column = div()
             .flex()
             .flex_col()
@@ -2440,11 +2457,7 @@ pub(crate) fn render_sidebar_panel(
             .min_w_0()
             .overflow_hidden()
             .child(title_element)
-            .child(render_sidebar_row_subtitle(subtitle, colors))
-            .when_some(
-                render_sidebar_share_badge(&session.share_mode, colors),
-                |el, badge| el.child(badge),
-            );
+            .when_some(subtitle_element, |el, sub| el.child(sub));
 
         let is_dragged_item =
             active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
@@ -2463,13 +2476,15 @@ pub(crate) fn render_sidebar_panel(
             .group(row_group.clone())
             .relative()
             .w_full()
+            .h(px(SIDEBAR_SESSION_ROW_HEIGHT_PX))
             .flex_shrink_0()
+            .overflow_hidden()
             .flex()
             .items_center()
             .justify_between()
             .gap_1p5()
             .px_2()
-            .py_1p5()
+            .py_1()
             .rounded(px(8.0))
             .cursor_pointer()
             .when(is_group_target, |el| {
@@ -2681,15 +2696,24 @@ pub(crate) fn render_sidebar_panel(
                     colors,
                     accent_foreground,
                 ))
-            })
-            .when(show_drop_before, |el| {
-                el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
-            })
-            .when(show_drop_after, |el| {
-                el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
             });
 
-        Some(row.into_any_element())
+        if show_drop_before || show_drop_after {
+            let wrapped = div()
+                .relative()
+                .w_full()
+                .flex_shrink_0()
+                .child(row)
+                .when(show_drop_before, |el| {
+                    el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
+                })
+                .when(show_drop_after, |el| {
+                    el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
+                });
+            Some(wrapped.into_any_element())
+        } else {
+            Some(row.into_any_element())
+        }
     };
 
     for group in group_sidebar_display_items(&display_items) {
@@ -4375,14 +4399,16 @@ mod tests {
             owo_mux_core::CoreError::backend("test", "missing expanded session row definition")
         })?;
         let expanded_row_window =
-            &sidebar_prod[expanded_row_idx..(expanded_row_idx + 700).min(sidebar_prod.len())];
+            &sidebar_prod[expanded_row_idx..(expanded_row_idx + 900).min(sidebar_prod.len())];
         assert!(
             expanded_row_window.contains(".w_full()")
+                && expanded_row_window.contains(".h(px(SIDEBAR_SESSION_ROW_HEIGHT_PX))")
                 && expanded_row_window.contains(".flex_shrink_0()")
-                && expanded_row_window.contains(".py_1p5()")
+                && expanded_row_window.contains(".overflow_hidden()")
+                && expanded_row_window.contains(".py_1()")
                 && expanded_row_window.contains(".border_1()")
                 && !expanded_row_window.contains(".py_0p5()"),
-            "expanded session row must set w_full + flex_shrink_0 + standardized py_1p5 + border_1 rhythm"
+            "expanded session row must set w_full + fixed SIDEBAR_SESSION_ROW_HEIGHT_PX + flex_shrink_0 + overflow_hidden + py_1 + border_1"
         );
 
         assert!(
@@ -5098,8 +5124,24 @@ mod tests {
             })?;
         let row_header = &row_fn[row_start_idx..span_recorder_idx];
         assert!(
-            !row_header.contains(".overflow_hidden()"),
-            "session row itself must not set .overflow_hidden() so drop insertion bars are not clipped"
+            row_header.contains(".h(px(SIDEBAR_SESSION_ROW_HEIGHT_PX))")
+                && row_header.contains(".overflow_hidden()"),
+            "session row must enforce fixed SIDEBAR_SESSION_ROW_HEIGHT_PX and .overflow_hidden() while drop insertion bars mount on the outer unclipped wrapper"
+        );
+        let wrapper_idx = row_fn
+            .find("if show_drop_before || show_drop_after")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend(
+                    "test",
+                    "missing unclipped drop-insertion wrapper around session row",
+                )
+            })?;
+        let wrapper_section = &row_fn[wrapper_idx..];
+        assert!(
+            !wrapper_section.contains(".overflow_hidden()")
+                && wrapper_section.contains("render_drop_insertion_bar(DropBarEdge::Top")
+                && wrapper_section.contains("render_drop_insertion_bar(DropBarEdge::Bottom"),
+            "drop insertion bars must mount on an unclipped wrapper outside the overflow_hidden session row"
         );
 
         let close_btn_idx = row_fn.find("\"close-session-{}\"").ok_or_else(|| {
@@ -5338,6 +5380,84 @@ mod tests {
         assert!(
             !sidebar_prod.contains("\"sidebar-session-tracker-button\""),
             "Col 1 Sessions sub-bar must not render the retired Manage button"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_session_tabs_enforce_uniform_fixed_height_invariants()
+    -> Result<(), owo_mux_core::CoreError> {
+        let row_height = theme::SIDEBAR_SESSION_ROW_HEIGHT_PX;
+        assert_eq!(row_height, 48.0);
+        // Inner height after 1 px top/bottom border (2 px) + py_1 vertical padding (8 px).
+        let inner_height = row_height - 2.0 - 8.0;
+        let title_and_subtitle_height =
+            super::SIDEBAR_TITLE_LINE_HEIGHT_PX + theme::SIDEBAR_META_LINE_HEIGHT_PX;
+        // Inline rename input adds py_0p5 (4 px) + border_1 (2 px) around the 17 px title line.
+        let rename_and_subtitle_height =
+            (super::SIDEBAR_TITLE_LINE_HEIGHT_PX + 4.0 + 2.0) + theme::SIDEBAR_META_LINE_HEIGHT_PX;
+
+        assert!(
+            super::SIDEBAR_BUDDY_BUTTON_SIZE_PX <= inner_height,
+            "avatar/monogram ({}) must fit inside inner row height ({inner_height})",
+            super::SIDEBAR_BUDDY_BUTTON_SIZE_PX
+        );
+        assert!(
+            super::CLOSE_HOLD_RING_SIZE_PX <= inner_height,
+            "close button ({}) must fit inside inner row height ({inner_height})",
+            super::CLOSE_HOLD_RING_SIZE_PX
+        );
+        assert!(
+            title_and_subtitle_height <= inner_height,
+            "title + subtitle ({title_and_subtitle_height}) must fit inside inner row height ({inner_height})"
+        );
+        assert!(
+            rename_and_subtitle_height <= inner_height,
+            "inline rename + subtitle ({rename_and_subtitle_height}) must fit inside inner row height ({inner_height})"
+        );
+
+        let sidebar_prod = include_str!("sidebar.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
+
+        let menu_card_start = sidebar_prod
+            .find("fn render_expanded_sidebar_menu_card(")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing render_expanded_sidebar_menu_card")
+            })?;
+        let menu_card_end = sidebar_prod[menu_card_start..]
+            .find("fn render_expanded_ecosystem_status_strip(")
+            .map(|offset| menu_card_start + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend(
+                    "test",
+                    "missing render_expanded_ecosystem_status_strip",
+                )
+            })?;
+        let menu_card_fn = &sidebar_prod[menu_card_start..menu_card_end];
+        assert!(
+            menu_card_fn.contains(".h(px(SIDEBAR_SESSION_ROW_HEIGHT_PX))")
+                && menu_card_fn.contains(".flex_shrink_0()")
+                && menu_card_fn.contains(".overflow_hidden()"),
+            "open center/artifact/app sidebar cards must share fixed SIDEBAR_SESSION_ROW_HEIGHT_PX + flex_shrink_0 + overflow_hidden"
+        );
+
+        let title_col_start = sidebar_prod
+            .find("let title_column = div()")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing title_column definition")
+            })?;
+        let title_col_end = sidebar_prod[title_col_start..]
+            .find("let is_dragged_item")
+            .map(|offset| title_col_start + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing is_dragged_item marker")
+            })?;
+        let title_col_block = &sidebar_prod[title_col_start..title_col_end];
+        assert!(
+            !title_col_block.contains("render_sidebar_share_badge"),
+            "share badge must render inline on the subtitle row instead of stacking a 3rd vertical child in title_column"
         );
         Ok(())
     }
