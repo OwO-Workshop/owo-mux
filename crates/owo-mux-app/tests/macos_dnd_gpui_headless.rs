@@ -341,6 +341,21 @@ fn main() {
                 capture_ns_view_png(ns_view)
                     .map_err(|err| format!("initial frame draw failed: {err}"))?;
 
+                // Regression (#754): center_bounds must cover the enclosing center-terminal-panel
+                // including the 40px center-session-sub-bar (starts ~y=73 in a 1200x800 window),
+                // not only the inner TerminalPane canvas below the sub-bar (~y=113).
+                let (initial_center_bounds, _) = bridge.drop_bounds();
+                let sub_bar_pt = (600.0_f32, 90.0_f32);
+                if initial_center_bounds.y > 85.0
+                    || bridge.hit_test_target(sub_bar_pt.0, sub_bar_pt.1)
+                        != Some(TerminalDropTarget::CenterTerminal)
+                {
+                    return Err(format!(
+                        "Regression #754: expected center_bounds ({initial_center_bounds:?}) to cover the 40px sub-bar at {sub_bar_pt:?}, got {:?}",
+                        bridge.hit_test_target(sub_bar_pt.0, sub_bar_pt.1)
+                    ));
+                }
+
                 let center_gpui_pt = (600.0_f64, 400.0_f64);
                 if bridge.hit_test_target(center_gpui_pt.0 as f32, center_gpui_pt.1 as f32)
                     != Some(TerminalDropTarget::CenterTerminal)
@@ -996,6 +1011,19 @@ fn main() {
                             shell
                                 .sim_open_ui_surface(OwOUiSurface::Mux, cx)
                                 .map_err(|e| format!("Scenario 6c: sim_open_ui_surface failed: {e}"))?;
+                            // Regression (#754): switching center stage to a WebView must sync
+                            // TerminalDropBridge acceptance immediately BEFORE any frame render.
+                            if bridge
+                                .hit_test_target(
+                                    center_resized_gpui.0 as f32,
+                                    center_resized_gpui.1 as f32,
+                                )
+                                .is_some()
+                            {
+                                return Err(
+                                    "Regression #754: CenterTerminal must be blocked immediately after sim_open_ui_surface before frame render".into(),
+                                );
+                            }
                             window.refresh();
                             shell
                                 .sim_helper_session_id()
@@ -1033,6 +1061,28 @@ fn main() {
                     if helper_after_6c.len() <= helper_before_6c.len() {
                         return Err("Scenario 6c: expected PTY delivery into Coupled Browser Driver HelperTerminal".into());
                     }
+
+                    // 6d: Regression (#754): switching back from Center WebView to Terminal
+                    // must re-enable CenterTerminal acceptance immediately BEFORE any frame render.
+                    window_handle
+                        .update(cx, |shell, _window, cx| {
+                            shell.sim_close_center_view(cx);
+                            if bridge.hit_test_target(
+                                center_resized_gpui.0 as f32,
+                                center_resized_gpui.1 as f32,
+                            ) != Some(TerminalDropTarget::CenterTerminal)
+                            {
+                                return Err(format!(
+                                    "Regression #754: CenterTerminal must re-enable immediately after sim_close_center_view before frame render, got {:?}",
+                                    bridge.hit_test_target(
+                                        center_resized_gpui.0 as f32,
+                                        center_resized_gpui.1 as f32,
+                                    )
+                                ));
+                            }
+                            Ok::<_, String>(())
+                        })
+                        .map_err(|e| format!("Scenario 6d update failed: {e}"))??;
                 }
 
                 let _ = std::fs::remove_file(&fixture_ref_file);

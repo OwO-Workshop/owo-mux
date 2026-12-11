@@ -6012,6 +6012,55 @@ fn sync_drop_bridge_acceptance_updates_terminal_and_helper_flags_without_shell_c
 }
 
 #[test]
+fn center_panel_drop_bounds_include_sub_bar_and_sync_across_webview_switches()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+    let term_id = controller.create_session(&HostId::new("local"), "Shell".into(), None)?;
+    controller.focus_session(term_id)?;
+
+    let bridge = macos_window::TerminalDropBridge::new(WakeupSignal::default());
+    let panel_top = crate::theme::INSET_CANVAS_PADDING_PX
+        + crate::theme::AMBIENT_SLIVER_HEIGHT_PX
+        + crate::theme::INSET_CANVAS_GAP_PX
+        + 1.0;
+    let center_panel_bounds = macos_window::StageLocalBounds {
+        x: 285.0,
+        y: panel_top,
+        width: 906.0,
+        height: 684.0,
+    };
+    bridge.set_terminal_bounds(center_panel_bounds);
+    sync_drop_bridge_acceptance(&bridge, &controller, true, false, false);
+
+    // Dropping anywhere inside the 40px center-session-sub-bar hits CenterTerminal.
+    let sub_bar_mid_y = panel_top + crate::theme::ROW2_SUB_BAR_HEIGHT_PX * 0.5;
+    assert_eq!(
+        bridge.hit_test_target(600.0, sub_bar_mid_y),
+        Some(macos_window::TerminalDropTarget::CenterTerminal)
+    );
+
+    // Switching center stage to a webview clears center drop acceptance immediately.
+    sync_drop_bridge_acceptance(&bridge, &controller, false, false, false);
+    assert_eq!(bridge.hit_test_target(600.0, sub_bar_mid_y), None);
+    assert_eq!(
+        bridge.diagnostic_state(),
+        (
+            center_panel_bounds,
+            macos_window::StageLocalBounds::default(),
+            (false, false)
+        )
+    );
+
+    // Switching back to terminal restores center drop acceptance immediately.
+    sync_drop_bridge_acceptance(&bridge, &controller, true, false, false);
+    assert_eq!(
+        bridge.hit_test_target(600.0, sub_bar_mid_y),
+        Some(macos_window::TerminalDropTarget::CenterTerminal)
+    );
+    Ok(())
+}
+
+#[test]
 fn decide_clipboard_paste_prioritizes_file_urls_browser_images_and_shift_plain_text() {
     let photo = PathBuf::from("/Users/tester/Pictures/screenshot.png");
     assert_eq!(

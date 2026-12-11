@@ -1742,7 +1742,7 @@ impl CockpitShell {
             .update_window_and_frontmost(metrics, frontmost);
     }
 
-    /// Records the center stage's GPUI window-local bounds into `stage_rect_hub` and `terminal_drop_bridge`.
+    /// Records the center stage's GPUI window-local bounds into `stage_rect_hub` and syncs drop acceptance.
     pub(crate) fn record_stage_local_bounds(&self, bounds: Bounds<Pixels>, cx: &App) {
         let local_bounds = macos_window::StageLocalBounds {
             x: f32::from(bounds.origin.x),
@@ -1751,6 +1751,17 @@ impl CockpitShell {
             height: f32::from(bounds.size.height),
         };
         self.stage_rect_hub.update_stage_local_bounds(local_bounds);
+        self.sync_terminal_drop_bridge_acceptance(cx);
+    }
+
+    /// Records the enclosing `center-terminal-panel` bounds (including the 40px sub-bar) into `terminal_drop_bridge`.
+    pub(crate) fn record_center_drop_bounds(&self, bounds: Bounds<Pixels>, cx: &App) {
+        let local_bounds = macos_window::StageLocalBounds {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        };
         self.terminal_drop_bridge.set_terminal_bounds(local_bounds);
         self.sync_terminal_drop_bridge_acceptance(cx);
     }

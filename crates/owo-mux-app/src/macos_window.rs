@@ -978,6 +978,20 @@ impl TerminalDropBridge {
         (guard.can_accept_center_drop, guard.can_accept_helper_drop)
     }
 
+    /// Returns `(center_bounds, helper_bounds, (can_accept_center_drop, can_accept_helper_drop))`
+    /// atomically for rejection diagnostics and tests.
+    pub fn diagnostic_state(&self) -> (StageLocalBounds, StageLocalBounds, (bool, bool)) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            guard.center_bounds,
+            guard.helper_bounds,
+            (guard.can_accept_center_drop, guard.can_accept_helper_drop),
+        )
+    }
+
     /// Returns `(center_bounds, helper_bounds)` for headless DnD regression tests.
     #[cfg(any(test, feature = "sim-harness"))]
     pub fn drop_bounds(&self) -> (StageLocalBounds, StageLocalBounds) {
@@ -2823,13 +2837,14 @@ mod macos_ffi {
             .and_then(|(x, y)| bridge.hit_test_target(x, y))
             .is_none()
         {
+            let (center_bounds, helper_bounds, accept_flags) = bridge.diagnostic_state();
             owo_mux_core::log_event(
-                owo_mux_core::LogLevel::Debug,
+                owo_mux_core::LogLevel::Warn,
                 "dnd.prepare_drop",
                 None,
                 None,
                 &format!(
-                    "prepareForDragOperation rejected: loc={location:?} outside active terminal/helper target"
+                    "prepareForDragOperation rejected: loc={location:?} center_bounds={center_bounds:?} helper_bounds={helper_bounds:?} accept_flags={accept_flags:?} outside active terminal/helper target"
                 ),
             );
             return Bool::NO;
@@ -2865,13 +2880,14 @@ mod macos_ffi {
         bridge.set_drag_hover_target(None);
         let location = unsafe { drag_location_in_view_top_left(this, dragging_info) };
         let Some(target) = location.and_then(|(x, y)| bridge.hit_test_target(x, y)) else {
+            let (center_bounds, helper_bounds, accept_flags) = bridge.diagnostic_state();
             owo_mux_core::log_event(
-                owo_mux_core::LogLevel::Debug,
+                owo_mux_core::LogLevel::Warn,
                 "dnd.perform_drop",
                 None,
                 None,
                 &format!(
-                    "performDragOperation rejected: loc={location:?} outside active terminal/helper target"
+                    "performDragOperation rejected: loc={location:?} center_bounds={center_bounds:?} helper_bounds={helper_bounds:?} accept_flags={accept_flags:?} outside active terminal/helper target"
                 ),
             );
             return Bool::NO;
@@ -3588,6 +3604,50 @@ mod tests {
         bridge.set_can_accept_terminal_drop(false);
         assert!(!bridge.evaluate_modern_drag(true, true, Some((400.0, 200.0))));
         assert_eq!(bridge.drain_events().0, None);
+    }
+
+    #[test]
+    fn terminal_drop_bridge_diagnostic_state_and_center_sub_bar_bounds() {
+        let (wakeup_signal, _wakeup_rx) = crate::wakeup::wakeup_channel();
+        let bridge = TerminalDropBridge::new(wakeup_signal);
+
+        // Enclosing center-terminal-panel bounds covering the 40px sub-bar (y=73..113)
+        // plus the terminal canvas below it (y=113..757).
+        let center_panel = StageLocalBounds {
+            x: 285.0,
+            y: 73.0,
+            width: 906.0,
+            height: 684.0,
+        };
+        let helper_panel = StageLocalBounds {
+            x: 1191.0,
+            y: 73.0,
+            width: 360.0,
+            height: 684.0,
+        };
+        bridge.set_terminal_bounds(center_panel);
+        bridge.set_helper_bounds(helper_panel);
+        bridge.set_can_accept_terminal_drop(true);
+        bridge.set_can_accept_helper_drop(false);
+
+        assert_eq!(
+            bridge.diagnostic_state(),
+            (center_panel, helper_panel, (true, false))
+        );
+        // Point inside the 40px center-session-sub-bar hits CenterTerminal.
+        assert_eq!(
+            bridge.hit_test_target(600.0, 90.0),
+            Some(TerminalDropTarget::CenterTerminal)
+        );
+        // Point above center-terminal-panel (in ambient sliver) misses.
+        assert_eq!(bridge.hit_test_target(600.0, 40.0), None);
+        // Switching to a webview clears center acceptance immediately.
+        bridge.set_can_accept_terminal_drop(false);
+        assert_eq!(
+            bridge.diagnostic_state(),
+            (center_panel, helper_panel, (false, false))
+        );
+        assert_eq!(bridge.hit_test_target(600.0, 90.0), None);
     }
 
     #[test]

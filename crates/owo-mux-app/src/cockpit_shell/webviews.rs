@@ -111,6 +111,7 @@ impl CockpitShell {
         }
         let payload = self.center_webview.browser_navigate(url, title)?;
         self.sync_coupled_agent_driver_for_browser_session(cx);
+        self.sync_terminal_drop_bridge_acceptance(cx);
         let window_handle = self.window_handle;
         cx.spawn(async move |this, cx| {
             let _ = window_handle.update(cx, |_, window, cx| {
@@ -655,6 +656,7 @@ impl CockpitShell {
         }
         self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
         self.sync_modal_webview_occlusion();
+        self.sync_terminal_drop_bridge_acceptance(cx);
     }
 
     /// Shared center-stage terminal switch usable with or without a live GPUI `Window`.
@@ -665,6 +667,7 @@ impl CockpitShell {
     ) {
         if self.center_webview.show_terminal() {
             self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
+            self.sync_terminal_drop_bridge_acceptance(cx);
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
                     .union(PanelDirtyMask::TERMINAL)
@@ -688,6 +691,7 @@ impl CockpitShell {
             self.close_session_by_id(session_id, window, cx);
         } else if self.center_webview.close_active_tab() {
             self.mark_pane_snapshot_dirty(TerminalPaneRole::Center, cx);
+            self.sync_terminal_drop_bridge_acceptance(cx);
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
                     .union(PanelDirtyMask::TERMINAL)

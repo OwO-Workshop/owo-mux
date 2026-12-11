@@ -815,6 +815,7 @@ impl CockpitShell {
             }
             cx.notify();
         } else if self.center_webview.close_active_tab() {
+            self.sync_terminal_drop_bridge_acceptance(cx);
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
                     .union(PanelDirtyMask::TERMINAL)
@@ -841,6 +842,7 @@ impl CockpitShell {
                 cx,
             );
         }
+        self.sync_terminal_drop_bridge_acceptance(cx);
         self.invalidate_pane_snapshot(TerminalPaneRole::Center, cx);
         cx.notify();
         Ok(())
