@@ -51,7 +51,10 @@ pub(crate) use artifact_webview::{
     filter_valid_artifacts, render_artifact_tab_content, uses_link_card_preview,
 };
 pub(crate) use buddies_sliver::BuddiesSliverState;
-pub(crate) use center_webview::{CenterStageWebViewHost, render_center_stage_webview_panel};
+pub(crate) use center_webview::{
+    CenterStagePopOutAction, CenterStageWebViewHost, render_center_stage_webview_panel,
+    resolve_center_stage_pop_out_action, spawn_owo_ui_in_external_browser,
+};
 pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
 pub(crate) use debug_hud::{render_debug_hud_left_overlay, render_debug_hud_right_overlay};
 #[cfg(test)]
@@ -150,6 +153,31 @@ pub(super) fn render_product_logo_badge(_colors: ThemeColors) -> Stateful<Div> {
         )
 }
 
+/// Vertical upward shift in logical pixels applied to Center Stage WebView header tooltips so they
+/// paint inside GPUI's Row 1 chrome strictly above the native child `WKWebView` top edge (`#783`).
+pub(crate) const CENTER_WEBVIEW_HEADER_TOOLTIP_UPWARD_OFFSET_PX: f32 = 44.0;
+
+/// Placement direction for [`SimpleTooltip`] relative to the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TooltipPlacement {
+    /// Standard GPUI placement below the cursor.
+    BelowCursor,
+    /// Shifted above the cursor so the bubble stays in GPUI chrome above a native `WKWebView` (`#783`).
+    AboveCursor,
+}
+
+/// Computes the painted `(top_y, bottom_y)` in window coordinates for an [`TooltipPlacement::AboveCursor`]
+/// tooltip given GPUI's `mouse_position.y` and the laid-out bubble height.
+#[cfg(test)]
+pub(crate) fn upward_tooltip_vertical_bounds(
+    cursor_y_px: f32,
+    bubble_height_px: f32,
+) -> (f32, f32) {
+    let origin_y = cursor_y_px + 1.0;
+    let top_y = origin_y - CENTER_WEBVIEW_HEADER_TOOLTIP_UPWARD_OFFSET_PX;
+    (top_y, top_y + bubble_height_px)
+}
+
 /// Reusable theme-aware GPUI hover tooltip view shared across Sidebar, Buddy picker, and upcoming rail/palette controls (`RULE-027`).
 ///
 /// Wraps the tooltip bubble in bottom padding (`pb_1`) for breathing space above pointers near the bottom window edge.
@@ -159,34 +187,52 @@ pub(crate) struct SimpleTooltip {
     text: SharedString,
     /// Active cockpit theme colors captured when the tooltip view is constructed.
     colors: ThemeColors,
+    /// Vertical placement relative to the cursor (`BelowCursor` default, `AboveCursor` above native `WKWebView`).
+    placement: TooltipPlacement,
 }
 
 impl SimpleTooltip {
-    /// Constructs a theme-aware tooltip view for `text`.
+    /// Constructs a theme-aware tooltip view for `text` rendered below the cursor.
     pub(crate) fn new(text: impl Into<SharedString>, colors: ThemeColors) -> Self {
         Self {
             text: text.into(),
             colors,
+            placement: TooltipPlacement::BelowCursor,
+        }
+    }
+
+    /// Constructs a theme-aware tooltip view for `text` shifted above the cursor so it never crosses
+    /// downward into a native `WKWebView` viewport (`#783`).
+    pub(crate) fn above_cursor(text: impl Into<SharedString>, colors: ThemeColors) -> Self {
+        Self {
+            text: text.into(),
+            colors,
+            placement: TooltipPlacement::AboveCursor,
         }
     }
 }
 
 impl Render for SimpleTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().pb_1().child(
-            div()
-                .max_w(px(theme::TOOLTIP_MAX_WIDTH_PX))
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(rgb(self.colors.bg_surface))
-                .border_1()
-                .border_color(rgb(self.colors.border_accent))
-                .shadow_md()
-                .text_xs()
-                .text_color(rgb(self.colors.text_primary))
-                .child(self.text.clone()),
-        )
+        let bubble = div()
+            .max_w(px(theme::TOOLTIP_MAX_WIDTH_PX))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(self.colors.bg_surface))
+            .border_1()
+            .border_color(rgb(self.colors.border_accent))
+            .shadow_md()
+            .text_xs()
+            .text_color(rgb(self.colors.text_primary))
+            .child(self.text.clone());
+        let bubble = match self.placement {
+            TooltipPlacement::BelowCursor => bubble,
+            TooltipPlacement::AboveCursor => bubble
+                .relative()
+                .top(px(-CENTER_WEBVIEW_HEADER_TOOLTIP_UPWARD_OFFSET_PX)),
+        };
+        div().pb_1().child(bubble)
     }
 }
 
@@ -201,6 +247,23 @@ pub(crate) fn simple_tooltip_builder(
     move |_window, cx| {
         let label = text.clone();
         cx.new(|_cx| SimpleTooltip::new(label, colors)).into()
+    }
+}
+
+/// Builds a GPUI `.tooltip(...)` closure producing an upward-shifted `SimpleTooltip` view (`#783`).
+///
+/// Preserves the normal-flow root bounds for GPUI's right-edge horizontal clamping while painting
+/// the tooltip bubble strictly above the cursor so native child `WKWebView` views cannot clip it.
+/// Callers MUST pair with `.hover(...)` so GPUI 0.2.2 dismisses the tooltip on mouse-leave.
+pub(crate) fn simple_upward_tooltip_builder(
+    text: impl Into<SharedString>,
+    colors: ThemeColors,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| {
+        let label = text.clone();
+        cx.new(|_cx| SimpleTooltip::above_cursor(label, colors))
+            .into()
     }
 }
 
@@ -1466,8 +1529,43 @@ mod tests {
         let tooltip = SimpleTooltip::new("Switch between Sessions", colors);
         assert_eq!(tooltip.text.as_ref(), "Switch between Sessions");
         assert_eq!(tooltip.colors, colors);
+        assert_eq!(tooltip.placement, super::TooltipPlacement::BelowCursor);
+        let upward = SimpleTooltip::above_cursor("Pop out in external browser", colors);
+        assert_eq!(upward.text.as_ref(), "Pop out in external browser");
+        assert_eq!(upward.colors, colors);
+        assert_eq!(upward.placement, super::TooltipPlacement::AboveCursor);
         const {
             assert!(theme::TOOLTIP_MAX_WIDTH_PX == 240.0);
+        }
+    }
+
+    #[test]
+    fn upward_center_webview_header_tooltip_stays_strictly_above_wkwebview_and_inside_window() {
+        let header_top_px = theme::INSET_CANVAS_PADDING_PX
+            + theme::AMBIENT_SLIVER_HEIGHT_PX
+            + theme::INSET_CANVAS_GAP_PX
+            + 1.0;
+        let header_bottom_px = header_top_px + theme::ROW2_SUB_BAR_HEIGHT_PX;
+        let button_top_px = header_top_px + (theme::ROW2_SUB_BAR_HEIGHT_PX - 24.0) / 2.0;
+        let button_bottom_px = button_top_px + 24.0;
+
+        for bubble_height_px in [26.0_f32, 42.0_f32] {
+            for cursor_y_px in [
+                button_top_px,
+                (button_top_px + button_bottom_px) / 2.0,
+                button_bottom_px,
+            ] {
+                let (top_y, bottom_y) =
+                    super::upward_tooltip_vertical_bounds(cursor_y_px, bubble_height_px);
+                assert!(
+                    top_y >= 0.0,
+                    "upward tooltip top ({top_y}) must stay inside window for cursor_y={cursor_y_px}"
+                );
+                assert!(
+                    bottom_y < header_bottom_px,
+                    "upward tooltip bottom ({bottom_y}) must stay strictly above WKWebView top ({header_bottom_px}) for cursor_y={cursor_y_px}, height={bubble_height_px}"
+                );
+            }
         }
     }
 

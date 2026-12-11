@@ -29,7 +29,7 @@ use owo_mux_core::{
     is_html_artifact_file, is_owo_ui_socket_unavailable_error, parse_json,
     parse_owo_artifact_request_path, parse_owo_mux_request_surface, parse_owo_ui_request_target,
     render_built_in_surface_html, render_owo_ui_offline_fallback_html, resolve_owo_cli_binary,
-    resolve_scoped_artifact_file,
+    resolve_scoped_artifact_file, validate_owo_ui_route_path,
 };
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::{Request, Response, StatusCode, header};
@@ -39,7 +39,7 @@ use crate::cockpit_shell::CockpitShell;
 use crate::panels::{
     render_close_icon, render_document_page_vector_icon, render_link_icon, render_pop_out_icon,
     render_refresh_icon, render_session_app_icon, render_session_browser_icon,
-    render_session_terminal_icon, simple_tooltip_builder,
+    render_session_terminal_icon, simple_upward_tooltip_builder,
 };
 
 /// Fixed logical height in pixels of the Row 2 Col 2 Active Session sub-bar (`40px`, mirrored across all 3 columns).
@@ -99,6 +99,169 @@ pub(crate) const fn center_sub_bar_shows_webview_actions(
     !matches!(view, CenterStageView::Terminal) || has_browser_url
 }
 
+/// Resolved external-browser pop-out target for the active Center Stage surface (`#783`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CenterStagePopOutAction {
+    /// Open a validated local HTML artifact file in the external system browser.
+    Artifact(PathBuf),
+    /// Launch `owo ui <surface>[/<path>] --browser` via the resolved trusted `owo` CLI.
+    OwoUi(OwOUiWebViewTarget),
+    /// Open an `http://` or `https://` URL directly in the external system browser.
+    ExternalUrl(String),
+    /// Active surface has no external browser target (e.g. PTY terminal, `owo-mux://` built-in, or `about:blank`).
+    None,
+}
+
+/// Parses an `owo-ui://` URI (`owo-ui://<surface>/`, `owo-ui://<surface>/#/<path>`, or
+/// `owo-ui://local/<surface>[/<path>]`) into a validated [`OwOUiWebViewTarget`] for external pop-out.
+pub(crate) fn parse_owo_ui_browser_pop_out_uri(uri: &str) -> Result<OwOUiWebViewTarget, CoreError> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_ui.uri".into(),
+            message: "owo-ui URI is empty or contains forbidden characters".into(),
+        });
+    }
+    let prefix = format!("{OWO_UI_SCHEME}://");
+    let Some(head) = trimmed.get(..prefix.len()) else {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_ui.uri".into(),
+            message: "URI must use the owo-ui:// scheme".into(),
+        });
+    };
+    if !head.eq_ignore_ascii_case(&prefix) {
+        return Err(CoreError::InvalidConfig {
+            key: "owo_ui.uri".into(),
+            message: "URI must use the owo-ui:// scheme".into(),
+        });
+    }
+
+    let (without_fragment, fragment) = match trimmed.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (trimmed, None),
+    };
+    let after_scheme = &without_fragment[prefix.len()..];
+    if let Some(local_rest) = after_scheme
+        .strip_prefix("local/")
+        .or_else(|| after_scheme.strip_prefix("LOCAL/"))
+    {
+        let local_path = local_rest.split('?').next().unwrap_or(local_rest);
+        let mut parts = local_path.splitn(2, '/');
+        let raw_surface = parts.next().unwrap_or_default();
+        if raw_surface.is_empty() || raw_surface.starts_with('-') {
+            return Err(CoreError::InvalidConfig {
+                key: "surface".into(),
+                message: format!("invalid owo-ui surface `{raw_surface}`"),
+            });
+        }
+        let surface = OwOUiSurface::parse(raw_surface).ok_or_else(|| CoreError::InvalidConfig {
+            key: "surface".into(),
+            message: format!("unknown owo-ui surface `{raw_surface}`"),
+        })?;
+        let raw_route = parts
+            .next()
+            .map(|rest| rest.trim_matches('/'))
+            .filter(|rest| !rest.is_empty())
+            .or_else(|| {
+                fragment
+                    .map(|frag| frag.trim_start_matches('/'))
+                    .filter(|frag| !frag.is_empty())
+            });
+        return OwOUiWebViewTarget::new(surface, raw_route);
+    }
+
+    let (surface, route) = parse_owo_ui_request_target(without_fragment)?;
+    let path_without_query = route.split('?').next().unwrap_or(&route);
+    let path_suffix = path_without_query
+        .strip_prefix(&format!("/{}", surface.as_str()))
+        .unwrap_or("")
+        .trim_matches('/');
+    let raw_route = if !path_suffix.is_empty() {
+        Some(path_suffix)
+    } else {
+        fragment
+            .map(|frag| frag.trim_start_matches('/'))
+            .filter(|frag| !frag.is_empty())
+    };
+    OwOUiWebViewTarget::new(surface, raw_route)
+}
+
+/// Builds safe argv `["ui", "<surface>[/<path>]", "--browser"]` for spawning the `owo` CLI without a shell.
+pub(crate) fn build_owo_ui_browser_pop_out_args(
+    target: &OwOUiWebViewTarget,
+) -> Result<Vec<String>, CoreError> {
+    let surface_slug = target.surface.as_str();
+    let surface_arg = match target.path.as_deref() {
+        Some(raw_path) => {
+            let validated_path = validate_owo_ui_route_path(raw_path)?;
+            format!("{surface_slug}/{validated_path}")
+        }
+        None => surface_slug.to_string(),
+    };
+    if surface_arg.starts_with('-')
+        || surface_arg
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(CoreError::InvalidConfig {
+            key: "surface".into(),
+            message: format!("unsafe owo ui target `{surface_arg}`"),
+        });
+    }
+    Ok(vec!["ui".into(), surface_arg, "--browser".into()])
+}
+
+/// Resolves the external-browser pop-out action for the active Center Stage view and optional browser URL.
+pub(crate) fn resolve_center_stage_pop_out_action(
+    view: &CenterStageView,
+    active_browser_url: Option<&str>,
+) -> CenterStagePopOutAction {
+    match view {
+        CenterStageView::Artifact { path, .. } => CenterStagePopOutAction::Artifact(path.clone()),
+        CenterStageView::WebViewSession { target, .. } => {
+            CenterStagePopOutAction::OwoUi(target.clone())
+        }
+        CenterStageView::BuiltInWebViewSession { .. } => CenterStagePopOutAction::None,
+        CenterStageView::Terminal => {
+            let Some(raw_url) = active_browser_url.map(str::trim).filter(|u| !u.is_empty()) else {
+                return CenterStagePopOutAction::None;
+            };
+            let lower = raw_url.to_ascii_lowercase();
+            if (lower.starts_with("http://") && raw_url.len() > "http://".len())
+                || (lower.starts_with("https://") && raw_url.len() > "https://".len())
+            {
+                return CenterStagePopOutAction::ExternalUrl(raw_url.to_string());
+            }
+            if lower.starts_with(&format!("{OWO_UI_SCHEME}://"))
+                && let Ok(target) = parse_owo_ui_browser_pop_out_uri(raw_url)
+            {
+                return CenterStagePopOutAction::OwoUi(target);
+            }
+            CenterStagePopOutAction::None
+        }
+    }
+}
+
+/// Spawns `owo ui <surface>[/<path>] --browser` detached from a resolved trusted `owo` binary (no shell).
+pub(crate) fn spawn_owo_ui_in_external_browser(
+    owo_bin: &Path,
+    target: &OwOUiWebViewTarget,
+) -> Result<(), String> {
+    let args = build_owo_ui_browser_pop_out_args(target).map_err(|err| err.to_string())?;
+    Command::new(owo_bin)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("failed to launch `{}`: {err}", owo_bin.display()))
+}
+
 /// Resolves the Row 2 Col 2 sub-bar display metadata and action visibility for the active Center Stage state.
 pub(crate) fn resolve_center_sub_bar_spec(
     view: &CenterStageView,
@@ -114,13 +277,17 @@ pub(crate) fn resolve_center_sub_bar_spec(
             trimmed_title.to_string()
         };
         let subtitle = (title != *url).then(|| url.clone());
+        let show_pop_out = !matches!(
+            resolve_center_stage_pop_out_action(view, Some(url)),
+            CenterStagePopOutAction::None
+        );
         return CenterSubBarSpec {
             icon: CenterSubBarIcon::Browser,
             title,
             subtitle,
             placeholder_subtitle: url.clone(),
             show_webview_actions: true,
-            show_pop_out: true,
+            show_pop_out,
             is_artifact: false,
         };
     }
@@ -137,13 +304,17 @@ pub(crate) fn resolve_center_sub_bar_spec(
     };
     let is_artifact = view.artifact_path().is_some();
     let show_webview_actions = center_sub_bar_shows_webview_actions(view, false);
+    let show_pop_out = !matches!(
+        resolve_center_stage_pop_out_action(view, None),
+        CenterStagePopOutAction::None
+    );
     CenterSubBarSpec {
         icon,
         title: view.title(),
         subtitle: is_artifact.then(|| placeholder_subtitle.clone()),
         placeholder_subtitle,
         show_webview_actions,
-        show_pop_out: show_webview_actions,
+        show_pop_out,
         is_artifact,
     }
 }
@@ -2283,7 +2454,7 @@ pub(crate) fn render_center_stage_webview_panel(
                                             .bg(rgb(colors.bg_surface_hover))
                                             .border_color(rgb(colors.border_accent))
                                     })
-                                    .tooltip(simple_tooltip_builder(share_tooltip, colors))
+                                    .tooltip(simple_upward_tooltip_builder(share_tooltip, colors))
                                     .text_xs()
                                     .text_color(rgb(if is_sharing_artifact {
                                         colors.text_muted
@@ -2335,7 +2506,7 @@ pub(crate) fn render_center_stage_webview_panel(
                                         .border_color(rgb(colors.border_accent))
                                         .text_color(rgb(colors.text_primary))
                                 })
-                                .tooltip(simple_tooltip_builder(
+                                .tooltip(simple_upward_tooltip_builder(
                                     "Pop out in external browser",
                                     colors,
                                 ))
@@ -2372,7 +2543,7 @@ pub(crate) fn render_center_stage_webview_panel(
                                     .border_color(rgb(colors.border_accent))
                                     .text_color(rgb(colors.text_primary))
                             })
-                            .tooltip(simple_tooltip_builder("Reload surface", colors))
+                            .tooltip(simple_upward_tooltip_builder("Reload surface", colors))
                             .text_xs()
                             .text_color(rgb(colors.text_secondary))
                             .whitespace_nowrap()
@@ -2405,7 +2576,7 @@ pub(crate) fn render_center_stage_webview_panel(
                                     .border_color(rgb(colors.border_accent))
                                     .text_color(rgb(colors.text_primary))
                             })
-                            .tooltip(simple_tooltip_builder(
+                            .tooltip(simple_upward_tooltip_builder(
                                 if is_artifact {
                                     "Close tab (⌘W)"
                                 } else {
@@ -3222,7 +3393,14 @@ mod tests {
         assert_eq!(builtin_spec.icon, super::CenterSubBarIcon::App);
         assert_eq!(builtin_spec.title, "System Monitor");
         assert!(builtin_spec.show_webview_actions);
-        assert!(builtin_spec.show_pop_out);
+        assert!(!builtin_spec.show_pop_out);
+
+        let blank_browser_spec = super::resolve_center_sub_bar_spec(
+            &CenterStageView::Terminal,
+            Some(&("about:blank".into(), "Blank".into())),
+        );
+        assert!(blank_browser_spec.show_webview_actions);
+        assert!(!blank_browser_spec.show_pop_out);
 
         let owo_ui_spec = super::resolve_center_sub_bar_spec(
             &CenterStageView::WebViewSession {
@@ -3463,6 +3641,191 @@ mod tests {
         assert!(
             !prod.contains("\"center-stage-status-dot\"") && !prod.contains("status_dot_color"),
             "Center Stage Row 2 sub-bar must not render the retired 6px status dot"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_owo_ui_browser_pop_out_uri_accepts_canonical_and_local_forms_and_rejects_unsafe()
+    -> Result<(), owo_mux_core::CoreError> {
+        let mux = super::parse_owo_ui_browser_pop_out_uri("owo-ui://mux/")?;
+        assert_eq!(mux, OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?);
+
+        let mux_fragment = super::parse_owo_ui_browser_pop_out_uri("owo-ui://mux/#/settings")?;
+        assert_eq!(
+            mux_fragment,
+            OwOUiWebViewTarget::new(OwOUiSurface::Mux, Some("settings"))?
+        );
+
+        let local_surface = super::parse_owo_ui_browser_pop_out_uri("owo-ui://local/config")?;
+        assert_eq!(
+            local_surface,
+            OwOUiWebViewTarget::new(OwOUiSurface::Config, None)?
+        );
+
+        let local_route =
+            super::parse_owo_ui_browser_pop_out_uri("owo-ui://local/speak/setup/keys")?;
+        assert_eq!(
+            local_route,
+            OwOUiWebViewTarget::new(OwOUiSurface::Speak, Some("setup/keys"))?
+        );
+
+        for bad in [
+            "",
+            "https://example.com/",
+            "owo-ui://unknown/",
+            "owo-ui://local/-flag",
+            "owo-ui://local/mux/../etc",
+            "owo-ui://mux/#/../secret",
+            "owo-ui://local/mux;rm -rf /",
+            "owo-ui://local/mux\n--flag",
+        ] {
+            assert!(
+                super::parse_owo_ui_browser_pop_out_uri(bad).is_err(),
+                "expected invalid owo-ui URI to be rejected: {bad:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn build_owo_ui_browser_pop_out_args_formats_safe_argv_and_rejects_invalid_paths()
+    -> Result<(), owo_mux_core::CoreError> {
+        let bare = OwOUiWebViewTarget::new(OwOUiSurface::Config, None)?;
+        assert_eq!(
+            super::build_owo_ui_browser_pop_out_args(&bare)?,
+            vec!["ui", "config", "--browser"]
+        );
+
+        let nested = OwOUiWebViewTarget::new(OwOUiSurface::Mux, Some("appearance"))?;
+        assert_eq!(
+            super::build_owo_ui_browser_pop_out_args(&nested)?,
+            vec!["ui", "mux/appearance", "--browser"]
+        );
+
+        let bad_target = OwOUiWebViewTarget {
+            surface: OwOUiSurface::Mux,
+            path: Some("../escape".into()),
+        };
+        assert!(super::build_owo_ui_browser_pop_out_args(&bad_target).is_err());
+
+        let bad_ws_target = OwOUiWebViewTarget {
+            surface: OwOUiSurface::Mux,
+            path: Some("tab --evil".into()),
+        };
+        assert!(super::build_owo_ui_browser_pop_out_args(&bad_ws_target).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_center_stage_pop_out_action_covers_every_center_stage_variant()
+    -> Result<(), owo_mux_core::CoreError> {
+        assert_eq!(
+            super::resolve_center_stage_pop_out_action(&CenterStageView::Terminal, None),
+            super::CenterStagePopOutAction::None
+        );
+        assert_eq!(
+            super::resolve_center_stage_pop_out_action(
+                &CenterStageView::Terminal,
+                Some("about:blank"),
+            ),
+            super::CenterStagePopOutAction::None
+        );
+        assert_eq!(
+            super::resolve_center_stage_pop_out_action(
+                &CenterStageView::Terminal,
+                Some("https://example.com/docs"),
+            ),
+            super::CenterStagePopOutAction::ExternalUrl("https://example.com/docs".into())
+        );
+        assert_eq!(
+            super::resolve_center_stage_pop_out_action(
+                &CenterStageView::Terminal,
+                Some("http://127.0.0.1:8080/app"),
+            ),
+            super::CenterStagePopOutAction::ExternalUrl("http://127.0.0.1:8080/app".into())
+        );
+        assert_eq!(
+            super::resolve_center_stage_pop_out_action(
+                &CenterStageView::Terminal,
+                Some("owo-ui://local/speak"),
+            ),
+            super::CenterStagePopOutAction::OwoUi(OwOUiWebViewTarget::new(
+                OwOUiSurface::Speak,
+                None
+            )?)
+        );
+
+        let owo_target = OwOUiWebViewTarget::new(OwOUiSurface::Mux, Some("general"))?;
+        assert_eq!(
+            super::resolve_center_stage_pop_out_action(
+                &CenterStageView::WebViewSession {
+                    session_id: SessionId::new(10),
+                    target: owo_target.clone(),
+                },
+                Some("owo-ui://mux/#/general"),
+            ),
+            super::CenterStagePopOutAction::OwoUi(owo_target)
+        );
+
+        assert_eq!(
+            super::resolve_center_stage_pop_out_action(
+                &CenterStageView::BuiltInWebViewSession {
+                    session_id: SessionId::new(11),
+                    surface: MuxBuiltInSurface::SystemMonitor,
+                },
+                Some("owo-mux://system-monitor/"),
+            ),
+            super::CenterStagePopOutAction::None
+        );
+
+        let artifact_path = PathBuf::from("/Volumes/Tabletop/.tmp/report.html");
+        assert_eq!(
+            super::resolve_center_stage_pop_out_action(
+                &CenterStageView::Artifact {
+                    path: artifact_path.clone(),
+                    title: "report.html".into(),
+                },
+                None,
+            ),
+            super::CenterStagePopOutAction::Artifact(artifact_path)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_owo_ui_in_external_browser_reports_error_when_binary_missing()
+    -> Result<(), owo_mux_core::CoreError> {
+        let target = OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?;
+        let Err(err) = super::spawn_owo_ui_in_external_browser(
+            std::path::Path::new("/nonexistent/owo-cli-binary-for-test"),
+            &target,
+        ) else {
+            return Err(owo_mux_core::CoreError::backend(
+                "test",
+                "missing binary must return Err",
+            ));
+        };
+        assert!(err.contains("failed to launch"));
+        Ok(())
+    }
+
+    #[test]
+    fn center_stage_webview_header_buttons_use_upward_tooltips()
+    -> Result<(), owo_mux_core::CoreError> {
+        let src = include_str!("center_webview.rs");
+        let prod = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing prod section"))?;
+        assert!(
+            !prod.contains("simple_tooltip_builder("),
+            "Center Stage WebView header must not use downward simple_tooltip_builder (clips behind WKWebView)"
+        );
+        assert_eq!(
+            prod.matches("simple_upward_tooltip_builder(").count(),
+            4,
+            "all 4 Center Stage WebView header buttons (Share, Pop out, Reload, Close) must use upward tooltips"
         );
         Ok(())
     }

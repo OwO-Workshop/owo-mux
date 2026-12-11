@@ -711,25 +711,38 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Pops out the active Center Stage WebView/Browser/Artifact surface into the external system
-    /// browser when a local artifact path or `http(s)://` URL applies, or copies the in-app surface URI.
+    /// Pops out the active Center Stage WebView, Browser, or local HTML Artifact surface into the
+    /// external system browser (`http(s)://` via `open_url`, `OwO UI` via `owo ui <surface> --browser`,
+    /// local artifacts via system browser).
     pub(crate) fn pop_out_active_center_stage_view(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.center_webview.active_view().artifact_path() {
-            let path = path.to_path_buf();
-            self.open_center_artifact_in_external_browser(&path, cx);
-            return;
-        }
-        if let Some(url) = self.center_webview.active_browser_url().map(str::to_owned) {
-            let lower = url.to_ascii_lowercase();
-            if lower.starts_with("http://") || lower.starts_with("https://") {
-                cx.open_url(&url);
-                return;
+        match resolve_center_stage_pop_out_action(
+            self.center_webview.active_view(),
+            self.center_webview.active_browser_url(),
+        ) {
+            CenterStagePopOutAction::Artifact(path) => {
+                self.open_center_artifact_in_external_browser(&path, cx);
             }
-            self.copy_text_to_clipboard(url.clone(), cx);
-            let _ = self.push_toast(
-                ToastRequest::new(ToastKind::Info, "Copied in-app surface URI").with_body(url),
-                cx,
-            );
+            CenterStagePopOutAction::OwoUi(target) => {
+                let outcome = match owo_mux_core::resolve_owo_cli_binary() {
+                    Some(owo_bin) => spawn_owo_ui_in_external_browser(&owo_bin, &target),
+                    None => Err(
+                        "Could not locate the `owo` CLI in trusted install paths (~/.local/bin, /opt/homebrew/bin, /usr/local/bin)."
+                            .to_string(),
+                    ),
+                };
+                if let Err(err) = outcome {
+                    self.set_last_error("cockpit.webviews", err.clone());
+                    let _ = self.push_toast(
+                        ToastRequest::new(ToastKind::Error, "Could not open OwO UI in browser")
+                            .with_body(err),
+                        cx,
+                    );
+                }
+            }
+            CenterStagePopOutAction::ExternalUrl(url) => {
+                cx.open_url(&url);
+            }
+            CenterStagePopOutAction::None => {}
         }
     }
 
