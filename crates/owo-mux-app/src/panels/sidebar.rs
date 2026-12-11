@@ -1551,13 +1551,6 @@ fn helper_session_glow_shadow(colors: ThemeColors) -> Vec<BoxShadow> {
     }]
 }
 
-/// Formats the compact right-hand Sidebar active-subagent text (`"⚡ <N>"`), returning `None` when no subagents are active (`RULE-027`).
-fn format_sidebar_subagent_badge(active_subagents: Option<u16>) -> Option<String> {
-    active_subagents
-        .filter(|&count| count > 0)
-        .map(|count| format!("\u{26a1} {count}"))
-}
-
 /// Applies the shared breathing-opacity pulse animation when a Session needs attention (`RULE-027`).
 fn apply_attention_pulse(
     indicator: Div,
@@ -2302,7 +2295,6 @@ pub(crate) fn render_sidebar_panel(
             display_index + 1 == total_display_items && display_slot >= total_display_items
         });
         let is_active = active_id == Some(session_id);
-        let subagent_badge = format_sidebar_subagent_badge(session.telemetry.active_subagents);
         let is_group_target = matches!(
             active_drop_target,
             Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
@@ -2576,17 +2568,6 @@ pub(crate) fn render_sidebar_panel(
                                     colors.helper_accent,
                                 )))
                                 .child(HELPER_BADGE_LABEL),
-                        )
-                    })
-                    .when_some(subagent_badge, |el, badge_label| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(colors.border_accent))
-                                .child(badge_label),
                         )
                     })
                     .child(
@@ -3387,7 +3368,6 @@ mod tests {
         build_sidebar_display_items, build_sidebar_row_subtitle, compute_sidebar_drop_target,
         compute_sidebar_folder_drop_target, count_sidebar_sessions, drop_slot_to_target_index,
         format_expanded_session_error_tooltip, format_quick_new_session_tooltip,
-        format_sidebar_subagent_badge,
         group_sidebar_display_items, is_local_host_target, normalize_sidebar_note,
         resolve_default_spawn_host, resolve_session_item_palette,
     };
@@ -4448,8 +4428,12 @@ mod tests {
             "expanded folder children must not use an individual Display::Block wrapper per row"
         );
         assert!(
-            sidebar_prod.contains("format_sidebar_subagent_badge("),
-            "expanded session row must format active subagent text via format_sidebar_subagent_badge"
+            !sidebar_prod.contains("format_sidebar_subagent_badge")
+                && !sidebar_prod.contains("subagent_badge")
+                && !sidebar_prod.contains("active_subagents")
+                && !sidebar_prod.contains("\\u{26a1}")
+                && !sidebar_prod.contains('⚡'),
+            "expanded session row must not render active subagent count"
         );
         assert!(
             !sidebar_prod.contains("resolve_subagent_badge_bg_color"),
@@ -4459,39 +4443,6 @@ mod tests {
             !sidebar_prod.contains("HOST_BADGE_MAX_WIDTH_PX")
                 && !sidebar_prod.contains("resolve_host_badge_bg_color("),
             "expanded session row must not render inline Host tag badge"
-        );
-        assert!(
-            sidebar_prod.contains("format!(\"\\u{26a1} {count}\")"),
-            "sidebar must use lightning icon with space for subagents"
-        );
-        let subagent_badge_idx =
-            sidebar_prod
-                .find(".when_some(subagent_badge,")
-                .ok_or_else(|| {
-                    owo_mux_core::CoreError::backend("test", "missing subagent_badge mount")
-                })?;
-        let close_session_idx = sidebar_prod[subagent_badge_idx..]
-            .find("\"close-session-{}\"")
-            .map(|offset| subagent_badge_idx + offset)
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing close-session button after badge")
-            })?;
-        let subagent_badge_window = &sidebar_prod[subagent_badge_idx..close_session_idx];
-        assert!(
-            subagent_badge_window.contains(".flex_shrink_0()")
-                && subagent_badge_window.contains(".whitespace_nowrap()")
-                && subagent_badge_window.contains(".text_xs()")
-                && subagent_badge_window.contains(".font_weight(FontWeight::MEDIUM)")
-                && subagent_badge_window.contains(".text_color(rgb(colors.border_accent))")
-                && !subagent_badge_window.contains(".bg(")
-                && !subagent_badge_window.contains(".border_1()")
-                && !subagent_badge_window.contains(".border_color(")
-                && !subagent_badge_window.contains(".rounded_sm()")
-                && !subagent_badge_window.contains(".rounded_full()")
-                && !subagent_badge_window.contains(".px_1p5()")
-                && !subagent_badge_window.contains(".py_0p5()")
-                && !subagent_badge_window.contains(".truncate()"),
-            "subagent count must render as plain unboxed inline accent text with no box fill, border, rounding, or truncation"
         );
         let expanded_group_idx = sidebar_prod
             .find(".children(folder_child_rows)")
@@ -4517,20 +4468,6 @@ mod tests {
             "expanded folder children container must be a flex_col min_w_0 (no w_full overflow) flex_shrink_0 continuous border_l_1 rail"
         );
         Ok(())
-    }
-
-    #[test]
-    fn sidebar_subagent_badge_formats_active_count_and_omits_zero_or_none() {
-        assert_eq!(format_sidebar_subagent_badge(None), None);
-        assert_eq!(format_sidebar_subagent_badge(Some(0)), None);
-        assert_eq!(
-            format_sidebar_subagent_badge(Some(1)),
-            Some("⚡ 1".to_string())
-        );
-        assert_eq!(
-            format_sidebar_subagent_badge(Some(3)),
-            Some("⚡ 3".to_string())
-        );
     }
 
     #[test]

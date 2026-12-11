@@ -4195,7 +4195,6 @@ prompt_args = ["--work", "{prompt}"]
             make_record(&repo_beta, 10, "Beta frontier", 0),
         ];
 
-        // Active session is beta -> beta pinned first and expanded by default; alpha sessions follow collapsed.
         controller.focus_session(s_beta)?;
         state.current_repo = Some(repo_beta.clone());
         state.rebuild_grouped(&controller);
@@ -4210,10 +4209,8 @@ prompt_args = ["--work", "{prompt}"]
         assert_eq!(state.cached_session_groups[2].session_id, s_alpha_2);
         assert!(!state.cached_session_groups[2].is_active);
         assert_eq!(state.cached_session_groups[2].grouped.total_count(), 2);
-        // Unique ticket count deduplicates shared repo across s_alpha and s_alpha_2 (2 alpha + 1 beta = 3).
         assert_eq!(state.global_context_ticket_count(), 3);
 
-        // Collapse/expand defaults and toggling.
         assert!(state.section_collapse.is_expanded(s_beta, true));
         assert!(!state.section_collapse.is_expanded(s_alpha, false));
         assert!(!state.section_collapse.toggle(s_beta, true));
@@ -4221,7 +4218,6 @@ prompt_args = ["--work", "{prompt}"]
         assert!(!state.section_collapse.is_expanded(s_beta, true));
         assert!(state.section_collapse.is_expanded(s_alpha, false));
 
-        // Switching to helper/non-repo session never blanks out other open sessions' tickets.
         controller.focus_session(s_helper)?;
         state.current_repo = None;
         state.rebuild_grouped(&controller);
@@ -4232,7 +4228,6 @@ prompt_args = ["--work", "{prompt}"]
         assert_eq!(state.cached_session_groups[2].session_id, s_alpha_2);
         assert_eq!(state.global_context_ticket_count(), 3);
 
-        // Bucket filter (Blocked) applies cleanly inside per-session groups.
         state.filter = TicketFilter::Blocked;
         state.rebuild_grouped(&controller);
         assert_eq!(state.cached_session_groups[0].grouped.total_count(), 1);
@@ -4339,7 +4334,6 @@ prompt_args = ["--work", "{prompt}"]
         ];
 
         state.rebuild_grouped(&controller);
-        // Active Session pinned first; foldered Sessions stay separate in sidebar order.
         assert_eq!(state.cached_session_groups.len(), 3);
         assert_eq!(state.cached_session_groups[0].session_id, s_solo);
         assert_eq!(state.cached_session_groups[0].session_title, "solo-repo");
@@ -4367,7 +4361,6 @@ prompt_args = ["--work", "{prompt}"]
         assert_eq!(state.cached_session_groups[2].session_title, "owo-mux-2");
         assert!(!state.cached_session_groups[2].is_active);
 
-        // Collapse overrides persist across rebuild_grouped and prune when a Session closes.
         assert!(state.section_collapse.is_expanded(s_solo, true));
         assert!(!state.section_collapse.is_expanded(s_mux_1, false));
         assert!(!state.section_collapse.toggle(s_solo, true));

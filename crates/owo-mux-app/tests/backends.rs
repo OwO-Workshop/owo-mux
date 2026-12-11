@@ -1253,7 +1253,7 @@ fn local_pty_injects_coupled_driver_extra_env_vars() -> Result<(), CoreError> {
     );
     extra_env.insert(
         "OWO_MUX_CONTROL_SOCK".to_string(),
-        "/Volumes/Tabletop/.tmp/699-test.sock".to_string(),
+        "/Volumes/Data/.tmp/699-test.sock".to_string(),
     );
 
     backend.spawn_session(SessionSpawnConfig {
@@ -1270,7 +1270,7 @@ fn local_pty_injects_coupled_driver_extra_env_vars() -> Result<(), CoreError> {
         extra_env,
     })?;
 
-    let expected = "COUPLED=77|pixel|owo-ui://pixel/|/Volumes/Tabletop/.tmp/699-test.sock";
+    let expected = "COUPLED=77|pixel|owo-ui://pixel/|/Volumes/Data/.tmp/699-test.sock";
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut output = String::new();
     while Instant::now() < deadline && !output.contains(expected) {
