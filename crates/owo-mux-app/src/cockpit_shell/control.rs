@@ -946,6 +946,21 @@ impl CockpitShell {
                     Err(err) => (Err(ControlError::Core(err)), true),
                 }
             }
+            ControlCommand::OpenSuite {
+                suite,
+                workspace,
+                folder_name,
+            } => match self.open_suite_inner(&suite, workspace, folder_name, None, cx) {
+                Ok(outcome) => (Ok(owo_mux_core::open_suite_response(&outcome)), true),
+                Err(CoreError::InvalidConfig { message, .. }) => (
+                    Err(ControlError::InvalidParams {
+                        tool: "open_suite".into(),
+                        message,
+                    }),
+                    true,
+                ),
+                Err(err) => (Err(ControlError::Core(err)), true),
+            },
             ControlCommand::CloseUiSurface { surface, all } => {
                 let target_ids: Vec<SessionId> = self
                     .runtime

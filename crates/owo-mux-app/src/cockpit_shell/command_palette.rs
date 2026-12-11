@@ -397,6 +397,14 @@ impl CockpitShell {
                 kind: PaletteActionKind::NewSession,
             },
             QuickActionSpec {
+                id: "action:new-browser",
+                title: "New Browser",
+                subtitle: "Open a new Unified Browser session in Center Stage".into(),
+                keywords: "new browser webview tab url web",
+                shortcut: None,
+                kind: PaletteActionKind::NewBrowser,
+            },
+            QuickActionSpec {
                 id: "action:open-settings",
                 title: "Open Settings",
                 subtitle: "Open OwO Mux Settings".into(),
@@ -587,37 +595,25 @@ impl CockpitShell {
             action_priority = action_priority.saturating_add(1);
         }
 
-        let installed_ui_surfaces: [(bool, OwOUiSurface, &str); 5] = [
-            (
-                self.owo_cli_installed,
-                OwOUiSurface::Config,
-                "owo control config theme preferences ui",
-            ),
-            (
-                self.addons_state.is_installed(OwOAddonId::Speak),
-                OwOUiSurface::Speak,
-                "owo speak dictation voice transcripts vault ui",
-            ),
-            (
-                self.addons_state.is_installed(OwOAddonId::Hardware),
-                OwOUiSurface::Hardware,
-                "owo hardware studio pcb electronics ui",
-            ),
-            (
-                self.addons_state.is_installed(OwOAddonId::Harness),
-                OwOUiSurface::Harness,
-                "owo harness agents audit runbook ui",
-            ),
-            (
-                self.owo_cli_installed,
-                OwOUiSurface::Approve,
-                "owo approvals pending actions review ui",
-            ),
-        ];
-        for (installed, surface, keywords) in installed_ui_surfaces {
-            if !installed {
-                continue;
-            }
+        for tool in owo_mux_core::OWO_QUICK_OPEN_TOOLS {
+            items.push(PaletteItem {
+                id: format!("action:open-ui-{}", tool.slug),
+                category: PaletteCategory::Action,
+                title: format!("Open {}", tool.label),
+                subtitle: format!(
+                    "Open {} inside Center Stage ({})",
+                    tool.label,
+                    tool.surface.uri()
+                ),
+                keywords: tool.keywords.into(),
+                shortcut: None,
+                default_priority: action_priority,
+                kind: PaletteItemKind::Action(PaletteActionKind::OpenUiSurface(tool.surface)),
+            });
+            action_priority = action_priority.saturating_add(1);
+        }
+        if self.owo_cli_installed {
+            let surface = OwOUiSurface::Approve;
             items.push(PaletteItem {
                 id: format!("action:open-ui-{}", surface.as_str()),
                 category: PaletteCategory::Action,
@@ -627,10 +623,34 @@ impl CockpitShell {
                     surface.label(),
                     surface.uri()
                 ),
-                keywords: keywords.into(),
+                keywords: "owo approvals pending actions review ui".into(),
                 shortcut: None,
                 default_priority: action_priority,
                 kind: PaletteItemKind::Action(PaletteActionKind::OpenUiSurface(surface)),
+            });
+            action_priority = action_priority.saturating_add(1);
+        }
+        let suites_config = super::coupled_driver::load_active_suites_config();
+        for suite in suites_config.suites {
+            let summary = suite.sessions_summary();
+            let slug_keywords = suite
+                .sessions
+                .iter()
+                .map(|slug| slug.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            items.push(PaletteItem {
+                id: format!("action:launch-suite-{}", suite.slug),
+                category: PaletteCategory::Action,
+                title: format!("Launch Suite: {}", suite.label),
+                subtitle: format!("Open {}/ folder ({summary})", suite.folder_name),
+                keywords: format!(
+                    "suite launch workspace folder {} {} {slug_keywords}",
+                    suite.slug, suite.label
+                ),
+                shortcut: None,
+                default_priority: action_priority,
+                kind: PaletteItemKind::Action(PaletteActionKind::LaunchSuite { slug: suite.slug }),
             });
             action_priority = action_priority.saturating_add(1);
         }
@@ -1002,6 +1022,16 @@ impl CockpitShell {
             },
             PaletteItemKind::Action(action) => match action {
                 PaletteActionKind::NewSession => self.spawn_new_session(window, cx),
+                PaletteActionKind::NewBrowser => {
+                    if let Err(err) = self.browser_navigate_url(
+                        "about:blank".to_string(),
+                        Some("Browser".to_string()),
+                        cx,
+                    ) {
+                        self.set_last_error("cockpit.command_palette", err.to_string());
+                    }
+                    cx.notify();
+                }
                 PaletteActionKind::OpenSettings => {
                     self.open_mux_settings(Some(window), cx);
                 }
@@ -1018,6 +1048,12 @@ impl CockpitShell {
                     }
                     self.focus_center_terminal(window, cx);
                     cx.notify();
+                }
+                PaletteActionKind::LaunchSuite { slug } => {
+                    if let Err(err) = self.open_suite_inner(&slug, None, None, Some(window), cx) {
+                        self.set_last_error("cockpit.command_palette", err.to_string());
+                        cx.notify();
+                    }
                 }
                 PaletteActionKind::OpenSessionTracker => self.open_session_tracker(window, cx),
                 PaletteActionKind::ToggleSidebar => self.toggle_sidebar_condensed(window, cx),

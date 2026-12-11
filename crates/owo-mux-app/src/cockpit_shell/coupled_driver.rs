@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use owo_mux_core::{
-    AgentRegistry, CoreError, CoupledDriverContext, CoupledSurfaceKind, Host, HostKind, SessionId,
-    build_coupled_driver_spawn_spec,
+    AgentRegistry, CoreError, CoupledDriverContext, CoupledSurfaceKind, Host, HostKind,
+    OpenSuiteOutcome, OwoSuitesConfig, SessionId, build_coupled_driver_spawn_spec,
+    load_suites_config_from_config_dir,
 };
 
 use super::sessions::{
@@ -10,6 +11,19 @@ use super::sessions::{
 };
 use super::status_bar::apply_local_harness_status_line;
 use super::*;
+
+/// Loads merged built-in and `[suites.<slug>]` definitions from `~/.config/owo/owo.toml` (`#698`).
+pub(super) fn load_active_suites_config() -> OwoSuitesConfig {
+    default_owo_config_dir()
+        .map(|dir| {
+            let (cfg, err) = load_suites_config_from_config_dir(&dir);
+            if let Some(err) = err {
+                eprintln!("owo-mux suites config warning: {err}");
+            }
+            cfg
+        })
+        .unwrap_or_default()
+}
 
 /// Resolves the local spawn command for a 1:1 session-scoped Coupled Agent PTY, using canonical
 /// `[defaults]` (`default_coding_agent`, `default_model`) from `owo.toml` and passing the
@@ -299,7 +313,53 @@ impl CockpitShell {
         Ok(driver_id)
     }
 
-    /// Ensures `parent_session_id` has a live dedicated coupled Agent PTY, spawning one when absent.
+    /// Opens or focuses a multi-tool workspace suite inside one named sidebar folder (`#698`).
+    pub(super) fn open_suite_inner(
+        &mut self,
+        suite_slug: &str,
+        workspace_override: Option<String>,
+        folder_name_override: Option<String>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<OpenSuiteOutcome, CoreError> {
+        let suites_config = load_active_suites_config();
+        let Some(definition) = suites_config.resolve(suite_slug).cloned() else {
+            return Err(CoreError::InvalidConfig {
+                key: "suite".to_string(),
+                message: format!("unknown suite `{suite_slug}`"),
+            });
+        };
+        let resolved_workspace = workspace_override
+            .filter(|dir| !dir.trim().is_empty())
+            .or_else(|| definition.workspace.clone())
+            .or_else(|| {
+                let controller = self.runtime.controller();
+                controller
+                    .active_session_id()
+                    .and_then(|id| controller.session(id))
+                    .and_then(|session| session.working_directory.clone())
+            });
+
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
+        let outcome =
+            self.runtime
+                .open_suite(&definition, resolved_workspace, folder_name_override)?;
+        self.finish_session_focus_change(true, window, false, cx);
+        self.sync_coupled_agent_driver_for_browser_session(cx);
+        self.persist_sessions_now();
+        self.notify_panels(
+            PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::RIGHT_DRAWER)
+                .union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        cx.notify();
+        Ok(outcome)
+    }
+
+    /// Ensures `parent_session_id` has a live coupled Agent PTY or binds to its folder's existing
+    /// Driver Terminal, spawning a dedicated 1:1 coupled driver only when absent (`#698`, `#699`).
     pub(super) fn ensure_coupled_driver_for_session(
         &mut self,
         parent_session_id: SessionId,
@@ -311,6 +371,13 @@ impl CockpitShell {
             .coupled_driver_session_id(parent_session_id)
         {
             return Some(existing);
+        }
+        if let Some(folder_driver) = self
+            .runtime
+            .controller()
+            .folder_driver_terminal_session_id(parent_session_id)
+        {
+            return Some(folder_driver);
         }
         match self.spawn_coupled_driver_for_session(parent_session_id, cx) {
             Ok(driver_id) => {
@@ -325,15 +392,16 @@ impl CockpitShell {
         }
     }
 
-    /// Ensures the active Browser/Product session owns its dedicated 1:1 coupled Agent PTY and
-    /// swaps the right-hand terminal pane atomically when switching between sessions.
+    /// Synchronizes the right-column Coupled Agent Terminal when switching between sessions,
+    /// honoring `defaults.lazy_start_coupled_driver` (default `true`, `#698`) so opening a Browser
+    /// session or multi-tool suite never eagerly spawns idle agent processes.
     pub(super) fn sync_coupled_agent_driver_for_browser_session(&mut self, cx: &mut Context<Self>) {
         let active_id = self.runtime.controller().active_session_id();
         let is_browser = !self.center_webview.is_terminal()
             || active_id
                 .and_then(|id| self.runtime.controller().session(id))
                 .is_some_and(|session| session.is_browser_session());
-        if is_browser {
+        if is_browser && !self.shared_defaults.lazy_start_coupled_driver {
             if let Some(parent_id) = active_id
                 && self.coupled_driver_context_for_session(parent_id).is_some()
             {
@@ -372,7 +440,17 @@ impl CockpitShell {
                 pane.reset_for_session_change();
                 pane.selection.clear();
             });
-            let new_driver_id = self.ensure_coupled_driver_for_session(parent_id, cx);
+            let new_driver_id = match self.spawn_coupled_driver_for_session(parent_id, cx) {
+                Ok(driver_id) => {
+                    self.last_error = None;
+                    Some(driver_id)
+                }
+                Err(err) => {
+                    self.set_last_error("cockpit.coupled_driver", err.to_string());
+                    cx.notify();
+                    None
+                }
+            };
             if let Some(win) = window {
                 self.focus_docked_helper_pane(win, cx);
             }
@@ -482,5 +560,43 @@ mod tests {
             spawn.working_directory.as_deref(),
             Some("/Users/tester/.owo/sessions/99")
         );
+    }
+
+    #[test]
+    fn quick_open_launcher_menu_includes_terminal_browser_suites_and_all_ten_tools() {
+        let controller = CockpitController::new(Host {
+            id: HostId::new("local"),
+            label: "Local".to_string(),
+            kind: HostKind::Local,
+            is_lid_safe: true,
+        });
+        let entries = super::super::sidebar::build_sidebar_context_menu_entries(
+            &SidebarContextMenuTarget::QuickOpenLauncher,
+            &controller,
+            AgentRegistry::builtin_ref(),
+            "claude",
+            &HashSet::new(),
+        );
+        let labels: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                super::super::sidebar::SidebarContextMenuEntry::Action { label, .. } => {
+                    Some(label.as_str())
+                }
+                super::super::sidebar::SidebarContextMenuEntry::Divider => None,
+            })
+            .collect();
+        assert!(labels.contains(&"New Terminal (⌘N)"));
+        assert!(labels.contains(&"New Browser"));
+        assert!(labels.contains(&"Launch Suite: Game Studio"));
+        assert!(labels.contains(&"Launch Suite: Hardware Lab"));
+        assert!(labels.contains(&"Launch Suite: Print Station"));
+        for tool in owo_mux_core::OWO_QUICK_OPEN_TOOLS {
+            let expected = format!("Open {}", tool.label);
+            assert!(
+                labels.iter().any(|label| *label == expected),
+                "missing `{expected}` in + Quick-Open launcher picker"
+            );
+        }
     }
 }

@@ -1222,11 +1222,19 @@ impl CockpitShell {
     }
 
     /// Routes keyboard focus into the docked Right Panel OwO Helper PTY via its native GPUI `FocusHandle`
-    /// without stealing center-stage selection.
+    /// without stealing center-stage selection, lazily starting a coupled Agent Driver on first focus (`#698`).
     pub(crate) fn focus_docked_helper_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_docked_helper_visible()
-            || self.runtime.controller().helper_session_id().is_none()
+        if !self.is_docked_helper_visible() {
+            self.focus_center_terminal(window, cx);
+            return;
+        }
+        if self.runtime.controller().helper_session_id().is_none()
+            && let Some(active_id) = self.runtime.controller().active_session_id()
+            && self.coupled_driver_context_for_session(active_id).is_some()
         {
+            let _ = self.ensure_coupled_driver_for_session(active_id, cx);
+        }
+        if self.runtime.controller().helper_session_id().is_none() {
             self.focus_center_terminal(window, cx);
             return;
         }
@@ -1247,7 +1255,8 @@ impl CockpitShell {
         let controller = self.runtime.controller();
         if let Some((target, _)) = &self.sidebar_context_menu {
             let still_valid = match target {
-                SidebarContextMenuTarget::PanelBackground => true,
+                SidebarContextMenuTarget::PanelBackground
+                | SidebarContextMenuTarget::QuickOpenLauncher => true,
                 SidebarContextMenuTarget::Session(session_id) => {
                     controller.session(*session_id).is_some()
                 }

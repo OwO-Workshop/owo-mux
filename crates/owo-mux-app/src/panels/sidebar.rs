@@ -128,6 +128,8 @@ const HELPER_BADGE_LABEL: &str = "HELPER";
 pub(crate) enum SidebarContextMenuTarget {
     /// Empty background space inside the Sessions panel.
     PanelBackground,
+    /// Quick-Open launcher picker opened from the `+` button in the `Sessions` sub-bar (`#698`).
+    QuickOpenLauncher,
     /// A specific Session row or Condensed tile.
     Session(SessionId),
     /// A specific Sidebar Session folder header or Condensed folder tile.
@@ -2866,9 +2868,14 @@ fn render_condensed_sidebar_panel(
                         .text_color(rgb(colors.accent_primary))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
+                            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                shell.spawn_new_session_on_active_or_default_host(window, cx);
+                                shell.open_sidebar_context_menu(
+                                    SidebarContextMenuTarget::QuickOpenLauncher,
+                                    event.position,
+                                    window,
+                                    cx,
+                                );
                             }),
                         )
                         .child("+"),
@@ -4053,9 +4060,14 @@ pub(crate) fn render_sidebar_panel(
                         .text_color(rgb(colors.accent_primary))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
+                            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                shell.spawn_new_session_on_active_or_default_host(window, cx);
+                                shell.open_sidebar_context_menu(
+                                    SidebarContextMenuTarget::QuickOpenLauncher,
+                                    event.position,
+                                    window,
+                                    cx,
+                                );
                             }),
                         )
                         .child("+"),

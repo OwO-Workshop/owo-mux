@@ -889,10 +889,17 @@ pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
 pub enum PaletteActionKind {
     /// Spawns a new local terminal Session (`Cmd+N`).
     NewSession,
+    /// Opens a new Unified Browser session (`about:blank`).
+    NewBrowser,
     /// Opens OwO Mux Settings (`Cmd+,`) in the `mux` webview Session.
     OpenSettings,
     /// Opens an allowlisted `owo-ui://<surface>/` product surface inside Center Stage.
     OpenUiSurface(OwOUiSurface),
+    /// Launches a named built-in or `owo.toml` `[suites.<slug>]` multi-tool workspace suite.
+    LaunchSuite {
+        /// Canonical suite slug (`game`, `hardware`, `print`, or user-defined key).
+        slug: String,
+    },
     /// Opens the searchable Session Tracker & History modal (`Cmd+Shift+S`).
     OpenSessionTracker,
     /// Switches the Left Sessions Sidebar between Expanded and Condensed (`Cmd+\`).

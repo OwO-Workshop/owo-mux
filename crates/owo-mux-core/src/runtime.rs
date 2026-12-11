@@ -1161,6 +1161,137 @@ where
         self.controller.unbind_coupled_driver(parent_session_id)
     }
 
+    /// Updates the tracked `working_directory` on `session_id` (for binding suite sessions to a shared workspace).
+    pub fn set_session_working_directory(
+        &mut self,
+        session_id: SessionId,
+        working_directory: String,
+    ) -> Result<(), CoreError> {
+        self.controller
+            .set_session_working_directory(session_id, working_directory)
+    }
+
+    /// Opens or focuses all sessions of `suite` inside one named sidebar folder bound to `workspace` (`#698`).
+    pub fn open_suite(
+        &mut self,
+        suite: &crate::suites::SuiteDefinition,
+        workspace_override: Option<String>,
+        folder_name_override: Option<String>,
+    ) -> Result<crate::suites::OpenSuiteOutcome, CoreError> {
+        let resolved_folder_name = folder_name_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&suite.folder_name)
+            .to_string();
+        let resolved_workspace = workspace_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| suite.workspace.clone());
+
+        let folder_id = if let Some(existing) = self
+            .controller
+            .folders()
+            .iter()
+            .find(|folder| folder.name.eq_ignore_ascii_case(&resolved_folder_name))
+        {
+            existing.id.clone()
+        } else {
+            self.controller.create_folder(resolved_folder_name.clone())?.id
+        };
+        let _ = self.controller.set_folder_collapsed(&folder_id, false);
+
+        let local_host_id = self.local_host_id().clone();
+        let mut session_ids = Vec::with_capacity(suite.sessions.len());
+        let mut created_session_ids = Vec::new();
+        let mut driver_session_id = None;
+
+        for slug in &suite.sessions {
+            let (session_id, created) = match slug {
+                crate::suites::SuiteSessionSlug::Terminal => {
+                    if let Some(existing_driver) = self
+                        .controller
+                        .sessions()
+                        .iter()
+                        .find(|session| {
+                            !session.is_helper
+                                && !session.pty_exited
+                                && !session.is_browser_session()
+                                && session.folder_id.as_deref() == Some(folder_id.as_str())
+                        })
+                        .map(|session| session.id)
+                    {
+                        driver_session_id = Some(existing_driver);
+                        (existing_driver, false)
+                    } else {
+                        let spawned = self.spawn_session(
+                            &local_host_id,
+                            slug.label().to_string(),
+                            None,
+                            Vec::new(),
+                            resolved_workspace.clone(),
+                        )?;
+                        driver_session_id = Some(spawned);
+                        (spawned, true)
+                    }
+                }
+                other => {
+                    if let Some(surface) = other.to_owo_ui_surface() {
+                        let target = crate::owo_ui::OwOUiWebViewTarget::new(surface, None)?;
+                        self.open_webview_session(target)?
+                    } else if let Some(built_in) = other.to_built_in_surface() {
+                        self.open_built_in_webview_session(built_in)?
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+            self.set_session_folder(session_id, Some(folder_id.as_str()))?;
+            if let Some(ws) = resolved_workspace.as_ref() {
+                let _ = self.set_session_working_directory(session_id, ws.clone());
+            }
+            if created {
+                created_session_ids.push(session_id);
+            }
+            if !session_ids.contains(&session_id) {
+                session_ids.push(session_id);
+            }
+        }
+
+        let focused_session_id = session_ids
+            .iter()
+            .copied()
+            .find(|id| {
+                self.controller
+                    .session(*id)
+                    .is_some_and(|session| session.is_browser_session())
+            })
+            .or_else(|| session_ids.first().copied());
+        if let Some(focus_id) = focused_session_id {
+            self.focus_session(focus_id)?;
+        }
+
+        let actual_folder_name = self
+            .controller
+            .folder(&folder_id)
+            .map(|folder| folder.name.clone())
+            .unwrap_or(resolved_folder_name);
+
+        Ok(crate::suites::OpenSuiteOutcome {
+            suite: suite.slug.clone(),
+            folder_id,
+            folder_name: actual_folder_name,
+            workspace: resolved_workspace,
+            driver_session_id,
+            session_ids,
+            created_session_ids,
+            focused_session_id,
+        })
+    }
+
     /// Clears the Center Stage active Session selection (`active_session_id = None`).
     pub fn clear_active_session(&mut self) {
         self.controller.clear_active_session();

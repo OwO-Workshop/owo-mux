@@ -422,6 +422,12 @@ pub(super) enum SidebarContextMenuAction {
     MoveSessionToFolder(SessionId, Option<String>),
     /// Closes the specified Session (honoring `confirm_close_session`).
     CloseSession(SessionId),
+    /// Opens a new Unified Browser session (`about:blank`) from the `+` launcher picker (`#698`).
+    NewBrowser,
+    /// Opens an OwO product WebView surface from the `+` launcher picker (`#698`).
+    OpenUiSurface(OwOUiSurface),
+    /// Launches a named multi-tool suite from the `+` launcher picker (`#698`).
+    LaunchSuite(String),
 }
 
 /// Pure view-model entry rendered inside the floating Left Sessions Sidebar context menu (`RULE-024`).
@@ -481,6 +487,42 @@ pub(super) fn build_sidebar_context_menu_entries(
         .resolve_profile(default_agent_id)
         .map_or(DEFAULT_AGENT_FALLBACK, |profile| profile.id.as_str());
     match target {
+        SidebarContextMenuTarget::QuickOpenLauncher => {
+            let mut entries = vec![
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-launcher-new-terminal",
+                    label: "New Terminal (⌘N)".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateSession,
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-launcher-new-browser",
+                    label: "New Browser".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::NewBrowser,
+                },
+                SidebarContextMenuEntry::Divider,
+            ];
+            let suites_config = super::coupled_driver::load_active_suites_config();
+            for suite in suites_config.suites {
+                entries.push(SidebarContextMenuEntry::Action {
+                    id: "sidebar-launcher-suite",
+                    label: format!("Launch Suite: {}", suite.label),
+                    destructive: false,
+                    action: SidebarContextMenuAction::LaunchSuite(suite.slug),
+                });
+            }
+            entries.push(SidebarContextMenuEntry::Divider);
+            for tool in owo_mux_core::OWO_QUICK_OPEN_TOOLS {
+                entries.push(SidebarContextMenuEntry::Action {
+                    id: "sidebar-launcher-tool",
+                    label: format!("Open {}", tool.label),
+                    destructive: false,
+                    action: SidebarContextMenuAction::OpenUiSurface(tool.surface),
+                });
+            }
+            entries
+        }
         SidebarContextMenuTarget::PanelBackground => {
             let mut entries = vec![
                 SidebarContextMenuEntry::Action {
@@ -1315,7 +1357,8 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let target_valid = match &target {
-            SidebarContextMenuTarget::PanelBackground => true,
+            SidebarContextMenuTarget::PanelBackground
+            | SidebarContextMenuTarget::QuickOpenLauncher => true,
             SidebarContextMenuTarget::Session(session_id) => {
                 self.runtime.controller().session(*session_id).is_some()
             }
@@ -2269,7 +2312,9 @@ impl CockpitShell {
             &default_agent,
             &self.tickets.installed_agents,
         );
-        let menu_height_px = estimate_sidebar_context_menu_height(&entries);
+        let max_menu_height_px = (f32::from(viewport_size.height) - 24.0).max(160.0);
+        let menu_height_px =
+            estimate_sidebar_context_menu_height(&entries).min(max_menu_height_px);
         let (menu_x, menu_y) = clamp_menu_origin(
             f32::from(click_position.x),
             f32::from(click_position.y),
@@ -2287,6 +2332,8 @@ impl CockpitShell {
             .left(px(menu_x))
             .top(px(menu_y))
             .w(px(SIDEBAR_CONTEXT_MENU_WIDTH_PX))
+            .max_h(px(max_menu_height_px))
+            .overflow_y_scroll()
             .py_1()
             .rounded_md()
             .bg(rgb(colors.bg_panel))
@@ -2408,6 +2455,51 @@ impl CockpitShell {
                                         }
                                         SidebarContextMenuAction::CloseSession(session_id) => {
                                             shell.close_session_by_id(*session_id, window, cx);
+                                        }
+                                        SidebarContextMenuAction::NewBrowser => {
+                                            if let Err(err) = shell.browser_navigate_url(
+                                                "about:blank".to_string(),
+                                                Some("Browser".to_string()),
+                                                cx,
+                                            ) {
+                                                shell.set_last_error(
+                                                    "cockpit.sidebar",
+                                                    err.to_string(),
+                                                );
+                                            }
+                                            cx.notify();
+                                        }
+                                        SidebarContextMenuAction::OpenUiSurface(surface) => {
+                                            if let Err(err) = shell.open_ui_webview_session(
+                                                OwOUiWebViewTarget {
+                                                    surface: *surface,
+                                                    path: None,
+                                                },
+                                                Some(&mut *window),
+                                                cx,
+                                            ) {
+                                                shell.set_last_error(
+                                                    "cockpit.sidebar",
+                                                    err.to_string(),
+                                                );
+                                            }
+                                            shell.focus_center_terminal(window, cx);
+                                            cx.notify();
+                                        }
+                                        SidebarContextMenuAction::LaunchSuite(slug) => {
+                                            if let Err(err) = shell.open_suite_inner(
+                                                slug,
+                                                None,
+                                                None,
+                                                Some(window),
+                                                cx,
+                                            ) {
+                                                shell.set_last_error(
+                                                    "cockpit.sidebar",
+                                                    err.to_string(),
+                                                );
+                                                cx.notify();
+                                            }
                                         }
                                     }
                                 }),

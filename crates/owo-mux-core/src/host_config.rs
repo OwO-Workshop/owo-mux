@@ -413,7 +413,7 @@ pub fn default_owo_shared_config_path() -> Option<PathBuf> {
 }
 
 /// Validates that `path` is non-empty, free of ASCII control bytes (even in non-UTF-8 paths), and free of `..` traversal components.
-fn validate_config_path_safety(path: &Path) -> Result<(), HostConfigError> {
+pub(crate) fn validate_config_path_safety(path: &Path) -> Result<(), HostConfigError> {
     if path.as_os_str().is_empty()
         || path
             .as_os_str()
@@ -433,7 +433,7 @@ fn validate_config_path_safety(path: &Path) -> Result<(), HostConfigError> {
 }
 
 /// Opens `path` as a non-symlink regular file (`O_NOFOLLOW | O_NONBLOCK` on macOS, `(dev, ino)`-checked on Unix) and reads at most `max_bytes` UTF-8 bytes.
-fn read_regular_config_file_bounded(
+pub(crate) fn read_regular_config_file_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Option<String>, HostConfigError> {
@@ -524,14 +524,14 @@ fn read_regular_config_file_bounded(
 
 /// Active multi-line TOML string delimiter state tracked so embedded lines never spoof `[theme]` headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MultilineQuote {
+pub(crate) enum MultilineQuote {
     None,
     Double,
     Single,
 }
 
 /// Advances multi-line `"""` / `'''` quote state across `line`, returning whether the line ends inside a multi-line string.
-fn advance_multiline_quote_state(line: &str, mut state: MultilineQuote) -> MultilineQuote {
+pub(crate) fn advance_multiline_quote_state(line: &str, mut state: MultilineQuote) -> MultilineQuote {
     let bytes = line.as_bytes();
     let mut idx = 0;
     while idx < bytes.len() {
@@ -997,13 +997,25 @@ pub fn load_shared_logging_config_from_config_dir(
 }
 
 /// Canonical `[defaults]` agent and model configuration shared from `~/.config/owo/owo.toml`
-/// (`policies/ui-design-governance.md` §5, `#679`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// (`policies/ui-design-governance.md` §5, `#679`, `#698`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwoSharedDefaultsConfig {
     /// Canonical default coding agent profile or command (`defaults.default_coding_agent`).
     pub default_coding_agent: Option<String>,
     /// Canonical default model identifier (`defaults.default_model`).
     pub default_model: Option<String>,
+    /// Lazily start coupled Agent Terminals on first focus or prompt (default `true`, `#698`).
+    pub lazy_start_coupled_driver: bool,
+}
+
+impl Default for OwoSharedDefaultsConfig {
+    fn default() -> Self {
+        Self {
+            default_coding_agent: None,
+            default_model: None,
+            lazy_start_coupled_driver: true,
+        }
+    }
 }
 
 /// Extracts and validates `[defaults]` (`default_coding_agent`, `default_model`) from `owo.toml`.
@@ -1096,6 +1108,10 @@ pub fn parse_shared_defaults_config_toml(
                         });
                     }
                     config.default_model = Some(trimmed.to_string());
+                }
+                (Section::Defaults, ["lazy_start_coupled_driver"])
+                | (Section::Root, ["defaults", "lazy_start_coupled_driver"]) => {
+                    config.lazy_start_coupled_driver = parse_toml_bool(value, line_num)?;
                 }
                 _ => {}
             }
@@ -1971,7 +1987,7 @@ fn is_local_table_header(header: &str) -> bool {
 }
 
 /// Splits a trimmed TOML `key = value` line on its first `=`, returning `HostConfigError::Parse` if `=` is absent.
-fn parse_key_value(line: &str, line_num: usize) -> Result<(&str, &str), HostConfigError> {
+pub(crate) fn parse_key_value(line: &str, line_num: usize) -> Result<(&str, &str), HostConfigError> {
     let (raw_key, raw_value) = line.split_once('=').ok_or_else(|| HostConfigError::Parse {
         line: line_num,
         message: format!("expected 'key = value', got {line:?}"),
@@ -2429,7 +2445,7 @@ fn parse_toml_uint<T: FromStr>(raw: &str, line: usize) -> Result<T, HostConfigEr
 }
 
 /// Parses a single-line TOML string array `["a", "b"]` into a `Vec<String>`.
-fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, HostConfigError> {
+pub(crate) fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, HostConfigError> {
     let Some(inner) = raw
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))

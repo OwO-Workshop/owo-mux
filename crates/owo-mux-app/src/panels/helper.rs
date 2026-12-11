@@ -328,7 +328,12 @@ pub(crate) fn render_helper_context_panel(
             .iter()
             .rev()
             .find(|session| session.is_helper && session.pty_exited);
-        let status_copy = format_helper_empty_state_copy(exited_helper);
+        let status_copy = if is_coupled {
+            "Coupled Agent Terminal starts on demand. Focus or click Launch Driver to start."
+                .to_string()
+        } else {
+            format_helper_empty_state_copy(exited_helper)
+        };
         super::render_empty_state_panel(
             super::EmptyStatePanelSpec {
                 id: "right-drawer-helper-empty",
