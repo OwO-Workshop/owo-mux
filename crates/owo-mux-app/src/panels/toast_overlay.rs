@@ -11,8 +11,6 @@ use crate::panels::simple_tooltip_builder;
 
 /// Logical width in pixels of each bottom-right toast card (`340 px` fits headlines and `"Configure"` cleanly without crowding the terminal).
 pub const TOAST_CARD_WIDTH_PX: f32 = 340.0;
-/// Width in logical pixels of the left-edge severity accent stripe on each toast card.
-const TOAST_ACCENT_STRIPE_PX: f32 = 3.0;
 /// Diameter in logical pixels of the severity dot beside each toast card's heading.
 const TOAST_DOT_SIZE_PX: f32 = 7.0;
 /// Width and height in logical pixels of the top-right `×` dismiss button on each toast card.
@@ -93,6 +91,11 @@ pub(crate) fn resolve_toast_stack_bottom_px(bottom_inset_px: f32) -> f32 {
         0.0
     };
     TOAST_EDGE_MARGIN_PX + safe_bottom_inset
+}
+
+/// Computes the resting full-perimeter role-tinted 1 px border color for a rounded toast card (`RULE-024`).
+pub(crate) fn resolve_toast_card_border_color(accent: u32, colors: ThemeColors) -> u32 {
+    crate::theme::blend_rgb(colors.border_subtle, accent, 0.55)
 }
 
 /// Renders the bottom-right toast stack over the cockpit (elevated by `bottom_inset_px` above any visible bottom bar), returning `None` when empty so zero pointer events are intercepted.
@@ -253,6 +256,7 @@ pub(crate) fn render_toast_overlay(
                 )
             });
 
+        let border_color = resolve_toast_card_border_color(accent, colors);
         let card = div()
             .id(SharedString::from(format!(
                 "toast-card-{}",
@@ -264,7 +268,7 @@ pub(crate) fn render_toast_overlay(
             .cursor_pointer()
             .bg(rgb(colors.bg_surface))
             .border_1()
-            .border_color(rgb(colors.border_subtle))
+            .border_color(rgb(border_color))
             .shadow_lg()
             .hover(|style| {
                 style
@@ -280,12 +284,6 @@ pub(crate) fn render_toast_overlay(
                     shell.handle_toast_body_click(toast_id, window, cx);
                 }),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w(px(TOAST_ACCENT_STRIPE_PX))
-                    .bg(rgb(accent)),
-            )
             .child(card_body);
 
         stack = stack.child(card);
@@ -296,12 +294,36 @@ pub(crate) fn render_toast_overlay(
 
 #[cfg(test)]
 mod tests {
-    use owo_mux_core::{RepoSlug, TicketId, TicketRecord};
+    use owo_mux_core::{RepoSlug, ThemeColors, ThemePreset, TicketId, TicketRecord};
 
     use super::{
         TOAST_CARD_WIDTH_PX, detect_completed_tickets, error_should_offer_configure_hosts,
-        resolve_toast_stack_bottom_px,
+        resolve_toast_card_border_color, resolve_toast_stack_bottom_px,
     };
+
+    #[test]
+    fn toast_card_uses_role_tinted_border_without_rectangular_left_stripe() {
+        let colors = ThemeColors::from_preset(ThemePreset::OwoBrass);
+        let warn_border = resolve_toast_card_border_color(colors.context_warn, colors);
+        let error_border = resolve_toast_card_border_color(colors.status_error, colors);
+        assert_ne!(warn_border, colors.border_subtle);
+        assert_ne!(error_border, colors.border_subtle);
+        assert_ne!(warn_border, error_border);
+
+        let source = include_str!("toast_overlay.rs");
+        let prod = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        assert!(
+            !prod.contains("TOAST_ACCENT_STRIPE_PX"),
+            "toast cards must not render a rectangular left accent stripe that clips rounded_lg() corners"
+        );
+        assert!(
+            prod.contains("resolve_toast_card_border_color"),
+            "toast cards must use a full-perimeter role-tinted 1px border"
+        );
+    }
 
     #[test]
     fn toast_stack_bottom_offset_clears_row3_footer_band() {

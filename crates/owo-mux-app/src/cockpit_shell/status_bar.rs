@@ -731,6 +731,173 @@ pub(super) fn poll_local_claude_hook_telemetry_from_home<S: SessionBackend, T: T
     changed
 }
 
+/// Inputs for projecting a context-aware Row 3 Col 2 `StatusBarView` on non-terminal surfaces.
+pub(super) struct NonTerminalStatusBarInput<'a> {
+    /// Active Center Stage view variant.
+    pub(super) center_view: &'a owo_mux_core::CenterStageView,
+    /// Optional live navigated URL reported by the active embedded browser.
+    pub(super) active_browser_url: Option<&'a str>,
+    /// Number of configured workspace folders in the sidebar.
+    pub(super) workspace_count: usize,
+    /// Number of open sessions in the cockpit.
+    pub(super) session_count: usize,
+    /// Active theme preset display label (for example `"OwO Brass"`).
+    pub(super) theme_label: &'a str,
+    /// Optional display label of the active Host.
+    pub(super) active_host_label: Option<&'a str>,
+    /// Optional full `owner/repo` slug tracked by Tickets/Kanban.
+    pub(super) tickets_repo: Option<&'a str>,
+    /// Whether Tickets/Kanban currently has a config or sync error.
+    pub(super) tickets_has_error: bool,
+    /// Display label of the active Ambient preset.
+    pub(super) ambient_preset_label: &'a str,
+}
+
+/// Projects a context-aware Row 3 Col 2 `StatusBarView` when a non-terminal Center Stage surface
+/// (Manage, Kanban, System Monitor, Ambient, `owo-ui://` Browser, or local HTML Artifact) is active (`RULE-024`).
+///
+/// Returns `None` for `CenterStageView::Terminal` so normal terminal telemetry projection runs.
+pub(super) fn project_non_terminal_status_bar(
+    input: &NonTerminalStatusBarInput<'_>,
+) -> Option<owo_mux_core::StatusBarView> {
+    let NonTerminalStatusBarInput {
+        center_view,
+        active_browser_url,
+        workspace_count,
+        session_count,
+        theme_label,
+        active_host_label,
+        tickets_repo,
+        tickets_has_error,
+        ambient_preset_label,
+    } = *input;
+    let (route, health_label, tooltip, tone) = match center_view {
+        owo_mux_core::CenterStageView::Terminal => return None,
+        owo_mux_core::CenterStageView::BuiltInWebViewSession { surface, .. } => match surface {
+            owo_mux_core::MuxBuiltInSurface::SessionTracker => {
+                let route = if workspace_count > 0 {
+                    let noun = if workspace_count == 1 {
+                        "workspace"
+                    } else {
+                        "workspaces"
+                    };
+                    format!("owo-mux://manage \u{00b7} {workspace_count} {noun}")
+                } else if session_count > 0 {
+                    let noun = if session_count == 1 {
+                        "session"
+                    } else {
+                        "sessions"
+                    };
+                    format!("owo-mux://manage \u{00b7} {session_count} {noun}")
+                } else {
+                    "owo-mux://manage".to_string()
+                };
+                (
+                    route,
+                    "config synced \u{00b7} built-in".to_string(),
+                    "Manage workspaces & sessions · built-in surface".to_string(),
+                    owo_mux_core::StatusBarTone::Green,
+                )
+            }
+            owo_mux_core::MuxBuiltInSurface::Kanban => {
+                let route = match tickets_repo.map(str::trim).filter(|r| !r.is_empty()) {
+                    Some(repo) => format!("owo-mux://kanban \u{00b7} {repo}"),
+                    None => "owo-mux://kanban".to_string(),
+                };
+                let (health, tone) = if tickets_has_error {
+                    (
+                        "sync error \u{00b7} built-in".to_string(),
+                        owo_mux_core::StatusBarTone::Red,
+                    )
+                } else {
+                    (
+                        "live \u{00b7} built-in".to_string(),
+                        owo_mux_core::StatusBarTone::Green,
+                    )
+                };
+                (
+                    route,
+                    health,
+                    "Kanban board · built-in surface".to_string(),
+                    tone,
+                )
+            }
+            owo_mux_core::MuxBuiltInSurface::SystemMonitor => {
+                let health = match active_host_label.map(str::trim).filter(|h| !h.is_empty()) {
+                    Some(host) => format!("live \u{00b7} {host}"),
+                    None => "live \u{00b7} built-in".to_string(),
+                };
+                (
+                    "owo-mux://system-monitor".to_string(),
+                    health,
+                    "System Monitor · built-in surface".to_string(),
+                    owo_mux_core::StatusBarTone::Green,
+                )
+            }
+            owo_mux_core::MuxBuiltInSurface::Ambient => (
+                "owo-mux://ambient".to_string(),
+                format!("{ambient_preset_label} \u{00b7} built-in"),
+                "Ambient settings · built-in surface".to_string(),
+                owo_mux_core::StatusBarTone::Green,
+            ),
+        },
+        owo_mux_core::CenterStageView::WebViewSession { target, .. } => {
+            let raw_route = active_browser_url
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| target.uri());
+            let route = raw_route
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect::<String>()
+                .trim()
+                .trim_end_matches('/')
+                .to_string();
+            let is_web_origin = route.starts_with("http://") || route.starts_with("https://");
+            let health = if is_web_origin {
+                "browser.* ready \u{00b7} Embedded".to_string()
+            } else {
+                format!("{theme_label} \u{00b7} Embedded")
+            };
+            let tooltip = format!("{} · {}", target.title(), health);
+            (route, health, tooltip, owo_mux_core::StatusBarTone::Green)
+        }
+        owo_mux_core::CenterStageView::Artifact { path, title } => {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| title.trim());
+            let route = if name.is_empty() {
+                "owo-artifact://local".to_string()
+            } else {
+                format!("owo-artifact://{name}")
+            };
+            (
+                route,
+                "local artifact \u{00b7} read-only".to_string(),
+                format!("Local HTML artifact · {}", path.display()),
+                owo_mux_core::StatusBarTone::Dim,
+            )
+        }
+    };
+
+    Some(owo_mux_core::StatusBarView {
+        segments: Vec::new(),
+        folder_name: Some(route),
+        audit_pill: None,
+        system_pill: Some(owo_mux_core::StatusBarSystemPill {
+            host_label: None,
+            label: health_label,
+            metrics: Vec::new(),
+            tooltip,
+            tone,
+        }),
+    })
+}
+
 impl CockpitShell {
     /// Polls per-session structured Claude Code hook/statusLine files (`session-<id>.json`) at most
     /// once every 250 ms (mtime-gated) and applies newly written Layer-1 state, `active_subagents`,
@@ -2355,15 +2522,36 @@ impl CockpitShell {
             return None;
         }
         let controller = self.runtime.controller();
-        let active_session = controller
-            .active_session_id()
-            .and_then(|id| controller.session(id));
         let active_host_id = self.active_status_bar_host_id();
         let active_host_label = controller
             .hosts()
             .iter()
             .find(|host| host.id == active_host_id)
             .map(|host| host.label.as_str());
+        let tickets_repo = self
+            .tickets
+            .current_repo
+            .as_ref()
+            .map(owo_mux_core::RepoSlug::full_name);
+        if let Some(non_terminal_view) = project_non_terminal_status_bar(
+            &NonTerminalStatusBarInput {
+                center_view: self.center_webview.active_view(),
+                active_browser_url: self.center_webview.active_browser_url(),
+                workspace_count: controller.folders().len(),
+                session_count: controller.sessions().len(),
+                theme_label: self.theme_preset.label(),
+                active_host_label,
+                tickets_repo: tickets_repo.as_deref(),
+                tickets_has_error: self.tickets.config_error.is_some()
+                    || self.tickets.status_error.is_some(),
+                ambient_preset_label: self.ambient_sliver.preset().label(),
+            },
+        ) {
+            return Some(non_terminal_view);
+        }
+        let active_session = controller
+            .active_session_id()
+            .and_then(|id| controller.session(id));
         let agent_kind = active_session
             .map(|session| session.detected_agent)
             .unwrap_or(DetectedAgentKind::Shell);
@@ -2738,5 +2926,158 @@ impl CockpitShell {
         .detach();
         cx.notify();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use owo_mux_core::{
+        CenterStageView, MuxBuiltInSurface, OwOUiSurface, OwOUiWebViewTarget, SessionId,
+        StatusBarTone,
+    };
+
+    use super::{NonTerminalStatusBarInput, project_non_terminal_status_bar};
+
+    #[test]
+    fn non_terminal_status_bar_returns_none_for_terminal_and_projects_manage_settings_kanban_and_artifact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            project_non_terminal_status_bar(&NonTerminalStatusBarInput {
+                center_view: &CenterStageView::Terminal,
+                active_browser_url: None,
+                workspace_count: 3,
+                session_count: 5,
+                theme_label: "OwO Brass",
+                active_host_label: Some("Local"),
+                tickets_repo: Some("OwO-Workshop/owo-mux"),
+                tickets_has_error: false,
+                ambient_preset_label: "Warm Wave",
+            }),
+            None
+        );
+
+        let manage = project_non_terminal_status_bar(&NonTerminalStatusBarInput {
+            center_view: &CenterStageView::BuiltInWebViewSession {
+                session_id: SessionId::new(1),
+                surface: MuxBuiltInSurface::SessionTracker,
+            },
+            active_browser_url: None,
+            workspace_count: 3,
+            session_count: 5,
+            theme_label: "OwO Brass",
+            active_host_label: Some("Local"),
+            tickets_repo: None,
+            tickets_has_error: false,
+            ambient_preset_label: "Warm Wave",
+        })
+        .ok_or("expected manage status bar view")?;
+        assert_eq!(
+            manage.folder_name.as_deref(),
+            Some("owo-mux://manage · 3 workspaces")
+        );
+        assert!(manage.segments.is_empty());
+        let manage_health = manage.system_pill.ok_or("expected manage health pill")?;
+        assert!(manage_health.metrics.is_empty());
+        assert_eq!(manage_health.label, "config synced · built-in");
+        assert_eq!(manage_health.tone, StatusBarTone::Green);
+
+        let settings = project_non_terminal_status_bar(&NonTerminalStatusBarInput {
+            center_view: &CenterStageView::WebViewSession {
+                session_id: SessionId::new(2),
+                target: OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?,
+            },
+            active_browser_url: None,
+            workspace_count: 0,
+            session_count: 4,
+            theme_label: "OwO Brass",
+            active_host_label: Some("Local"),
+            tickets_repo: None,
+            tickets_has_error: false,
+            ambient_preset_label: "Warm Wave",
+        })
+        .ok_or("expected settings status bar view")?;
+        assert_eq!(settings.folder_name.as_deref(), Some("owo-ui://mux"));
+        let settings_health = settings
+            .system_pill
+            .ok_or("expected settings health pill")?;
+        assert!(settings_health.metrics.is_empty());
+        assert_eq!(settings_health.label, "OwO Brass · Embedded");
+
+        let dev_browser = project_non_terminal_status_bar(&NonTerminalStatusBarInput {
+            center_view: &CenterStageView::WebViewSession {
+                session_id: SessionId::new(3),
+                target: OwOUiWebViewTarget::new(OwOUiSurface::Engine, None)?,
+            },
+            active_browser_url: Some("http://localhost:4173/"),
+            workspace_count: 0,
+            session_count: 4,
+            theme_label: "OwO Brass",
+            active_host_label: Some("Local"),
+            tickets_repo: None,
+            tickets_has_error: false,
+            ambient_preset_label: "Warm Wave",
+        })
+        .ok_or("expected web browser status bar view")?;
+        assert_eq!(
+            dev_browser.folder_name.as_deref(),
+            Some("http://localhost:4173")
+        );
+        let browser_health = dev_browser
+            .system_pill
+            .ok_or("expected browser health pill")?;
+        assert_eq!(browser_health.label, "browser.* ready · Embedded");
+
+        let kanban_err = project_non_terminal_status_bar(&NonTerminalStatusBarInput {
+            center_view: &CenterStageView::BuiltInWebViewSession {
+                session_id: SessionId::new(4),
+                surface: MuxBuiltInSurface::Kanban,
+            },
+            active_browser_url: None,
+            workspace_count: 0,
+            session_count: 4,
+            theme_label: "OwO Brass",
+            active_host_label: Some("Local"),
+            tickets_repo: Some("OwO-Workshop/owo-mux"),
+            tickets_has_error: true,
+            ambient_preset_label: "Warm Wave",
+        })
+        .ok_or("expected kanban status bar view")?;
+        assert_eq!(
+            kanban_err.folder_name.as_deref(),
+            Some("owo-mux://kanban · OwO-Workshop/owo-mux")
+        );
+        let kanban_health = kanban_err
+            .system_pill
+            .ok_or("expected kanban health pill")?;
+        assert_eq!(kanban_health.label, "sync error · built-in");
+        assert_eq!(kanban_health.tone, StatusBarTone::Red);
+
+        let artifact = project_non_terminal_status_bar(&NonTerminalStatusBarInput {
+            center_view: &CenterStageView::Artifact {
+                path: PathBuf::from("/tmp/report.html"),
+                title: "Report".into(),
+            },
+            active_browser_url: None,
+            workspace_count: 0,
+            session_count: 4,
+            theme_label: "OwO Brass",
+            active_host_label: Some("Local"),
+            tickets_repo: None,
+            tickets_has_error: false,
+            ambient_preset_label: "Warm Wave",
+        })
+        .ok_or("expected artifact status bar view")?;
+        assert_eq!(
+            artifact.folder_name.as_deref(),
+            Some("owo-artifact://report.html")
+        );
+        let artifact_health = artifact
+            .system_pill
+            .ok_or("expected artifact health pill")?;
+        assert_eq!(artifact_health.label, "local artifact · read-only");
+        assert_eq!(artifact_health.tone, StatusBarTone::Dim);
+        Ok(())
     }
 }
