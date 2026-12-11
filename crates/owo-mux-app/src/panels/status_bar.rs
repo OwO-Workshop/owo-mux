@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
 use owo_mux_core::{
     AuditUrgency, EcosystemStatusBadge, StatusBarSegment, StatusBarTone, StatusBarView,
@@ -20,8 +22,127 @@ const STATUS_BAR_PILL_HEIGHT_PX: f32 = 16.0;
 const STATUS_BAR_HOST_LABEL_MAX_WIDTH_PX: f32 = 112.0;
 /// Diameter in logical pixels of the live ecosystem status dot inside the bottom status bar pill.
 const ECOSYSTEM_STATUS_DOT_PX: f32 = 6.0;
-/// Maximum logical width in pixels for the center active folder basename so long directory names truncate cleanly without squeezing `<system>`.
-const STATUS_BAR_FOLDER_LABEL_MAX_WIDTH_PX: f32 = 180.0;
+/// Maximum logical width in pixels for the left-aligned `◆ <shortened-cwd> · <branch>` context strip so long paths truncate cleanly without squeezing telemetry.
+const STATUS_BAR_FOLDER_LABEL_MAX_WIDTH_PX: f32 = 280.0;
+/// Maximum parent-directory walk depth when resolving local `.git/HEAD` for the Row 3 Col 2 branch suffix.
+const GIT_HEAD_MAX_ANCESTOR_DEPTH: usize = 8;
+
+/// Strips ASCII control characters and surrounding whitespace from a status-bar label fragment.
+fn sanitize_status_bar_fragment(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Formats an active Session's working directory for Row 3 Col 2 with `~` home compression,
+/// deep-path middle elision, and an optional `· <branch>` suffix (`RULE-024`).
+pub(crate) fn format_status_bar_context_path(
+    working_directory: Option<&str>,
+    home_dir: Option<&str>,
+    git_branch: Option<&str>,
+    show_folder: bool,
+) -> Option<String> {
+    if !show_folder {
+        return None;
+    }
+    let cleaned = sanitize_status_bar_fragment(working_directory?);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let normalized = {
+        let stripped = cleaned.trim_end_matches('/');
+        if stripped.is_empty() { "/" } else { stripped }
+    };
+    let compressed = match home_dir
+        .map(sanitize_status_bar_fragment)
+        .map(|h| h.trim_end_matches('/').to_string())
+        .filter(|h| !h.is_empty())
+    {
+        Some(home) if normalized == home => "~".to_string(),
+        Some(home)
+            if normalized.starts_with(&home)
+                && normalized.as_bytes().get(home.len()) == Some(&b'/') =>
+        {
+            format!("~{}", &normalized[home.len()..])
+        }
+        _ => normalized.to_string(),
+    };
+    let shortened = if let Some(rest) = compressed.strip_prefix("~/") {
+        let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() > 3 {
+            format!(
+                "~/\u{2026}/{}/{}",
+                parts[parts.len() - 2],
+                parts[parts.len() - 1]
+            )
+        } else {
+            compressed
+        }
+    } else if let Some(rest) = compressed.strip_prefix('/') {
+        let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() > 3 {
+            format!(
+                "/\u{2026}/{}/{}",
+                parts[parts.len() - 2],
+                parts[parts.len() - 1]
+            )
+        } else {
+            compressed
+        }
+    } else {
+        compressed
+    };
+    let branch = git_branch
+        .map(sanitize_status_bar_fragment)
+        .filter(|b| !b.is_empty());
+    Some(match branch {
+        Some(branch) => format!("{shortened} \u{00b7} {branch}"),
+        None => shortened,
+    })
+}
+
+/// Extracts the active branch name from `.git/HEAD` contents (`ref: refs/heads/<branch>`).
+pub(crate) fn parse_git_head_branch(head_contents: &str) -> Option<String> {
+    let first_line = head_contents.lines().next()?.trim();
+    let raw_branch = first_line.strip_prefix("ref: refs/heads/")?;
+    let branch = sanitize_status_bar_fragment(raw_branch);
+    (!branch.is_empty()).then_some(branch)
+}
+
+/// Reads the checked-out local git branch for `working_directory` directly from `.git/HEAD`
+/// (handling both regular repos and worktree `gitdir:` pointers without spawning subprocesses).
+pub(crate) fn read_local_git_branch(working_directory: &str) -> Option<String> {
+    let mut current = Path::new(working_directory);
+    for _ in 0..=GIT_HEAD_MAX_ANCESTOR_DEPTH {
+        let dot_git = current.join(".git");
+        if dot_git.is_dir() {
+            let head = std::fs::read_to_string(dot_git.join("HEAD")).ok()?;
+            return parse_git_head_branch(&head);
+        }
+        if dot_git.is_file() {
+            let pointer = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir_raw = pointer
+                .lines()
+                .next()
+                .and_then(|line| line.trim().strip_prefix("gitdir:"))
+                .map(str::trim)?;
+            let gitdir = {
+                let candidate = Path::new(gitdir_raw);
+                if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else {
+                    current.join(candidate)
+                }
+            };
+            let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+            return parse_git_head_branch(&head);
+        }
+        current = current.parent()?;
+    }
+    None
+}
 
 /// Returns the crisp `DEBUG` status-bar indicator label only when `debug_mode` is active (zero elements when off).
 pub(crate) const fn status_bar_debug_badge_label(debug_mode: bool) -> Option<&'static str> {
@@ -66,40 +187,32 @@ pub(crate) fn resolve_audit_pill_breathing_colors(
 /// Ordered child slots inside the left group (`status-bar-left-group`) of `#bottom-status-bar`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatusBarLeftChild {
+    /// Optional left-aligned `◆ <shortened-cwd>[ · <branch>]` context strip (`status-bar-folder-name`).
+    FolderName,
     /// Optional breathing Daily Audit button (`status-bar-daily-audit-button`).
     AuditPill,
     /// Telemetry and plan-quota segments strip (`status-bar-segments`).
     Segments,
 }
 
-/// Child slot inside the optional center group (`status-bar-center-group`) of `#bottom-status-bar`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StatusBarCenterChild {
-    /// Active Session folder basename (`status-bar-folder-name`).
-    FolderName,
-}
-
-/// Pure layout slot assignment for `#bottom-status-bar` left and center groups (`RULE-024`).
+/// Pure layout slot assignment for `#bottom-status-bar` left group (`RULE-024`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StatusBarLayoutSlots {
-    /// Ordered children of `status-bar-left-group` (`AuditPill` precedes `Segments` when present).
+    /// Ordered children of `status-bar-left-group` (`FolderName`, then optional `AuditPill`, then `Segments`).
     pub(crate) left: Vec<StatusBarLeftChild>,
-    /// Optional child of `status-bar-center-group` (present only when `folder_name` is `Some`).
-    pub(crate) center: Option<StatusBarCenterChild>,
 }
 
-/// Resolves the child slot layout for `#bottom-status-bar` left and center groups.
+/// Resolves the child slot layout for `#bottom-status-bar` left group (no floating center slot).
 pub(crate) fn status_bar_layout_slots(view: &StatusBarView) -> StatusBarLayoutSlots {
-    let mut left = Vec::with_capacity(2);
+    let mut left = Vec::with_capacity(3);
+    if view.folder_name.is_some() {
+        left.push(StatusBarLeftChild::FolderName);
+    }
     if view.audit_pill.is_some() {
         left.push(StatusBarLeftChild::AuditPill);
     }
     left.push(StatusBarLeftChild::Segments);
-    let center = view
-        .folder_name
-        .is_some()
-        .then_some(StatusBarCenterChild::FolderName);
-    StatusBarLayoutSlots { left, center }
+    StatusBarLayoutSlots { left }
 }
 
 /// Maps a semantic `StatusBarTone` to its active `ThemeColors` 24-bit RGB hex value.
@@ -226,21 +339,14 @@ pub(crate) fn render_status_bar(
             .overflow_hidden()
             .whitespace_nowrap()
             .h(px(STATUS_BAR_PILL_HEIGHT_PX))
-            .px_1p5()
+            .px_1()
             .rounded_sm()
             .cursor_pointer()
             .flex()
             .flex_row()
             .items_center()
             .gap_1()
-            .border_1()
-            .border_color(rgb(colors.border_subtle))
-            .bg(rgb(colors.bg_surface))
-            .hover(|style| {
-                style
-                    .bg(rgb(colors.bg_surface_hover))
-                    .border_color(rgb(colors.border_accent))
-            })
+            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
             .tooltip(simple_tooltip_builder(tooltip, colors))
             .on_mouse_down(
                 MouseButton::Left,
@@ -274,8 +380,7 @@ pub(crate) fn render_status_bar(
                             .max_w(px(STATUS_BAR_HOST_LABEL_MAX_WIDTH_PX))
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(colors.text_secondary))
+                            .text_color(rgb(colors.text_muted))
                             .child(host_label.to_string()),
                     )
                     .child(
@@ -415,14 +520,32 @@ pub(crate) fn render_status_bar(
             .max_w(px(STATUS_BAR_FOLDER_LABEL_MAX_WIDTH_PX))
             .overflow_hidden()
             .whitespace_nowrap()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(colors.text_secondary))
-            .child(folder.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(rgb(colors.text_muted))
+                    .child("\u{25c6}"),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(rgb(colors.text_secondary))
+                    .child(folder.clone()),
+            )
     });
 
     let slots = status_bar_layout_slots(view);
+    let mut folder_label = folder_label;
     let mut left_strip = Some(left_strip);
     let mut audit_pill = audit_pill;
+    let has_folder = view.folder_name.is_some();
+    let has_segments = !view.segments.is_empty();
     let mut left_group = div()
         .id("status-bar-left-group")
         .min_w_0()
@@ -433,32 +556,31 @@ pub(crate) fn render_status_bar(
         .gap_1p5();
     for slot in &slots.left {
         match slot {
+            StatusBarLeftChild::FolderName => {
+                if let Some(folder) = folder_label.take() {
+                    left_group = left_group.child(folder);
+                }
+            }
             StatusBarLeftChild::AuditPill => {
                 if let Some(pill) = audit_pill.take() {
                     left_group = left_group.child(pill);
                 }
             }
             StatusBarLeftChild::Segments => {
+                if has_folder && has_segments {
+                    left_group = left_group.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(colors.text_muted))
+                            .child("\u{00b7}"),
+                    );
+                }
                 if let Some(strip) = left_strip.take() {
                     left_group = left_group.child(strip);
                 }
             }
         }
     }
-
-    let center_group = slots.center.and_then(|slot| match slot {
-        StatusBarCenterChild::FolderName => folder_label.map(|folder| {
-            div()
-                .id("status-bar-center-group")
-                .min_w_0()
-                .overflow_hidden()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .child(folder)
-        }),
-    });
 
     let ecosystem_pill = project_ecosystem_status_bar_pill(ecosystem_badges).map(|pill| {
         let dot_color = parse_hex_rgb_color(pill.dot_color_hex).unwrap_or(colors.text_muted);
@@ -558,7 +680,6 @@ pub(crate) fn render_status_bar(
         .justify_between()
         .gap_2()
         .child(left_group)
-        .when_some(center_group, |el, center| el.child(center))
         .child(right_group)
 }
 
@@ -572,13 +693,13 @@ mod tests {
     };
 
     use super::{
-        STATUS_BAR_HEIGHT_PX, StatusBarCenterChild, StatusBarLeftChild,
-        resolve_audit_pill_breathing_colors, status_bar_debug_badge_label, status_bar_layout_slots,
-        status_bar_tone_color,
+        STATUS_BAR_HEIGHT_PX, StatusBarLeftChild, format_status_bar_context_path,
+        parse_git_head_branch, read_local_git_branch, resolve_audit_pill_breathing_colors,
+        status_bar_debug_badge_label, status_bar_layout_slots, status_bar_tone_color,
     };
 
     #[test]
-    fn status_bar_layout_places_audit_pill_left_of_segments_and_center_only_for_folder() {
+    fn status_bar_layout_left_aligns_folder_context_before_audit_and_segments() {
         let sample_audit_pill = StatusBarAuditPill {
             urgency: AuditUrgency::DueSoon,
             days_overdue: Some(1),
@@ -591,16 +712,19 @@ mod tests {
 
         let with_audit_and_folder = StatusBarView {
             segments: Vec::new(),
-            folder_name: Some("owo-mux".into()),
+            folder_name: Some("~/owo-mux · main".into()),
             audit_pill: Some(sample_audit_pill.clone()),
             system_pill: None,
         };
         let slots = status_bar_layout_slots(&with_audit_and_folder);
         assert_eq!(
             slots.left,
-            vec![StatusBarLeftChild::AuditPill, StatusBarLeftChild::Segments]
+            vec![
+                StatusBarLeftChild::FolderName,
+                StatusBarLeftChild::AuditPill,
+                StatusBarLeftChild::Segments,
+            ]
         );
-        assert_eq!(slots.center, Some(StatusBarCenterChild::FolderName));
 
         let with_audit_only = StatusBarView {
             segments: Vec::new(),
@@ -613,17 +737,18 @@ mod tests {
             slots.left,
             vec![StatusBarLeftChild::AuditPill, StatusBarLeftChild::Segments]
         );
-        assert_eq!(slots.center, None);
 
         let with_folder_only = StatusBarView {
             segments: Vec::new(),
-            folder_name: Some("owo-mux".into()),
+            folder_name: Some("~/owo-mux".into()),
             audit_pill: None,
             system_pill: None,
         };
         let slots = status_bar_layout_slots(&with_folder_only);
-        assert_eq!(slots.left, vec![StatusBarLeftChild::Segments]);
-        assert_eq!(slots.center, Some(StatusBarCenterChild::FolderName));
+        assert_eq!(
+            slots.left,
+            vec![StatusBarLeftChild::FolderName, StatusBarLeftChild::Segments]
+        );
 
         let neither = StatusBarView {
             segments: Vec::new(),
@@ -633,7 +758,129 @@ mod tests {
         };
         let slots = status_bar_layout_slots(&neither);
         assert_eq!(slots.left, vec![StatusBarLeftChild::Segments]);
-        assert_eq!(slots.center, None);
+    }
+
+    #[test]
+    fn format_status_bar_context_path_compresses_home_elides_deep_paths_and_appends_branch() {
+        assert_eq!(
+            format_status_bar_context_path(
+                Some("/Users/alice"),
+                Some("/Users/alice"),
+                None,
+                true,
+            )
+            .as_deref(),
+            Some("~")
+        );
+        assert_eq!(
+            format_status_bar_context_path(
+                Some("/Users/alice/dev/owo-mux/"),
+                Some("/Users/alice"),
+                Some("main"),
+                true,
+            )
+            .as_deref(),
+            Some("~/dev/owo-mux · main")
+        );
+        assert_eq!(
+            format_status_bar_context_path(
+                Some("/Users/alice/Documents/Tabletop/Office/OwO/owo-mux"),
+                Some("/Users/alice"),
+                Some("cde/706-row3"),
+                true,
+            )
+            .as_deref(),
+            Some("~/…/OwO/owo-mux · cde/706-row3")
+        );
+        assert_eq!(
+            format_status_bar_context_path(
+                Some("/Volumes/Tabletop/.tmp/h"),
+                Some("/Users/alice"),
+                None,
+                true,
+            )
+            .as_deref(),
+            Some("/…/.tmp/h")
+        );
+        assert_eq!(
+            format_status_bar_context_path(Some("/tmp/h"), Some("/Users/alice"), None, true)
+                .as_deref(),
+            Some("/tmp/h")
+        );
+        assert_eq!(
+            format_status_bar_context_path(Some("/"), Some("/Users/alice"), None, true).as_deref(),
+            Some("/")
+        );
+        assert_eq!(
+            format_status_bar_context_path(
+                Some("/Users/alice/dev/owo-mux"),
+                Some("/Users/alice"),
+                Some("main"),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            format_status_bar_context_path(None, Some("/Users/alice"), Some("main"), true),
+            None
+        );
+    }
+
+    #[test]
+    fn git_head_parser_and_local_branch_reader_extract_checked_out_branch() {
+        assert_eq!(
+            parse_git_head_branch("ref: refs/heads/main\n").as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            parse_git_head_branch("ref: refs/heads/cde/706-row3-footers-toast-offset\n").as_deref(),
+            Some("cde/706-row3-footers-toast-offset")
+        );
+        assert_eq!(
+            parse_git_head_branch("11fe005abcdef0123456789abcdef01234567890\n"),
+            None
+        );
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        let branch = read_local_git_branch(manifest_dir);
+        assert!(
+            branch.as_deref().is_some_and(|b| !b.is_empty()),
+            "expected read_local_git_branch to resolve repo/worktree branch for {manifest_dir}"
+        );
+    }
+
+    #[test]
+    fn status_bar_system_telemetry_is_borderless_and_has_no_floating_center_slot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = include_str!("status_bar.rs");
+        let prod = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        assert!(
+            !prod.contains("status-bar-center-group"),
+            "Row 3 Col 2 must not render a floating center folder slot"
+        );
+        let pill_start = prod
+            .find("\"status-bar-system-pill\"")
+            .ok_or("status-bar-system-pill should exist")?;
+        let pill_end = prod[pill_start..]
+            .find("if pill.metrics.is_empty()")
+            .map(|offset| pill_start + offset)
+            .ok_or("pill container setup should precede metrics branch")?;
+        let pill_header = &prod[pill_start..pill_end];
+        assert!(
+            !pill_header.contains(".border_1()"),
+            "Row 3 Col 2 system telemetry strip must be borderless"
+        );
+        assert!(
+            !pill_header.contains(".bg(rgb(colors.bg_surface))"),
+            "Row 3 Col 2 system telemetry strip must not render a bordered card background"
+        );
+        assert!(
+            prod.contains("\\u{25c6}"),
+            "Row 3 Col 2 left context strip must render the ◆ diamond prefix"
+        );
+        Ok(())
     }
 
     #[test]

@@ -82,7 +82,7 @@ use owo_mux_core::{
     parse_local_pack_character_id, persisted_adoption_target_index,
     plan_worktree_dispatch_with_registry, probe_speak_store_fingerprint,
     project_mux_live_state_with_context, project_status_bar_audit_pill,
-    project_status_bar_folder_name, project_status_bar_for_agent, quota_provider_for_agent,
+    project_status_bar_for_agent, quota_provider_for_agent,
     record_dismissed_remote_pane, remove_remote_host_from_config_path_with_hook,
     resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
     resolve_and_parse_ghostty_import, resolve_cmd_hover_link, resolve_created_session_title,

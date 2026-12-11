@@ -1584,9 +1584,15 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
         resolve_toast_bottom_inset_px(true, false),
         STATUS_BAR_HEIGHT_PX
     );
-    assert_eq!(resolve_toast_bottom_inset_px(true, true), 0.0);
+    assert_eq!(
+        resolve_toast_bottom_inset_px(true, true),
+        STATUS_BAR_HEIGHT_PX
+    );
     assert_eq!(resolve_toast_bottom_inset_px(false, false), 0.0);
-    assert_eq!(resolve_toast_bottom_inset_px(false, true), 0.0);
+    assert_eq!(
+        resolve_toast_bottom_inset_px(false, true),
+        STATUS_BAR_HEIGHT_PX
+    );
     assert_eq!(
         sidebar_breathing_next_deadline_ms(1_000, false, false),
         None
