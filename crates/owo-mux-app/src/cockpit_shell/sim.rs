@@ -407,6 +407,7 @@ impl CockpitShell {
             echo_suppressor: Arc::new(Mutex::new(EchoSuppressor::new())),
             config_reload_rx: None,
             ecosystem_state_rx: None,
+            speak_event_rx: None,
             ecosystem_badges: Vec::new(),
             last_owod_live_state: None,
             _config_watcher: None,

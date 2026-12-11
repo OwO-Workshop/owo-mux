@@ -146,6 +146,7 @@ fn bind_test_listener(
         Arc::new(Mutex::new(EchoSuppressor::new())),
         None,
         None,
+        None,
         |_cmd| Ok(JsonValue::Null),
     )?;
     Ok((listener, socket_path, approvals_dir))

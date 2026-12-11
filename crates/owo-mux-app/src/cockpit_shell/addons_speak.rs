@@ -9,6 +9,42 @@ pub(super) const OWO_SPEAK_LAUNCH_REPOLL_DELAY_MS: u64 = 1_500;
 /// macOS application bundle name passed to `/usr/bin/open -g -a`.
 pub(super) const OWO_SPEAK_APP_NAME: &str = "OwO Speak";
 
+/// Animation frame interval in milliseconds for the live Dictation waveform and `MM:SS.t` timer.
+pub(super) const SPEAK_DICTATION_ANIM_FRAME_MS: u64 = 100;
+
+/// Returns the next live Dictation animation deadline when dictation is active and the Dictation tab is visible.
+pub(super) const fn speak_live_dictation_deadline_ms(
+    is_live_dictating: bool,
+    speak_tab_active: bool,
+    now_ms: u64,
+) -> Option<u64> {
+    if is_live_dictating && speak_tab_active {
+        Some(now_ms.saturating_add(SPEAK_DICTATION_ANIM_FRAME_MS))
+    } else {
+        None
+    }
+}
+
+/// Applies a batch of metadata-only `speak.*` updates to `panel`, returning `(state_changed, needs_refresh)`.
+pub(super) fn apply_speak_event_batch(
+    panel: &mut TranscriptsPanelState,
+    events: &[SpeakEventUpdate],
+    now_ms: u64,
+) -> (bool, bool) {
+    let mut state_changed = false;
+    let mut needs_refresh = false;
+    for ev in events {
+        state_changed |= panel.apply_speak_event(ev, now_ms);
+        if matches!(
+            ev.kind,
+            SpeakEventKind::DictationCommitted | SpeakEventKind::Lagged
+        ) {
+            needs_refresh = true;
+        }
+    }
+    (state_changed, needs_refresh)
+}
+
 /// Returns `true` and records `now_ms` when `OWO_SPEAK_LAUNCH_COOLDOWN_MS` has elapsed since the previous `OwO Speak` launch attempt.
 pub(super) fn claim_speak_launch_cooldown(last_launch_ms: &mut Option<u64>, now_ms: u64) -> bool {
     if let Some(prev_ms) = *last_launch_ms
@@ -110,6 +146,29 @@ impl CockpitShell {
                 == Some(RightDrawerTab::Transcripts)
     }
 
+    /// Drains live `owod` `speak.*` events onto the UI thread, syncing pill dictation state, waking waveform animation, and refreshing transcripts on commit.
+    pub(super) fn drain_speak_events(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.speak_event_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        if events.is_empty() {
+            return false;
+        }
+        let (state_changed, needs_refresh) =
+            apply_speak_event_batch(&mut self.transcripts_panel, &events, now_ms);
+        if needs_refresh && self.should_probe_speak_bridge() {
+            self.refresh_speak_transcripts_inner(true, false, cx);
+        }
+        if state_changed {
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            self.reschedule_deadline_timer_if_sooner(cx);
+        }
+        state_changed
+    }
+
     /// Passively checks whether `OwO Speak` is locally installed (zero network, zero socket connects).
     pub(super) fn probe_speak_installed_passive(&self) -> bool {
         let home = std::env::var("HOME").ok().map(PathBuf::from);
@@ -209,6 +268,9 @@ impl CockpitShell {
 
     /// Runs periodic passive install detection, metadata fingerprint change checks, and silent E-core refreshes.
     pub(super) fn tick_speak_live_refresh(&mut self, now_ms: u64, cx: &mut Context<Self>) {
+        if self.transcripts_panel.is_live_dictating() && self.is_speak_tab_active() {
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        }
         if self.sim_mode {
             return;
         }
@@ -808,6 +870,7 @@ impl CockpitShell {
         }
         self.sync_right_drawer_side_effects(cx);
         self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer_if_sooner(cx);
         self.focus_center_terminal(window, cx);
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
         cx.notify();
