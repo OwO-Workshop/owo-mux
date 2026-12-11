@@ -394,66 +394,20 @@ struct KanbanCacheKey {
     linked_session_states: Vec<(TicketId, SessionId, SessionStatus)>,
 }
 
-/// Horizontal left margin aligning the 1 px vertical tree rail directly beneath the workspace chevron (Treatment A).
+/// Horizontal left margin aligning the 1 px vertical tree rail directly beneath the session chevron (Treatment A).
 const TREE_RAIL_MARGIN_LEFT_PX: f32 = 11.0;
 
 /// Horizontal left padding separating tree children from the 1 px vertical tree rail (Treatment A).
 const TREE_RAIL_PADDING_LEFT_PX: f32 = 9.0;
 
-/// Vertical gap in logical pixels between consecutive rows inside a collapsible workspace tree (Treatment A).
+/// Vertical gap in logical pixels between consecutive rows inside a collapsible session tree (Treatment A).
 const TREE_RAIL_ROW_GAP_PX: f32 = 3.0;
 
-/// Persists explicit expand/collapse overrides for collapsible workspace groups keyed by stable workspace ID.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct WorkspaceCollapseState {
-    overrides: HashMap<String, bool>,
-}
-
-impl WorkspaceCollapseState {
-    /// Returns whether `workspace_key` should render expanded (`default_expanded` unless toggled by the user).
-    pub(crate) fn is_expanded(&self, workspace_key: &str, default_expanded: bool) -> bool {
-        self.overrides
-            .get(workspace_key)
-            .copied()
-            .unwrap_or(default_expanded)
-    }
-
-    /// Toggles `workspace_key` from its current effective expanded state and returns the new state.
-    pub(crate) fn toggle(&mut self, workspace_key: String, default_expanded: bool) -> bool {
-        let next = !self.is_expanded(&workspace_key, default_expanded);
-        self.overrides.insert(workspace_key, next);
-        next
-    }
-
-    /// Drops overrides for workspaces no longer present in the current workspace list.
-    pub(crate) fn prune_missing(&mut self, active_keys: &HashSet<&str>) {
-        self.overrides
-            .retain(|key, _| active_keys.contains(key.as_str()));
-    }
-}
-
-/// One workspace's deduplicated open Tickets rendered under a collapsible Treatment A workspace header (`#680`).
-#[derive(Debug, Clone)]
-pub(crate) struct WorkspaceTicketGroup {
-    /// Stable workspace identifier (`folder:<id>` for a Sidebar folder, or `repo:<owner/name>`).
-    pub(crate) workspace_key: String,
-    /// User-visible workspace name displayed in the collapsible header.
-    pub(crate) workspace_label: String,
-    /// Deduplicated GitHub repositories included in this workspace.
-    pub(crate) repos: Vec<RepoSlug>,
-    /// Open Sessions currently associated with this workspace.
-    pub(crate) session_ids: Vec<SessionId>,
-    /// `true` when the currently active Session belongs to this workspace (pinned first and expanded by default).
-    pub(crate) is_active: bool,
-    /// Deduplicated Frontier / Active / Blocked open Tickets for this workspace, ordered newest-updated first.
-    pub(crate) grouped: GroupedTickets,
-}
-
-/// Renders one calm clickable Treatment A collapsible workspace header (`▾`/`▸` chevron, label, count) using theme tokens only (`#680`).
+/// Renders one calm clickable Treatment A collapsible Session header (`▾`/`▸` chevron, label, count) using theme tokens only (`#680`, `#718`).
 #[allow(clippy::too_many_arguments)]
-fn render_workspace_tree_header(
+fn render_session_tree_header(
     element_id: SharedString,
-    workspace_label: &str,
+    session_title: &str,
     count: usize,
     is_active: bool,
     is_expanded: bool,
@@ -462,10 +416,10 @@ fn render_workspace_tree_header(
     cx: &mut Context<CockpitShell>,
 ) -> Stateful<Div> {
     let chevron = if is_expanded { "▾" } else { "▸" };
-    let display_label = if workspace_label.trim().is_empty() {
-        "Workspace"
+    let display_label = if session_title.trim().is_empty() {
+        "Session"
     } else {
-        workspace_label
+        session_title
     };
 
     div()
@@ -556,132 +510,6 @@ fn sort_grouped_tickets_by_recency(grouped: &mut GroupedTickets) {
     grouped.blocked.sort_by(cmp);
 }
 
-/// Builds deduplicated collapsible workspace Ticket groups from open Sessions/folders and remaining watched repos (`#680`).
-///
-/// Sessions inside a Sidebar `SessionFolder` share that folder's workspace group; ungrouped Sessions
-/// and watched repositories without open Sessions group by repository name. The active Session's
-/// workspace is pinned first.
-pub(crate) fn build_workspace_ticket_groups(
-    controller: &CockpitController,
-    records: &[TicketRecord],
-    linked: &HashMap<TicketId, SessionId>,
-    filter: TicketFilter,
-    repo_paths: &BTreeMap<RepoSlug, String>,
-    dir_repo_cache: &HashMap<(HostId, String), Option<RepoSlug>>,
-) -> Vec<WorkspaceTicketGroup> {
-    struct Accumulator {
-        workspace_key: String,
-        workspace_label: String,
-        repos: Vec<RepoSlug>,
-        session_ids: Vec<SessionId>,
-        is_active: bool,
-    }
-
-    let folder_names: HashMap<&str, &str> = controller
-        .folders()
-        .iter()
-        .map(|folder| (folder.id.as_str(), folder.name.as_str()))
-        .collect();
-    let active_id = controller.active_session_id();
-    let mut order: Vec<String> = Vec::new();
-    let mut by_key: HashMap<String, Accumulator> = HashMap::new();
-    let mut covered_repos: HashSet<RepoSlug> = HashSet::new();
-
-    for session in controller.sessions() {
-        let Some(repo) = resolve_session_repo(session, repo_paths, dir_repo_cache) else {
-            continue;
-        };
-        covered_repos.insert(repo.clone());
-        let (workspace_key, workspace_label) = session
-            .folder_id
-            .as_deref()
-            .and_then(|folder_id| {
-                folder_names
-                    .get(folder_id)
-                    .map(|name| (format!("folder:{folder_id}"), (*name).to_string()))
-            })
-            .unwrap_or_else(|| (format!("repo:{}", repo.full_name()), repo.name().to_string()));
-        let is_active = active_id == Some(session.id);
-
-        if let Some(existing) = by_key.get_mut(&workspace_key) {
-            if !existing.repos.contains(&repo) {
-                existing.repos.push(repo);
-            }
-            existing.session_ids.push(session.id);
-            existing.is_active |= is_active;
-        } else {
-            order.push(workspace_key.clone());
-            by_key.insert(
-                workspace_key.clone(),
-                Accumulator {
-                    workspace_key,
-                    workspace_label,
-                    repos: vec![repo],
-                    session_ids: vec![session.id],
-                    is_active,
-                },
-            );
-        }
-    }
-
-    if filter != TicketFilter::CurrentRepo {
-        let mut extra_repos: BTreeSet<RepoSlug> = BTreeSet::new();
-        for record in records {
-            if record.is_open && !covered_repos.contains(&record.repository) {
-                extra_repos.insert(record.repository.clone());
-            }
-        }
-        for repo in extra_repos {
-            let workspace_key = format!("repo:{}", repo.full_name());
-            if !by_key.contains_key(&workspace_key) {
-                order.push(workspace_key.clone());
-                by_key.insert(
-                    workspace_key.clone(),
-                    Accumulator {
-                        workspace_key,
-                        workspace_label: repo.name().to_string(),
-                        repos: vec![repo],
-                        session_ids: Vec::new(),
-                        is_active: false,
-                    },
-                );
-            }
-        }
-    }
-
-    let mut groups: Vec<WorkspaceTicketGroup> = Vec::with_capacity(order.len());
-    for key in order {
-        let Some(acc) = by_key.remove(&key) else {
-            continue;
-        };
-        let repo_set: HashSet<&RepoSlug> = acc.repos.iter().collect();
-        let workspace_records: Vec<TicketRecord> = records
-            .iter()
-            .filter(|record| repo_set.contains(&record.repository))
-            .cloned()
-            .collect();
-        let mut grouped = filter_grouped_for_bucket(
-            group_tickets(&workspace_records, linked, TicketFilter::AllWatchedRepos, None),
-            filter,
-        );
-        sort_grouped_tickets_by_recency(&mut grouped);
-        let group = WorkspaceTicketGroup {
-            workspace_key: acc.workspace_key,
-            workspace_label: acc.workspace_label,
-            repos: acc.repos,
-            session_ids: acc.session_ids,
-            is_active: acc.is_active,
-            grouped,
-        };
-        if group.is_active {
-            groups.insert(0, group);
-        } else {
-            groups.push(group);
-        }
-    }
-    groups
-}
-
 /// Returns the current Unix epoch time in whole seconds, saturating cleanly to `0` if the system clock precedes `UNIX_EPOCH`.
 fn current_unix_epoch_secs() -> u64 {
     SystemTime::now()
@@ -689,22 +517,16 @@ fn current_unix_epoch_secs() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-/// One open Session's grouped open Tickets rendered under a collapsible header in Global Context (`#513`).
+/// One open Session's grouped open Tickets rendered under a collapsible header in Global Context (`#513`, `#718`).
 #[derive(Debug, Clone)]
 pub(crate) struct SessionTicketGroup {
     /// Owning open Session identifier.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) session_id: SessionId,
     /// User-visible Session title displayed in the collapsible header.
-    #[allow(dead_code)]
     pub(crate) session_title: String,
-    /// Resolved GitHub repository slug associated with this Session.
-    #[allow(dead_code)]
-    pub(crate) repo: RepoSlug,
     /// `true` when this Session is the currently active Session (pinned first and expanded by default).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) is_active: bool,
-    /// Grouped Frontier / Active / Blocked open Tickets for `repo` (respecting any bucket filter).
+    /// Grouped Frontier / Active / Blocked open Tickets for this Session's repo, ordered newest-updated first.
     pub(crate) grouped: GroupedTickets,
 }
 
@@ -767,15 +589,15 @@ pub(crate) fn build_session_ticket_groups(
         let Some(repo) = resolve_session_repo(session, repo_paths, dir_repo_cache) else {
             continue;
         };
-        let grouped = filter_grouped_for_bucket(
+        let mut grouped = filter_grouped_for_bucket(
             group_tickets(records, linked, TicketFilter::CurrentRepo, Some(&repo)),
             filter,
         );
+        sort_grouped_tickets_by_recency(&mut grouped);
         let is_active = active_id == Some(session.id);
         let group = SessionTicketGroup {
             session_id: session.id,
             session_title: session.title.clone(),
-            repo,
             is_active,
             grouped,
         };
@@ -822,14 +644,10 @@ pub(crate) struct TicketsPanelState {
     pub records: Vec<TicketRecord>,
     /// Cached grouped view rebuilt only when tickets, filter, `current_repo`, or Session links change.
     pub cached_grouped: GroupedTickets,
-    /// Cached Global Context per-Session Ticket groups (active Session first) rebuilt alongside `cached_grouped` (`#513`).
+    /// Cached Global Context per-Session Ticket groups (active Session first) rebuilt alongside `cached_grouped` (`#513`, `#718`).
     pub cached_session_groups: Vec<SessionTicketGroup>,
-    /// Cached workspace-grouped collapsible Ticket lists (active workspace first) rebuilt alongside `cached_grouped` (`#680`).
-    pub cached_workspace_groups: Vec<WorkspaceTicketGroup>,
-    /// Per-Session collapsible section state for Global Context Tickets (`#513`).
+    /// Per-Session collapsible section state for Global Context Tickets (`#513`, `#718`).
     pub section_collapse: SessionSectionCollapseState,
-    /// Per-workspace collapsible section state for workspace-grouped Tickets (`#680`).
-    pub workspace_collapse: WorkspaceCollapseState,
     /// Cached parsed `RunbookStepProgress` per Ticket id rebuilt alongside `cached_grouped` so 120 Hz renders never re-scan markdown bodies.
     cached_runbook_steps: HashMap<TicketId, RunbookStepProgress>,
     /// Wrapping monotonic generation bumped on `rebuild_grouped` to invalidate `cached_kanban`.
@@ -893,9 +711,7 @@ impl TicketsPanelState {
             records: Vec::new(),
             cached_grouped: GroupedTickets::default(),
             cached_session_groups: Vec::new(),
-            cached_workspace_groups: Vec::new(),
             section_collapse: SessionSectionCollapseState::default(),
-            workspace_collapse: WorkspaceCollapseState::default(),
             cached_runbook_steps: HashMap::new(),
             records_generation: 0,
             cached_kanban: KanbanBoardColumns::default(),
@@ -1188,22 +1004,7 @@ impl TicketsPanelState {
             &self.config.repo_paths,
             &self.dir_repo_cache,
         );
-        self.cached_workspace_groups = build_workspace_ticket_groups(
-            controller,
-            &self.records,
-            &linked,
-            effective_filter,
-            &self.config.repo_paths,
-            &self.dir_repo_cache,
-        );
         self.section_collapse.prune_closed(controller.sessions());
-        let active_workspace_keys: HashSet<&str> = self
-            .cached_workspace_groups
-            .iter()
-            .map(|group| group.workspace_key.as_str())
-            .collect();
-        self.workspace_collapse
-            .prune_missing(&active_workspace_keys);
         self.cached_runbook_steps.clear();
         for record in &self.records {
             if let Some(progress) = record.runbook_step_progress() {
@@ -1432,7 +1233,7 @@ pub(crate) fn tickets_header_title(
     }
 }
 
-/// Renders the Tickets tab body (40 px mirrored sub-bar, calm workspace-grouped collapsible lists with
+/// Renders the Tickets tab body (40 px mirrored sub-bar, calm per-Session collapsible lists with
 /// concise relative timestamps and status indicators, and compact pinned live sync status footer).
 pub(crate) fn render_tickets_tab_content(
     controller: &CockpitController,
@@ -1453,7 +1254,7 @@ pub(crate) fn render_tickets_tab_content(
         .as_deref()
         .or(state.config_error.as_deref());
 
-    let empty_state = if state.cached_workspace_groups.is_empty() {
+    let empty_state = if state.cached_session_groups.is_empty() {
         tickets_empty_state_copy(
             effective_filter,
             state.current_repo.as_ref(),
@@ -1536,32 +1337,31 @@ pub(crate) fn render_tickets_tab_content(
         }
     }
 
-    let workspace_group_count = state.cached_workspace_groups.len();
-    if !state.cached_workspace_groups.is_empty() {
-        for (group_idx, group) in state.cached_workspace_groups.iter().enumerate() {
-            let workspace_key = group.workspace_key.clone();
-            let default_expanded = group.is_active || workspace_group_count == 1;
+    let session_group_count = state.cached_session_groups.len();
+    if !state.cached_session_groups.is_empty() {
+        for (group_idx, group) in state.cached_session_groups.iter().enumerate() {
+            let session_id = group.session_id;
+            let default_expanded = group.is_active || session_group_count == 1;
             let is_expanded = state
-                .workspace_collapse
-                .is_expanded(&workspace_key, default_expanded);
-            let show_group_repo = group.repos.len() > 1;
-            let toggle_key = workspace_key.clone();
-            let header = render_workspace_tree_header(
-                SharedString::from(format!("tickets-workspace-header-{group_idx}")),
-                &group.workspace_label,
+                .section_collapse
+                .is_expanded(session_id, default_expanded);
+            let show_group_repo = false;
+            let header = render_session_tree_header(
+                SharedString::from(format!("tickets-session-header-{group_idx}")),
+                &group.session_title,
                 group.grouped.total_count(),
                 group.is_active,
                 is_expanded,
                 colors,
                 move |shell, cx| {
-                    shell.toggle_ticket_workspace_section(toggle_key.clone(), default_expanded, cx);
+                    shell.toggle_ticket_session_section(session_id, cx);
                 },
                 cx,
             );
 
-            let mut workspace_section = div()
+            let mut session_section = div()
                 .id(SharedString::from(format!(
-                    "tickets-workspace-group-{group_idx}"
+                    "tickets-session-group-{group_idx}"
                 )))
                 .w_full()
                 .min_w_0()
@@ -1586,9 +1386,9 @@ pub(crate) fn render_tickets_tab_content(
 
                 if group.grouped.total_count() == 0 {
                     let empty_label = if active_error.is_some() {
-                        format!("Unable to load issues in {}.", group.workspace_label)
+                        format!("Unable to load issues in {}.", group.session_title)
                     } else {
-                        format!("Clean slate — no open issues in {}.", group.workspace_label)
+                        format!("Clean slate — no open issues in {}.", group.session_title)
                     };
                     tree_children = tree_children.child(
                         div()
@@ -1599,7 +1399,7 @@ pub(crate) fn render_tickets_tab_content(
                             .child(empty_label),
                     );
                 } else {
-                    let scope_session = group.session_ids.first().copied();
+                    let scope_session = Some(session_id);
                     for ticket in &group.grouped.active {
                         tree_children = tree_children.child(render_ticket_row(
                             ticket,
@@ -1640,9 +1440,9 @@ pub(crate) fn render_tickets_tab_content(
                         ));
                     }
                 }
-                workspace_section = workspace_section.child(tree_children);
+                session_section = session_section.child(tree_children);
             }
-            content = content.child(workspace_section);
+            content = content.child(session_section);
         }
     } else if let Some(empty_state) = empty_state {
         let heading = empty_state.heading.map(SharedString::from);
@@ -4614,7 +4414,7 @@ prompt_args = ["--work", "{prompt}"]
     }
 
     #[test]
-    fn workspace_ticket_groups_group_by_folder_dedupe_repos_and_persist_collapse()
+    fn session_ticket_groups_ignore_folders_sort_by_recency_and_persist_collapse()
     -> Result<(), CoreError> {
         use owo_mux_core::{
             CockpitController, Host, READY_FOR_AGENT_LABEL, SessionFolder, TicketRecord,
@@ -4629,31 +4429,26 @@ prompt_args = ["--work", "{prompt}"]
         }]);
         let s_mux_1 = controller.create_session(&host_id, "owo-mux-1".into(), None)?;
         let s_mux_2 = controller.create_session(&host_id, "owo-mux-2".into(), None)?;
-        let s_spec = controller.create_session(&host_id, "owo-spec".into(), None)?;
         let s_solo = controller.create_session(&host_id, "solo-repo".into(), None)?;
         controller.set_session_folder(s_mux_1, Some("ws-owo"))?;
         controller.set_session_folder(s_mux_2, Some("ws-owo"))?;
-        controller.set_session_folder(s_spec, Some("ws-owo"))?;
         controller.set_session_working_directory(s_mux_1, "/repo/mux".into())?;
         controller.set_session_working_directory(s_mux_2, "/repo/mux".into())?;
-        controller.set_session_working_directory(s_spec, "/repo/spec".into())?;
         controller.set_session_working_directory(s_solo, "/repo/solo".into())?;
         controller.focus_session(s_solo)?;
 
         let repo_mux = RepoSlug::parse("owo-workshop/owo-mux")?;
-        let repo_spec = RepoSlug::parse("owo-workshop/owo-spec")?;
         let repo_solo = RepoSlug::parse("acme/solo")?;
 
         let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
-        state
-            .dir_repo_cache
-            .insert((HostId::new("local"), "/repo/mux".into()), Some(repo_mux.clone()));
-        state
-            .dir_repo_cache
-            .insert((HostId::new("local"), "/repo/spec".into()), Some(repo_spec.clone()));
-        state
-            .dir_repo_cache
-            .insert((HostId::new("local"), "/repo/solo".into()), Some(repo_solo.clone()));
+        state.dir_repo_cache.insert(
+            (HostId::new("local"), "/repo/mux".into()),
+            Some(repo_mux.clone()),
+        );
+        state.dir_repo_cache.insert(
+            (HostId::new("local"), "/repo/solo".into()),
+            Some(repo_solo.clone()),
+        );
         state.records = vec![
             TicketRecord {
                 id: repo_mux.ticket_id(10),
@@ -4675,11 +4470,11 @@ prompt_args = ["--work", "{prompt}"]
                 comment_count: 0,
             },
             TicketRecord {
-                id: repo_spec.ticket_id(20),
-                repository: repo_spec.clone(),
+                id: repo_mux.ticket_id(20),
+                repository: repo_mux.clone(),
                 number: 20,
-                title: "Newer spec ticket".into(),
-                url: "https://github.com/owo-workshop/owo-spec/issues/20".into(),
+                title: "Newer mux ticket".into(),
+                url: "https://github.com/owo-workshop/owo-mux/issues/20".into(),
                 body: String::new(),
                 labels: vec![READY_FOR_AGENT_LABEL.into()],
                 assignees: Vec::new(),
@@ -4715,26 +4510,46 @@ prompt_args = ["--work", "{prompt}"]
         ];
 
         state.rebuild_grouped(&controller);
-        assert_eq!(state.cached_workspace_groups.len(), 2);
-        assert_eq!(state.cached_workspace_groups[0].workspace_key, "repo:acme/solo");
-        assert!(state.cached_workspace_groups[0].is_active);
-        assert_eq!(state.cached_workspace_groups[0].grouped.total_count(), 1);
+        // Active Session pinned first; foldered Sessions stay separate in sidebar order.
+        assert_eq!(state.cached_session_groups.len(), 3);
+        assert_eq!(state.cached_session_groups[0].session_id, s_solo);
+        assert_eq!(state.cached_session_groups[0].session_title, "solo-repo");
+        assert!(state.cached_session_groups[0].is_active);
+        assert_eq!(state.cached_session_groups[0].grouped.total_count(), 1);
 
-        let owo_group = &state.cached_workspace_groups[1];
-        assert_eq!(owo_group.workspace_key, "folder:ws-owo");
-        assert_eq!(owo_group.workspace_label, "OwO-Workshop");
-        assert_eq!(owo_group.repos.len(), 2);
-        assert_eq!(owo_group.grouped.frontier.len(), 2);
-        assert_eq!(owo_group.grouped.frontier[0].record.number, 20);
-        assert_eq!(owo_group.grouped.frontier[1].record.number, 10);
+        assert_eq!(state.cached_session_groups[1].session_id, s_mux_1);
+        assert_eq!(state.cached_session_groups[1].session_title, "owo-mux-1");
+        assert!(!state.cached_session_groups[1].is_active);
+        assert_eq!(state.cached_session_groups[1].grouped.frontier.len(), 2);
+        assert_eq!(
+            state.cached_session_groups[1].grouped.frontier[0]
+                .record
+                .number,
+            20
+        );
+        assert_eq!(
+            state.cached_session_groups[1].grouped.frontier[1]
+                .record
+                .number,
+            10
+        );
 
-        assert!(state.workspace_collapse.is_expanded("repo:acme/solo", true));
-        assert!(!state.workspace_collapse.is_expanded("folder:ws-owo", false));
-        assert!(!state.workspace_collapse.toggle("repo:acme/solo".into(), true));
-        assert!(state.workspace_collapse.toggle("folder:ws-owo".into(), false));
+        assert_eq!(state.cached_session_groups[2].session_id, s_mux_2);
+        assert_eq!(state.cached_session_groups[2].session_title, "owo-mux-2");
+        assert!(!state.cached_session_groups[2].is_active);
+
+        // Collapse overrides persist across rebuild_grouped and prune when a Session closes.
+        assert!(state.section_collapse.is_expanded(s_solo, true));
+        assert!(!state.section_collapse.is_expanded(s_mux_1, false));
+        assert!(!state.section_collapse.toggle(s_solo, true));
+        assert!(state.section_collapse.toggle(s_mux_1, false));
         state.rebuild_grouped(&controller);
-        assert!(!state.workspace_collapse.is_expanded("repo:acme/solo", true));
-        assert!(state.workspace_collapse.is_expanded("folder:ws-owo", false));
+        assert!(!state.section_collapse.is_expanded(s_solo, true));
+        assert!(state.section_collapse.is_expanded(s_mux_1, false));
+
+        controller.close_session(s_mux_1)?;
+        state.rebuild_grouped(&controller);
+        assert!(!state.section_collapse.is_expanded(s_mux_1, false));
         Ok(())
     }
 }

@@ -1451,44 +1451,17 @@ impl CockpitShell {
         }
     }
 
-    /// Toggles the collapsible Global Context Tickets section for `session_id` with 0 Hz idle preserved (`#513`, `#680`).
+    /// Toggles the collapsible Global Context Tickets section for `session_id` with 0 Hz idle preserved (`#513`, `#718`).
     pub(crate) fn toggle_ticket_session_section(
         &mut self,
         session_id: SessionId,
         cx: &mut Context<Self>,
     ) {
-        let is_active = self.runtime.controller().active_session_id() == Some(session_id);
-        self.tickets.section_collapse.toggle(session_id, is_active);
-        let group_count = self.tickets.cached_workspace_groups.len();
-        if let Some((workspace_key, default_expanded)) = self
-            .tickets
-            .cached_workspace_groups
-            .iter()
-            .find(|group| group.session_ids.contains(&session_id))
-            .map(|group| {
-                (
-                    group.workspace_key.clone(),
-                    group.is_active || group_count == 1,
-                )
-            })
-        {
-            self.tickets
-                .workspace_collapse
-                .toggle(workspace_key, default_expanded);
-        }
-        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
-    }
-
-    /// Toggles a workspace-grouped collapsible section in the Tickets drawer (`#680`).
-    pub(crate) fn toggle_ticket_workspace_section(
-        &mut self,
-        workspace_key: String,
-        default_expanded: bool,
-        cx: &mut Context<Self>,
-    ) {
+        let default_expanded = self.runtime.controller().active_session_id() == Some(session_id)
+            || self.tickets.cached_session_groups.len() == 1;
         self.tickets
-            .workspace_collapse
-            .toggle(workspace_key, default_expanded);
+            .section_collapse
+            .toggle(session_id, default_expanded);
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
     }
 }
