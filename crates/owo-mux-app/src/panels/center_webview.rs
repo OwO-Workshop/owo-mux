@@ -44,6 +44,22 @@ use crate::panels::{
 /// Fixed logical height in pixels of the Row 2 Col 2 Active Session sub-bar (`40px`, mirrored across all 3 columns).
 pub(crate) const CENTER_STAGE_HEADER_HEIGHT_PX: f32 = crate::theme::ROW2_SUB_BAR_HEIGHT_PX;
 
+/// Collapsed `0×0` bounds applied when hiding the pooled `WKWebView` so AppKit/`CoreDrag` cannot
+/// hit-test the hidden child subview over Center Stage terminals.
+const COLLAPSED_WEBVIEW_BOUNDS: WebViewBounds = WebViewBounds {
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+};
+
+fn webview_bounds_to_rect(bounds: WebViewBounds) -> Rect {
+    Rect {
+        position: LogicalPosition::new(bounds.x, bounds.y).into(),
+        size: LogicalSize::new(bounds.width, bounds.height).into(),
+    }
+}
+
 /// Resolved Row 2 Col 2 sub-bar title, subtitle, and WebView action visibility.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CenterSubBarSpec {
@@ -1743,11 +1759,7 @@ impl CenterStageWebViewHost {
 
     /// Lazily mounts the single pooled `wry::WebView` inside `window` and syncs logical viewport bounds.
     pub(crate) fn sync_bounds(&mut self, bounds: WebViewBounds, window: &Window) {
-        if !self.should_show_native_webview() {
-            self.set_mounted_visible(false);
-            return;
-        }
-        if bounds.width == 0 || bounds.height == 0 {
+        if !self.should_show_native_webview() || bounds.width == 0 || bounds.height == 0 {
             self.set_mounted_visible(false);
             return;
         }
@@ -1757,20 +1769,41 @@ impl CenterStageWebViewHost {
             self.last_error = Some(err.to_string());
             return;
         }
-        if self.synced_bounds != Some(bounds)
-            && let Some(webview) = &self.webview
-        {
-            let rect = Rect {
-                position: LogicalPosition::new(bounds.x, bounds.y).into(),
-                size: LogicalSize::new(bounds.width, bounds.height).into(),
-            };
-            if let Err(err) = webview.set_bounds(rect) {
+        let Some(webview) = self.webview.take() else {
+            return;
+        };
+        self.sync_mounted_bounds_with(
+            bounds,
+            |b| {
+                webview
+                    .set_bounds(webview_bounds_to_rect(b))
+                    .map_err(|err| err.to_string())
+            },
+            |v| webview.set_visible(v).map_err(|err| err.to_string()),
+            || webview.focus_parent().map_err(|err| err.to_string()),
+        );
+        self.webview = Some(webview);
+    }
+
+    fn sync_mounted_bounds_with(
+        &mut self,
+        bounds: WebViewBounds,
+        mut set_bounds: impl FnMut(WebViewBounds) -> Result<(), String>,
+        set_visible: impl FnOnce(bool) -> Result<(), String>,
+        focus_parent: impl FnOnce() -> Result<(), String>,
+    ) {
+        if !self.should_show_native_webview() || bounds.width == 0 || bounds.height == 0 {
+            self.apply_mounted_visibility_transition(false, set_visible, set_bounds, focus_parent);
+            return;
+        }
+        if self.synced_bounds != Some(bounds) {
+            if let Err(err) = set_bounds(bounds) {
                 self.last_error = Some(format!("failed to position center webview: {err}"));
                 return;
             }
             self.synced_bounds = Some(bounds);
         }
-        self.set_mounted_visible(true);
+        self.apply_mounted_visibility_transition(true, set_visible, set_bounds, focus_parent);
     }
 
     /// Tears down the native `WKWebView` and clears open sidebar tabs cleanly on app shutdown.
@@ -1798,25 +1831,55 @@ impl CenterStageWebViewHost {
     }
 
     fn set_mounted_visible(&mut self, visible: bool) {
+        let Some(webview) = self.webview.take() else {
+            return;
+        };
+        self.apply_mounted_visibility_transition(
+            visible,
+            |v| webview.set_visible(v).map_err(|err| err.to_string()),
+            |b| {
+                webview
+                    .set_bounds(webview_bounds_to_rect(b))
+                    .map_err(|err| err.to_string())
+            },
+            || webview.focus_parent().map_err(|err| err.to_string()),
+        );
+        self.webview = Some(webview);
+    }
+
+    fn apply_mounted_visibility_transition(
+        &mut self,
+        visible: bool,
+        set_visible: impl FnOnce(bool) -> Result<(), String>,
+        set_bounds: impl FnOnce(WebViewBounds) -> Result<(), String>,
+        focus_parent: impl FnOnce() -> Result<(), String>,
+    ) {
         let should_be_hidden = !visible;
-        if let Some(webview) = &self.webview
-            && self.webview_hidden != should_be_hidden
-        {
-            match webview.set_visible(visible) {
-                Ok(()) => {
-                    self.webview_hidden = should_be_hidden;
-                    if should_be_hidden
-                        && let Err(err) = webview.focus_parent()
-                    {
+        if self.webview_hidden == should_be_hidden {
+            return;
+        }
+        match set_visible(visible) {
+            Ok(()) => {
+                self.webview_hidden = should_be_hidden;
+                if should_be_hidden {
+                    // Collapse hidden WKWebView to 0x0 so AppKit/CoreDrag cannot intercept Center
+                    // Stage drops, and clear synced_bounds so sync_bounds restores it on re-show.
+                    self.synced_bounds = None;
+                    if let Err(err) = set_bounds(COLLAPSED_WEBVIEW_BOUNDS) {
+                        self.last_error = Some(format!(
+                            "failed to collapse hidden center webview bounds: {err}"
+                        ));
+                    }
+                    if let Err(err) = focus_parent() {
                         self.last_error = Some(format!(
                             "failed to restore parent focus after hiding center webview: {err}"
                         ));
                     }
                 }
-                Err(err) => {
-                    self.last_error =
-                        Some(format!("failed to toggle center webview visibility: {err}"));
-                }
+            }
+            Err(err) => {
+                self.last_error =
+                    Some(format!("failed to toggle center webview visibility: {err}"));
             }
         }
     }
@@ -3274,6 +3337,100 @@ mod tests {
         assert!(host.close_active_tab());
         assert!(host.is_terminal());
         assert!(!host.close_active_tab());
+        Ok(())
+    }
+
+    #[test]
+    fn hiding_center_webview_collapses_bounds_to_zero_and_restores_on_reshow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{COLLAPSED_WEBVIEW_BOUNDS, WebViewBounds};
+
+        let theme = ThemeColors::from_preset(owo_mux_core::ThemePreset::OwoBrass);
+        let mut host = CenterStageWebViewHost::new(theme, false);
+        let target = OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?;
+        host.show_webview_session(SessionId::new(42), target.clone())?;
+
+        let center_bounds = WebViewBounds {
+            x: 240,
+            y: 88,
+            width: 960,
+            height: 700,
+        };
+        let mut recorded_bounds: Vec<WebViewBounds> = Vec::new();
+        let mut recorded_visibility: Vec<bool> = Vec::new();
+        let mut focus_parent_calls = 0usize;
+
+        // Initial show applies real Center Stage bounds and makes the pooled WKWebView visible.
+        host.sync_mounted_bounds_with(
+            center_bounds,
+            |b| {
+                recorded_bounds.push(b);
+                Ok(())
+            },
+            |v| {
+                recorded_visibility.push(v);
+                Ok(())
+            },
+            || {
+                focus_parent_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(recorded_bounds, vec![center_bounds]);
+        assert_eq!(recorded_visibility, vec![true]);
+        assert_eq!(host.synced_bounds, Some(center_bounds));
+        assert!(!host.webview_hidden);
+
+        // Switching back to terminal hides the WKWebView, collapses bounds to 0x0, clears synced_bounds,
+        // and restores parent focus.
+        host.active_view = CenterStageView::Terminal;
+        host.sync_mounted_bounds_with(
+            center_bounds,
+            |b| {
+                recorded_bounds.push(b);
+                Ok(())
+            },
+            |v| {
+                recorded_visibility.push(v);
+                Ok(())
+            },
+            || {
+                focus_parent_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(recorded_bounds, vec![center_bounds, COLLAPSED_WEBVIEW_BOUNDS]);
+        assert_eq!(recorded_visibility, vec![true, false]);
+        assert_eq!(host.synced_bounds, None);
+        assert!(host.webview_hidden);
+        assert_eq!(focus_parent_calls, 1);
+
+        // Re-showing the WebView with the exact same Center Stage bounds must re-apply real bounds
+        // because synced_bounds was cleared on hide.
+        host.show_webview_session(SessionId::new(42), target)?;
+        host.sync_mounted_bounds_with(
+            center_bounds,
+            |b| {
+                recorded_bounds.push(b);
+                Ok(())
+            },
+            |v| {
+                recorded_visibility.push(v);
+                Ok(())
+            },
+            || {
+                focus_parent_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(
+            recorded_bounds,
+            vec![center_bounds, COLLAPSED_WEBVIEW_BOUNDS, center_bounds]
+        );
+        assert_eq!(recorded_visibility, vec![true, false, true]);
+        assert_eq!(host.synced_bounds, Some(center_bounds));
+        assert!(!host.webview_hidden);
+        assert_eq!(focus_parent_calls, 1);
         Ok(())
     }
 }

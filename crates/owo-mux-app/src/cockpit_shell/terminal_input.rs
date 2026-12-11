@@ -1814,6 +1814,58 @@ impl CockpitShell {
         }
     }
 
+    fn log_dnd_drop_skip(
+        &self,
+        target: Option<&str>,
+        reason: &str,
+        path_count: Option<usize>,
+        session_id: Option<SessionId>,
+    ) {
+        let diag = self.terminal_drop_bridge.diagnostic_snapshot();
+        let mut fields = serde_json::Map::new();
+        if let Some(target) = target {
+            fields.insert("target".into(), serde_json::Value::String(target.into()));
+        }
+        fields.insert("reason".into(), serde_json::Value::String(reason.into()));
+        if let Some(count) = path_count {
+            fields.insert("path_count".into(), serde_json::Value::from(count));
+        }
+        fields.insert("loc".into(), serde_json::Value::Null);
+        fields.insert(
+            "can_accept_center".into(),
+            serde_json::Value::Bool(diag.can_accept_center),
+        );
+        fields.insert(
+            "center_bounds".into(),
+            serde_json::json!({
+                "x": diag.center_bounds.x,
+                "y": diag.center_bounds.y,
+                "width": diag.center_bounds.width,
+                "height": diag.center_bounds.height,
+            }),
+        );
+        fields.insert(
+            "can_accept_helper".into(),
+            serde_json::Value::Bool(diag.can_accept_helper),
+        );
+        fields.insert(
+            "helper_bounds".into(),
+            serde_json::json!({
+                "x": diag.helper_bounds.x,
+                "y": diag.helper_bounds.y,
+                "width": diag.helper_bounds.width,
+                "height": diag.helper_bounds.height,
+            }),
+        );
+        owo_mux_core::log_structured(
+            owo_mux_core::LogLevel::Warn,
+            "mux::dnd",
+            "dnd.drop_skip",
+            session_id,
+            fields,
+        );
+    }
+
     /// Shared local/remote file-drop delivery used by the native AppKit `TerminalDropBridge`
     /// (`public.file-url`, `NSFilePromiseReceiver`, dragged images) and `Cmd+V` clipboard paste.
     pub(super) fn handle_terminal_file_drop_paths(
@@ -1838,37 +1890,12 @@ impl CockpitShell {
                     } else {
                         "center_not_terminal"
                     };
-                    let mut fields = serde_json::Map::new();
-                    fields.insert("target".into(), serde_json::Value::String("center".into()));
-                    fields.insert("reason".into(), serde_json::Value::String(reason.into()));
-                    fields.insert(
-                        "path_count".into(),
-                        serde_json::Value::from(dropped_paths.len()),
-                    );
-                    owo_mux_core::log_structured(
-                        owo_mux_core::LogLevel::Debug,
-                        "mux::dnd",
-                        "dnd.drop_skip",
-                        None,
-                        fields,
-                    );
+                    self.log_dnd_drop_skip(Some("center"), reason, Some(dropped_paths.len()), None);
                     self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                     return;
                 }
                 let Some(session_id) = self.runtime.controller().active_session_id() else {
-                    let mut fields = serde_json::Map::new();
-                    fields.insert("target".into(), serde_json::Value::String("center".into()));
-                    fields.insert(
-                        "reason".into(),
-                        serde_json::Value::String("no_active_session".into()),
-                    );
-                    owo_mux_core::log_structured(
-                        owo_mux_core::LogLevel::Debug,
-                        "mux::dnd",
-                        "dnd.drop_skip",
-                        None,
-                        fields,
-                    );
+                    self.log_dnd_drop_skip(Some("center"), "no_active_session", None, None);
                     self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                     return;
                 };
@@ -1884,37 +1911,12 @@ impl CockpitShell {
                     } else {
                         "helper_not_visible"
                     };
-                    let mut fields = serde_json::Map::new();
-                    fields.insert("target".into(), serde_json::Value::String("helper".into()));
-                    fields.insert("reason".into(), serde_json::Value::String(reason.into()));
-                    fields.insert(
-                        "path_count".into(),
-                        serde_json::Value::from(dropped_paths.len()),
-                    );
-                    owo_mux_core::log_structured(
-                        owo_mux_core::LogLevel::Debug,
-                        "mux::dnd",
-                        "dnd.drop_skip",
-                        None,
-                        fields,
-                    );
+                    self.log_dnd_drop_skip(Some("helper"), reason, Some(dropped_paths.len()), None);
                     self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                     return;
                 }
                 let Some(helper_id) = self.runtime.controller().helper_session_id() else {
-                    let mut fields = serde_json::Map::new();
-                    fields.insert("target".into(), serde_json::Value::String("helper".into()));
-                    fields.insert(
-                        "reason".into(),
-                        serde_json::Value::String("no_active_helper_session".into()),
-                    );
-                    owo_mux_core::log_structured(
-                        owo_mux_core::LogLevel::Debug,
-                        "mux::dnd",
-                        "dnd.drop_skip",
-                        None,
-                        fields,
-                    );
+                    self.log_dnd_drop_skip(Some("helper"), "no_active_helper_session", None, None);
                     self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                     return;
                 };
@@ -1939,17 +1941,11 @@ impl CockpitShell {
             })
             .cloned()
         else {
-            let mut fields = serde_json::Map::new();
-            fields.insert(
-                "reason".into(),
-                serde_json::Value::String("target_non_terminal_or_missing_host".into()),
-            );
-            owo_mux_core::log_structured(
-                owo_mux_core::LogLevel::Debug,
-                "mux::dnd",
-                "dnd.drop_skip",
+            self.log_dnd_drop_skip(
+                None,
+                "target_non_terminal_or_missing_host",
+                None,
                 Some(target_session_id),
-                fields,
             );
             self.notify_panels(panel_mask, cx);
             return;
