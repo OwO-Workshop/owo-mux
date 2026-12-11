@@ -146,10 +146,8 @@ where
     Ok((settings.theme_preset, theme_colors))
 }
 
-/// Builds the canonical macOS application menu bar for OwO Mux, including the `Workspaces` submenu
-/// populated from `presets` and the standard `Edit` menu so AppKit's responder chain delivers
-/// `cut:`/`copy:`/`paste:`/`selectAll:` to focused `WKWebView`s.
-pub fn build_app_menus_with_workspaces(presets: &[WorkspacePreset]) -> Vec<Menu> {
+/// Builds the workspace preset menu items shared by `OwO Mux > Workspaces` and `File > Open Workspace`.
+fn build_workspace_menu_items(presets: &[WorkspacePreset]) -> Vec<MenuItem> {
     let mut workspace_items = Vec::with_capacity(presets.len() + 3);
     if !presets.is_empty() {
         for preset in presets {
@@ -170,7 +168,14 @@ pub fn build_app_menus_with_workspaces(presets: &[WorkspacePreset]) -> Vec<Menu>
         "Manage Workspaces & History…",
         OpenManageSessions,
     ));
+    workspace_items
+}
 
+/// Builds the canonical macOS application menu bar (`OwO Mux | File | Edit`), including the
+/// `Workspaces` and `File > Open Workspace` submenus populated from `presets` and the standard
+/// `Edit` menu so AppKit's responder chain delivers `cut:`/`copy:`/`paste:`/`selectAll:` to focused
+/// `WKWebView`s.
+pub fn build_app_menus_with_workspaces(presets: &[WorkspacePreset]) -> Vec<Menu> {
     vec![
         Menu {
             name: APP_DISPLAY_NAME.into(),
@@ -180,7 +185,7 @@ pub fn build_app_menus_with_workspaces(presets: &[WorkspacePreset]) -> Vec<Menu>
                 MenuItem::action("Command Palette…", ToggleCommandPalette),
                 MenuItem::submenu(Menu {
                     name: "Workspaces".into(),
-                    items: workspace_items,
+                    items: build_workspace_menu_items(presets),
                 }),
                 MenuItem::action("Tickets Kanban Board", ToggleTicketsKanban),
                 MenuItem::action("System Monitor", ToggleSystemMonitor),
@@ -190,6 +195,13 @@ pub fn build_app_menus_with_workspaces(presets: &[WorkspacePreset]) -> Vec<Menu>
                 MenuItem::separator(),
                 MenuItem::action(format!("Quit {APP_DISPLAY_NAME}"), QuitApp),
             ],
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![MenuItem::submenu(Menu {
+                name: "Open Workspace".into(),
+                items: build_workspace_menu_items(presets),
+            })],
         },
         Menu {
             name: "Edit".into(),
@@ -581,8 +593,9 @@ mod tests {
     #[test]
     fn build_app_menus_includes_standard_macos_edit_menu_os_actions() {
         let menus = build_app_menus();
-        assert_eq!(menus.len(), 2);
-        let edit_menu = &menus[1];
+        assert_eq!(menus.len(), 3);
+        assert_eq!(menus[1].name.as_ref(), "File");
+        let edit_menu = &menus[2];
         assert_eq!(edit_menu.name.as_ref(), "Edit");
 
         assert_eq!(edit_menu.items.len(), 8);
