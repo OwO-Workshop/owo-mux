@@ -661,14 +661,24 @@ fn synthesize_themed_vector_row(
 }
 
 /// Pure-Rust visibility and preset selection state for the top-middle ambient visualization sliver.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmbientSliverState {
-    /// Whether the top-middle ambient sliver is currently visible (defaults `false` for zero startup WebKit cost).
+    /// Whether the top-middle ambient sliver is currently visible (defaults `true` for the native GPUI vector bar).
     visible: bool,
     /// Currently selected built-in slow ambient preset persisted across restarts (also serves as fallback if a custom ambient is deleted).
     preset: AmbientPreset,
     /// Optional active saved custom ambient slug persisted in `ambient.json`, overriding `preset` while present in `AssetRegistry`.
     custom_ambient_id: Option<String>,
+}
+
+impl Default for AmbientSliverState {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            preset: AmbientPreset::default(),
+            custom_ambient_id: None,
+        }
+    }
 }
 
 impl AmbientSliverState {

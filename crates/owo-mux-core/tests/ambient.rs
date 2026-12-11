@@ -194,10 +194,15 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
 }
 
 #[test]
-fn ambient_state_defaults_hidden_and_tracks_visibility_preset_and_animation_gating() {
+fn ambient_state_defaults_visible_and_tracks_visibility_preset_and_animation_gating() {
     let mut state = AmbientSliverState::default();
-    assert!(!state.is_visible());
+    assert!(state.is_visible());
     assert_eq!(state.preset(), AmbientPreset::AuroraDrift);
+    assert!(state.should_animate(true));
+    assert!(!state.should_animate(false));
+
+    assert!(!state.toggle_visible());
+    assert!(!state.is_visible());
     assert!(!state.should_animate(true));
     assert!(!state.should_animate(false));
 
