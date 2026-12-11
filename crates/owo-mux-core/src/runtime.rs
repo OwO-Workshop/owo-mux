@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -841,6 +841,26 @@ where
         args: Vec<String>,
         working_directory: Option<String>,
     ) -> Result<SessionId, CoreError> {
+        self.spawn_session_with_env(
+            host_id,
+            title,
+            program,
+            args,
+            working_directory,
+            BTreeMap::new(),
+        )
+    }
+
+    /// Spawns a Session on `host_id` with explicit executable, arguments, working directory, and extra environment variables.
+    pub fn spawn_session_with_env(
+        &mut self,
+        host_id: &HostId,
+        title: String,
+        program: Option<String>,
+        args: Vec<String>,
+        working_directory: Option<String>,
+        extra_env: BTreeMap<String, String>,
+    ) -> Result<SessionId, CoreError> {
         let normalized_dir = working_directory
             .as_deref()
             .and_then(decode_working_directory_path);
@@ -869,6 +889,7 @@ where
             args,
             working_directory: normalized_dir,
             initial_size: self.viewport_size,
+            extra_env,
         });
 
         if let Err(err) = spawn_result {
@@ -1123,6 +1144,21 @@ where
         is_helper: bool,
     ) -> Result<(), CoreError> {
         self.controller.set_session_helper(session_id, is_helper)
+    }
+
+    /// Binds `driver_session_id` as the dedicated 1:1 coupled Agent PTY for `parent_session_id`.
+    pub fn bind_coupled_driver(
+        &mut self,
+        parent_session_id: SessionId,
+        driver_session_id: SessionId,
+    ) -> Result<Option<SessionId>, CoreError> {
+        self.controller
+            .bind_coupled_driver(parent_session_id, driver_session_id)
+    }
+
+    /// Unbinds and returns any coupled Agent PTY paired with `parent_session_id`.
+    pub fn unbind_coupled_driver(&mut self, parent_session_id: SessionId) -> Option<SessionId> {
+        self.controller.unbind_coupled_driver(parent_session_id)
     }
 
     /// Clears the Center Stage active Session selection (`active_session_id = None`).

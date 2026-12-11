@@ -137,6 +137,7 @@ fn local_pty_session_backend_spawns_shell_rejects_duplicate_exchanges_io_and_clo
         args: Vec::new(),
         working_directory: Some("/tmp".into()),
         initial_size,
+        extra_env: Default::default(),
     };
     backend.spawn_session(spawn_config.clone())?;
     assert_eq!(
@@ -200,6 +201,7 @@ fn local_pty_session_backend_reports_foreground_process_liveness_via_tcgetpgrp()
         args: vec!["-f".into(), "-i".into()],
         working_directory: Some("/tmp".into()),
         initial_size,
+        extra_env: Default::default(),
     })?;
 
     let idle_deadline = Instant::now() + Duration::from_secs(5);
@@ -271,6 +273,7 @@ fn local_pty_session_backend_reports_foreground_process_liveness_via_tcgetpgrp()
         args: vec!["-c".into(), "/bin/sleep 0.5".into()],
         working_directory: Some("/tmp".into()),
         initial_size,
+        extra_env: Default::default(),
     })?;
     let command_deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_command_active = false;
@@ -567,6 +570,7 @@ fn local_pty_liveness_handles_interactive_lic_exec_zsh_and_tail_exec_commands()
         args: vec!["-fic".into(), "/bin/sleep 0.5; exec /bin/zsh -f -i".into()],
         working_directory: Some("/tmp".into()),
         initial_size,
+        extra_env: Default::default(),
     })?;
 
     assert!(
@@ -600,6 +604,7 @@ fn local_pty_liveness_handles_interactive_lic_exec_zsh_and_tail_exec_commands()
             args: vec!["-fic".into(), "/bin/sleep 0.5".into()],
             working_directory: Some("/tmp".into()),
             initial_size,
+            extra_env: Default::default(),
         })?;
         assert!(
             wait_for_foreground_active(&mut backend, tail_exec_id, true),
@@ -625,6 +630,7 @@ fn capture_pty_pwd(
         args: vec!["-c".into(), "printf 'CB_PWD=%s\\n' \"$(pwd -P)\"".into()],
         working_directory,
         initial_size,
+        extra_env: Default::default(),
     })?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut captured = Vec::new();
@@ -729,6 +735,7 @@ fn local_pty_expands_tilde_working_directory_and_validates_explicit_program()
         args: Vec::new(),
         working_directory: None,
         initial_size,
+        extra_env: Default::default(),
     });
     assert_eq!(
         empty_err,
@@ -972,6 +979,7 @@ fn local_pty_per_session_channels_prioritize_active_session_and_signal_wakeup()
         ],
         working_directory: Some("/tmp".into()),
         initial_size,
+        extra_env: Default::default(),
     })?;
     backend.spawn_session(SessionSpawnConfig {
         session_id: active_id,
@@ -984,6 +992,7 @@ fn local_pty_per_session_channels_prioritize_active_session_and_signal_wakeup()
         ],
         working_directory: Some("/tmp".into()),
         initial_size,
+        extra_env: Default::default(),
     })?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1076,6 +1085,7 @@ fn spawn_winsize_probe(
         args: vec!["-c".into(), WINSIZE_PROBE_SCRIPT.into()],
         working_directory: cwd,
         initial_size,
+        extra_env: Default::default(),
     })?;
     let mut output = String::new();
     pump_pty_until(backend, session_id, &mut output, |out| {
@@ -1183,6 +1193,7 @@ fn local_pty_injects_owo_mux_session_id_and_tracks_session_pid_ownership() -> Re
         ],
         working_directory: cwd,
         initial_size,
+        extra_env: Default::default(),
     })?;
 
     let sessions_provider = backend.active_pty_sessions_provider();
@@ -1229,6 +1240,60 @@ fn local_pty_injects_owo_mux_session_id_and_tracks_session_pid_ownership() -> Re
     Ok(())
 }
 
+#[test]
+fn local_pty_injects_coupled_driver_extra_env_vars() -> Result<(), CoreError> {
+    let mut backend = LocalPtySessionBackend::new();
+    let session_id = SessionId::new(699);
+    let mut extra_env = std::collections::BTreeMap::new();
+    extra_env.insert("OWO_COUPLED_SESSION_ID".to_string(), "77".to_string());
+    extra_env.insert("OWO_COUPLED_SURFACE".to_string(), "pixel".to_string());
+    extra_env.insert(
+        "OWO_COUPLED_URL".to_string(),
+        "owo-ui://pixel/".to_string(),
+    );
+    extra_env.insert(
+        "OWO_MUX_CONTROL_SOCK".to_string(),
+        "/Volumes/Tabletop/.tmp/699-test.sock".to_string(),
+    );
+
+    backend.spawn_session(SessionSpawnConfig {
+        session_id,
+        host_id: HostId::new("local"),
+        title: Some("coupled-pixel".into()),
+        program: Some("/bin/sh".into()),
+        args: vec![
+            "-c".into(),
+            "printf 'COUPLED=%s|%s|%s|%s\\n' \"$OWO_COUPLED_SESSION_ID\" \"$OWO_COUPLED_SURFACE\" \"$OWO_COUPLED_URL\" \"$OWO_MUX_CONTROL_SOCK\"".into(),
+        ],
+        working_directory: None,
+        initial_size: TerminalSize::new(80, 24, 8, 16)?,
+        extra_env,
+    })?;
+
+    let expected = "COUPLED=77|pixel|owo-ui://pixel/|/Volumes/Tabletop/.tmp/699-test.sock";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut output = String::new();
+    while Instant::now() < deadline && !output.contains(expected) {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Output {
+                session_id: sid,
+                bytes,
+            } = event
+                && sid == session_id
+            {
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        output.contains(expected),
+        "expected coupled env vars in local PTY child, got {output:?}"
+    );
+    backend.close_session(session_id)?;
+    Ok(())
+}
+
 /// ≈600 KiB of `seq` output; the 10 MiB byte-budget burst lives in the drain unit tests because macOS PTY reads are ~1 KiB.
 /// Each poll scans only the new tail, so the loop stays cheap and does not starve sibling PTY tests.
 #[test]
@@ -1249,6 +1314,7 @@ fn local_pty_output_burst_drains_in_budgeted_ordered_polls_with_input_between()
         ],
         working_directory: Some("/tmp".into()),
         initial_size: TerminalSize::new(80, 24, 8, 16)?,
+        extra_env: Default::default(),
     })?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut output = Vec::new();

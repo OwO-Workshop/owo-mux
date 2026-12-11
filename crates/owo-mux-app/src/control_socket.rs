@@ -654,6 +654,11 @@ impl UnixControlListener {
         })
     }
 
+    /// Returns the live Unix domain socket path bound by this listener.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
     /// Returns a shared handle to the listener's Pillar 5 `McpApprovalQueue`.
     pub fn approvals(&self) -> Arc<Mutex<McpApprovalQueue>> {
         Arc::clone(&self.approvals)

@@ -452,6 +452,7 @@ fn runtime_scans_adopted_remote_panes_and_ignores_scrolled_off_scrollback() -> R
             args: Vec::new(),
             working_directory: None,
             initial_size: viewport,
+            extra_env: Default::default(),
         })?;
 
     let mut scrollback_only = String::from("opus │ ctx 88% │ 5 subagents\r\n");

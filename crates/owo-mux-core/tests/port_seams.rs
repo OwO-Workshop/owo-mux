@@ -89,6 +89,7 @@ fn sim_session_backend_records_io_resizes_and_rejects_unknown_or_duplicate_sessi
         args: vec!["-l".into()],
         working_directory: Some("/tmp".into()),
         initial_size,
+        extra_env: Default::default(),
     };
     backend.spawn_session(spawn_config.clone())?;
     assert_eq!(

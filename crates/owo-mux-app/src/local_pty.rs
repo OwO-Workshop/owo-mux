@@ -407,6 +407,9 @@ impl SessionBackend for LocalPtySessionBackend {
         command.env("COLORTERM", DEFAULT_COLORTERM);
         command.env("TERM_PROGRAM", DEFAULT_TERM_PROGRAM);
         command.env(OWO_MUX_SESSION_ID_ENV, config.session_id.raw().to_string());
+        for (key, value) in &config.extra_env {
+            command.env(key, value);
+        }
         for (key, value) in shim_env {
             command.env(key, value);
         }
@@ -1735,6 +1738,7 @@ mod tests {
             args: vec!["5".into()],
             working_directory: None,
             initial_size: owo_mux_core::TerminalSize::new(80, 24, 8, 16)?,
+            extra_env: Default::default(),
         };
         backend.spawn_session(config)?;
 

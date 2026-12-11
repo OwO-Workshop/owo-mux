@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 #[cfg(any(test, feature = "sim"))]
 use std::collections::{HashMap, HashSet};
 
@@ -68,6 +69,8 @@ pub struct SessionSpawnConfig {
     pub args: Vec<String>,
     pub working_directory: Option<String>,
     pub initial_size: TerminalSize,
+    /// Optional extra environment variables injected into the spawned process (e.g. `OWO_COUPLED_*`).
+    pub extra_env: BTreeMap<String, String>,
 }
 
 /// Asynchronous event emitted by a `SessionBackend` back into the cockpit runtime.

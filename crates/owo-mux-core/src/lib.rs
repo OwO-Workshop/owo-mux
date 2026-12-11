@@ -13,6 +13,7 @@ mod buddies;
 mod context_drawer;
 mod control;
 mod controller;
+mod coupled_driver;
 mod daily_audit;
 mod debug_perf;
 mod domain;
@@ -213,6 +214,12 @@ pub use control::{
     validate_wasm_panel_id,
 };
 pub use controller::{CockpitController, ExternalAppReleaseOutcome};
+pub use coupled_driver::{
+    CoupledDriverContext, CoupledDriverSpawnSpec, CoupledSurfaceKind, OWO_COUPLED_SESSION_ID_ENV,
+    OWO_COUPLED_SURFACE_ENV, OWO_COUPLED_URL_ENV, OWO_MUX_CONTROL_SOCK_ENV,
+    build_coupled_driver_context_prompt, build_coupled_driver_spawn_spec,
+    resolve_coupled_driver_workspace,
+};
 pub use daily_audit::{
     AuditLogReadOutcome, AuditUrgency, DAILY_AUDIT_OVERDUE_THRESHOLD_DAYS,
     DAILY_AUDIT_REFRESH_INTERVAL_MS, DAILY_AUDIT_STRATEGIES, DailyAuditStatus,

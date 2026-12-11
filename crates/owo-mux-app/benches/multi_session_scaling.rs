@@ -95,6 +95,7 @@ fn spawn_config(session: u64, flood: &str) -> Result<SessionSpawnConfig, Box<dyn
             DEFAULT_CELL_WIDTH_PX,
             DEFAULT_CELL_HEIGHT_PX,
         )?,
+        extra_env: Default::default(),
     })
 }
 

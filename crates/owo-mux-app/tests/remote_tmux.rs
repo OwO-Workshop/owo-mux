@@ -1149,6 +1149,7 @@ fn remote_and_multi_host_backends_expose_session_tmux_pane_id_for_adopted_and_sp
         args: Vec::new(),
         working_directory: None,
         initial_size: size,
+        extra_env: Default::default(),
     })?;
     spawn_thread
         .join()
@@ -1526,6 +1527,7 @@ fn sim_local_tmux_adopts_dead_panes_on_startup_and_avoids_phantom_resurrection_a
         args: Vec::new(),
         working_directory: None,
         initial_size: size,
+        extra_env: Default::default(),
     })?;
     responder
         .join()
@@ -2793,6 +2795,7 @@ fn spawn_while_connecting_defers_until_handshake_then_binds_and_replays_input()
         program: None,
         args: Vec::new(),
         initial_size: TerminalSize::new(100, 30, 8, 16)?,
+        extra_env: Default::default(),
     })?;
     backend.write_input(session_id, b"echo ok\n")?;
 
@@ -2878,6 +2881,7 @@ fn spawn_while_connecting_fails_with_disconnect_reason_when_connection_drops()
         program: None,
         args: Vec::new(),
         initial_size: TerminalSize::new(80, 24, 8, 16)?,
+        extra_env: Default::default(),
     })?;
 
     // Signal EOF on server stream before handshake confirms; reconnect has no second connection
@@ -2973,6 +2977,7 @@ fn spawn_while_reconnecting_includes_last_error_reason() -> Result<(), CoreError
         program: None,
         args: Vec::new(),
         initial_size: TerminalSize::new(80, 24, 8, 16)?,
+        extra_env: Default::default(),
     })?;
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -3112,6 +3117,7 @@ fn deferred_spawns_requeue_across_disconnect_and_bind_on_reconnect() -> Result<(
             program: None,
             args: Vec::new(),
             initial_size: TerminalSize::new(80, 24, 8, 16)?,
+            extra_env: Default::default(),
         })?;
     }
 
@@ -3232,6 +3238,7 @@ fn reconcile_panes_suppresses_discovery_while_spawning_and_polls_on_drain() -> R
         program: None,
         args: Vec::new(),
         initial_size: TerminalSize::new(80, 24, 8, 16)?,
+        extra_env: Default::default(),
     })?;
     assert!(
         conn2
@@ -3383,6 +3390,7 @@ fn real_tmux_integration_spawns_15_concurrent_sessions_and_binds_all_cleanly()
             program: spawn_cmd.program,
             args: spawn_cmd.args,
             initial_size,
+            extra_env: Default::default(),
         })?;
         session_ids.push(sid);
     }
@@ -3589,6 +3597,7 @@ fn real_tmux_integration_utf8_flag_preserves_tabs_under_c_locale() -> Result<(),
         program: Some("/bin/sh".into()),
         args: vec![],
         initial_size: TerminalSize::new(80, 24, 8, 16)?,
+        extra_env: Default::default(),
     })?;
 
     let bind_deadline = Instant::now() + Duration::from_secs(5);

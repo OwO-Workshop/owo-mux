@@ -822,6 +822,7 @@ fn real_local_pty_child_cannot_invoke_orchestrate_ctl_call_when_allow_orchestrat
             program: Some(program.to_string()),
             args: args.iter().map(|s| (*s).to_string()).collect(),
             initial_size: TerminalSize::new(120, 24, 8, 16)?,
+            extra_env: Default::default(),
         })?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut output = Vec::new();
