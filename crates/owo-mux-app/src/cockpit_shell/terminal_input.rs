@@ -179,8 +179,8 @@ pub(super) fn decide_clipboard_paste(
 
 /// Active plain `Cmd+<key>` shortcuts (without Ctrl, Option, or Shift) handled by `CockpitShell`.
 ///
-/// Leaves macOS standard `Cmd+M` (Minimize) and `Cmd+S` (Save) un-hijacked, and maps `Cmd+K` to
-/// terminal scrollback clear (Command Palette moved to `Cmd+Shift+P`).
+/// Leaves macOS standard `Cmd+M` (Minimize) and `Cmd+S` (Save) un-hijacked, and leaves `Cmd+K` for
+/// the global `ToggleCommandPalette` action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlainCommandShortcut {
     /// Spawns a new local Session (`Cmd+N`).
@@ -189,8 +189,6 @@ pub(super) enum PlainCommandShortcut {
     CloseSession,
     /// Cycles Left Sidebar and Right Drawer across all 4 panel layout states (`Cmd+B`).
     CyclePanelLayout,
-    /// Clears scrollback and redraws the active terminal prompt (`Cmd+K`).
-    ClearScrollback,
     /// Selects all visible terminal rows (`Cmd+A`).
     SelectAll,
     /// Copies the active terminal selection (`Cmd+C`).
@@ -237,8 +235,7 @@ pub(super) const fn should_defer_plain_command_shortcut_to_webview(
         && !docked_helper_focused
         && matches!(
             shortcut,
-            PlainCommandShortcut::ClearScrollback
-                | PlainCommandShortcut::SelectAll
+            PlainCommandShortcut::SelectAll
                 | PlainCommandShortcut::Copy
                 | PlainCommandShortcut::Cut
                 | PlainCommandShortcut::Paste
@@ -257,7 +254,6 @@ pub(super) fn resolve_plain_command_shortcut(
         "n" => Some(PlainCommandShortcut::NewSession),
         "w" => Some(PlainCommandShortcut::CloseSession),
         "b" | "B" => Some(PlainCommandShortcut::CyclePanelLayout),
-        "k" | "K" => Some(PlainCommandShortcut::ClearScrollback),
         "a" | "A" => Some(PlainCommandShortcut::SelectAll),
         "c" | "C" => Some(PlainCommandShortcut::Copy),
         "x" | "X" => Some(PlainCommandShortcut::Cut),
@@ -2608,7 +2604,7 @@ impl CockpitShell {
         }
     }
 
-    /// Clears scrollback / redraws the prompt on `role`'s bound terminal (`Cmd+K`).
+    /// Clears scrollback / redraws the prompt on `role`'s bound terminal.
     pub(super) fn clear_pane_scrollback(&mut self, role: TerminalPaneRole, cx: &mut Context<Self>) {
         let Some(session_id) = self.pane_session_id(role) else {
             return;
@@ -3001,10 +2997,6 @@ impl CockpitShell {
                 },
                 PlainCommandShortcut::CyclePanelLayout => {
                     self.cycle_panel_layout_panels(window, cx);
-                }
-                PlainCommandShortcut::ClearScrollback => {
-                    let role = self.focused_terminal_role(cx);
-                    self.clear_pane_scrollback(role, cx);
                 }
                 PlainCommandShortcut::SelectAll => {
                     let role = self.focused_terminal_role(cx);
