@@ -1,5 +1,6 @@
 mod addons;
 mod ambient_sliver;
+mod ambient_vector;
 mod artifact_webview;
 mod buddies_sliver;
 mod center_webview;

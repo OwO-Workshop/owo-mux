@@ -116,7 +116,6 @@ wry = { version = "=0.58.2", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { version = "=0.6.2", default-features = false, features = ["alloc"] }
-core-video = "=0.4.3"
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSApplication", "NSBitmapImageRep", "NSButton", "NSControl", "NSCursor", "NSDragging", "NSFilePromiseReceiver", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "NSWorkspace", "block2", "libc"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["CFCGTypes", "objc2"] }
