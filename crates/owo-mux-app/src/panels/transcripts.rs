@@ -8,7 +8,9 @@ use owo_mux_core::{
 };
 
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::{AddonLifecycleState, render_speak_install_card, simple_tooltip_builder};
+use crate::panels::{
+    AddonLifecycleState, render_microphone_icon, render_speak_install_card, simple_tooltip_builder,
+};
 use crate::theme::ROW2_SUB_BAR_HEIGHT_PX;
 
 /// Upper cap on transcript utterance rows rendered in one GPUI pass to preserve 120 Hz frame budgets.
@@ -263,12 +265,7 @@ pub(crate) fn render_transcripts_tab_content(
                 .items_center()
                 .gap_1p5()
                 .min_w_0()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(status_dot_color))
-                        .child("◎"),
-                )
+                .child(render_microphone_icon(colors.status_running, 14.0))
                 .child(
                     div()
                         .text_xs()
@@ -319,10 +316,7 @@ pub(crate) fn render_transcripts_tab_content(
                 .child("⌘O ×2"),
         );
 
-    let filter_strip = if state.selected_detail.is_none()
-        && state.security_error.is_none()
-        && (state.status.is_some() || state.listening)
-    {
+    let filter_strip = if state.selected_detail.is_none() {
         Some(render_speak_filter_strip(state, colors, cx).into_any_element())
     } else {
         None
@@ -586,18 +580,18 @@ fn render_speak_filter_strip(
                     FontWeight::MEDIUM
                 })
                 .bg(if active {
-                    rgb(colors.bg_surface_active)
+                    gpui::rgba(crate::theme::rgba_with_alpha(colors.status_running, 0x24))
                 } else {
-                    rgb(colors.bg_window)
+                    gpui::rgba(crate::theme::rgba_with_alpha(colors.bg_window, 0xFF))
                 })
                 .border_1()
                 .border_color(if active {
-                    rgb(colors.status_running)
+                    gpui::rgba(crate::theme::rgba_with_alpha(colors.status_running, 0x70))
                 } else {
-                    rgb(colors.border_subtle)
+                    gpui::rgba(crate::theme::rgba_with_alpha(colors.border_subtle, 0xFF))
                 })
                 .text_color(if active {
-                    rgb(colors.text_primary)
+                    rgb(colors.status_running)
                 } else {
                     rgb(colors.text_secondary)
                 })
@@ -1517,5 +1511,35 @@ mod tests {
         assert_eq!(format_relative_timestamp(now - 120_000, now), "2m ago");
         assert_eq!(format_relative_timestamp(now - 7_200_000, now), "2h ago");
         assert_eq!(format_relative_timestamp(now - 172_800_000, now), "2d ago");
+    }
+
+    #[test]
+    fn dictation_header_uses_vector_mic_icon_and_keeps_filter_strip_visible_when_disconnected() {
+        let source = include_str!("transcripts.rs");
+        let prod = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        assert!(
+            prod.contains("render_microphone_icon(colors.status_running, 14.0)"),
+            "Dictation drawer sub-bar must render the emerald vector microphone icon"
+        );
+        assert!(
+            !prod.contains("\"◎\""),
+            "Dictation drawer sub-bar must not fall back to hollow Unicode ◎"
+        );
+        let strip_block = prod
+            .split("let filter_strip = ")
+            .nth(1)
+            .and_then(|rest| rest.split("let body = ").next())
+            .unwrap_or("");
+        assert!(
+            strip_block.contains("render_speak_filter_strip"),
+            "Dictation drawer must mount render_speak_filter_strip"
+        );
+        assert!(
+            !strip_block.contains("state.status.is_some()"),
+            "Dictation/Meetings/Snippets filter strip must stay visible even when OwO Speak is disconnected"
+        );
     }
 }
