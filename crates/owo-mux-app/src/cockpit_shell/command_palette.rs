@@ -95,6 +95,11 @@ impl CockpitShell {
 
         let items = self.build_command_palette_static_items();
         let mut palette = CommandPaletteState::new(items);
+        palette.populate_session_buddy_sprites(
+            self.runtime.controller(),
+            &mut self.buddies,
+            current_epoch_ms(),
+        );
         if let Some(query) = initial_query {
             palette.input.set_query(&query);
             palette.refresh_ranking();

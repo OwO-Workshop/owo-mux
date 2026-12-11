@@ -1,15 +1,22 @@
+use std::collections::HashMap;
+
 use gpui::{
-    Context, FontWeight, HighlightStyle, MouseButton, ScrollHandle, SharedString, StyledText, div,
-    prelude::*, px, rgb, rgba,
+    AnyElement, Context, FontWeight, HighlightStyle, ImageSource, MouseButton, ScrollHandle,
+    SharedString, StyledText, div, img, prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
-    DEFAULT_MAX_PALETTE_RESULTS, PaletteCategory, PaletteInputState, PaletteItem, PaletteItemKind,
-    PalettePrefixFilter, RankedPaletteItem, ThemeColors, char_indices_to_byte_ranges,
-    rank_palette_items,
+    CockpitController, DEFAULT_MAX_PALETTE_RESULTS, OwOUiSurface, PaletteActionKind,
+    PaletteCategory, PaletteInputState, PaletteItem, PaletteItemKind, PalettePrefixFilter,
+    RankedPaletteItem, SessionId, ThemeColors, char_indices_to_byte_ranges, rank_palette_items,
 };
 
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::status_color;
+use crate::panels::buddies_sliver::resolve_buddy_sprite_source;
+use crate::panels::vector_icons::{
+    render_document_page_vector_icon, render_helper_terminal_sparkle_icon, render_microphone_icon,
+    render_pop_out_icon, render_refresh_icon, render_ticket_stub_icon,
+};
+use crate::panels::{BuddiesSliverState, status_color};
 use crate::theme;
 
 /// Semi-transparent dark scrim behind centered search modals (`~66%` alpha black).
@@ -20,19 +27,15 @@ pub(crate) const PALETTE_INPUT_BADGE_LABEL: &str = "⌘K";
 pub(crate) const PALETTE_CARET_WIDTH_PX: f32 = 1.5;
 /// Height in logical pixels of the focused text caret inside centered modal search inputs (`text_sm`).
 pub(crate) const PALETTE_CARET_HEIGHT_PX: f32 = 15.0;
-/// Logical height in pixels of the Command Palette search input header row.
-const PALETTE_HEADER_HEIGHT_PX: f32 = 44.0;
-/// Logical height in pixels of the Command Palette prefix filter chip strip.
-const PALETTE_CHIP_ROW_HEIGHT_PX: f32 = 36.0;
+/// Logical height in pixels of the single-row Command Palette search input and filter header.
+const PALETTE_HEADER_HEIGHT_PX: f32 = 46.0;
 /// Logical height in pixels of the Command Palette bottom keyboard hint footer.
 const PALETTE_FOOTER_HEIGHT_PX: f32 = 30.0;
 /// Combined top and bottom 1 px border height on `#command-palette-modal`.
 const PALETTE_MODAL_BORDER_Y_PX: f32 = 2.0;
-/// Total vertical chrome height reserved by header, chip row, footer, and modal borders.
-const PALETTE_MODAL_CHROME_HEIGHT_PX: f32 = PALETTE_HEADER_HEIGHT_PX
-    + PALETTE_CHIP_ROW_HEIGHT_PX
-    + PALETTE_FOOTER_HEIGHT_PX
-    + PALETTE_MODAL_BORDER_Y_PX;
+/// Total vertical chrome height reserved by the single-row header, footer, and modal borders.
+const PALETTE_MODAL_CHROME_HEIGHT_PX: f32 =
+    PALETTE_HEADER_HEIGHT_PX + PALETTE_FOOTER_HEIGHT_PX + PALETTE_MODAL_BORDER_Y_PX;
 /// Uniform logical height in pixels of each Command Palette result row.
 pub(crate) const PALETTE_ROW_HEIGHT_PX: f32 = 48.0;
 /// Vertical gap in logical pixels between consecutive Command Palette result rows.
@@ -51,51 +54,139 @@ const PALETTE_FLOOR_HEIGHT_PX: f32 = 140.0;
 const PALETTE_VERTICAL_CHROME_RESERVE_PX: f32 = 104.0;
 /// Diameter in logical pixels of the live Session status dot rendered on Session rows inside search modals.
 pub(crate) const PALETTE_STATUS_DOT_PX: f32 = 7.0;
+/// Logical size in pixels of borderless OwO Buddy sprites inside Omni-Search Session rows.
+const PALETTE_BUDDY_ICON_PX: f32 = 22.0;
+/// Logical width and height in pixels of the borderless leading icon column in each Omni-Search row.
+const PALETTE_LEADING_ICON_SLOT_PX: f32 = 26.0;
+/// Left-aligned navigation and prefix legend displayed in the Omni-Search footer bar.
+pub(crate) const PALETTE_FOOTER_NAV_LEGEND: &str =
+    "↑↓ navigate · ↵ open · type s: / t: / a: / > to filter";
 
-/// Clickable prefix filter chip rendered beneath the Command Palette search input.
+/// Canonical 4-section Omni-Search display order matching Figma `09_omni_search.png`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum OmniSection {
+    /// Section 1: live Sessions, unattached panes, closed History, and terminal text snippets.
+    Sessions = 0,
+    /// Section 2: synced GitHub Tickets.
+    Tickets = 1,
+    /// Section 3: active/discovered Artifacts and WASM panels.
+    Artifacts = 2,
+    /// Section 4: built-in Quick Actions, OwO tools, and workspace Suites.
+    Actions = 3,
+}
+
+impl OmniSection {
+    /// Maps a `PaletteCategory` into its canonical 4-section Omni-Search group.
+    pub(crate) const fn from_category(category: PaletteCategory) -> Self {
+        match category {
+            PaletteCategory::Session | PaletteCategory::History | PaletteCategory::TerminalText => {
+                Self::Sessions
+            }
+            PaletteCategory::Ticket => Self::Tickets,
+            PaletteCategory::Artifact | PaletteCategory::File => Self::Artifacts,
+            PaletteCategory::Action => Self::Actions,
+        }
+    }
+
+    /// Numbered uppercase section title displayed on the left of each group header.
+    pub(crate) const fn number_label(self) -> &'static str {
+        match self {
+            Self::Sessions => "1 · SESSIONS",
+            Self::Tickets => "2 · TICKETS",
+            Self::Artifacts => "3 · ARTIFACTS",
+            Self::Actions => "4 · ACTIONS",
+        }
+    }
+
+    /// Role-colored prefix glyph displayed beside the numbered section title.
+    pub(crate) const fn prefix_badge(self) -> &'static str {
+        match self {
+            Self::Sessions => "S:",
+            Self::Tickets => "T:",
+            Self::Artifacts => "A:",
+            Self::Actions => ">",
+        }
+    }
+
+    /// Right-aligned column header label (`LAST UPDATED` or `SHORTCUT`) for this section.
+    pub(crate) const fn right_header(self) -> &'static str {
+        match self {
+            Self::Sessions | Self::Tickets | Self::Artifacts => "LAST UPDATED",
+            Self::Actions => "SHORTCUT",
+        }
+    }
+
+    /// Semantic role color for the section prefix badge and matching header filter pill prefix.
+    pub(crate) const fn prefix_color(
+        self,
+        colors: ThemeColors,
+        accent: PaletteAccentTokens,
+    ) -> u32 {
+        match self {
+            Self::Sessions => accent.text_rgb,
+            Self::Tickets => colors.border_accent,
+            Self::Artifacts => colors.helper_accent,
+            Self::Actions => colors.status_running,
+        }
+    }
+}
+
+/// Clickable capsule prefix filter pill rendered inside the single-row Omni-Search header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PrefixFilterChip {
     /// Stable GPUI element identifier.
     id: &'static str,
-    /// Prefix glyph inserted into the query input (`>`, `@`, `#`, `$`).
+    /// Prefix string inserted into the query input (`s: `, `t: `, `a: `, `> `).
     prefix: &'static str,
-    /// Compact label displayed inside the chip.
+    /// Role-colored leading prefix glyph rendered inside the capsule pill.
+    prefix_display: &'static str,
+    /// Trailing category name rendered inside the capsule pill.
+    name: &'static str,
+    /// Combined human-readable label for unit assertions (`s: Sessions`, `t: Tickets`, `a: Artifacts`, `> Actions`).
     label: &'static str,
     /// Corresponding `PalettePrefixFilter` variant highlighted when active.
     filter: PalettePrefixFilter,
+    /// Matching `OmniSection` providing the role-colored prefix accent.
+    section: OmniSection,
 }
 
-/// Ordered prefix filter chips offered in the Command Palette Omni-Search header strip.
-const PREFIX_FILTER_CHIPS: [PrefixFilterChip; 5] = [
+/// Ordered capsule prefix filter pills offered in the single-row Omni-Search header.
+const PREFIX_FILTER_CHIPS: [PrefixFilterChip; 4] = [
     PrefixFilterChip {
         id: "palette-filter-sessions",
         prefix: "s: ",
+        prefix_display: "s:",
+        name: "Sessions",
         label: "s: Sessions",
         filter: PalettePrefixFilter::Sessions,
+        section: OmniSection::Sessions,
     },
     PrefixFilterChip {
         id: "palette-filter-tickets",
         prefix: "t: ",
+        prefix_display: "t:",
+        name: "Tickets",
         label: "t: Tickets",
         filter: PalettePrefixFilter::Tickets,
+        section: OmniSection::Tickets,
     },
     PrefixFilterChip {
         id: "palette-filter-artifacts",
         prefix: "a: ",
+        prefix_display: "a:",
+        name: "Artifacts",
         label: "a: Artifacts",
         filter: PalettePrefixFilter::Artifacts,
+        section: OmniSection::Artifacts,
     },
     PrefixFilterChip {
         id: "palette-filter-commands",
         prefix: "> ",
-        label: "> Commands",
+        prefix_display: ">",
+        name: "Actions",
+        label: "> Actions",
         filter: PalettePrefixFilter::Commands,
-    },
-    PrefixFilterChip {
-        id: "palette-filter-terminal-text",
-        prefix: "$ ",
-        label: "$ Text",
-        filter: PalettePrefixFilter::TerminalText,
+        section: OmniSection::Actions,
     },
 ];
 
@@ -107,8 +198,10 @@ pub(crate) struct CommandPaletteState {
     pub(crate) scroll_handle: ScrollHandle,
     /// Candidate buffer holding Commands, Sessions, Artifacts, Tickets, History, and TerminalText snapshots.
     items: Vec<PaletteItem>,
-    /// Cached ranked result list matching `input.query()`, updated only when the query changes.
+    /// Cached ranked result list grouped in canonical 4-section Omni-Search order (`Sessions -> Tickets -> Artifacts -> Actions`).
     ranked_results: Vec<RankedPaletteItem>,
+    /// Pre-resolved OwO Buddy sprites keyed by live `SessionId` for borderless Session row icons.
+    session_buddy_sprites: HashMap<SessionId, ImageSource>,
 }
 
 impl CommandPaletteState {
@@ -119,12 +212,29 @@ impl CommandPaletteState {
             scroll_handle: ScrollHandle::new(),
             items,
             ranked_results: Vec::new(),
+            session_buddy_sprites: HashMap::new(),
         };
         state.refresh_ranking();
         state
     }
 
-    /// Returns the currently ranked palette rows ready for rendering or execution.
+    /// Populates pre-resolved OwO Buddy sprites for live Sessions so Omni-Search Session rows render borderless Buddy icons.
+    pub(crate) fn populate_session_buddy_sprites(
+        &mut self,
+        controller: &CockpitController,
+        buddies: &mut BuddiesSliverState,
+        now_ms: u64,
+    ) {
+        let projected = buddies.controller.project_buddies(controller, now_ms);
+        self.session_buddy_sprites.clear();
+        for buddy in &projected {
+            if let Some(source) = resolve_buddy_sprite_source(buddy, &mut buddies.sprites) {
+                self.session_buddy_sprites.insert(buddy.session_id, source);
+            }
+        }
+    }
+
+    /// Returns the currently ranked palette rows in 4-section Omni-Search order ready for rendering or execution.
     pub(crate) fn ranked_results(&self) -> &[RankedPaletteItem] {
         &self.ranked_results
     }
@@ -134,26 +244,29 @@ impl CommandPaletteState {
         self.ranked_results.get(self.input.selected_index())
     }
 
-    /// Recomputes `ranked_results` from `self.items` for the active query without cloning unselected items.
+    /// Recomputes `ranked_results` from `self.items` and stably partitions them into the 4 canonical Omni-Search sections.
     pub(crate) fn refresh_ranking(&mut self) {
-        self.ranked_results =
+        let mut ranked =
             rank_palette_items(self.input.query(), &self.items, DEFAULT_MAX_PALETTE_RESULTS);
+        ranked.sort_by_key(|entry| OmniSection::from_category(entry.item.category));
+        self.ranked_results = ranked;
         self.input.clamp_selection(self.ranked_results.len());
     }
 
-    /// Scrolls the GPUI result list so the currently selected row remains visible.
+    /// Scrolls the GPUI result list so the currently selected row (accounting for section headers) remains visible.
     pub(crate) fn scroll_selected_into_view(&self) {
         if !self.ranked_results.is_empty() {
-            self.scroll_handle
-                .scroll_to_item(self.input.selected_index());
+            let child_index =
+                visual_child_index_for_row(&self.ranked_results, self.input.selected_index());
+            self.scroll_handle.scroll_to_item(child_index);
         }
     }
 
-    /// Toggles a leading prefix filter (`> `, `@ `, `# `, `$ `) while preserving any already-typed terms.
+    /// Toggles a leading prefix filter (`s: `, `t: `, `a: `, `> `, or `All`) while preserving any already-typed terms.
     pub(crate) fn toggle_prefix_filter(&mut self, prefix: &str, filter: PalettePrefixFilter) {
         let parsed = self.input.parsed_query();
         let terms = parsed.terms.to_string();
-        if parsed.filter == filter {
+        if filter == PalettePrefixFilter::All || parsed.filter == filter {
             self.input.set_query(&terms);
         } else if terms.is_empty() {
             self.input.set_query(prefix);
@@ -163,6 +276,21 @@ impl CommandPaletteState {
         self.refresh_ranking();
         self.scroll_selected_into_view();
     }
+}
+
+/// Computes the child element index inside `#command-palette-results` for `row_idx`, accounting for preceding section headers.
+pub(crate) fn visual_child_index_for_row(ranked: &[RankedPaletteItem], row_idx: usize) -> usize {
+    let clamped = row_idx.min(ranked.len().saturating_sub(1));
+    let mut headers_before = 0usize;
+    let mut prev_section: Option<OmniSection> = None;
+    for entry in ranked.iter().take(clamped.saturating_add(1)) {
+        let section = OmniSection::from_category(entry.item.category);
+        if prev_section != Some(section) {
+            headers_before = headers_before.saturating_add(1);
+            prev_section = Some(section);
+        }
+    }
+    clamped.saturating_add(headers_before)
 }
 
 /// Computes the clamped logical modal width and maximum height inside `(viewport_width_px, viewport_height_px)`.
@@ -247,50 +375,151 @@ pub(crate) fn render_highlighted_text(
     StyledText::new(text.to_string()).with_highlights(highlights)
 }
 
-/// Returns the contextual keyboard action hint copy for the currently selected palette row.
-pub(crate) fn footer_action_hint(selected: Option<&RankedPaletteItem>) -> &'static str {
-    let Some(entry) = selected else {
-        return "↑↓ / ^N^P Navigate   ⌘K / Esc Close";
-    };
-    match &entry.item.kind {
-        PaletteItemKind::File {
-            is_remote: false, ..
-        } => "↵ Paste path   ⇧↵ Open in System   ⌘C Copy full path   Esc Close",
-        PaletteItemKind::File {
-            is_remote: true, ..
-        } => "↵ Paste relative   ⇧↵ Paste full path   ⌘C Copy full path   Esc Close",
-        PaletteItemKind::Ticket {
-            linked_session_id: Some(_),
-            ..
-        } => "↵ Focus linked Session   ⌘C Copy   ↑↓ Navigate   Esc Close",
-        PaletteItemKind::Ticket {
-            linked_session_id: None,
-            ..
-        } => "↵ Open Dispatch   ⌘C Copy   ↑↓ Navigate   Esc Close",
-        PaletteItemKind::Session { .. } => "↵ Focus Session   ↑↓ / ^N^P Navigate   Esc Close",
-        PaletteItemKind::TerminalText { .. } => {
-            "↵ Focus Session   ⌘C Copy line   ↑↓ / ^N^P Navigate   Esc Close"
-        }
-        PaletteItemKind::AttachUnattachedPane(_) => {
-            "↵ Attach Live Pane   ↑↓ / ^N^P Navigate   Esc Close"
-        }
-        PaletteItemKind::ReopenSession(_) => "↵ Reopen Session   ↑↓ / ^N^P Navigate   Esc Close",
-        PaletteItemKind::Artifact(_) => "↵ Open Artifact   ↑↓ / ^N^P Navigate   Esc Close",
-        PaletteItemKind::Action(_) => "↵ Run Action   ↑↓ / ^N^P Navigate   Esc Close",
-    }
+/// Formats the right-aligned match count and canonical 4-section order legend for the Omni-Search footer.
+pub(crate) fn footer_match_legend(match_count: usize) -> String {
+    let noun = if match_count == 1 { "match" } else { "matches" };
+    format!("{match_count} {noun} · Sessions → Tickets → Artifacts → Actions")
 }
 
-/// Maps each `PaletteCategory` to its semantic badge foreground color in `colors`.
-fn category_badge_color(category: PaletteCategory, colors: ThemeColors) -> u32 {
-    match category {
-        PaletteCategory::Session => colors.status_running,
-        PaletteCategory::History => colors.context_warn,
-        PaletteCategory::TerminalText => colors.terminal_fg,
-        PaletteCategory::File => colors.border_accent,
-        PaletteCategory::Ticket => colors.status_attention,
-        PaletteCategory::Artifact => crate::theme::contrasting_accent_fg(colors, colors.bg_surface),
-        PaletteCategory::Action => colors.text_secondary,
-    }
+/// Renders the borderless leading OwO Buddy sprite or Figma Page 17.2 vector icon for a Command Palette row.
+fn render_row_leading_icon(
+    kind: &PaletteItemKind,
+    session_buddy_sprites: &HashMap<SessionId, ImageSource>,
+    colors: ThemeColors,
+    accent: PaletteAccentTokens,
+) -> AnyElement {
+    let inner: AnyElement = match kind {
+        PaletteItemKind::Session {
+            session_id, status, ..
+        } => {
+            let dot_hex = status_color(*status, colors);
+            if let Some(sprite) = session_buddy_sprites.get(session_id) {
+                div()
+                    .relative()
+                    .size(px(PALETTE_LEADING_ICON_SLOT_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(img(sprite.clone()).size(px(PALETTE_BUDDY_ICON_PX)))
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .right_0()
+                            .size(px(PALETTE_STATUS_DOT_PX))
+                            .rounded_full()
+                            .bg(rgb(dot_hex))
+                            .border_1()
+                            .border_color(rgb(colors.bg_panel)),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(PALETTE_STATUS_DOT_PX))
+                    .rounded_full()
+                    .bg(rgb(dot_hex))
+                    .into_any_element()
+            }
+        }
+        PaletteItemKind::AttachUnattachedPane(_) => {
+            render_helper_terminal_sparkle_icon(colors.status_running, 16.0)
+        }
+        PaletteItemKind::ReopenSession(_) => render_refresh_icon(colors.context_warn, 15.0),
+        PaletteItemKind::TerminalText { .. } => {
+            render_helper_terminal_sparkle_icon(colors.terminal_fg, 16.0)
+        }
+        PaletteItemKind::Ticket { .. } => render_ticket_stub_icon(accent.text_rgb, 16.0),
+        PaletteItemKind::Artifact(_) => {
+            render_document_page_vector_icon(colors.text_secondary, 16.0)
+        }
+        PaletteItemKind::File { .. } => {
+            render_document_page_vector_icon(colors.border_accent, 16.0)
+        }
+        PaletteItemKind::Action(action_kind) => match action_kind {
+            PaletteActionKind::OpenUiSurface(OwOUiSurface::Speak) => {
+                render_microphone_icon(colors.status_running, 16.0)
+            }
+            PaletteActionKind::OpenUiSurface(_) => {
+                render_pop_out_icon(colors.status_running, 15.0)
+            }
+            PaletteActionKind::LaunchSuite { .. } => {
+                render_pop_out_icon(colors.helper_accent, 15.0)
+            }
+            PaletteActionKind::RefreshTickets => render_refresh_icon(colors.text_secondary, 15.0),
+            _ => div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(accent.text_rgb))
+                .child(">")
+                .into_any_element(),
+        },
+    };
+
+    div()
+        .w(px(PALETTE_LEADING_ICON_SLOT_PX))
+        .h(px(PALETTE_LEADING_ICON_SLOT_PX))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(inner)
+        .into_any_element()
+}
+
+/// Renders one numbered Omni-Search section header (`1 · SESSIONS S:` .. `4 · ACTIONS >`) with right-aligned column label.
+fn render_section_header(
+    section: OmniSection,
+    is_first: bool,
+    colors: ThemeColors,
+    accent: PaletteAccentTokens,
+) -> AnyElement {
+    let prefix_color = section.prefix_color(colors, accent);
+    div()
+        .id(SharedString::from(format!(
+            "palette-section-{}",
+            section as u8
+        )))
+        .w_full()
+        .flex_shrink_0()
+        .px_2p5()
+        .pt(px(if is_first { 2.0 } else { 8.0 }))
+        .pb(px(3.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .line_height(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_muted))
+                        .child(section.number_label()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .line_height(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(prefix_color))
+                        .child(section.prefix_badge()),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.0))
+                .line_height(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.text_muted))
+                .child(section.right_header()),
+        )
+        .into_any_element()
 }
 
 /// Renders the centered Cmd+K Command Palette modal over a click-to-dismiss backdrop scrim.
@@ -312,31 +541,65 @@ pub(crate) fn render_command_palette(
     let parsed_filter = parsed_query.filter;
     let parsed_terms_empty = parsed_query.terms.is_empty();
     let selected_idx = state.input.selected_index();
-    let hint_text = footer_action_hint(state.selected_item());
+    let match_legend = footer_match_legend(state.ranked_results.len());
 
-    let mut chip_row = div()
-        .flex_shrink_0()
-        .h(px(PALETTE_CHIP_ROW_HEIGHT_PX))
-        .px_3()
-        .border_b_1()
-        .border_color(rgb(colors.border_subtle))
-        .bg(rgb(colors.bg_window))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2();
+    let all_is_active = parsed_filter == PalettePrefixFilter::All;
+    let mut filter_pills = div().flex_shrink_0().flex().items_center().gap_1().child(
+        div()
+            .id("palette-filter-all")
+            .px_2()
+            .py_0p5()
+            .rounded(px(10.0))
+            .cursor_pointer()
+            .border_1()
+            .border_color(if all_is_active {
+                rgba(accent.border_rgba)
+            } else {
+                rgb(colors.border_subtle)
+            })
+            .bg(if all_is_active {
+                rgba(accent.soft_fill_rgba)
+            } else {
+                rgb(colors.bg_surface)
+            })
+            .hover(|style| {
+                style
+                    .bg(rgb(colors.bg_surface_hover))
+                    .border_color(rgba(accent.border_rgba))
+            })
+            .text_size(px(11.0))
+            .line_height(px(14.0))
+            .font_weight(if all_is_active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if all_is_active {
+                rgb(accent.text_rgb)
+            } else {
+                rgb(colors.text_secondary)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, _window, cx| {
+                    cx.stop_propagation();
+                    shell.toggle_command_palette_prefix("", PalettePrefixFilter::All, cx);
+                }),
+            )
+            .child("All"),
+    );
 
-    let mut chips = div().flex().items_center().gap_1p5();
     for chip in PREFIX_FILTER_CHIPS {
         let is_active = parsed_filter == chip.filter;
         let prefix = chip.prefix;
         let filter = chip.filter;
-        chips = chips.child(
+        let prefix_color = chip.section.prefix_color(colors, accent);
+        filter_pills = filter_pills.child(
             div()
                 .id(chip.id)
-                .px_1p5()
+                .px_2()
                 .py_0p5()
-                .rounded_sm()
+                .rounded(px(10.0))
                 .cursor_pointer()
                 .border_1()
                 .border_color(if is_active {
@@ -354,17 +617,11 @@ pub(crate) fn render_command_palette(
                         .bg(rgb(colors.bg_surface_hover))
                         .border_color(rgba(accent.border_rgba))
                 })
-                .text_xs()
-                .font_weight(if is_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if is_active {
-                    rgb(accent.text_rgb)
-                } else {
-                    rgb(colors.text_secondary)
-                })
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(11.0))
+                .line_height(px(14.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |shell, _, _window, cx| {
@@ -372,11 +629,28 @@ pub(crate) fn render_command_palette(
                         shell.toggle_command_palette_prefix(prefix, filter, cx);
                     }),
                 )
-                .child(chip.label),
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(prefix_color))
+                        .child(chip.prefix_display),
+                )
+                .child(
+                    div()
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            rgb(accent.text_rgb)
+                        } else {
+                            rgb(colors.text_secondary)
+                        })
+                        .child(chip.name),
+                ),
         );
     }
-
-    chip_row = chip_row.child(chips);
 
     let mut results_list = div()
         .id("command-palette-results")
@@ -384,7 +658,7 @@ pub(crate) fn render_command_palette(
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(&state.scroll_handle)
-        .px_1p5()
+        .px_2()
         .py(px(PALETTE_RESULTS_PAD_Y_PX))
         .flex()
         .flex_col()
@@ -395,7 +669,7 @@ pub(crate) fn render_command_palette(
         {
             "No captured terminal text in open Sessions.".to_string()
         } else if query_is_empty {
-            "No Commands, Sessions, or Artifacts available.".to_string()
+            "No Sessions, Tickets, Artifacts, or Actions available.".to_string()
         } else {
             format!("No matches for \"{query_text}\"")
         };
@@ -412,9 +686,17 @@ pub(crate) fn render_command_palette(
                 .child(empty_copy),
         );
     } else {
+        let mut current_section: Option<OmniSection> = None;
         for (idx, ranked) in state.ranked_results.iter().enumerate() {
+            let section = OmniSection::from_category(ranked.item.category);
+            if current_section != Some(section) {
+                let is_first = current_section.is_none();
+                results_list =
+                    results_list.child(render_section_header(section, is_first, colors, accent));
+                current_section = Some(section);
+            }
+
             let is_selected = idx == selected_idx;
-            let category_color = category_badge_color(ranked.item.category, colors);
             let title_styled = render_highlighted_text(
                 &ranked.item.title,
                 &ranked.title_matched_indices,
@@ -428,12 +710,6 @@ pub(crate) fn render_command_palette(
                 )
             });
 
-            let session_dot = match &ranked.item.kind {
-                PaletteItemKind::Session { status, .. } => Some(status_color(*status, colors)),
-                PaletteItemKind::AttachUnattachedPane(_) => Some(colors.status_running),
-                _ => None,
-            };
-
             let trailing_tag: Option<(&'static str, u32)> = match &ranked.item.kind {
                 PaletteItemKind::Session {
                     is_active: true, ..
@@ -445,6 +721,45 @@ pub(crate) fn render_command_palette(
                     .map(|shortcut| (shortcut, colors.text_muted)),
             };
 
+            let leading_icon = render_row_leading_icon(
+                &ranked.item.kind,
+                &state.session_buddy_sprites,
+                colors,
+                accent,
+            );
+
+            let mut trailing_cluster = div().flex_shrink_0().flex().items_center().gap_1p5();
+            if let Some((tag, tag_color)) = trailing_tag {
+                trailing_cluster = trailing_cluster.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .text_xs()
+                        .text_color(rgb(tag_color))
+                        .child(tag),
+                );
+            }
+            if is_selected {
+                trailing_cluster = trailing_cluster.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgba(accent.border_rgba))
+                        .text_xs()
+                        .text_color(rgb(accent.text_rgb))
+                        .child("↵"),
+                );
+            }
+
             let row = div()
                 .id(SharedString::from(format!("palette-row-{idx}")))
                 .w_full()
@@ -453,16 +768,16 @@ pub(crate) fn render_command_palette(
                 .px_2p5()
                 .rounded_md()
                 .cursor_pointer()
-                .border_l_2()
-                .border_color(rgb(if is_selected {
-                    accent.primary_rgb
+                .border_1()
+                .border_color(if is_selected {
+                    rgba(accent.border_rgba)
                 } else {
-                    colors.bg_panel
-                }))
+                    rgba(0x0000_0000)
+                })
                 .bg(if is_selected {
                     rgba(accent.soft_fill_rgba)
                 } else {
-                    rgb(colors.bg_panel)
+                    rgba(0x0000_0000)
                 })
                 .when(!is_selected, |el| {
                     el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
@@ -470,7 +785,7 @@ pub(crate) fn render_command_palette(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_2p5()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
@@ -484,35 +799,8 @@ pub(crate) fn render_command_palette(
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .when_some(session_dot, |el, dot_hex| {
-                                    el.child(
-                                        div()
-                                            .size(px(PALETTE_STATUS_DOT_PX))
-                                            .rounded_full()
-                                            .bg(rgb(dot_hex)),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(category_color))
-                                        .child(ranked.item.category.label()),
-                                ),
-                        )
+                        .gap_2p5()
+                        .child(leading_icon)
                         .child(
                             div()
                                 .flex_1()
@@ -546,20 +834,8 @@ pub(crate) fn render_command_palette(
                                 }),
                         ),
                 )
-                .when_some(trailing_tag, |el, (tag, tag_color)| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(colors.bg_surface))
-                            .border_1()
-                            .border_color(rgb(colors.border_subtle))
-                            .text_xs()
-                            .text_color(rgb(tag_color))
-                            .child(tag),
-                    )
+                .when(trailing_tag.is_some() || is_selected, |el| {
+                    el.child(trailing_cluster)
                 });
 
             results_list = results_list.child(row);
@@ -604,13 +880,7 @@ pub(crate) fn render_command_palette(
                     div()
                         .id("command-palette-shortcut-badge")
                         .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(rgba(accent.soft_fill_rgba))
-                        .border_1()
-                        .border_color(rgba(accent.border_rgba))
-                        .text_xs()
+                        .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(accent.text_rgb))
                         .child(PALETTE_INPUT_BADGE_LABEL),
@@ -651,8 +921,7 @@ pub(crate) fn render_command_palette(
                                     rgb(colors.text_primary)
                                 })
                                 .child(if query_is_empty {
-                                    "Search s: Sessions, t: Tickets, a: Artifacts, > Commands, or type anything…"
-                                        .to_string()
+                                    "Search…".to_string()
                                 } else {
                                     query_text
                                 }),
@@ -668,19 +937,22 @@ pub(crate) fn render_command_palette(
                             )
                         }),
                 )
+                .child(filter_pills)
                 .child(
                     div()
                         .id("command-palette-close-pill")
                         .flex_shrink_0()
                         .px_1p5()
                         .py_0p5()
-                        .rounded_sm()
+                        .rounded_md()
                         .cursor_pointer()
                         .bg(rgb(colors.bg_surface))
                         .border_1()
                         .border_color(rgb(colors.border_subtle))
                         .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                        .text_xs()
+                        .text_size(px(10.0))
+                        .line_height(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(colors.text_muted))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -689,10 +961,9 @@ pub(crate) fn render_command_palette(
                                 shell.close_command_palette(window, cx);
                             }),
                         )
-                        .child("Esc"),
+                        .child("ESC"),
                 ),
         )
-        .child(chip_row)
         .child(results_list)
         .child(
             div()
@@ -711,9 +982,19 @@ pub(crate) fn render_command_palette(
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_xs()
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
                         .text_color(rgb(colors.text_muted))
-                        .child(hint_text),
+                        .child(PALETTE_FOOTER_NAV_LEGEND),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
+                        .text_color(rgb(colors.text_muted))
+                        .child(match_legend),
                 ),
         );
 
@@ -754,10 +1035,11 @@ mod tests {
     };
 
     use super::{
-        CommandPaletteState, PALETTE_BACKDROP_RGBA, PALETTE_INPUT_BADGE_LABEL,
-        PALETTE_MODAL_CHROME_HEIGHT_PX, PALETTE_RESULTS_PAD_Y_PX, PALETTE_ROW_GAP_PX,
-        PALETTE_ROW_HEIGHT_PX, PREFIX_FILTER_CHIPS, compute_palette_dimensions,
-        compute_results_max_height_px, footer_action_hint, palette_accent_tokens,
+        CommandPaletteState, OmniSection, PALETTE_BACKDROP_RGBA, PALETTE_FOOTER_NAV_LEGEND,
+        PALETTE_INPUT_BADGE_LABEL, PALETTE_MODAL_CHROME_HEIGHT_PX, PALETTE_RESULTS_PAD_Y_PX,
+        PALETTE_ROW_GAP_PX, PALETTE_ROW_HEIGHT_PX, PREFIX_FILTER_CHIPS, compute_palette_dimensions,
+        compute_results_max_height_px, footer_match_legend, palette_accent_tokens,
+        visual_child_index_for_row,
     };
     use crate::theme;
 
@@ -777,19 +1059,12 @@ mod tests {
     }
 
     #[test]
-    fn palette_chips_match_priority_order_without_files_and_state_ranks_commands_sessions_artifacts()
-     {
+    fn palette_chips_match_figma_four_capsules_and_state_groups_four_sections_in_order() {
         let chip_labels: Vec<&str> = PREFIX_FILTER_CHIPS.iter().map(|chip| chip.label).collect();
         assert_eq!(
             chip_labels,
-            vec![
-                "s: Sessions",
-                "t: Tickets",
-                "a: Artifacts",
-                "> Commands",
-                "$ Text",
-            ],
-            "header chips must match Omni-Search prefix order (s:, t:, a:, >, $) and exclude `/ Files`"
+            vec!["s: Sessions", "t: Tickets", "a: Artifacts", "> Actions"],
+            "header capsules must match Figma Omni-Search order (s:, t:, a:, > Actions) without `$ Text`"
         );
 
         let items = vec![
@@ -820,6 +1095,19 @@ mod tests {
                     session_id: SessionId::new(1),
                     dedup_key: "file:/workspace/audit.html".into(),
                 }),
+            },
+            PaletteItem {
+                id: "ticket:102".into(),
+                category: PaletteCategory::Ticket,
+                title: "#102 Audit Gate".into(),
+                subtitle: "owner/repo · ready".into(),
+                keywords: "ticket audit".into(),
+                shortcut: None,
+                default_priority: 0,
+                kind: PaletteItemKind::Ticket {
+                    ticket_id: TicketId::new("owner/repo#102"),
+                    linked_session_id: None,
+                },
             },
             PaletteItem {
                 id: "session:1".into(),
@@ -856,11 +1144,11 @@ mod tests {
         assert_eq!(
             default_categories,
             vec![
-                PaletteCategory::Action,
                 PaletteCategory::Session,
                 PaletteCategory::Artifact,
+                PaletteCategory::Action,
             ],
-            "empty query must rank Commands -> Sessions -> Artifacts and exclude Files"
+            "empty query must group available categories in Omni-Search order (Sessions -> Artifacts -> Actions) and exclude Files"
         );
 
         state.input.set_query("audit");
@@ -873,12 +1161,23 @@ mod tests {
         assert_eq!(
             search_categories,
             vec![
-                PaletteCategory::Action,
                 PaletteCategory::Session,
+                PaletteCategory::Ticket,
                 PaletteCategory::Artifact,
-            ]
+                PaletteCategory::Action,
+            ],
+            "non-empty query must group into strict 4-section order (Sessions -> Tickets -> Artifacts -> Actions)"
         );
-        assert!(footer_action_hint(state.ranked_results().get(2)).contains("Open Artifact"));
+        assert_eq!(
+            visual_child_index_for_row(state.ranked_results(), 0),
+            1,
+            "first row sits directly below section 1 header"
+        );
+        assert_eq!(
+            visual_child_index_for_row(state.ranked_results(), 3),
+            7,
+            "fourth row in fourth distinct section accounts for all four section headers"
+        );
 
         state.toggle_prefix_filter("s: ", PalettePrefixFilter::Sessions);
         assert_eq!(state.input.query(), "s: audit");
@@ -887,6 +1186,10 @@ mod tests {
             state.ranked_results()[0].item.category,
             PaletteCategory::Session
         );
+
+        state.toggle_prefix_filter("", PalettePrefixFilter::All);
+        assert_eq!(state.input.query(), "audit");
+        assert_eq!(state.ranked_results().len(), 4);
 
         state.toggle_prefix_filter("a: ", PalettePrefixFilter::Artifacts);
         assert_eq!(state.input.query(), "a: audit");
@@ -899,29 +1202,33 @@ mod tests {
         state.toggle_prefix_filter("a: ", PalettePrefixFilter::Artifacts);
         assert_eq!(state.input.query(), "audit");
 
-        let ticket_hint = footer_action_hint(Some(&owo_mux_core::RankedPaletteItem {
-            item: PaletteItem {
-                id: "t".into(),
-                category: PaletteCategory::Ticket,
-                title: "#102".into(),
-                subtitle: String::new(),
-                keywords: String::new(),
-                shortcut: None,
-                default_priority: 0,
-                kind: PaletteItemKind::Ticket {
-                    ticket_id: TicketId::new("owner/repo#102"),
-                    linked_session_id: None,
-                },
-            },
-            score: 10,
-            title_matched_indices: Vec::new(),
-            subtitle_matched_indices: Vec::new(),
-        }));
-        assert!(ticket_hint.contains("Open Dispatch"));
+        assert_eq!(OmniSection::Sessions.number_label(), "1 · SESSIONS");
+        assert_eq!(OmniSection::Sessions.prefix_badge(), "S:");
+        assert_eq!(OmniSection::Sessions.right_header(), "LAST UPDATED");
+        assert_eq!(OmniSection::Tickets.number_label(), "2 · TICKETS");
+        assert_eq!(OmniSection::Tickets.prefix_badge(), "T:");
+        assert_eq!(OmniSection::Tickets.right_header(), "LAST UPDATED");
+        assert_eq!(OmniSection::Artifacts.number_label(), "3 · ARTIFACTS");
+        assert_eq!(OmniSection::Artifacts.prefix_badge(), "A:");
+        assert_eq!(OmniSection::Artifacts.right_header(), "LAST UPDATED");
+        assert_eq!(OmniSection::Actions.number_label(), "4 · ACTIONS");
+        assert_eq!(OmniSection::Actions.prefix_badge(), ">");
+        assert_eq!(OmniSection::Actions.right_header(), "SHORTCUT");
+
+        assert!(PALETTE_FOOTER_NAV_LEGEND.contains("↑↓ navigate"));
+        assert!(PALETTE_FOOTER_NAV_LEGEND.contains("type s: / t: / a: / > to filter"));
+        assert_eq!(
+            footer_match_legend(1),
+            "1 match · Sessions → Tickets → Artifacts → Actions"
+        );
+        assert_eq!(
+            footer_match_legend(8),
+            "8 matches · Sessions → Tickets → Artifacts → Actions"
+        );
     }
 
     #[test]
-    fn palette_state_supports_terminal_text_filter_chip_empty_gating_and_footer_hint() {
+    fn palette_state_supports_terminal_text_query_without_header_chip() {
         let static_items = vec![
             PaletteItem {
                 id: "action:new".into(),
@@ -948,11 +1255,10 @@ mod tests {
         ];
 
         assert!(
-            PREFIX_FILTER_CHIPS
+            !PREFIX_FILTER_CHIPS
                 .iter()
-                .any(|chip| chip.filter == PalettePrefixFilter::TerminalText
-                    && chip.label == "$ Text"),
-            "command palette header must expose the `$ Text` filter chip"
+                .any(|chip| chip.filter == PalettePrefixFilter::TerminalText),
+            "command palette header must omit the legacy `$ Text` filter pill"
         );
 
         let mut state = CommandPaletteState::new(static_items);
@@ -973,8 +1279,6 @@ mod tests {
             state.ranked_results()[0].item.category,
             PaletteCategory::TerminalText
         );
-        assert!(footer_action_hint(state.selected_item()).contains("Focus Session"));
-        assert!(footer_action_hint(state.selected_item()).contains("Copy line"));
 
         state.toggle_prefix_filter("$ ", PalettePrefixFilter::TerminalText);
         assert_eq!(state.input.query(), "");
