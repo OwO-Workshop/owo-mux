@@ -2049,6 +2049,46 @@ impl LocalDraft {
             "persistent_tmux" => self.persistent_tmux = Some(parse_toml_bool(value, line)?),
             "tmux_socket" => self.tmux_socket = Some(parse_toml_string(value, line)?),
             "tmux_session" => self.tmux_session = Some(parse_toml_string(value, line)?),
+            "default_shell" => {
+                let shell = parse_toml_string(value, line)?;
+                validate_schema_string("local", "default_shell", &shell, 256)?;
+            }
+            "default_agent" => {
+                let agent = parse_toml_string(value, line)?;
+                if agent.is_empty()
+                    || agent.len() > 32
+                    || !agent.as_bytes()[0].is_ascii_lowercase()
+                        && !agent.as_bytes()[0].is_ascii_digit()
+                    || !agent.bytes().all(|byte| {
+                        byte.is_ascii_lowercase()
+                            || byte.is_ascii_digit()
+                            || matches!(byte, b'_' | b'-')
+                    })
+                {
+                    return Err(HostConfigError::InvalidField {
+                        host_id: "local".into(),
+                        field: "default_agent",
+                        reason: "must match ^[a-z0-9][a-z0-9_-]{0,31}$".into(),
+                    });
+                }
+            }
+            "default_cwd" => {
+                let cwd = parse_toml_string(value, line)?;
+                validate_schema_string("local", "default_cwd", &cwd, 512)?;
+            }
+            "scrollback_lines" => {
+                let lines = parse_toml_uint::<u32>(value, line)?;
+                if !(500..=200_000).contains(&lines) {
+                    return Err(HostConfigError::InvalidField {
+                        host_id: "local".into(),
+                        field: "scrollback_lines",
+                        reason: "must be between 500 and 200000".into(),
+                    });
+                }
+            }
+            "sticky_sessions" | "restore_on_launch" | "auto_respawn_local_pty" => {
+                let _ = parse_toml_bool(value, line)?;
+            }
             other => {
                 return Err(HostConfigError::UnknownField {
                     host_id: "local".into(),
@@ -2174,7 +2214,53 @@ impl HostDraft {
                 self.id = Some(parse_toml_string(value, line)?);
             }
             "label" => self.label = Some(parse_toml_string(value, line)?),
-            "ssh_alias" => self.ssh_alias = Some(parse_toml_string(value, line)?),
+            "ssh_alias" | "hostname" => {
+                if self.ssh_alias.is_some() {
+                    return Err(HostConfigError::Parse {
+                        line,
+                        message:
+                            "cannot specify both \"ssh_alias\" and \"hostname\" in the same host section"
+                                .into(),
+                    });
+                }
+                self.ssh_alias = Some(parse_toml_string(value, line)?);
+            }
+            "user" => {
+                let user = parse_toml_string(value, line)?;
+                if user.is_empty()
+                    || user.len() > 64
+                    || !user.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                    })
+                {
+                    return Err(HostConfigError::InvalidField {
+                        host_id: self.host_id_hint(),
+                        field: "user",
+                        reason: "must match ^[A-Za-z0-9._-]{1,64}$".into(),
+                    });
+                }
+            }
+            "port" => {
+                let port = parse_toml_uint::<u16>(value, line)?;
+                if port == 0 {
+                    return Err(HostConfigError::InvalidField {
+                        host_id: self.host_id_hint(),
+                        field: "port",
+                        reason: "must be between 1 and 65535".into(),
+                    });
+                }
+            }
+            "identity_file" => {
+                let path = parse_toml_string(value, line)?;
+                validate_schema_string(&self.host_id_hint(), "identity_file", &path, 512)?;
+            }
+            "tmux_binary" => {
+                let binary = parse_toml_string(value, line)?;
+                validate_schema_string(&self.host_id_hint(), "tmux_binary", &binary, 256)?;
+            }
+            "macos_aqua_bootstrap" => {
+                let _ = parse_toml_bool(value, line)?;
+            }
             "tmux_socket" => self.tmux_socket = Some(parse_toml_string(value, line)?),
             "tmux_session" => self.tmux_session = Some(parse_toml_string(value, line)?),
             "adopt_existing_sessions" => {
@@ -2192,8 +2278,14 @@ impl HostDraft {
             }
             "pause_after_secs" => self.pause_after_secs = Some(parse_toml_uint(value, line)?),
             "local_forwards" => self.local_forwards = parse_toml_string_array(value, line)?,
-            "default_working_directory" => {
-                self.default_working_directory = Some(parse_toml_string(value, line)?)
+            "default_working_directory" | "default_cwd" => {
+                if self.default_working_directory.is_some() {
+                    return Err(HostConfigError::Parse {
+                        line,
+                        message: "cannot specify both \"default_working_directory\" and \"default_cwd\" in the same host section".into(),
+                    });
+                }
+                self.default_working_directory = Some(parse_toml_string(value, line)?);
             }
             "drop_staging_dir" => self.drop_staging_dir = Some(parse_toml_string(value, line)?),
             other => {
@@ -2294,6 +2386,28 @@ fn validate_host_label(host_id: &str, label: &str) -> Result<(), HostConfigError
             host_id: host_id.to_string(),
             field: "label",
             reason: "must be non-empty and free of control characters".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates a non-empty, control-char-free schema string bounded by `max_len` bytes.
+fn validate_schema_string(
+    host_id: &str,
+    field: &'static str,
+    value: &str,
+    max_len: usize,
+) -> Result<(), HostConfigError> {
+    if value.trim().is_empty()
+        || value.len() > max_len
+        || value.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(HostConfigError::InvalidField {
+            host_id: host_id.to_string(),
+            field,
+            reason: format!(
+                "must be non-empty, at most {max_len} bytes, and free of control characters"
+            ),
         });
     }
     Ok(())

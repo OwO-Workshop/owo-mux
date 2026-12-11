@@ -2494,6 +2494,11 @@ impl CockpitShell {
             self.runtime.controller().sessions(),
             &resolved,
         );
+        validate_preset_launch_hosts(
+            slug,
+            self.runtime.controller().hosts(),
+            &plan.sessions_to_spawn,
+        )?;
 
         let mut folder_id_by_name: HashMap<String, String> = self
             .runtime
@@ -3011,10 +3016,71 @@ impl CockpitShell {
     }
 }
 
+/// Validates that every host referenced by `sessions_to_spawn` exists in `known_hosts` before creating folders or sessions.
+fn validate_preset_launch_hosts(
+    slug: &str,
+    known_hosts: &[Host],
+    sessions_to_spawn: &[owo_mux_core::WorkspacePresetSession],
+) -> Result<(), ControlError> {
+    for spec in sessions_to_spawn {
+        let target_host_id = HostId::new(spec.host.clone());
+        if !known_hosts.iter().any(|host| host.id == target_host_id) {
+            return Err(ControlError::ExecutionFailed(format!(
+                "workspace preset `{slug}` references unknown host `{target_host_id}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod recording_indicator_tests {
     use super::*;
-    use owo_mux_core::SessionIndicator;
+    use owo_mux_core::{SessionIndicator, WorkspacePresetSession};
+
+    #[test]
+    fn validate_preset_launch_hosts_rejects_unknown_hosts_before_mutation() {
+        let hosts = vec![
+            Host::local(HostId::new("local"), "Local"),
+            Host::remote_ssh(HostId::new("buildbox"), "Build Box", "buildbox"),
+        ];
+        let valid_specs = vec![
+            WorkspacePresetSession {
+                title: "Local Shell".into(),
+                host: "local".into(),
+                cwd: None,
+                agent: None,
+                folder: Some("Core".into()),
+            },
+            WorkspacePresetSession {
+                title: "Remote Build".into(),
+                host: "buildbox".into(),
+                cwd: Some("/Volumes/Data/src".into()),
+                agent: Some("claude".into()),
+                folder: Some("Core".into()),
+            },
+        ];
+        assert!(validate_preset_launch_hosts("master-workspace", &hosts, &valid_specs).is_ok());
+
+        let invalid_specs = vec![
+            valid_specs[0].clone(),
+            WorkspacePresetSession {
+                title: "Missing Host".into(),
+                host: "unknown-box".into(),
+                cwd: None,
+                agent: None,
+                folder: Some("Remote".into()),
+            },
+        ];
+        let result = validate_preset_launch_hosts("master-workspace", &hosts, &invalid_specs);
+        assert!(matches!(
+            result,
+            Err(ControlError::ExecutionFailed(ref message))
+                if message.contains(
+                    "workspace preset `master-workspace` references unknown host `unknown-box`"
+                )
+        ));
+    }
 
     #[test]
     fn recording_indicator_gates_sidebar_breathing_timer_to_20hz_and_returns_to_0hz_idle()
