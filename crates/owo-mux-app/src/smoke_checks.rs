@@ -58,18 +58,16 @@ const ARTIFACT_PREVIEW_CONTAINER_PADDING_PX: u32 = 8;
 const ARTIFACT_PREVIEW_BORDER_INSET_PX: u32 = 2;
 /// Minimum changed-pixel ratio required inside full-window modal overlays (`05`–`09`) (`PROG-051`).
 const MIN_MODAL_OVERLAY_DIFF_RATIO: f64 = 0.05;
-/// Minimum changed-pixel ratio required inside compact anchored popovers (`10` Buddy Picker, `11` Ambient Popover) (`PROG-051`).
+/// Minimum changed-pixel ratio required inside compact anchored popovers (`11` Ambient Popover) (`PROG-051`).
 const MIN_POPOVER_OVERLAY_DIFF_RATIO: f64 = 0.02;
+/// Minimum changed-pixel ratio required in the Sidebar when toggling Buddies OFF to first-letter monogram tiles (`10`).
+const MIN_BUDDIES_TOGGLE_DIFF_RATIO: f64 = 0.002;
 /// Logical inset in pixels trimmed from the top-center Ambient bar edges to exclude 1 px panel hairlines (`PROG-051`).
 const AMBIENT_CROP_INSET_PX: u32 = 2;
 /// Logical bottom margin in pixels reserved below the center terminal crop for the bottom Status Bar (`PROG-051`).
 const TERMINAL_BOTTOM_STATUS_MARGIN_PX: u32 = 40;
 /// Logical height in pixels inspected below the Ambient bar for the Ambient Style Picker popover (`PROG-051`).
 const AMBIENT_POPOVER_REGION_HEIGHT_PX: u32 = 360;
-/// Logical width in pixels inspected to the right of the Sidebar for the Buddy Character Picker popover (`PROG-051`).
-const BUDDY_PICKER_REGION_WIDTH_PX: u32 = 520;
-/// Logical top/bottom inset in pixels for the Buddy Character Picker inspection region (`PROG-051`).
-const BUDDY_PICKER_VERTICAL_INSET_PX: u32 = 40;
 /// ITU-R BT.601 luminance red coefficient (`PROG-051`).
 const LUMA_RED_WEIGHT: f64 = 0.299;
 /// ITU-R BT.601 luminance green coefficient (`PROG-051`).
@@ -819,8 +817,6 @@ pub struct SmokeLayoutRegions {
     pub full_frame: PixelRect,
     /// Upper-third centered Command Palette card region (`Cmd+K`).
     pub command_palette: PixelRect,
-    /// Floating Buddy Character Picker region anchored beside the Sidebar.
-    pub buddy_picker: PixelRect,
     /// Floating Ambient Style Picker popover region beneath the Ambient bar.
     pub ambient_popover: PixelRect,
     /// Bottom-pinned 16:10 Artifact hover preview desktop thumbnail inside the open Right Drawer.
@@ -914,19 +910,6 @@ impl SmokeLayoutRegions {
             image_height,
         )?;
 
-        let buddy_w = BUDDY_PICKER_REGION_WIDTH_PX.min(logical_width.saturating_sub(sidebar_w));
-        let buddy_h =
-            logical_height.saturating_sub(BUDDY_PICKER_VERTICAL_INSET_PX.saturating_mul(2));
-        let buddy_picker = PixelRect::from_logical_clamped(
-            sidebar_w,
-            BUDDY_PICKER_VERTICAL_INSET_PX,
-            buddy_w,
-            buddy_h,
-            backing_scale,
-            image_width,
-            image_height,
-        )?;
-
         let popover_h =
             AMBIENT_POPOVER_REGION_HEIGHT_PX.min(logical_height.saturating_sub(ambient_h));
         let ambient_popover = PixelRect::from_logical_clamped(
@@ -978,7 +961,6 @@ impl SmokeLayoutRegions {
             right_drawer,
             full_frame,
             command_palette,
-            buddy_picker,
             ambient_popover,
             artifact_hover_preview,
         })
@@ -1044,8 +1026,8 @@ pub enum ShotDeltaKind {
     FullWindowModal,
     /// Centered upper-third Command Palette modal (`08`).
     CommandPaletteModal,
-    /// Floating Buddy Character Picker anchored beside Sidebar (`10`).
-    BuddyPickerPopover,
+    /// Buddies OFF first-letter monogram tiles in Left Sidebar (`10`).
+    BuddiesOffMonogram,
     /// Floating Ambient Style Picker popover beneath Ambient bar (`11`).
     AmbientStylePopover,
     /// Bottom-pinned full-desktop `1440×900` Artifact hover preview compared against `04-artifacts-tab` (`12`).
@@ -1131,12 +1113,12 @@ pub fn evaluate_delta_shot_checks(
             regions.command_palette,
             MIN_MODAL_OVERLAY_DIFF_RATIO,
         )?,
-        ShotDeltaKind::BuddyPickerPopover => check_region_delta(
-            "buddy_picker_popover_delta",
+        ShotDeltaKind::BuddiesOffMonogram => check_region_delta(
+            "buddies_off_monogram_delta",
             baseline,
             candidate,
-            regions.buddy_picker,
-            MIN_POPOVER_OVERLAY_DIFF_RATIO,
+            regions.sidebar,
+            MIN_BUDDIES_TOGGLE_DIFF_RATIO,
         )?,
         ShotDeltaKind::AmbientStylePopover => check_region_delta(
             "ambient_popover_delta",
@@ -1561,7 +1543,7 @@ mod tests {
             ShotDeltaKind::ArtifactsTab,
             ShotDeltaKind::FullWindowModal,
             ShotDeltaKind::CommandPaletteModal,
-            ShotDeltaKind::BuddyPickerPopover,
+            ShotDeltaKind::BuddiesOffMonogram,
             ShotDeltaKind::AmbientStylePopover,
             ShotDeltaKind::ArtifactHoverPreview,
             ShotDeltaKind::TerminalStyling,

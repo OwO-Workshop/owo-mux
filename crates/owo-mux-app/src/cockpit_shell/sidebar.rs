@@ -46,36 +46,6 @@ pub(super) fn resolve_buddy_character_by_id(
     None
 }
 
-/// Pure outcome of advancing the `"Choose Character"` 8-fast-click Easter egg state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EasterEggHeaderOutcome {
-    /// Click streak progressed without reaching 8 consecutive fast clicks yet.
-    InProgress,
-    /// Click streak hit 8 fast clicks and flipped `app_settings.easter_egg_packs_unlocked` from `false` to `true`.
-    NewlyUnlocked,
-    /// Click streak hit 8 fast clicks while hidden packs were already unlocked (idempotent).
-    AlreadyUnlocked,
-}
-
-/// Purely advances `tracker` at monotonic `now_ms` and flips `app_settings.easter_egg_packs_unlocked` once (`RULE-024`).
-pub(super) fn apply_easter_egg_click_state(
-    tracker: &mut EasterEggClickTracker,
-    app_settings: &mut AppSettings,
-    now_ms: u64,
-) -> EasterEggHeaderOutcome {
-    match tracker.register_click(now_ms) {
-        EasterEggClickOutcome::Progress { .. } => EasterEggHeaderOutcome::InProgress,
-        EasterEggClickOutcome::Unlocked => {
-            if app_settings.easter_egg_packs_unlocked {
-                EasterEggHeaderOutcome::AlreadyUnlocked
-            } else {
-                app_settings.easter_egg_packs_unlocked = true;
-                EasterEggHeaderOutcome::NewlyUnlocked
-            }
-        }
-    }
-}
-
 /// Cycles the Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / collapsed sliver)
 /// through the 4 canonical panel layout states (`Cmd+B`).
 pub(super) const fn cycle_panel_layout(
@@ -169,7 +139,7 @@ pub(super) enum BuddyPickerKeyOutcome {
     PassThrough,
 }
 
-/// Routes keyboard input while a floating picker popover (`buddy_picker` or `runbook_popover`) is open:
+/// Routes keyboard input while a floating picker popover (`runbook_popover`) is open:
 /// dismisses on unmodified `Escape`, lets `Cmd` shortcuts pass through, and consumes other keys so they never leak to a PTY (`RULE-027`).
 pub(super) fn route_floating_picker_key(
     is_open: bool,
@@ -184,20 +154,6 @@ pub(super) fn route_floating_picker_key(
     } else {
         BuddyPickerKeyOutcome::Consumed
     }
-}
-
-/// Handles keyboard input while `buddy_picker` is open: dismisses on unmodified `Escape`,
-/// lets `Cmd` shortcuts pass through, and consumes other keystrokes so they never leak to a PTY.
-pub(super) fn handle_buddy_picker_key(
-    buddy_picker: &mut Option<BuddyCharacterPickerState>,
-    key: &str,
-    modifiers: KeyModifiers,
-) -> BuddyPickerKeyOutcome {
-    let outcome = route_floating_picker_key(buddy_picker.is_some(), key, modifiers);
-    if outcome == BuddyPickerKeyOutcome::Dismissed {
-        *buddy_picker = None;
-    }
-    outcome
 }
 
 /// Steady selection-drag autoscroll cadence, matching Ghostty and Alacritty's ~15 ms selection-scroll timer.
@@ -414,8 +370,6 @@ pub(super) enum SidebarContextMenuAction {
     UngroupFolder(String),
     /// Opens inline rename on the specified Session.
     RenameSession(SessionId),
-    /// Opens the floating Buddy character picker for the specified Session.
-    ChangeCharacter(SessionId),
     /// Creates a new folder containing the specified Session and opens inline rename on it.
     CreateFolderWithSession(SessionId),
     /// Moves the specified Session into a target folder (`Some`) or back to root (`None`).
@@ -625,12 +579,6 @@ pub(super) fn build_sidebar_context_menu_entries(
                     label: "Rename".into(),
                     destructive: false,
                     action: SidebarContextMenuAction::RenameSession(*session_id),
-                },
-                SidebarContextMenuEntry::Action {
-                    id: "sidebar-context-change-character",
-                    label: "Change Character…".into(),
-                    destructive: false,
-                    action: SidebarContextMenuAction::ChangeCharacter(*session_id),
                 },
                 SidebarContextMenuEntry::Divider,
                 SidebarContextMenuEntry::Action {
@@ -878,13 +826,12 @@ pub(super) fn commit_sidebar_drag_drop<S: SessionBackend, T: TerminalBackend>(
 }
 
 /// Switches the active workspace Icon Pack to `pack`, clears all live and pending-remote Buddy sprite
-/// overrides so every Session flips to `pack` immediately, and keeps `app_settings` and `buddy_picker` in sync.
+/// overrides so every Session flips to `pack` immediately, and keeps `app_settings` in sync.
 ///
 /// Returns `true` when any pack, settings, or override state changed.
 pub(super) fn apply_icon_pack_to_all_state(
     buddies: &mut owo_mux_core::BuddyStateController,
     app_settings: &mut AppSettings,
-    buddy_picker: &mut Option<BuddyCharacterPickerState>,
     pending_remote_sessions: &mut [(usize, PersistedSession)],
     pack: IconPackId,
 ) -> bool {
@@ -905,11 +852,6 @@ pub(super) fn apply_icon_pack_to_all_state(
     buddies.set_active_pack(pack);
     buddies.clear_all_sprite_overrides();
     app_settings.icon_pack = pack;
-    if let Some(picker) = buddy_picker.as_mut() {
-        picker.selected_pack = pack;
-        picker.custom_tab_selected = false;
-        picker.selected_local_pack_id = None;
-    }
     for (_, pending) in pending_remote_sessions {
         pending.buddy_icon = None;
         pending.buddy_species = None;
@@ -1377,183 +1319,12 @@ impl CockpitShell {
 
     /// Opens or toggles the floating Buddy character picker beside `session_id`'s Sidebar row.
     ///
-    /// No-ops if `session_id` no longer exists; otherwise dismisses sibling transient overlays
-    /// (inline rename, context menus, ambient picker), focuses the shell
-    /// so `Escape` and keyboard guards intercept input cleanly, and toggles `buddy_picker`.
-    pub(crate) fn toggle_buddy_character_picker(
-        &mut self,
-        session_id: SessionId,
-        anchor_y_px: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.runtime.controller().session(session_id).is_none() {
-            return;
-        }
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
-        self.sidebar_drag = None;
-        self.close_button_hold = None;
-        let _ = self.dismiss_all_terminal_context_menus(cx);
-        self.clear_pane_hovered_link(TerminalPaneRole::Center, false, cx);
-        self.clear_pane_hovered_link(TerminalPaneRole::Helper, false, cx);
-        self.tickets.dismiss_runbook_popover();
-        self.dismiss_artifact_hover_preview_internal();
-        let initial_pack = active_builtin_icon_for_session(
-            self.runtime.controller(),
-            &self.buddies.controller,
-            session_id,
-        )
-        .map_or_else(|| self.buddies.controller.active_pack(), BuddyIconId::pack);
-        let initial_local_pack_id = self
-            .buddies
-            .controller
-            .custom_character_override_id(session_id)
-            .and_then(parse_local_pack_character_id)
-            .map(|(pack_id, _)| pack_id)
-            .or_else(|| {
-                (!self.buddies.controller.has_sprite_override(session_id))
-                    .then(|| self.buddies.controller.active_local_pack_id())
-                    .flatten()
-            })
-            .filter(|pack_id| self.local_buddy_packs.iter().any(|p| p.id() == *pack_id))
-            .map(str::to_string);
-        let _opened = toggle_buddy_character_picker_with_local_pack(
-            &mut self.buddy_picker,
-            session_id,
-            anchor_y_px,
-            initial_pack,
-            initial_local_pack_id,
-        );
-        self.reschedule_deadline_timer_if_sooner(cx);
-        self.focus_center_terminal(window, cx);
-        cx.notify();
-    }
-
     /// Resolves a standalone custom Buddy or unlocked local-pack character by ID (`RULE-027`).
     pub(super) fn resolve_custom_or_pack_character(
         &self,
         id: &str,
     ) -> Option<Arc<CustomBuddyCharacter>> {
         resolve_buddy_character_by_id(&self.custom_buddy_characters, &self.local_buddy_packs, id)
-    }
-
-    /// Rescans `assets/packs/` and decodes the visible packs on a utility queue, then swaps them in and runs `then` on the UI thread.
-    pub(super) fn reload_local_buddy_packs(
-        &mut self,
-        cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
-    ) {
-        let Some(root_dir) = self.assets.root_dir().map(Path::to_path_buf) else {
-            then(self, cx);
-            return;
-        };
-        let unlocked = self.app_settings.easter_egg_packs_unlocked;
-        self.pack_reload_generation += 1;
-        let generation = self.pack_reload_generation;
-        cx.spawn(async move |this, cx| {
-            let scanned = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                AssetRegistry::scan_packs(&root_dir).map(|packs| {
-                    let decoded = decode_visible_local_buddy_packs(&packs, unlocked);
-                    (packs, decoded)
-                })
-            })
-            .await;
-            let _ = this.update(cx, |shell, cx| {
-                if generation != shell.pack_reload_generation {
-                    return;
-                }
-                match scanned {
-                    Ok((packs, decoded)) => {
-                        shell.assets.replace_packs(packs);
-                        shell.local_buddy_packs = decoded;
-                    }
-                    Err(err) => eprintln!("owo-mux failed to reload local buddy packs: {err}"),
-                }
-                then(shell, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// Handles a click on the `"Choose Character"` or `"BUDDY ICON PACK"` header for the 8-fast-click Easter egg unlock.
-    pub(crate) fn handle_easter_egg_header_click(&mut self, cx: &mut Context<Self>) {
-        let now_ms = self.elapsed_ms();
-        let previous_packs = self.local_buddy_packs.clone();
-        let outcome = apply_easter_egg_click_state(
-            &mut self.easter_egg_clicks,
-            &mut self.app_settings,
-            now_ms,
-        );
-        match outcome {
-            EasterEggHeaderOutcome::InProgress => {}
-            EasterEggHeaderOutcome::NewlyUnlocked => {
-                self.persist_settings_now();
-                self.reload_local_buddy_packs(cx, |shell, cx| {
-                    if let Some(first_hidden) = shell
-                        .local_buddy_packs
-                        .iter()
-                        .find(|pack| pack.hidden())
-                        .cloned()
-                    {
-                        let _ = select_buddy_picker_local_pack(
-                            &mut shell.buddy_picker,
-                            first_hidden.id(),
-                        );
-                        let _ = shell.push_toast(
-                            ToastRequest::new(ToastKind::Info, "Secret character pack unlocked!")
-                                .with_body(format!(
-                                    "{} is now available in Choose Character and Settings.",
-                                    first_hidden.label()
-                                )),
-                            cx,
-                        );
-                    } else {
-                        let _ = shell.push_toast(
-                            ToastRequest::new(ToastKind::Info, "Secret character packs unlocked!")
-                                .with_body(
-                                    "Install local sprite packs in ~/Library/Application Support/owo-mux/assets/packs/<pack-id>/.",
-                                ),
-                            cx,
-                        );
-                    }
-                    shell.reschedule_deadline_timer_if_sooner(cx);
-                    cx.notify();
-                });
-            }
-            EasterEggHeaderOutcome::AlreadyUnlocked => {
-                self.reload_local_buddy_packs(cx, move |shell, cx| {
-                    if shell.local_buddy_packs != previous_packs {
-                        shell.reschedule_deadline_timer_if_sooner(cx);
-                        cx.notify();
-                    }
-                });
-            }
-        }
-    }
-
-    /// Switches the preview pack tab inside the open Buddy character picker without closing it.
-    pub(crate) fn select_buddy_picker_pack(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
-        if select_buddy_picker_pack(&mut self.buddy_picker, pack) {
-            self.reschedule_deadline_timer_if_sooner(cx);
-            cx.notify();
-        }
-    }
-
-    /// Switches the open Buddy character picker to an unlocked local Buddy pack tab without closing it.
-    pub(crate) fn select_buddy_picker_local_pack(&mut self, pack_id: &str, cx: &mut Context<Self>) {
-        if select_buddy_picker_local_pack(&mut self.buddy_picker, pack_id) {
-            self.reschedule_deadline_timer_if_sooner(cx);
-            cx.notify();
-        }
-    }
-
-    /// Switches the open Buddy character picker to the saved Custom Buddy tab without closing it.
-    pub(crate) fn select_buddy_picker_custom_tab(&mut self, cx: &mut Context<Self>) {
-        if select_buddy_picker_custom_tab(&mut self.buddy_picker) {
-            self.reschedule_deadline_timer_if_sooner(cx);
-            cx.notify();
-        }
     }
 
     /// Applies an unlocked local Buddy pack workspace-wide to non-overridden Sessions without clearing overrides.
@@ -1572,10 +1343,6 @@ impl CockpitShell {
             return;
         }
         self.buddies.controller.set_active_local_pack(Some(pack));
-        if let Some(picker) = self.buddy_picker.as_mut() {
-            picker.custom_tab_selected = false;
-            picker.selected_local_pack_id = Some(pack_id.to_string());
-        }
         self.persist_asset_selections_now();
         self.persist_sessions_now();
         self.reschedule_deadline_timer_if_sooner(cx);
@@ -1599,37 +1366,9 @@ impl CockpitShell {
             pending.buddy_species = None;
             pending.custom_buddy_id = None;
         }
-        if let Some(picker) = self.buddy_picker.as_mut() {
-            picker.custom_tab_selected = false;
-            picker.selected_local_pack_id = Some(pack_id.to_string());
-        }
         self.persist_asset_selections_now();
         self.persist_sessions_now();
         self.reschedule_deadline_timer_if_sooner(cx);
-        cx.notify();
-    }
-
-    /// Applies a saved custom Buddy character workspace-wide to all Sessions, closes the picker, and persists selection.
-    pub(crate) fn apply_custom_buddy_to_all(
-        &mut self,
-        buddy_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(character) = self.resolve_custom_or_pack_character(buddy_id) {
-            self.buddies.controller.clear_all_sprite_overrides();
-            self.buddies
-                .controller
-                .set_active_custom_buddy(Some(character));
-            self.buddy_picker = None;
-            self.last_error = None;
-            self.persist_asset_selections_now();
-            self.persist_sessions_now();
-            self.reschedule_deadline_timer_if_sooner(cx);
-        } else {
-            self.set_last_error("cockpit.sidebar", format!("custom buddy `{buddy_id}` not found"));
-        }
-        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -1644,11 +1383,6 @@ impl CockpitShell {
         }
         self.buddies.controller.set_active_pack(pack);
         self.app_settings.icon_pack = pack;
-        if let Some(picker) = self.buddy_picker.as_mut() {
-            picker.selected_pack = pack;
-            picker.custom_tab_selected = false;
-            picker.selected_local_pack_id = None;
-        }
         self.persist_settings_now();
         self.persist_asset_selections_now();
         self.persist_sessions_now();
@@ -1664,7 +1398,6 @@ impl CockpitShell {
         if !apply_icon_pack_to_all_state(
             &mut self.buddies.controller,
             &mut self.app_settings,
-            &mut self.buddy_picker,
             &mut self.pending_remote_sessions,
             pack,
         ) && !had_custom_workspace
@@ -1679,65 +1412,6 @@ impl CockpitShell {
         self.persist_asset_selections_now();
         self.persist_sessions_now();
         self.reschedule_deadline_timer_if_sooner(cx);
-        cx.notify();
-    }
-
-    /// Dismisses the floating Buddy character picker and returns keyboard focus to the terminal.
-    pub(crate) fn dismiss_buddy_character_picker(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.buddy_picker = None;
-        self.focus_center_terminal(window, cx);
-        cx.notify();
-    }
-
-    /// Applies a Buddy character picker sprite selection or `"Pack Default"` reset to `session_id`,
-    /// persists `sessions.json`, closes the picker, and returns keyboard focus to the terminal.
-    pub(crate) fn apply_buddy_picker_sprite(
-        &mut self,
-        session_id: SessionId,
-        sprite: BuddySpriteCommand,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let outcome = match sprite {
-            BuddySpriteCommand::CustomBuddy { id } => {
-                self.buddy_picker = None;
-                if self.runtime.controller().session(session_id).is_none() {
-                    Err(ControlError::Core(CoreError::UnknownSession(session_id)))
-                } else if let Some(character) = self.resolve_custom_or_pack_character(&id) {
-                    self.buddies
-                        .controller
-                        .set_custom_character_override(session_id, character);
-                    Ok(())
-                } else {
-                    Err(ControlError::Asset(owo_mux_core::AssetError::NotFound {
-                        category: owo_mux_core::AssetCategory::Buddy,
-                        id,
-                    }))
-                }
-            }
-            other => apply_buddy_picker_sprite(
-                self.runtime.controller(),
-                &mut self.buddies.controller,
-                &mut self.buddy_picker,
-                session_id,
-                other,
-            ),
-        };
-        match outcome {
-            Ok(()) => {
-                self.last_error = None;
-                self.persist_sessions_now();
-                self.reschedule_deadline_timer_if_sooner(cx);
-            }
-            Err(err) => {
-                self.set_last_error("cockpit.sidebar", err.to_string());
-            }
-        }
-        self.focus_center_terminal(window, cx);
         cx.notify();
     }
 
@@ -1793,7 +1467,6 @@ impl CockpitShell {
     /// stale Tickets auto-refresh on reveal, and deadline timer rescheduling after right-drawer changes.
     pub(super) fn sync_right_drawer_side_effects(&mut self, cx: &mut Context<Self>) {
         self.right_drawer_resize.end_drag();
-        self.buddy_picker = None;
         let controller = self.runtime.controller();
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
         let was_tickets_visible = self.tickets_was_visible;
@@ -2323,7 +1996,7 @@ impl CockpitShell {
             f32::from(viewport_size.width),
             f32::from(viewport_size.height),
         );
-        let anchor_y_px = f32::from(click_position.y);
+        let _ = click_position;
 
         let mut menu = div()
             .id("sidebar-context-menu")
@@ -2425,14 +2098,6 @@ impl CockpitShell {
                                         }
                                         SidebarContextMenuAction::RenameSession(session_id) => {
                                             shell.start_session_rename(*session_id, window, cx);
-                                        }
-                                        SidebarContextMenuAction::ChangeCharacter(session_id) => {
-                                            shell.toggle_buddy_character_picker(
-                                                *session_id,
-                                                anchor_y_px,
-                                                window,
-                                                cx,
-                                            );
                                         }
                                         SidebarContextMenuAction::CreateFolderWithSession(
                                             session_id,

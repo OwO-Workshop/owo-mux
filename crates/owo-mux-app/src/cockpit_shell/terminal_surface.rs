@@ -393,7 +393,6 @@ impl CockpitShell {
             .is_some();
         let has_open_overlay = self.has_open_modal_overlay()
             || self.sidebar_context_menu.is_some()
-            || self.buddy_picker.is_some()
             || self.tickets.has_open_runbook_popover();
         let share_mode = match role {
             TerminalPaneRole::Center => self

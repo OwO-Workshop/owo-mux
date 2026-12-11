@@ -206,7 +206,6 @@ impl CockpitShell {
 
     /// Reloads the headless MCP Artifact host, surfacing any reload error in the panel banner.
     pub(crate) fn reload_artifact_panel(&mut self, cx: &mut Context<Self>) {
-        self.buddy_picker = None;
         if let Err(err) = self.artifact_panel.reload() {
             self.artifact_panel.set_error(err.to_string());
         }
@@ -225,7 +224,6 @@ impl CockpitShell {
         if self.is_artifacts_refreshing() {
             return;
         }
-        self.buddy_picker = None;
         self.artifacts_refreshing = true;
         self.reconcile_active_session_artifacts(true, cx);
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
@@ -246,7 +244,6 @@ impl CockpitShell {
 
     /// Explicitly tears down any headless MCP `ArtifactPanelHost` state and loopback server.
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.buddy_picker = None;
         self.dismiss_artifact_hover_preview_internal();
         self.artifact_panel.close();
         self.remote_artifact_fetch.invalidate();
@@ -261,7 +258,7 @@ impl CockpitShell {
         should_allow_artifact_hover_preview(
             self.window_is_active,
             self.has_open_modal_overlay(),
-            self.buddy_picker.is_some(),
+            false,
             self.runtime
                 .controller()
                 .is_panel_visible(PanelSlot::Artifact),
@@ -1295,7 +1292,6 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.buddy_picker = None;
         self.dismiss_artifact_hover_preview_internal();
         if let Some((request, fallback_host)) = self.remote_request_for_discovered_artifact(&item) {
             let artifact_origin = (ArtifactPreviewKey::from_artifact(&item), item.last_seen_seq);
@@ -1383,7 +1379,6 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.buddy_picker = None;
         self.dismiss_artifact_hover_preview_internal();
         if let Some((request, fallback_host)) = self.remote_request_for_discovered_artifact(&item) {
             let artifact_origin = (ArtifactPreviewKey::from_artifact(&item), item.last_seen_seq);
@@ -1618,7 +1613,6 @@ impl CockpitShell {
         target: SmartCopyTarget,
         cx: &mut Context<Self>,
     ) {
-        self.buddy_picker = None;
         match target {
             SmartCopyTarget::Url(url) => {
                 if let Some(path) = file_url_to_html_path(&url) {

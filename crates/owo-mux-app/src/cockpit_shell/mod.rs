@@ -22,7 +22,7 @@ use owo_mux_core::{
     AgentContextSnapshot, AgentRegistry, AgyQuotaSnapshot, AmbientPreset, AmbientSliverState,
     AmbientSnapshotInput, AmbientWebViewAction, AppSettings, ArtifactError, ArtifactOpenRoute,
     ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetFileChange, AssetRegistry,
-    AttentionColorUpdate, BridgesConfig, BuddyIconId, BuddySpriteCommand, BuiltInWebViewMessage,
+    AttentionColorUpdate, BridgesConfig, BuddySpriteCommand, BuiltInWebViewMessage,
     ClickCursorTrigger, CockpitController, CockpitRuntime, CockpitStateSnapshot, ConfiguredMuxApp,
     ContextDrawerWasmPluginSummary, ContextPluginId, ControlCommand, ControlError, CoreError,
     CustomAmbientSummary, CustomBuddyCharacter, CycleDirection, DAILY_AUDIT_REFRESH_INTERVAL_MS,
@@ -30,7 +30,7 @@ use owo_mux_core::{
     DEFAULT_AGENT_FALLBACK, DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX,
     DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode, DetectedAgentKind,
     DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan,
-    DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, EcosystemStatusBadge,
+    DispatchRequest, EcosystemStatusBadge,
     ExternalAppTarget, FocusTarget, FrameTimingRingBuffer, Host, HostConnectionStatus, HostId,
     HostKind, IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
     LocalBuddyPack, LocalBuddyPackAsset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
@@ -78,7 +78,7 @@ use owo_mux_core::{
     load_sessions_state, load_theme_preset_from_config_dir, match_configured_repo_for_dir,
     merge_repo_ticket_records, merge_session_telemetry_with_structured,
     normalize_html_artifact_path, open_artifact_in_browser_response, open_ui_surface_response,
-    parse_local_pack_character_id, persisted_adoption_target_index,
+    persisted_adoption_target_index,
     plan_worktree_dispatch_with_registry, probe_speak_store_fingerprint,
     project_mux_live_state_with_context, project_status_bar_audit_pill,
     project_status_bar_for_agent, quota_provider_for_agent,
@@ -161,23 +161,20 @@ use crate::panels::ArtifactPreviewStatus;
 use crate::panels::{
     AddonLifecycleState, AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps,
     ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState,
-    BuddyCharacterPickerState, BuddyCharacterPickerViewport, CenterStageWebViewHost,
-    CommandPaletteState, CoupledBrowserDriverProps, DEFAULT_NEW_FOLDER_NAME, HelperPanelProps, HoverLeaveOutcome,
-    PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
-    RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
-    SessionSectionCollapseState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
-    SidebarItemSpan, SpeakFilterTab, SystemMonitorState, TerminalPane, TerminalPaneRenderProps,
-    TerminalPaneRole, TicketsPanelState, TranscriptsPanelState, active_builtin_icon_for_session,
-    apply_buddy_picker_sprite, artifact_row_subtitle, compute_artifact_preview_layout,
+    CenterStageWebViewHost, CommandPaletteState, CoupledBrowserDriverProps,
+    DEFAULT_NEW_FOLDER_NAME, HelperPanelProps, HoverLeaveOutcome, PREVIEW_HOVER_DEBOUNCE_MS,
+    PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX,
+    SessionDragReorderState, SessionSectionCollapseState, SidebarContextMenuTarget,
+    SidebarDragSource, SidebarDropTarget, SidebarItemSpan, SpeakFilterTab, SystemMonitorState,
+    TerminalPane, TerminalPaneRenderProps, TerminalPaneRole, TicketsPanelState,
+    TranscriptsPanelState, artifact_row_subtitle, compute_artifact_preview_layout,
     count_sidebar_sessions, detect_completed_tickets, detect_installed_agents,
     drag_autoscroll_tick, drop_slot_to_target_index, error_should_offer_configure_hosts,
     filter_valid_artifacts, project_panel_tickets_status_bar, render_ambient_sliver,
-    render_buddy_character_picker, render_center_stage_webview_panel, render_command_palette,
-    render_debug_hud_left_overlay, render_debug_hud_right_overlay, render_right_drawer,
-    render_runbook_step_popover, render_sidebar_panel, render_status_bar, render_toast_overlay,
-    sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
-    select_buddy_picker_local_pack, select_buddy_picker_pack,
-    toggle_buddy_character_picker_with_local_pack, uses_link_card_preview,
+    render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
+    render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
+    render_sidebar_panel, render_status_bar, render_toast_overlay, sanitize_lifecycle_error_output,
+    uses_link_card_preview,
 };
 #[cfg(test)]
 use crate::panels::{DRAG_AUTOSCROLL_INTERVAL, DragAutoscrollTick, viewport_moved_without_wheel};
@@ -648,10 +645,6 @@ pub struct CockpitShell {
     sidebar_mode: SidebarMode,
     /// Active right-click context menu target and window coordinates inside the Left Sessions Sidebar, if any.
     sidebar_context_menu: Option<(SidebarContextMenuTarget, Point<Pixels>)>,
-    /// Active floating Buddy character picker targeting a Sidebar Session row, if any.
-    buddy_picker: Option<BuddyCharacterPickerState>,
-    /// Rapid-click streak tracker backing the 8-click `"Choose Character"` Easter egg unlock.
-    easter_egg_clicks: EasterEggClickTracker,
     /// Active or threshold-armed Sidebar Session drag-reorder interaction shared by Expanded and Condensed modes.
     sidebar_drag: Option<SessionDragReorderState>,
     /// Window-coordinate vertical spans of rendered Sidebar Session items populated during GPUI `prepaint`.
@@ -736,8 +729,6 @@ pub struct CockpitShell {
     custom_buddy_characters: BTreeMap<String, Arc<CustomBuddyCharacter>>,
     /// Pre-decoded visible local Buddy sprite packs loaded from `assets/packs/`.
     local_buddy_packs: Vec<Arc<LocalBuddyPack>>,
-    /// Counts started pack reloads so only the latest one's result is applied.
-    pack_reload_generation: u64,
     /// Lazily initialized `0o700` temp cache retaining remote SSH-pulled HTML files until app quit (`Drop`/`cleanup`).
     remote_artifact_cache: Option<Arc<RemoteArtifactCache>>,
     /// Session-scoped index of already-pulled remote artifacts keyed by normalized `RemoteArtifactRequest` for instant hover previews (`#236`).
@@ -1133,7 +1124,6 @@ impl CockpitShell {
         let buddy_deadline = self.buddies.next_frame_deadline_ms_with_kanban(
             self.runtime.controller(),
             self.window_is_active,
-            self.buddy_picker.as_ref(),
             false,
             now_ms,
         );
@@ -1368,7 +1358,7 @@ impl CockpitShell {
         }
 
         let mut tick_inputs = FrameDirtyInputs {
-            buddy_overlay_visible: self.buddy_picker.is_some(),
+            buddy_overlay_visible: false,
             tickets_modal_visible: is_built_in_surface_active(
                 self.runtime.controller(),
                 MuxBuiltInSurface::Kanban,
@@ -1379,7 +1369,6 @@ impl CockpitShell {
         if self.buddies.poll_frame_changed_if_visible_with_kanban(
             self.runtime.controller(),
             self.window_is_active,
-            self.buddy_picker.as_ref(),
             false,
             now_ms,
         ) {
@@ -1609,7 +1598,6 @@ impl CockpitShell {
     fn dismiss_transient_overlays(&mut self, cx: &mut Context<Self>) {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
-        self.buddy_picker = None;
         self.sidebar_drag = None;
         self.close_button_hold = None;
         let _ = self.dismiss_all_terminal_context_menus(cx);
@@ -1681,7 +1669,6 @@ impl CockpitShell {
     fn has_open_overlay(&self, cx: &App) -> bool {
         self.has_open_modal_overlay()
             || self.sidebar_context_menu.is_some()
-            || self.buddy_picker.is_some()
             || self.tickets.has_open_runbook_popover()
             || self.open_terminal_context_menu(cx).is_some()
     }
@@ -1708,7 +1695,6 @@ impl CockpitShell {
             self.artifact_panel.set_visible(artifact_visible);
         }
         let center_occluded = occluded
-            || self.buddy_picker.is_some()
             || self.sidebar_context_menu.is_some()
             || self.tickets.has_open_runbook_popover();
         self.center_webview.set_occluded(center_occluded);
@@ -1848,11 +1834,6 @@ impl CockpitShell {
         } else {
             None
         };
-        let active_buddy_picker_session_id = self
-            .buddy_picker
-            .as_ref()
-            .filter(|picker| controller.session(picker.session_id).is_some())
-            .map(|picker| picker.session_id);
         let active_sidebar_drag = self
             .sidebar_drag
             .as_ref()
@@ -1882,7 +1863,6 @@ impl CockpitShell {
             &app_menu_items,
             &self.ecosystem_badges,
             active_sidebar_rename,
-            active_buddy_picker_session_id,
             active_sidebar_drag,
             active_close_hold,
             &self.sidebar_item_spans,
@@ -2070,7 +2050,6 @@ impl CockpitShell {
         match self.runtime.toggle_panel(PanelSlot::BuddiesSliver) {
             Ok(_) => {
                 self.last_error = None;
-                self.buddy_picker = None;
                 self.focus_center_terminal(window, cx);
                 self.reschedule_deadline_timer(cx);
             }
@@ -2119,7 +2098,6 @@ impl Render for CockpitShell {
         let sidebar_width_px = self.effective_sidebar_width_px(viewport_width_px);
         self.sync_terminal_drop_bridge_acceptance(cx);
         let sidebar_context_menu = self.sidebar_context_menu.clone();
-        let active_buddy_picker = self.buddy_picker.clone();
         let is_resizing_right_drawer = self.right_drawer_resize.is_dragging();
         let resize_drag_capture = is_resizing_right_drawer.then(|| {
             let move_entity = cx.entity().clone();
@@ -2256,27 +2234,6 @@ impl Render for CockpitShell {
                 .min_h_0();
             AnyView::from(self.right_drawer_view.clone()).cached(right_drawer_cached_style)
         });
-        let buddy_picker_overlay = active_buddy_picker.map(|picker| {
-            let custom_buddy_list: Vec<Arc<CustomBuddyCharacter>> =
-                self.custom_buddy_characters.values().cloned().collect();
-            render_buddy_character_picker(
-                controller,
-                &mut self.buddies,
-                &custom_buddy_list,
-                &self.local_buddy_packs,
-                picker,
-                now_ms,
-                BuddyCharacterPickerViewport {
-                    width_px: viewport_width_px,
-                    height_px: f32::from(viewport_size.height),
-                    sidebar_width_px,
-                    ambient_visible: ambient_visible || !self.center_webview.is_terminal(),
-                    artifact_right_inset_px: right_layout.artifact_right_inset_px,
-                },
-                colors,
-                cx,
-            )
-        });
 
         let runbook_popover_overlay = render_runbook_step_popover(
             &self.tickets,
@@ -2344,9 +2301,6 @@ impl Render for CockpitShell {
                     if shell.sidebar_context_menu.take().is_some() {
                         changed = true;
                     }
-                    if shell.buddy_picker.take().is_some() {
-                        changed = true;
-                    }
                     if shell.sidebar_drag.take().is_some() {
                         changed = true;
                     }
@@ -2372,9 +2326,6 @@ impl Render for CockpitShell {
                         changed = true;
                     }
                     if shell.sidebar_context_menu.take().is_some() {
-                        changed = true;
-                    }
-                    if shell.buddy_picker.take().is_some() {
                         changed = true;
                     }
                     if shell.sidebar_drag.take().is_some() {
@@ -2467,7 +2418,6 @@ impl Render for CockpitShell {
                     )
                     .when_some(right_drawer_panel, |el, panel| el.child(panel)),
             )
-            .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
             .when_some(self.open_terminal_context_menu(cx), |el, (role, menu_state)| {
                 el.child(self.render_terminal_context_menu(role, &menu_state, viewport_size, cx))
             })

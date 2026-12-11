@@ -372,7 +372,6 @@ impl CockpitShell {
         self.set_keep_alive_enabled(next, cx)?;
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
-        self.buddy_picker = None;
         let controller = self.runtime.controller();
         let summary = self
             .keep_alive

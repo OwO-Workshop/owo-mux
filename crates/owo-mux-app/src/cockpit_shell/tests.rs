@@ -235,7 +235,7 @@ fn sidebar_never_hides_and_mode_transitions_dismiss_incompatible_overlays() -> R
     runtime.focus_session(s1)?;
 
     assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
-    assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 0));
+    assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, 0));
 
     assert_eq!(
         runtime.toggle_panel(PanelSlot::Sidebar),
@@ -245,7 +245,7 @@ fn sidebar_never_hides_and_mode_transitions_dismiss_incompatible_overlays() -> R
         ))
     );
     assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
-    assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 500));
+    assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, 500));
 
     let mut sidebar_rename = Some(InlineSidebarRename::for_session(s1, "one"));
     let mut sidebar_context_menu = Some((
@@ -264,24 +264,11 @@ fn sidebar_never_hides_and_mode_transitions_dismiss_incompatible_overlays() -> R
 }
 
 #[test]
-fn buddy_picker_key_handling_dismisses_on_escape_blocks_typing_and_passes_cmd_shortcuts() {
-    let mut buddy_picker = Some(BuddyCharacterPickerState {
-        session_id: SessionId::new(1),
-        anchor_y_px: 120.0,
-        selected_pack: IconPackId::OwOStandard,
-        custom_tab_selected: false,
-        selected_local_pack_id: None,
-    });
-
+fn floating_picker_key_routing_dismisses_on_escape_blocks_typing_and_passes_cmd_shortcuts() {
     assert_eq!(
-        handle_buddy_picker_key(
-            &mut buddy_picker,
-            "\\",
-            key_modifiers(true, false, false, false),
-        ),
+        route_floating_picker_key(true, "\\", key_modifiers(true, false, false, false)),
         BuddyPickerKeyOutcome::PassThrough
     );
-    assert!(buddy_picker.is_some());
 
     for (key, modifiers) in [
         ("a", key_modifiers(false, false, false, false)),
@@ -292,31 +279,45 @@ fn buddy_picker_key_handling_dismisses_on_escape_blocks_typing_and_passes_cmd_sh
         ("escape", key_modifiers(false, false, false, true)),
     ] {
         assert_eq!(
-            handle_buddy_picker_key(&mut buddy_picker, key, modifiers),
+            route_floating_picker_key(true, key, modifiers),
             BuddyPickerKeyOutcome::Consumed,
             "expected ({key:?}, {modifiers:?}) to be consumed without reaching PTY"
         );
-        assert!(buddy_picker.is_some());
     }
 
     assert_eq!(
-        handle_buddy_picker_key(
-            &mut buddy_picker,
-            "escape",
-            key_modifiers(false, false, false, false),
-        ),
+        route_floating_picker_key(true, "escape", key_modifiers(false, false, false, false)),
         BuddyPickerKeyOutcome::Dismissed
     );
-    assert!(buddy_picker.is_none());
 
     assert_eq!(
-        handle_buddy_picker_key(
-            &mut buddy_picker,
-            "escape",
-            key_modifiers(false, false, false, false),
-        ),
+        route_floating_picker_key(false, "escape", key_modifiers(false, false, false, false)),
         BuddyPickerKeyOutcome::PassThrough
     );
+}
+
+#[test]
+fn session_context_menu_omits_custom_buddy_picker_actions() -> Result<(), Box<dyn std::error::Error>> {
+    let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+    let session_id = controller.create_session(&HostId::new("local"), "API".into(), None)?;
+    let entries = build_sidebar_context_menu_entries(
+        &SidebarContextMenuTarget::Session(session_id),
+        &controller,
+        &AgentRegistry::default(),
+        "claude",
+        &HashSet::new(),
+    );
+    for entry in &entries {
+        if let SidebarContextMenuEntry::Action { id, label, .. } = entry {
+            assert_ne!(*id, "sidebar-context-change-character");
+            assert!(
+                !label.to_lowercase().contains("character")
+                    && !label.to_lowercase().contains("buddy"),
+                "unexpected buddy/character picker entry in session context menu: {label}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -2354,17 +2355,10 @@ fn apply_icon_pack_to_all_state_clears_pinned_custom_and_pending_overrides_and_p
     buddies.set_note(s2, Some("keep note".into()))?;
     buddies.set_icon_override(
         s3,
-        BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Spark),
+        owo_mux_core::BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Spark),
     );
 
     let mut app_settings = AppSettings::default();
-    let mut picker = Some(BuddyCharacterPickerState {
-        session_id: s1,
-        anchor_y_px: 120.0,
-        selected_pack: IconPackId::OwOStandard,
-        custom_tab_selected: false,
-        selected_local_pack_id: None,
-    });
     let mut pending_remote = vec![(
         0usize,
         PersistedSession {
@@ -2374,7 +2368,7 @@ fn apply_icon_pack_to_all_state_clears_pinned_custom_and_pending_overrides_and_p
             working_directory: None,
             linked_ticket_id: None,
             buddy_species: Some(owo_mux_core::BuddySpecies::Clack),
-            buddy_icon: Some(BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Clack)),
+            buddy_icon: Some(owo_mux_core::BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Clack)),
             custom_buddy_id: None,
             buddy_note: Some("remote note".into()),
             active: false,
@@ -2390,16 +2384,11 @@ fn apply_icon_pack_to_all_state_clears_pinned_custom_and_pending_overrides_and_p
     assert!(apply_icon_pack_to_all_state(
         &mut buddies,
         &mut app_settings,
-        &mut picker,
         &mut pending_remote,
         IconPackId::Agent,
     ));
     assert_eq!(buddies.active_pack(), IconPackId::Agent);
     assert_eq!(app_settings.icon_pack, IconPackId::Agent);
-    assert_eq!(
-        picker.as_ref().map(|state| state.selected_pack),
-        Some(IconPackId::Agent)
-    );
     assert!(!buddies.has_any_sprite_overrides());
     assert_eq!(buddies.note_override(s2), Some("keep note"));
     assert_eq!(pending_remote[0].1.buddy_icon, None);
@@ -2412,29 +2401,27 @@ fn apply_icon_pack_to_all_state_clears_pinned_custom_and_pending_overrides_and_p
     assert!(apply_icon_pack_to_all_state(
         &mut buddies,
         &mut app_settings,
-        &mut picker,
         &mut pending_remote,
         IconPackId::OwOStandard,
     ));
     let projected = buddies.project_buddies(&controller, 0);
     assert_eq!(
         projected[0].icon,
-        BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Pincer)
+        owo_mux_core::BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Pincer)
     );
     assert_eq!(
         projected[1].icon,
-        BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::OwoBot)
+        owo_mux_core::BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::OwoBot)
     );
     assert!(projected[1].custom_sprite.is_none());
     assert_eq!(
         projected[2].icon,
-        BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Neko)
+        owo_mux_core::BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Neko)
     );
 
     assert!(!apply_icon_pack_to_all_state(
         &mut buddies,
         &mut app_settings,
-        &mut picker,
         &mut pending_remote,
         IconPackId::OwOStandard,
     ));
@@ -2443,7 +2430,6 @@ fn apply_icon_pack_to_all_state_clears_pinned_custom_and_pending_overrides_and_p
     assert!(apply_icon_pack_to_all_state(
         &mut buddies,
         &mut app_settings,
-        &mut picker,
         &mut pending_remote,
         IconPackId::OwOStandard,
     ));
@@ -4460,38 +4446,6 @@ fn route_panel_dirty_mask_isolates_terminal_ambient_buddy_status_bar_and_drawer_
     assert!(!toast_only.contains(PanelDirtyMask::TERMINAL));
     assert!(!toast_only.contains(PanelDirtyMask::SIDEBAR));
     assert!(!toast_only.contains(PanelDirtyMask::AMBIENT));
-}
-
-#[test]
-fn easter_egg_header_click_state_unlocks_once_and_is_idempotent() {
-    let mut tracker = EasterEggClickTracker::new();
-    let mut settings = AppSettings::default();
-    assert!(!settings.easter_egg_packs_unlocked);
-
-    for click in 1..8u64 {
-        assert_eq!(
-            apply_easter_egg_click_state(&mut tracker, &mut settings, click * 150),
-            EasterEggHeaderOutcome::InProgress
-        );
-        assert!(!settings.easter_egg_packs_unlocked);
-    }
-    assert_eq!(
-        apply_easter_egg_click_state(&mut tracker, &mut settings, 8 * 150),
-        EasterEggHeaderOutcome::NewlyUnlocked
-    );
-    assert!(settings.easter_egg_packs_unlocked);
-
-    for click in 1..8u64 {
-        assert_eq!(
-            apply_easter_egg_click_state(&mut tracker, &mut settings, 5_000 + click * 150),
-            EasterEggHeaderOutcome::InProgress
-        );
-    }
-    assert_eq!(
-        apply_easter_egg_click_state(&mut tracker, &mut settings, 5_000 + 8 * 150),
-        EasterEggHeaderOutcome::AlreadyUnlocked
-    );
-    assert!(settings.easter_egg_packs_unlocked);
 }
 
 #[test]

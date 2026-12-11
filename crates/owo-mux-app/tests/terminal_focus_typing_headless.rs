@@ -185,19 +185,19 @@ fn main() {
                             ));
                         }
 
-                        // Scenario 5 (#666): stale sidebar_context_menu / buddy_picker are cleared in place.
+                        // Scenario 5 (#666): stale sidebar_context_menu is cleared in place.
                         let missing_id = owo_mux_core::SessionId::new(999_999);
                         shell.sim_seed_stale_target_overlays(missing_id);
-                        if shell.sim_overlay_state(cx) != (true, true, true) {
+                        if shell.sim_overlay_state(cx) != (true, true) {
                             return Err(format!(
-                                "Scenario 5: expected seeded stale overlays to report open, got {:?}",
+                                "Scenario 5: expected seeded stale overlay to report open, got {:?}",
                                 shell.sim_overlay_state(cx)
                             ));
                         }
                         shell.sim_prune_stale_target_overlays();
-                        if shell.sim_overlay_state(cx) != (false, false, false) {
+                        if shell.sim_overlay_state(cx) != (false, false) {
                             return Err(format!(
-                                "Scenario 5: expected stale overlays to be cleared in place, got {:?}",
+                                "Scenario 5: expected stale overlay to be cleared in place, got {:?}",
                                 shell.sim_overlay_state(cx)
                             ));
                         }

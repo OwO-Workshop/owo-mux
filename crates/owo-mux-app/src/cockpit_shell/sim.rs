@@ -317,8 +317,6 @@ impl CockpitShell {
             sidebar_rename: None,
             sidebar_mode,
             sidebar_context_menu: None,
-            buddy_picker: None,
-            easter_egg_clicks: EasterEggClickTracker::new(),
             sidebar_drag: None,
             sidebar_item_spans: Rc::new(RefCell::new(Vec::new())),
             sessions_state_path: None,
@@ -361,7 +359,6 @@ impl CockpitShell {
             custom_palette_id: None,
             custom_buddy_characters: BTreeMap::new(),
             local_buddy_packs: Vec::new(),
-            pack_reload_generation: 0,
             remote_artifact_cache: None,
             cached_remote_artifacts: HashMap::new(),
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
@@ -1173,19 +1170,12 @@ impl CockpitShell {
         self.commit_pane_ime_text(TerminalPaneRole::Helper, text, cx);
     }
 
-    /// Seeds stale `sidebar_context_menu` and `buddy_picker` overlays targeting a non-existent session (`#666`).
+    /// Seeds a stale `sidebar_context_menu` overlay targeting a non-existent session (`#666`).
     pub fn sim_seed_stale_target_overlays(&mut self, missing_session_id: SessionId) {
         self.sidebar_context_menu = Some((
             SidebarContextMenuTarget::Session(missing_session_id),
             gpui::point(px(16.0), px(16.0)),
         ));
-        self.buddy_picker = Some(BuddyCharacterPickerState {
-            session_id: missing_session_id,
-            anchor_y_px: 16.0,
-            selected_pack: IconPackId::default(),
-            custom_tab_selected: false,
-            selected_local_pack_id: None,
-        });
     }
 
     /// Prunes stale target-bound sidebar overlays in place (`#666`).
@@ -1193,11 +1183,10 @@ impl CockpitShell {
         self.prune_stale_target_overlays();
     }
 
-    /// Returns `(sidebar_context_menu_open, buddy_picker_open, has_open_overlay)` (`#666`).
-    pub fn sim_overlay_state(&self, cx: &App) -> (bool, bool, bool) {
+    /// Returns `(sidebar_context_menu_open, has_open_overlay)` (`#666`).
+    pub fn sim_overlay_state(&self, cx: &App) -> (bool, bool) {
         (
             self.sidebar_context_menu.is_some(),
-            self.buddy_picker.is_some(),
             self.has_open_overlay(cx),
         )
     }
