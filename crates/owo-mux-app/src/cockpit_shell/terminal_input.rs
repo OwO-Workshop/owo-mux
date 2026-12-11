@@ -187,8 +187,6 @@ pub(super) enum PlainCommandShortcut {
     NewSession,
     /// Closes the currently focused Session (`Cmd+W`).
     CloseSession,
-    /// Cycles Left Sidebar and Right Drawer across all 4 panel layout states (`Cmd+B`).
-    CyclePanelLayout,
     /// Selects all visible terminal rows (`Cmd+A`).
     SelectAll,
     /// Copies the active terminal selection (`Cmd+C`).
@@ -253,7 +251,6 @@ pub(super) fn resolve_plain_command_shortcut(
     match key {
         "n" => Some(PlainCommandShortcut::NewSession),
         "w" => Some(PlainCommandShortcut::CloseSession),
-        "b" | "B" => Some(PlainCommandShortcut::CyclePanelLayout),
         "a" | "A" => Some(PlainCommandShortcut::SelectAll),
         "c" | "C" => Some(PlainCommandShortcut::Copy),
         "x" | "X" => Some(PlainCommandShortcut::Cut),
@@ -461,11 +458,6 @@ pub(super) fn resolve_terminal_zoom_shortcut(
 /// Returns `true` when `key` + `modifiers` matches `Cmd+R` or `Cmd+Shift+R` anywhere without `Ctrl` or `Alt`.
 pub(super) fn is_refresh_all_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     modifiers.platform && !modifiers.control && !modifiers.alt && key.eq_ignore_ascii_case("r")
-}
-
-/// Returns `true` when `(key, modifiers)` matches the `Cmd+\` shortcut toggling the Left Sessions Sidebar.
-pub(super) fn is_toggle_sidebar_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
-    modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift && key == "\\"
 }
 
 /// Returns `true` when `(key, modifiers)` matches `Cmd+Option+Shift+C` (Copy as Markdown, #375). Option can turn
@@ -2787,19 +2779,6 @@ impl CockpitShell {
             return false;
         }
 
-        if is_toggle_sidebar_shortcut(
-            key,
-            KeyModifiers {
-                control,
-                alt,
-                shift,
-                platform: true,
-            },
-        ) {
-            self.toggle_sidebar_condensed(window, cx);
-            return true;
-        }
-
         if let Some(direction) = resolve_session_switch_shortcut(
             key,
             KeyModifiers {
@@ -2995,9 +2974,6 @@ impl CockpitShell {
                     }
                     CmdWTarget::None => {}
                 },
-                PlainCommandShortcut::CyclePanelLayout => {
-                    self.cycle_panel_layout_panels(window, cx);
-                }
                 PlainCommandShortcut::SelectAll => {
                     let role = self.focused_terminal_role(cx);
                     self.select_all_pane_text(role, cx);

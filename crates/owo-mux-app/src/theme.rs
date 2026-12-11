@@ -2,12 +2,8 @@ use owo_mux_core::{RightDrawerTab, SessionStatus, SidebarMode, TerminalRgb, Them
 
 /// Fixed Sidebar Panel width in logical pixels (Col 1 of the 3×3 Inset Canvas Grid: `268px`).
 pub const SIDEBAR_WIDTH_PX: f32 = 268.0;
-/// Fixed Condensed icon-only Sessions rail width in logical pixels (60 px centers 44 px Buddy tiles with 8 px horizontal breathing room).
+/// Fixed Condensed icon-only Sessions rail width in logical pixels (retained for legacy `SidebarMode::Condensed` width math).
 pub const SIDEBAR_CONDENSED_WIDTH_PX: f32 = 60.0;
-/// Fixed width/size in logical pixels of centered Session tiles and stacked footer controls inside the 60 px Condensed rail (44 px fits a 32×32 Retina sprite plus 2 px status border with 8 px side gutters).
-pub const SIDEBAR_CONDENSED_TILE_SIZE_PX: f32 = 44.0;
-/// Interactive right-edge rail width in logical pixels along the Left Sessions Sidebar for clicking to toggle `Expanded` ↔ `Condensed` (5 px provides a comfortable hit target without cramping Condensed tiles).
-pub const SIDEBAR_EDGE_RAIL_WIDTH_PX: f32 = 5.0;
 /// Frame interval in milliseconds for sidebar breathing animations (`20 fps` — smooth 2 s cycles with low CPU cost).
 pub(crate) const BREATHING_FRAME_INTERVAL_MS: u64 = 50;
 /// Full cosine inhale/exhale period in milliseconds for the bottom-left `⌘B` breathing outline when the Context Drawer is hidden.
@@ -36,13 +32,10 @@ pub const TICKETS_PANEL_WIDTH_PX: f32 = 304.0;
 pub const ARTIFACT_PANEL_WIDTH_PX: f32 = TICKETS_PANEL_WIDTH_PX;
 /// Minimum logical width in pixels for the resizable Right Drawer (240 px keeps tab switcher pills, ticket titles, and URL input legible).
 pub const MIN_RIGHT_DRAWER_WIDTH_PX: f32 = 240.0;
-/// Interactive grab-strip width in logical pixels on the left edge of the Right Drawer (6 px provides an easy col-resize hit target).
-pub const RIGHT_DRAWER_DIVIDER_WIDTH_PX: f32 = 6.0;
+/// Interactive grab-strip width in logical pixels forming the 8 px Center↔Right gutter on the left edge of the Right Drawer (`INSET_CANVAS_GAP_PX`).
+pub const RIGHT_DRAWER_DIVIDER_WIDTH_PX: f32 = INSET_CANVAS_GAP_PX;
 /// Minimum logical width reserved for the center Terminal Panel when clamping the Right Drawer on narrow windows (320 px preserves ~37 monospace columns at 8 px/cell plus padding).
 pub const MIN_TERMINAL_WIDTH_PX: f32 = 320.0;
-/// Viewport width threshold in logical pixels below which an Expanded Sidebar auto-condenses when the Right Drawer is open (`268 + 320 + 240 = 828 px`).
-pub const NARROW_VIEWPORT_AUTO_CONDENSE_PX: f32 =
-    SIDEBAR_WIDTH_PX + MIN_TERMINAL_WIDTH_PX + MIN_RIGHT_DRAWER_WIDTH_PX;
 /// Mouse click count threshold on the Right Drawer resize divider that resets the right drawer back to its default width (2 matches macOS standard double-click).
 const RIGHT_DRAWER_RESET_CLICK_COUNT: usize = 2;
 /// Default desktop window width in logical pixels (sized for 14-inch laptop displays).
@@ -151,24 +144,15 @@ pub const fn sidebar_width_px(mode: SidebarMode) -> f32 {
     }
 }
 
-/// Resolves the effective `SidebarMode` for `viewport_width_px`, auto-condensing an `Expanded`
-/// Sidebar when `viewport_width_px < NARROW_VIEWPORT_AUTO_CONDENSE_PX` (`824 px`) and the Right
-/// Context Drawer is open so the drawer is not crushed before the sidebar condenses.
+/// Resolves the effective `SidebarMode` for `viewport_width_px`.
+///
+/// The Left Sessions Sidebar is always `Expanded` (no collapsed or condensed rail mode).
 pub fn effective_sidebar_mode(
-    requested: SidebarMode,
-    viewport_width_px: f32,
-    right_drawer_open: bool,
+    _requested: SidebarMode,
+    _viewport_width_px: f32,
+    _right_drawer_open: bool,
 ) -> SidebarMode {
-    if right_drawer_open
-        && requested == SidebarMode::Expanded
-        && viewport_width_px.is_finite()
-        && viewport_width_px > 0.0
-        && viewport_width_px < NARROW_VIEWPORT_AUTO_CONDENSE_PX
-    {
-        SidebarMode::Condensed
-    } else {
-        requested
-    }
+    SidebarMode::Expanded
 }
 
 /// Sanitizes a logical Sidebar width in pixels, returning `sidebar_width_px` when finite and `> 0.0`, or `0.0` otherwise (`RULE-027`).
@@ -436,10 +420,6 @@ pub fn contrasting_foreground_for_bg(bg_rgb: u32) -> u32 {
 const WCAG_AA_TEXT_RATIO: f64 = 4.5;
 /// Minimum WCAG AA contrast ratio required for UI icons and borders (`3.0:1`).
 const WCAG_AA_UI_RATIO: f64 = 3.0;
-/// Satin Brass hairline blend weight on dark top bars (`BRAND-KIT.md` 1 px hairline motif).
-const TOP_BAR_HAIRLINE_DARK_BLEND: f32 = 0.34;
-/// Accent hairline blend weight on light top bars.
-const TOP_BAR_HAIRLINE_LIGHT_BLEND: f32 = 0.45;
 
 /// Resolves an accent foreground text color guaranteed to meet WCAG AA (`>= 4.5:1`) on `bg_rgb`.
 pub fn contrasting_accent_fg(colors: ThemeColors, bg_rgb: u32) -> u32 {
@@ -513,23 +493,6 @@ pub const fn accent_soft_rgba(colors: ThemeColors) -> u32 {
 /// Computes `--purple-soft` (`rgba(helper_accent, 0.14)`) for active OwO Helper tile and primary helper controls.
 pub const fn helper_soft_rgba(colors: ThemeColors) -> u32 {
     rgba_with_alpha(colors.helper_accent, PURPLE_SOFT_ALPHA)
-}
-
-/// Computes the `BRAND-KIT.md` Satin Brass `1 px` top-bar hairline color for `colors`.
-pub fn top_bar_hairline_color(colors: ThemeColors) -> u32 {
-    if is_light_rgb(rgb_from_u32(colors.bg_panel)) {
-        blend_rgb(
-            colors.border_subtle,
-            colors.border_accent,
-            TOP_BAR_HAIRLINE_LIGHT_BLEND,
-        )
-    } else {
-        blend_rgb(
-            colors.border_subtle,
-            colors.accent_primary,
-            TOP_BAR_HAIRLINE_DARK_BLEND,
-        )
-    }
 }
 
 /// Computes high-contrast background and foreground RGB colors for terminal text selection from `colors`.
@@ -714,8 +677,7 @@ mod tests {
     fn sidebar_width_px_maps_expanded_and_condensed_sidebar_modes() {
         assert_eq!(SIDEBAR_WIDTH_PX, 268.0);
         assert_eq!(SIDEBAR_CONDENSED_WIDTH_PX, 60.0);
-        assert_eq!(SIDEBAR_CONDENSED_TILE_SIZE_PX, 44.0);
-        assert_eq!(SIDEBAR_EDGE_RAIL_WIDTH_PX, 5.0);
+        assert_eq!(RIGHT_DRAWER_DIVIDER_WIDTH_PX, INSET_CANVAS_GAP_PX);
         assert_eq!(sidebar_width_px(SidebarMode::Expanded), 268.0);
         assert_eq!(sidebar_width_px(SidebarMode::Condensed), 60.0);
         assert_eq!(sanitize_sidebar_width_px(SIDEBAR_WIDTH_PX), 268.0);
@@ -1344,27 +1306,17 @@ mod tests {
     }
 
     #[test]
-    fn effective_sidebar_mode_auto_condenses_below_828px_when_right_drawer_open() {
-        assert_eq!(NARROW_VIEWPORT_AUTO_CONDENSE_PX, 828.0);
-        assert_eq!(
-            effective_sidebar_mode(SidebarMode::Expanded, 828.0, true),
-            SidebarMode::Expanded
-        );
-        assert_eq!(
-            effective_sidebar_mode(SidebarMode::Expanded, 827.0, true),
-            SidebarMode::Condensed
-        );
-        assert_eq!(
-            effective_sidebar_mode(SidebarMode::Expanded, 700.0, false),
-            SidebarMode::Expanded
-        );
-        assert_eq!(
-            effective_sidebar_mode(SidebarMode::Condensed, 1360.0, true),
-            SidebarMode::Condensed
-        );
-        for invalid in [0.0, -100.0, f32::NAN, f32::INFINITY] {
+    fn effective_sidebar_mode_always_stays_expanded() {
+        for (requested, width, right_open) in [
+            (SidebarMode::Expanded, 1360.0, true),
+            (SidebarMode::Expanded, 827.0, true),
+            (SidebarMode::Expanded, 700.0, false),
+            (SidebarMode::Condensed, 1360.0, true),
+            (SidebarMode::Expanded, 0.0, true),
+            (SidebarMode::Expanded, f32::NAN, true),
+        ] {
             assert_eq!(
-                effective_sidebar_mode(SidebarMode::Expanded, invalid, true),
+                effective_sidebar_mode(requested, width, right_open),
                 SidebarMode::Expanded
             );
         }
@@ -1408,11 +1360,6 @@ mod tests {
             assert!(
                 filled_ratio >= 4.5,
                 "{preset:?} filled accent_primary fg contrast {filled_ratio:.2}:1 < 4.5:1"
-            );
-            let hairline = top_bar_hairline_color(colors);
-            assert_ne!(
-                hairline, colors.border_subtle,
-                "{preset:?} top_bar_hairline_color should blend accent into border_subtle"
             );
         }
 

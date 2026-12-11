@@ -351,8 +351,8 @@ const COORDINATED_DISPATCH_SUBMIT_DELAY: Duration = Duration::from_millis(50);
 /// Delay before re-probing `$OWO_HOME/audits/` after clicking the Daily Audit nudge button (`PROG-051`).
 const DAILY_AUDIT_POST_NUDGE_REPROBE_DELAY: Duration = Duration::from_secs(30);
 
-/// Extra top inset in logical pixels above the terminal surface while the 56 px ambient bar is visible so row 0 stays crisp beneath the downward drop shadow.
-pub(crate) const AMBIENT_TERMINAL_TOP_INSET_PX: f32 = 4.0;
+/// Extra top inset in logical pixels above the terminal surface while the 56 px ambient bar is visible (`0 px` keeps Row 2 interior edges aligned with the uniform 8 px canvas grid).
+pub(crate) const AMBIENT_TERMINAL_TOP_INSET_PX: f32 = 0.0;
 
 /// Default logical X coordinate used to anchor the runbook step-progress popover when opened programmatically via `ctl ui runbook-popover` (`PROG-051`).
 const DEFAULT_RUNBOOK_POPOVER_ANCHOR_X_PX: f32 = 960.0;
@@ -1830,23 +1830,17 @@ impl CockpitShell {
         };
         let colors = self.theme_colors;
         let controller = self.runtime.controller();
-        let right_drawer_hidden = controller.active_right_drawer_tab().is_none();
-        let sidebar_mode =
-            self.effective_sidebar_mode_for_viewport(f32::from(window.viewport_size().width));
-        let active_sidebar_rename = if sidebar_mode == SidebarMode::Expanded {
-            self.sidebar_rename
-                .as_ref()
-                .filter(|rename| match rename.target() {
-                    SidebarRenameTarget::Session(session_id) => {
-                        controller.session(*session_id).is_some()
-                    }
-                    SidebarRenameTarget::Folder(folder_id) => {
-                        controller.folder(folder_id).is_some()
-                    }
-                })
-        } else {
-            None
-        };
+        let active_sidebar_rename = self
+            .sidebar_rename
+            .as_ref()
+            .filter(|rename| match rename.target() {
+                SidebarRenameTarget::Session(session_id) => {
+                    controller.session(*session_id).is_some()
+                }
+                SidebarRenameTarget::Folder(folder_id) => {
+                    controller.folder(folder_id).is_some()
+                }
+            });
         let active_sidebar_drag = self
             .sidebar_drag
             .as_ref()
@@ -1871,7 +1865,6 @@ impl CockpitShell {
         render_sidebar_panel(
             controller,
             &mut self.buddies,
-            sidebar_mode,
             &menu_items,
             &app_menu_items,
             &self.ecosystem_badges,
@@ -1879,7 +1872,6 @@ impl CockpitShell {
             active_sidebar_drag,
             active_close_hold,
             &self.sidebar_item_spans,
-            right_drawer_hidden,
             now_ms,
             colors,
             window,
@@ -1931,7 +1923,12 @@ impl CockpitShell {
         }
         let viewport_width_px = f32::from(window.viewport_size().width);
         let sidebar_width_px = self.effective_sidebar_width_px(viewport_width_px);
-        let active_right_tab = self.runtime.controller().active_right_drawer_tab();
+        let active_right_tab = Some(
+            self.runtime
+                .controller()
+                .active_right_drawer_tab()
+                .unwrap_or_else(|| self.runtime.controller().last_right_drawer_tab()),
+        );
         let right_layout = resolve_right_drawer_layout_widths(
             &self.right_drawer_resize,
             active_right_tab,
@@ -2105,7 +2102,11 @@ impl Render for CockpitShell {
             }
         }
         let controller = self.runtime.controller();
-        let active_right_tab = controller.active_right_drawer_tab();
+        let active_right_tab = Some(
+            controller
+                .active_right_drawer_tab()
+                .unwrap_or_else(|| controller.last_right_drawer_tab()),
+        );
         let viewport_size = window.viewport_size();
         let viewport_width_px = f32::from(viewport_size.width);
         let sidebar_width_px = self.effective_sidebar_width_px(viewport_width_px);
@@ -2375,7 +2376,6 @@ impl Render for CockpitShell {
                     .min_h_0()
                     .w_full()
                     .p(px(crate::theme::INSET_CANVAS_PADDING_PX))
-                    .gap(px(crate::theme::INSET_CANVAS_GAP_PX))
                     .bg(rgb(colors.canvas_bg))
                     .flex()
                     .flex_row()
@@ -2389,6 +2389,7 @@ impl Render for CockpitShell {
                             .min_w_0()
                             .h_full()
                             .min_h_0()
+                            .ml(px(crate::theme::INSET_CANVAS_GAP_PX))
                             .gap(px(crate::theme::INSET_CANVAS_GAP_PX))
                             .flex()
                             .flex_col()
@@ -2424,7 +2425,15 @@ impl Render for CockpitShell {
                                     .flex_col()
                                     .child(center_stage_panel),
                             )
-                            .when_some(status_bar_element, |el, bar| el.child(bar))
+                            .child(match status_bar_element {
+                                Some(bar) => bar.into_any_element(),
+                                None => div()
+                                    .id("bottom-status-bar-placeholder")
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .h(px(STATUS_BAR_HEIGHT_PX))
+                                    .into_any_element(),
+                            })
                             .when_some(debug_hud_overlays, |el, (left_hud, right_hud)| {
                                 el.child(left_hud).child(right_hud)
                             }),

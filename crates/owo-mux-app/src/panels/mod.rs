@@ -130,22 +130,6 @@ fn cached_product_logo_image() -> Arc<Image> {
     }))
 }
 
-/// Renders a crisp canonical OwO Mux logo badge with `id` at `size_px` × `size_px`.
-pub(super) fn render_product_logo_badge_sized(id: &'static str, size_px: f32) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .w(px(size_px))
-        .h(px(size_px))
-        .rounded_md()
-        .overflow_hidden()
-        .child(
-            img(ImageSource::Image(cached_product_logo_image()))
-                .size_full()
-                .object_fit(ObjectFit::Contain),
-        )
-}
-
 /// Renders the crisp `#owo-mux-product-logo` `24×24px` canonical Page 17.1 OwO Mux squircle emblem for the Row 1 Col 1 Brand Card.
 pub(super) fn render_product_logo_badge(_colors: ThemeColors) -> Stateful<Div> {
     div()
@@ -622,7 +606,7 @@ pub(crate) fn render_right_drawer(
         .flex_shrink_0()
         .w_full()
         .h(px(STATUS_BAR_HEIGHT_PX))
-        .px_1()
+        .px_0()
         .flex()
         .flex_row()
         .items_center()

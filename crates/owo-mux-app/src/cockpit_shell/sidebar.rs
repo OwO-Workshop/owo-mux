@@ -46,42 +46,25 @@ pub(super) fn resolve_buddy_character_by_id(
     None
 }
 
-/// Cycles the Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / collapsed sliver)
-/// through the 4 canonical panel layout states (`Cmd+B`).
-pub(super) const fn cycle_panel_layout(
-    sidebar_mode: SidebarMode,
-    right_drawer_open: bool,
-) -> (SidebarMode, bool) {
-    match (sidebar_mode, right_drawer_open) {
-        (SidebarMode::Expanded, true) => (SidebarMode::Expanded, false),
-        (SidebarMode::Expanded, false) => (SidebarMode::Condensed, true),
-        (SidebarMode::Condensed, true) => (SidebarMode::Condensed, false),
-        (SidebarMode::Condensed, false) => (SidebarMode::Expanded, true),
-    }
-}
-
-/// Monotonic millisecond timestamp pinned in `sim_mode` so `⌘B` breathing outline renders at peak brightness (`1_200 ms`, half of `CMD_B_BREATH_PERIOD_MS`).
+/// Monotonic millisecond timestamp pinned in `sim_mode` so breathing outlines render at peak brightness (`1_200 ms`).
 pub(super) const SIM_BREATHING_NOW_MS: u64 = crate::theme::CMD_B_BREATH_PERIOD_MS / 2;
 
-/// Returns the next 20 Hz sidebar breathing deadline strictly while the Context Drawer is hidden or at least one Session needs attention or is recording (`0 Hz` otherwise, `RULE-024`).
+/// Returns the next 20 Hz sidebar breathing deadline strictly while at least one Session needs attention or is recording (`0 Hz` otherwise, `RULE-024`).
 pub(super) const fn sidebar_breathing_next_deadline_ms(
     now_ms: u64,
-    right_drawer_hidden: bool,
+    _right_drawer_hidden: bool,
     any_session_needs_attention: bool,
 ) -> Option<u64> {
-    if right_drawer_hidden || any_session_needs_attention {
+    if any_session_needs_attention {
         Some(now_ms.saturating_add(crate::theme::BREATHING_FRAME_INTERVAL_MS))
     } else {
         None
     }
 }
 
-/// Maps a named `LayoutPreset` to the target 2-state `SidebarMode` (`Focus` condenses to `60 px`; `Default` and `Review` expand to `264 px`).
-pub(super) const fn sidebar_mode_for_layout_preset(preset: LayoutPreset) -> SidebarMode {
-    match preset {
-        LayoutPreset::Focus => SidebarMode::Condensed,
-        LayoutPreset::Default | LayoutPreset::Review => SidebarMode::Expanded,
-    }
+/// Maps any `LayoutPreset` to `SidebarMode::Expanded` (condensed sidebar mode is removed).
+pub(super) const fn sidebar_mode_for_layout_preset(_preset: LayoutPreset) -> SidebarMode {
+    SidebarMode::Expanded
 }
 
 /// Applies `next_mode` to `runtime` and updates `sidebar_mode` atomically (`PROG-064`, `RULE-027`).
@@ -1023,12 +1006,9 @@ pub(super) fn apply_icon_pack_to_all_state(
 }
 
 impl CockpitShell {
-    /// Returns `true` when the Right Context Drawer is completely hidden (`0 px`).
-    pub(super) fn is_right_drawer_hidden(&self) -> bool {
-        self.runtime
-            .controller()
-            .active_right_drawer_tab()
-            .is_none()
+    /// Returns `false` because the Right Context Drawer is always visible (no `0 px` hidden state).
+    pub(super) const fn is_right_drawer_hidden(&self) -> bool {
+        false
     }
 
     pub(super) fn close_hold_target_exists(&self, target: &CloseHoldTarget) -> bool {
@@ -1690,14 +1670,18 @@ impl CockpitShell {
         self.reschedule_deadline_timer(cx);
     }
 
-    /// Applies `next_mode` via `apply_sidebar_mode_transition`, running shared side effects when the mode changed
+    /// Applies `SidebarMode::Expanded` via `apply_sidebar_mode_transition`, running shared side effects when the mode changed
     /// and recording any backend error in `last_error` (`RULE-027`). Returns `true` on success.
     pub(super) fn set_sidebar_mode(
         &mut self,
-        next_mode: SidebarMode,
+        _next_mode: SidebarMode,
         cx: &mut Context<Self>,
     ) -> bool {
-        match apply_sidebar_mode_transition(&mut self.runtime, &mut self.sidebar_mode, next_mode) {
+        match apply_sidebar_mode_transition(
+            &mut self.runtime,
+            &mut self.sidebar_mode,
+            SidebarMode::Expanded,
+        ) {
             Ok(changed) => {
                 self.last_error = None;
                 if changed {
@@ -1712,40 +1696,14 @@ impl CockpitShell {
         }
     }
 
-    /// Toggles the Left Sessions Sidebar between `Expanded` (`264 px`) and `Condensed` (`60 px` icon rail).
-    pub(crate) fn toggle_sidebar_condensed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next_mode = self.sidebar_mode.toggle_condensed();
-        if self.set_sidebar_mode(next_mode, cx) {
-            self.focus_center_terminal(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// Cycles the Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / hidden `0 px`)
-    /// across all 4 panel layout states (`Cmd+B`), persisting `sidebar_mode` and syncing drawer side effects.
-    pub(crate) fn cycle_panel_layout_panels(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.cycle_panel_layout_panels_inner(Some(window), cx);
-    }
-
-    /// Shared panel-layout cycler usable with or without a live GPUI `Window`.
+    /// Ensures the Left Sidebar is `Expanded` and Right Drawer is visible (legacy `control.sock` compatibility).
     pub(super) fn cycle_panel_layout_panels_inner(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let currently_open = self
-            .runtime
-            .controller()
-            .active_right_drawer_tab()
-            .is_some();
-        let (next_sidebar_mode, next_right_open) =
-            cycle_panel_layout(self.sidebar_mode, currently_open);
-        let sidebar_ok = if next_sidebar_mode != self.sidebar_mode {
-            self.set_sidebar_mode(next_sidebar_mode, cx)
+        let sidebar_ok = if self.sidebar_mode != SidebarMode::Expanded {
+            self.set_sidebar_mode(SidebarMode::Expanded, cx)
         } else {
             true
         };
@@ -1753,7 +1711,12 @@ impl CockpitShell {
             cx.notify();
             return;
         }
-        if currently_open != next_right_open {
+        if self
+            .runtime
+            .controller()
+            .active_right_drawer_tab()
+            .is_none()
+        {
             self.toggle_right_drawer_inner(window, cx);
         } else {
             if let Some(window) = window {
@@ -1763,26 +1726,22 @@ impl CockpitShell {
         }
     }
 
-    /// Begins a right-drawer width drag on single-click or hides the Context Drawer completely (`0 px`) on double-click.
+    /// Begins a right-drawer width drag on single-click or resets the drawer to its default width on double-click.
     pub(crate) fn handle_right_drawer_resize_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active_tab) = self.runtime.controller().active_right_drawer_tab() else {
-            return;
-        };
+        let active_tab = self
+            .runtime
+            .controller()
+            .active_right_drawer_tab()
+            .unwrap_or_else(|| self.runtime.controller().last_right_drawer_tab());
         self.dismiss_transient_overlays(cx);
         for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
             self.pane_entity(role)
                 .update(cx, |pane, _| pane.selection.end_drag());
-        }
-
-        if event.click_count >= 2 {
-            self.right_drawer_resize.end_drag();
-            self.toggle_right_drawer(window, cx);
-            return;
         }
 
         let viewport_width_px = f32::from(window.viewport_size().width);
@@ -1806,17 +1765,24 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Hides the unified right drawer completely (`0 px`) or reopens it on its last active tab.
-    pub(crate) fn toggle_right_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_right_drawer_inner(Some(window), cx);
-    }
-
-    /// Shared right-drawer toggle usable with or without a live GPUI `Window`.
+    /// Ensures the unified right drawer is open on its last active tab (never hides to `0 px`).
     pub(super) fn toggle_right_drawer_inner(
         &mut self,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .runtime
+            .controller()
+            .active_right_drawer_tab()
+            .is_some()
+        {
+            if let Some(window) = window {
+                self.focus_center_terminal(window, cx);
+            }
+            cx.notify();
+            return;
+        }
         if !self.effective_speak_transcripts_enabled() {
             self.runtime.reset_last_right_drawer_tab_if_transcripts();
         }

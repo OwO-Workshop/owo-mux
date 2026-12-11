@@ -125,10 +125,10 @@ impl CockpitShell {
         shown_any
     }
 
-    /// Toggles the `Tickets` tab inside the unified right drawer (`Cmd+Shift+T`).
+    /// Switches the unified right drawer to the `Tickets` tab without hiding the drawer (`Cmd+Shift+T`).
     pub(crate) fn toggle_tickets_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_context_override = None;
-        match self.runtime.toggle_panel(PanelSlot::Tickets) {
+        match self.runtime.set_panel_visible(PanelSlot::Tickets, true) {
             Ok(_) => {
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);

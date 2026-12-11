@@ -200,29 +200,6 @@ fn shift_bypass_disables_shift_selection_extension_inside_mouse_tracking_tuis() 
     assert!(!should_extend_selection_on_shift_click(false, true));
 }
 
-/// Verifies `Cmd+\` resolves as the Left Sidebar toggle shortcut while plain `\` and extra modifiers do not.
-#[test]
-fn cmd_backslash_resolves_toggle_sidebar_shortcut_and_rejects_other_combinations() {
-    assert!(is_toggle_sidebar_shortcut(
-        "\\",
-        key_modifiers(true, false, false, false),
-    ));
-
-    for (key, modifiers) in [
-        ("\\", key_modifiers(false, false, false, false)),
-        ("\\", key_modifiers(true, false, false, true)),
-        ("\\", key_modifiers(true, true, false, false)),
-        ("\\", key_modifiers(true, false, true, false)),
-        ("b", key_modifiers(true, false, false, false)),
-        ("/", key_modifiers(true, false, false, false)),
-    ] {
-        assert!(
-            !is_toggle_sidebar_shortcut(key, modifiers),
-            "expected ({key:?}, {modifiers:?}) not to toggle Sidebar"
-        );
-    }
-}
-
 /// Verifies `PanelSlot::Sidebar` cannot be hidden, `Expanded <-> Condensed` transitions dismiss incompatible
 /// overlays, and inline Buddy polling stays active while the Sidebar remains visible.
 #[test]
@@ -1600,7 +1577,7 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
     );
     assert_eq!(
         sidebar_breathing_next_deadline_ms(1_000, true, false),
-        Some(1_000 + crate::theme::BREATHING_FRAME_INTERVAL_MS)
+        None
     );
     assert_eq!(
         sidebar_breathing_next_deadline_ms(1_000, false, true),
@@ -1729,15 +1706,10 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
         resolve_cmd_w_target(&owo_mux_core::CenterStageView::Terminal, None),
         CmdWTarget::None
     );
-    assert_eq!(
-        resolve_plain_command_shortcut("b", cmd_only),
-        Some(PlainCommandShortcut::CyclePanelLayout)
-    );
-    assert_eq!(
-        resolve_plain_command_shortcut("B", cmd_only),
-        Some(PlainCommandShortcut::CyclePanelLayout)
-    );
+    assert_eq!(resolve_plain_command_shortcut("b", cmd_only), None);
+    assert_eq!(resolve_plain_command_shortcut("B", cmd_only), None);
     assert_eq!(resolve_plain_command_shortcut("b", cmd_shift), None);
+    assert_eq!(resolve_plain_command_shortcut("\\", cmd_only), None);
     // Plain Cmd+M is un-hijacked for macOS Minimize; Cmd+K is owned by global ToggleCommandPalette.
     assert_eq!(resolve_plain_command_shortcut("m", cmd_only), None);
     assert_eq!(resolve_plain_command_shortcut("M", cmd_only), None);
@@ -1818,7 +1790,6 @@ fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_ac
     for nav_shortcut in [
         PlainCommandShortcut::NewSession,
         PlainCommandShortcut::CloseSession,
-        PlainCommandShortcut::CyclePanelLayout,
     ] {
         assert!(!should_defer_plain_command_shortcut_to_webview(
             nav_shortcut,
@@ -2073,7 +2044,7 @@ fn condensed_sessions_rail_mode_transitions_overlays_and_persistence_round_trip(
 
     assert_eq!(
         sidebar_mode_for_layout_preset(LayoutPreset::Focus),
-        SidebarMode::Condensed
+        SidebarMode::Expanded
     );
     assert_eq!(
         sidebar_mode_for_layout_preset(LayoutPreset::Default),
@@ -2084,15 +2055,8 @@ fn condensed_sessions_rail_mode_transitions_overlays_and_persistence_round_trip(
         SidebarMode::Expanded
     );
 
-    assert!(apply_sidebar_mode_transition(
-        &mut runtime,
-        &mut sidebar_mode,
-        sidebar_mode_for_layout_preset(LayoutPreset::Focus),
-    )?);
-    assert_eq!(sidebar_mode, SidebarMode::Condensed);
-
     apply_default_layout_reset(&mut runtime, &mut sidebar_mode)
-        .map_err(|err| CoreError::backend("reset layout from condensed", err.to_string()))?;
+        .map_err(|err| CoreError::backend("reset layout", err.to_string()))?;
     assert_eq!(sidebar_mode, SidebarMode::Expanded);
     assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
 
@@ -2146,46 +2110,37 @@ fn startup_keep_alive_enables_by_default_releases_on_drop_and_surfaces_fault_wit
 }
 
 #[test]
-fn cycle_panel_layout_walks_all_four_states_and_returns_to_both_open() {
-    let state_0 = (SidebarMode::Expanded, true);
-    let state_1 = cycle_panel_layout(state_0.0, state_0.1);
-    assert_eq!(state_1, (SidebarMode::Expanded, false));
+fn equal_8px_spacing_and_always_visible_side_panels_invariants_hold() -> Result<(), CoreError> {
+    assert_eq!(crate::theme::INSET_CANVAS_PADDING_PX, 8.0);
+    assert_eq!(crate::theme::INSET_CANVAS_GAP_PX, 8.0);
+    assert_eq!(
+        crate::theme::RIGHT_DRAWER_DIVIDER_WIDTH_PX,
+        crate::theme::INSET_CANVAS_GAP_PX
+    );
+    assert_eq!(AMBIENT_TERMINAL_TOP_INSET_PX, 0.0);
 
-    let state_2 = cycle_panel_layout(state_1.0, state_1.1);
-    assert_eq!(state_2, (SidebarMode::Condensed, true));
-
-    let state_3 = cycle_panel_layout(state_2.0, state_2.1);
-    assert_eq!(state_3, (SidebarMode::Condensed, false));
-
-    let state_4 = cycle_panel_layout(state_3.0, state_3.1);
-    assert_eq!(state_4, state_0);
-}
-
-#[test]
-fn cycle_panel_layout_reopens_right_drawer_on_last_active_tab() -> Result<(), CoreError> {
-    let mut runtime = build_sim_runtime()?;
-    runtime.select_right_drawer_tab(RightDrawerTab::Artifact)?;
-    let mut sidebar_mode = SidebarMode::Expanded;
-
-    let expected = [
-        (SidebarMode::Expanded, None),
-        (SidebarMode::Condensed, Some(RightDrawerTab::Artifact)),
-        (SidebarMode::Condensed, None),
-        (SidebarMode::Expanded, Some(RightDrawerTab::Artifact)),
-    ];
-
-    for (expected_mode, expected_tab) in expected {
-        let currently_open = runtime.controller().active_right_drawer_tab().is_some();
-        let (next_mode, next_open) = cycle_panel_layout(sidebar_mode, currently_open);
-        if next_mode != sidebar_mode {
-            apply_sidebar_mode_transition(&mut runtime, &mut sidebar_mode, next_mode)?;
-        }
-        if currently_open != next_open {
-            runtime.toggle_right_drawer()?;
-        }
-        assert_eq!(sidebar_mode, expected_mode);
-        assert_eq!(runtime.controller().active_right_drawer_tab(), expected_tab);
-    }
+    let mod_src = include_str!("mod.rs");
+    let workspace_idx = mod_src
+        .find(".id(\"owo-mux-workspace\")")
+        .ok_or_else(|| CoreError::backend("test", "missing owo-mux-workspace"))?;
+    let center_idx = mod_src[workspace_idx..]
+        .find(".id(\"center-column\")")
+        .map(|o| workspace_idx + o)
+        .ok_or_else(|| CoreError::backend("test", "missing center-column"))?;
+    let workspace_header = &mod_src[workspace_idx..center_idx];
+    assert!(
+        !workspace_header.contains(".gap("),
+        "#owo-mux-workspace must not stack .gap() on top of the 8px resize gutter"
+    );
+    let center_window = &mod_src[center_idx..(center_idx + 400).min(mod_src.len())];
+    assert!(
+        center_window.contains(".ml(px(crate::theme::INSET_CANVAS_GAP_PX))"),
+        "#center-column must apply 8px left margin for Left<->Center gutter"
+    );
+    assert!(
+        mod_src.contains("bottom-status-bar-placeholder"),
+        "Col 2 must always reserve the 26px Row 3 slot when status bar is hidden"
+    );
     Ok(())
 }
 
