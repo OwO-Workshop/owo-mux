@@ -1291,6 +1291,68 @@ fn build_ambient_webview_snapshot_projects_categories_presets_and_custom_ambient
 }
 
 #[test]
+fn ambient_webview_css_keeps_badge_pills_single_line_and_non_shrinking()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_mux_core::{
+        MuxBuiltInSurface, ThemeColors, ThemePreset, render_built_in_surface_html,
+    };
+
+    fn css_rule_body<'a>(html: &'a str, selector: &str) -> Result<&'a str, String> {
+        let marker = format!("{selector} {{");
+        let start = html
+            .find(&marker)
+            .ok_or_else(|| format!("missing CSS rule `{selector}`"))?
+            + marker.len();
+        let rest = &html[start..];
+        let end = rest
+            .find('}')
+            .ok_or_else(|| format!("unterminated CSS rule `{selector}`"))?;
+        Ok(&rest[..end])
+    }
+
+    let theme = ThemeColors::from_preset(ThemePreset::Midnight);
+    let ambient_html = render_built_in_surface_html(MuxBuiltInSurface::Ambient, theme);
+
+    let badge_rule = css_rule_body(&ambient_html, ".badge")?;
+    assert!(
+        badge_rule.contains("white-space: nowrap;"),
+        "expected ambient .badge to set white-space: nowrap; got:\n{badge_rule}"
+    );
+    assert!(
+        badge_rule.contains("flex-shrink: 0;"),
+        "expected ambient .badge to set flex-shrink: 0; got:\n{badge_rule}"
+    );
+    assert!(
+        badge_rule.contains("line-height: 1.2;"),
+        "expected ambient .badge to set line-height: 1.2; got:\n{badge_rule}"
+    );
+
+    let card_top_rule = css_rule_body(&ambient_html, ".card-top")?;
+    assert!(
+        card_top_rule.contains("align-items: flex-start;"),
+        "expected ambient .card-top to align-items: flex-start; got:\n{card_top_rule}"
+    );
+
+    let card_title_rule = css_rule_body(&ambient_html, ".card-title")?;
+    assert!(
+        card_title_rule.contains("min-width: 0;"),
+        "expected ambient .card-title to set min-width: 0; got:\n{card_title_rule}"
+    );
+
+    let sessions_html = render_built_in_surface_html(MuxBuiltInSurface::SessionTracker, theme);
+    let sessions_badge_rule = css_rule_body(&sessions_html, ".badge")?;
+    assert!(
+        sessions_badge_rule.contains("white-space: nowrap;"),
+        "expected sessions .badge to set white-space: nowrap; got:\n{sessions_badge_rule}"
+    );
+    assert!(
+        sessions_badge_rule.contains("flex-shrink: 0;"),
+        "expected sessions .badge to set flex-shrink: 0; got:\n{sessions_badge_rule}"
+    );
+    Ok(())
+}
+
+#[test]
 fn session_tracker_webview_action_parses_all_supported_actions_and_rejects_invalid_payloads()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::BTreeMap;

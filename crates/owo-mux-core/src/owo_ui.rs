@@ -3660,10 +3660,12 @@ html, body {
 .title { font-size: 15px; font-weight: 600; margin: 0; }
 .count-pill {
   font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+  white-space: nowrap; flex-shrink: 0;
   background: var(--owo-bg-surface); border: 1px solid var(--owo-border-subtle); color: var(--owo-text-secondary);
 }
 .sync-pill {
   display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
+  white-space: nowrap; flex-shrink: 0;
   color: var(--owo-text-secondary); padding: 4px 9px; border-radius: 6px;
   background: var(--owo-bg-surface); border: 1px solid var(--owo-border-subtle);
 }
@@ -4349,6 +4351,7 @@ button.danger:hover {
   gap: 8px;
 }
 .card-title {
+  min-width: 0;
   font-size: 13px;
   font-weight: 600;
   color: var(--owo-text-primary);
@@ -4373,8 +4376,11 @@ button.danger:hover {
   border-radius: 999px;
   font-size: 10px;
   font-weight: 600;
+  line-height: 1.2;
   letter-spacing: 0.04em;
   text-transform: uppercase;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: var(--owo-bg-panel);
   color: var(--owo-text-muted);
   border: 1px solid var(--owo-border-subtle);
@@ -4913,8 +4919,11 @@ button:disabled:hover { background: var(--owo-bg-surface); border-color: var(--o
 .badge {
   font-size: 10px;
   font-weight: 600;
+  line-height: 1.2;
   padding: 2px 6px;
   border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
   border: 1px solid var(--owo-border-subtle);
   background: var(--owo-bg-surface);
   color: var(--owo-text-secondary);
@@ -5789,6 +5798,7 @@ html, body {
 .title { font-size: 15px; font-weight: 600; margin: 0; }
 .kbd-pill {
   font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 5px;
+  white-space: nowrap; flex-shrink: 0;
   background: var(--owo-bg-surface-active); border: 1px solid var(--owo-border-accent);
   color: var(--owo-text-primary);
 }
@@ -5812,6 +5822,7 @@ button.keep-alive-on { color: var(--owo-status-running); border-color: var(--owo
 .dot.disconnected, .dot.error { background: var(--owo-status-error); }
 .badge-count {
   font-size: 10px; padding: 1px 5px; border-radius: 999px;
+  white-space: nowrap; flex-shrink: 0;
   background: var(--owo-bg-panel); color: var(--owo-text-secondary);
 }
 .content {
