@@ -4150,82 +4150,40 @@ pub(crate) fn render_sidebar_panel(
         )
         .child(
             div()
+                .id("new-session-button")
                 .flex_shrink_0()
+                .w(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
+                .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .id("new-session-button")
-                        .flex_shrink_0()
-                        .w(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
-                        .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .bg(rgba(theme::accent_soft_rgba(colors)))
-                        .border_1()
-                        .border_color(rgba(theme::accent_card_border_rgba(colors)))
-                        .hover(|style| {
-                            style
-                                .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(colors.accent_primary))
-                        })
-                        .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.accent_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                shell.open_sidebar_context_menu(
-                                    SidebarContextMenuTarget::QuickOpenLauncher,
-                                    event.position,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child("+"),
+                .justify_center()
+                .rounded(px(6.0))
+                .bg(rgba(theme::accent_soft_rgba(colors)))
+                .border_1()
+                .border_color(rgba(theme::accent_card_border_rgba(colors)))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.accent_primary))
+                })
+                .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(colors.accent_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        shell.open_sidebar_context_menu(
+                            SidebarContextMenuTarget::QuickOpenLauncher,
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }),
                 )
-                .child(
-                    div()
-                        .id("sidebar-session-tracker-button")
-                        .flex_shrink_0()
-                        .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .bg(rgba(theme::accent_soft_rgba(colors)))
-                        .border_1()
-                        .border_color(rgba(theme::accent_card_border_rgba(colors)))
-                        .hover(|style| {
-                            style
-                                .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(colors.accent_primary))
-                        })
-                        .tooltip(simple_tooltip_builder(
-                            "Manage Workspaces & History (⌘⇧S)",
-                            colors,
-                        ))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(colors.accent_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
-                                cx.stop_propagation();
-                                shell.toggle_session_tracker(window, cx);
-                            }),
-                        )
-                        .child("Manage"),
-                ),
+                .child("+"),
         );
 
     let drag_ghost_card = active_visual_drag.and_then(|drag| {
@@ -6229,24 +6187,16 @@ mod tests {
             .ok_or_else(|| {
                 owo_mux_core::CoreError::backend("test", "missing new-session-button in header")
             })?;
-        let history_idx = sidebar_prod[sessions_header_idx..]
-            .find("\"sidebar-session-tracker-button\"")
-            .map(|offset| sessions_header_idx + offset)
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing sidebar-session-tracker-button")
-            })?;
         assert!(
-            plus_idx < history_idx,
-            "new-session-button (+) must sit to the left of Manage in the 40px sub-bar"
+            !sidebar_prod.contains("\"sidebar-session-tracker-button\""),
+            "Col 1 Sessions sub-bar must not render the retired Manage button (open via ⌘K / ⌘⇧S)"
         );
-        let plus_block = &sidebar_prod[plus_idx..history_idx];
+        let plus_block = &sidebar_prod[plus_idx..(plus_idx + 1200).min(sidebar_prod.len())];
         let count_block = &sidebar_prod[sessions_header_idx..plus_idx];
-        let manage_block = &sidebar_prod[history_idx..(history_idx + 900).min(sidebar_prod.len())];
         assert!(
-            manage_block.contains(".h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))")
-                && plus_block.contains(".w(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))")
+            plus_block.contains(".w(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))")
                 && plus_block.contains(".h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))"),
-            "Manage and + header buttons must share SESSIONS_HEADER_BUTTON_HEIGHT_PX and + must be 24x24px"
+            "+ header button must be 24x24px using SESSIONS_HEADER_BUTTON_HEIGHT_PX"
         );
         assert!(
             plus_block.contains(".bg(rgba(theme::accent_soft_rgba(colors)))")
@@ -6260,8 +6210,6 @@ mod tests {
                 && !count_block.contains("format!(\"({visible_session_count})\")"),
             "Sessions sub-bar count must render in muted monospace without parentheses"
         );
-        assert!(sidebar_prod[history_idx..].contains("\"Manage\""));
-        assert!(sidebar_prod[history_idx..].contains("\"Manage Workspaces & History (⌘⇧S)\""));
         let brand_card_idx = sidebar_prod
             .find("\"sidebar-brand-card\"")
             .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar-brand-card"))?;
@@ -6567,15 +6515,9 @@ mod tests {
             "Folder children container must omit .w_full() alongside .ml(px(TREE_RAIL_MARGIN_LEFT_PX)) to prevent right-edge clipping"
         );
 
-        let manage_idx = sidebar_prod
-            .find("\"sidebar-session-tracker-button\"")
-            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing Manage button"))?;
-        let manage_block = &sidebar_prod[manage_idx..(manage_idx + 1300).min(sidebar_prod.len())];
         assert!(
-            manage_block.contains(".bg(rgba(theme::accent_soft_rgba(colors)))")
-                && manage_block.contains(".border_color(rgba(theme::accent_card_border_rgba(colors)))")
-                && manage_block.contains(".text_color(rgb(colors.accent_primary))"),
-            "Manage button must use matching OwO Brass border and warm brass tint"
+            !sidebar_prod.contains("\"sidebar-session-tracker-button\""),
+            "Col 1 Sessions sub-bar must not render the retired Manage button"
         );
         Ok(())
     }
