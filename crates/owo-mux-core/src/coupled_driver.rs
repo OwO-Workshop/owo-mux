@@ -239,9 +239,8 @@ fn is_disallowed_tmp_workspace(path: &str) -> bool {
 }
 
 /// Resolves the coupled agent working directory in priority order:
-/// (a) explicit session `cwd`, (b) configured product workspace, (c) `~/.owo/sessions/<session_id>/` (never `/tmp`).
+/// (a) explicit session `cwd`, (b) configured product workspace, (c) `~/.owo/sessions` (never `/tmp`).
 pub fn resolve_coupled_driver_workspace(
-    session_id: SessionId,
     session_cwd: Option<&str>,
     product_workspace: Option<&str>,
     home_dir: Option<&Path>,
@@ -252,12 +251,11 @@ pub fn resolve_coupled_driver_workspace(
             return trimmed.to_string();
         }
     }
-    let id = session_id.raw();
     match home_dir.and_then(|dir| dir.to_str()).map(str::trim) {
         Some(home) if !home.is_empty() && !is_disallowed_tmp_workspace(home) => {
-            format!("{}/.owo/sessions/{id}", home.trim_end_matches('/'))
+            format!("{}/.owo/sessions", home.trim_end_matches('/'))
         }
-        _ => format!("~/.owo/sessions/{id}"),
+        _ => "~/.owo/sessions".to_string(),
     }
 }
 
@@ -287,7 +285,6 @@ pub fn build_coupled_driver_spawn_spec(
     home_dir: Option<&Path>,
 ) -> CoupledDriverSpawnSpec {
     let working_directory = resolve_coupled_driver_workspace(
-        context.session_id,
         context.session_cwd.as_deref(),
         context.product_workspace.as_deref(),
         home_dir,

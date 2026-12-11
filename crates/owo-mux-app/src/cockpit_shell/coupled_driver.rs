@@ -576,12 +576,12 @@ mod tests {
             &host,
             "/bin/zsh",
             prompt,
-            "/Users/tester/.owo/sessions/42",
+            "/Users/tester/.owo/sessions",
         );
         assert_eq!(profile_id.as_deref(), Some("claude"));
         assert_eq!(
             spawn.working_directory.as_deref(),
-            Some("/Users/tester/.owo/sessions/42")
+            Some("/Users/tester/.owo/sessions")
         );
         let joined_args = spawn.args.join(" ");
         assert!(
@@ -628,14 +628,14 @@ mod tests {
             &host,
             "/bin/zsh",
             "unused",
-            "/Users/tester/.owo/sessions/99",
+            "/Users/tester/.owo/sessions",
         );
         assert_eq!(profile_id.as_deref(), Some("zsh"));
         assert_eq!(spawn.program, None);
         assert!(spawn.args.is_empty());
         assert_eq!(
             spawn.working_directory.as_deref(),
-            Some("/Users/tester/.owo/sessions/99")
+            Some("/Users/tester/.owo/sessions")
         );
     }
 
