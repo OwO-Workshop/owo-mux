@@ -897,6 +897,28 @@ pub(crate) fn filter_ready_file_url_paths(
 
 /// Shared state bridging AppKit `NSDraggingDestination` events for terminal drops
 /// (`NSFilenamesPboardType`, `public.file-url`, `NSFilePromiseReceiver`, `NSImage::imageTypes()`,
+/// Atomic snapshot of terminal/helper drop acceptance flags and target rectangles for rejection diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DropTargetDiagnostics {
+    pub can_accept_center: bool,
+    pub center_bounds: StageLocalBounds,
+    pub can_accept_helper: bool,
+    pub helper_bounds: StageLocalBounds,
+}
+
+impl DropTargetDiagnostics {
+    /// Formats a rejected drag/drop diagnostic message including drop location, acceptance flags, and target bounds.
+    pub fn format_rejection(&self, op: &str, location: Option<(f32, f32)>) -> String {
+        format!(
+            "{op} rejected: loc={location:?} outside active terminal/helper target can_accept_center={} center_bounds={:?} can_accept_helper={} helper_bounds={:?}",
+            self.can_accept_center,
+            self.center_bounds,
+            self.can_accept_helper,
+            self.helper_bounds,
+        )
+    }
+}
+
 /// `public.png`, `public.tiff`, `public.jpeg`, `public.heic`, `public.webp`, `com.compuserve.gif`,
 /// `public.image`) into `CockpitShell` without polling.
 pub struct TerminalDropBridge {
@@ -966,6 +988,20 @@ impl TerminalDropBridge {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.helper_bounds = bounds;
+    }
+
+    /// Captures an atomic snapshot of drop acceptance flags and target bounds for diagnostic logs.
+    pub fn diagnostic_snapshot(&self) -> DropTargetDiagnostics {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        DropTargetDiagnostics {
+            can_accept_center: guard.can_accept_center_drop,
+            center_bounds: guard.center_bounds,
+            can_accept_helper: guard.can_accept_helper_drop,
+            helper_bounds: guard.helper_bounds,
+        }
     }
 
     /// Returns `(can_accept_center_drop, can_accept_helper_drop)` for regression tests.
@@ -2837,15 +2873,13 @@ mod macos_ffi {
             .and_then(|(x, y)| bridge.hit_test_target(x, y))
             .is_none()
         {
-            let (center_bounds, helper_bounds, accept_flags) = bridge.diagnostic_state();
+            let diag = bridge.diagnostic_snapshot();
             owo_mux_core::log_event(
                 owo_mux_core::LogLevel::Warn,
                 "dnd.prepare_drop",
                 None,
                 None,
-                &format!(
-                    "prepareForDragOperation rejected: loc={location:?} center_bounds={center_bounds:?} helper_bounds={helper_bounds:?} accept_flags={accept_flags:?} outside active terminal/helper target"
-                ),
+                &diag.format_rejection("prepareForDragOperation", location),
             );
             return Bool::NO;
         }
@@ -2880,15 +2914,13 @@ mod macos_ffi {
         bridge.set_drag_hover_target(None);
         let location = unsafe { drag_location_in_view_top_left(this, dragging_info) };
         let Some(target) = location.and_then(|(x, y)| bridge.hit_test_target(x, y)) else {
-            let (center_bounds, helper_bounds, accept_flags) = bridge.diagnostic_state();
+            let diag = bridge.diagnostic_snapshot();
             owo_mux_core::log_event(
                 owo_mux_core::LogLevel::Warn,
                 "dnd.perform_drop",
                 None,
                 None,
-                &format!(
-                    "performDragOperation rejected: loc={location:?} center_bounds={center_bounds:?} helper_bounds={helper_bounds:?} accept_flags={accept_flags:?} outside active terminal/helper target"
-                ),
+                &diag.format_rejection("performDragOperation", location),
             );
             return Bool::NO;
         };
@@ -4062,5 +4094,41 @@ trailer << /Size 4 /Root 1 0 R >>\nstartxref\n183\n%%EOF\n";
         assert!(!super::ensure_window_first_responder_from_ns_view(
             std::ptr::null_mut()
         ));
+    }
+
+    #[test]
+    fn drop_bridge_diagnostic_snapshot_formats_acceptance_and_bounds() {
+        let (wakeup_signal, _wakeup_rx) = crate::wakeup::wakeup_channel();
+        let bridge = TerminalDropBridge::new(wakeup_signal);
+        let center_bounds = StageLocalBounds {
+            x: 240.0,
+            y: 88.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let helper_bounds = StageLocalBounds {
+            x: 1052.0,
+            y: 88.0,
+            width: 360.0,
+            height: 600.0,
+        };
+        bridge.set_can_accept_terminal_drop(true);
+        bridge.set_terminal_bounds(center_bounds);
+        bridge.set_can_accept_helper_drop(false);
+        bridge.set_helper_bounds(helper_bounds);
+
+        let diag = bridge.diagnostic_snapshot();
+        assert!(diag.can_accept_center);
+        assert_eq!(diag.center_bounds, center_bounds);
+        assert!(!diag.can_accept_helper);
+        assert_eq!(diag.helper_bounds, helper_bounds);
+
+        let msg = diag.format_rejection("performDragOperation", Some((12.5, 44.0)));
+        assert!(msg.contains("performDragOperation rejected:"));
+        assert!(msg.contains("loc=Some((12.5, 44.0))"));
+        assert!(msg.contains("can_accept_center=true"));
+        assert!(msg.contains("center_bounds="));
+        assert!(msg.contains("can_accept_helper=false"));
+        assert!(msg.contains("helper_bounds="));
     }
 }
