@@ -64,10 +64,7 @@ pub(crate) use sidebar::{
 pub(crate) use status_bar::{
     STATUS_BAR_HEIGHT_PX, format_status_bar_context_path, read_local_git_branch, render_status_bar,
 };
-pub(crate) use system_monitor::{
-    OWO_MONITOR_SESSION_TITLE, SystemMonitorState, find_live_owo_monitor_session,
-    resolve_owo_monitor_binary,
-};
+pub(crate) use system_monitor::SystemMonitorState;
 #[cfg(test)]
 pub(crate) use terminal_pane::{
     DRAG_AUTOSCROLL_INTERVAL, TerminalScrollController, viewport_moved_without_wheel,

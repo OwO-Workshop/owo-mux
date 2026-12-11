@@ -16,12 +16,14 @@ pub const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
 const STATUS_BAR_FONT_SIZE_PX: f32 = 10.5;
 /// Line height in logical pixels paired with `STATUS_BAR_FONT_SIZE_PX` inside the 24 px bar.
 const STATUS_BAR_LINE_HEIGHT_PX: f32 = 13.0;
-/// Compact height in logical pixels of the right-hand clickable System Monitor capsule pill inside the 26 px bar.
+/// Compact height in logical pixels of interactive status-bar controls inside the 26 px bar.
 const STATUS_BAR_PILL_HEIGHT_PX: f32 = 18.0;
-/// Full-capsule corner radius in logical pixels (`999px`, matching Figma Page 17.3 Status Pill & Monitor ↗).
-const STATUS_BAR_CAPSULE_RADIUS_PX: f32 = 999.0;
-/// Maximum logical width in pixels for the leading active Host name inside the telemetry pill so narrow viewports never clip CPU / RAM / Disk.
+/// Maximum logical width in pixels for the leading active Host name inside the telemetry strip so narrow viewports never clip CPU / RAM / Disk.
 const STATUS_BAR_HOST_LABEL_MAX_WIDTH_PX: f32 = 112.0;
+/// Minimal clickable fallback label rendered in Row 3 Col 2 before the first system metrics snapshot arrives.
+const SYSTEM_METRICS_FALLBACK_LABEL: &str = "CPU \u{2014} \u{00b7} RAM \u{2014} \u{00b7} Disk \u{2014}";
+/// Default tooltip for the Row 3 Col 2 clickable system metrics control when no snapshot tooltip is available.
+const SYSTEM_METRICS_FALLBACK_TOOLTIP: &str = "Click to open System Monitor (\u{2318}S)";
 /// Diameter in logical pixels of the live ecosystem status dot inside the bottom status bar pill.
 const ECOSYSTEM_STATUS_DOT_PX: f32 = 6.0;
 /// Maximum logical width in pixels for the left-aligned `◆ <shortened-cwd> · <branch>` context strip so long paths truncate cleanly without squeezing telemetry.
@@ -228,25 +230,6 @@ pub(crate) const fn status_bar_tone_color(tone: StatusBarTone, colors: ThemeColo
     }
 }
 
-/// Resolves the leading status dot color inside the Row 3 Col 2 `OwO Monitor ↗` capsule pill (`RULE-024`).
-pub(crate) const fn resolve_monitor_pill_dot_color(
-    tone: Option<StatusBarTone>,
-    colors: ThemeColors,
-) -> u32 {
-    match tone {
-        Some(StatusBarTone::Yellow) => colors.context_warn,
-        Some(StatusBarTone::Red) => colors.status_error,
-        Some(StatusBarTone::Green | StatusBarTone::Dim | StatusBarTone::Neutral) | None => {
-            colors.status_running
-        }
-    }
-}
-
-/// Computes the subtle 1 px capsule border color for the Row 3 Col 2 `OwO Monitor ↗` pill (`RULE-024`).
-pub(crate) fn resolve_monitor_pill_border_color(colors: ThemeColors) -> u32 {
-    theme::blend_rgb(colors.border_subtle, colors.border_accent, 0.35)
-}
-
 /// Renders one telemetry or plan-quota segment inline (`prefix`, tone-colored `value`, and optional dim `suffix`).
 fn render_status_bar_segment(segment: &StatusBarSegment, colors: ThemeColors) -> impl IntoElement {
     let value_color = status_bar_tone_color(segment.tone, colors);
@@ -388,7 +371,7 @@ pub(crate) fn render_status_bar(
             )
     });
 
-    let monitor_capsule = if surface_health_pill.is_some() {
+    let system_metrics = if surface_health_pill.is_some() {
         None
     } else {
         let metrics_pill = view
@@ -397,45 +380,28 @@ pub(crate) fn render_status_bar(
             .filter(|pill| !pill.metrics.is_empty());
         let tooltip = metrics_pill
             .map(|pill| pill.tooltip.clone())
-            .unwrap_or_else(|| "Open or focus native OwO Monitor PTY session".to_string());
-        let dot_color = resolve_monitor_pill_dot_color(metrics_pill.map(|pill| pill.tone), colors);
-        let pill_border = resolve_monitor_pill_border_color(colors);
+            .unwrap_or_else(|| SYSTEM_METRICS_FALLBACK_TOOLTIP.to_string());
         let mut container = div()
-            .id("status-bar-owo-monitor-trigger")
+            .id("status-bar-system-metrics")
             .flex_shrink_0()
             .overflow_hidden()
             .whitespace_nowrap()
             .h(px(STATUS_BAR_PILL_HEIGHT_PX))
-            .px_2()
-            .rounded(px(STATUS_BAR_CAPSULE_RADIUS_PX))
-            .border_1()
-            .border_color(rgb(pill_border))
-            .bg(rgb(colors.bg_surface))
+            .px_1()
+            .rounded_sm()
             .cursor_pointer()
             .flex()
             .flex_row()
             .items_center()
-            .gap_1p5()
-            .hover(|style| {
-                style
-                    .bg(rgb(colors.bg_surface_hover))
-                    .border_color(rgb(colors.border_accent))
-            })
+            .gap_1()
+            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
             .tooltip(simple_tooltip_builder(tooltip, colors))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
                     cx.stop_propagation();
-                    shell.open_or_focus_owo_monitor_pty_session(window, cx);
+                    shell.toggle_system_monitor(window, cx);
                 }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w(px(ECOSYSTEM_STATUS_DOT_PX))
-                    .h(px(ECOSYSTEM_STATUS_DOT_PX))
-                    .rounded_full()
-                    .bg(rgb(dot_color)),
             );
 
         if let Some(pill) = metrics_pill {
@@ -501,25 +467,17 @@ pub(crate) fn render_status_bar(
                         ),
                 );
             }
+        } else {
             container = container.child(
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .text_color(rgb(colors.text_muted))
-                    .child("\u{00b7}"),
+                    .child(SYSTEM_METRICS_FALLBACK_LABEL),
             );
         }
 
-        Some(
-            container.child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(colors.text_secondary))
-                    .child("OwO Monitor \u{2197}"),
-            ),
-        )
+        Some(container)
     };
 
     let audit_pill = view.audit_pill.as_ref().map(|pill| {
@@ -721,7 +679,7 @@ pub(crate) fn render_status_bar(
         .when_some(ecosystem_pill, |el, pill| el.child(pill))
         .when_some(debug_badge, |el, badge| el.child(badge))
         .when_some(surface_health, |el, health| el.child(health))
-        .when_some(monitor_capsule, |el, pill| el.child(pill));
+        .when_some(system_metrics, |el, metrics| el.child(metrics));
 
     div()
         .id("bottom-status-bar")
@@ -751,10 +709,10 @@ mod tests {
     };
 
     use super::{
-        STATUS_BAR_HEIGHT_PX, StatusBarLeftChild, format_status_bar_context_path,
-        parse_git_head_branch, read_local_git_branch, resolve_audit_pill_breathing_colors,
-        resolve_monitor_pill_border_color, resolve_monitor_pill_dot_color,
-        status_bar_debug_badge_label, status_bar_layout_slots, status_bar_tone_color,
+        STATUS_BAR_HEIGHT_PX, SYSTEM_METRICS_FALLBACK_LABEL, SYSTEM_METRICS_FALLBACK_TOOLTIP,
+        StatusBarLeftChild, format_status_bar_context_path, parse_git_head_branch,
+        read_local_git_branch, resolve_audit_pill_breathing_colors, status_bar_debug_badge_label,
+        status_bar_layout_slots, status_bar_tone_color,
     };
 
     #[test]
@@ -823,8 +781,8 @@ mod tests {
     fn format_status_bar_context_path_compresses_home_elides_deep_paths_and_appends_branch() {
         assert_eq!(
             format_status_bar_context_path(
-                Some("/Users/alice"),
-                Some("/Users/alice"),
+                Some("/Users/example"),
+                Some("/Users/example"),
                 None,
                 true,
             )
@@ -833,8 +791,8 @@ mod tests {
         );
         assert_eq!(
             format_status_bar_context_path(
-                Some("/Users/alice/dev/owo-mux/"),
-                Some("/Users/alice"),
+                Some("/Users/example/dev/owo-mux/"),
+                Some("/Users/example"),
                 Some("main"),
                 true,
             )
@@ -843,8 +801,8 @@ mod tests {
         );
         assert_eq!(
             format_status_bar_context_path(
-                Some("/Users/alice/Documents/Tabletop/Office/OwO/owo-mux"),
-                Some("/Users/alice"),
+                Some("/Users/example/Documents/Data/Office/OwO/owo-mux"),
+                Some("/Users/example"),
                 Some("cde/706-row3"),
                 true,
             )
@@ -853,8 +811,8 @@ mod tests {
         );
         assert_eq!(
             format_status_bar_context_path(
-                Some("/Volumes/Tabletop/.tmp/h"),
-                Some("/Users/alice"),
+                Some("/Volumes/Data/.tmp/h"),
+                Some("/Users/example"),
                 None,
                 true,
             )
@@ -862,31 +820,32 @@ mod tests {
             Some("/…/.tmp/h")
         );
         assert_eq!(
-            format_status_bar_context_path(Some("/tmp/h"), Some("/Users/alice"), None, true)
+            format_status_bar_context_path(Some("/tmp/h"), Some("/Users/example"), None, true)
                 .as_deref(),
             Some("/tmp/h")
         );
         assert_eq!(
-            format_status_bar_context_path(Some("/"), Some("/Users/alice"), None, true).as_deref(),
+            format_status_bar_context_path(Some("/"), Some("/Users/example"), None, true).as_deref(),
             Some("/")
         );
         assert_eq!(
             format_status_bar_context_path(
-                Some("/Users/alice/dev/owo-mux"),
-                Some("/Users/alice"),
+                Some("/Users/example/dev/owo-mux"),
+                Some("/Users/example"),
                 Some("main"),
                 false,
             ),
             None
         );
         assert_eq!(
-            format_status_bar_context_path(None, Some("/Users/alice"), Some("main"), true),
+            format_status_bar_context_path(None, Some("/Users/example"), Some("main"), true),
             None
         );
     }
 
     #[test]
-    fn git_head_parser_and_local_branch_reader_extract_checked_out_branch() {
+    fn git_head_parser_and_local_branch_reader_extract_checked_out_branch()
+    -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             parse_git_head_branch("ref: refs/heads/main\n").as_deref(),
             Some("main")
@@ -899,41 +858,65 @@ mod tests {
             parse_git_head_branch("11fe005abcdef0123456789abcdef01234567890\n"),
             None
         );
-        let manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let branch = read_local_git_branch(manifest_dir);
-        assert!(
-            branch.as_deref().is_some_and(|b| !b.is_empty()),
-            "expected read_local_git_branch to resolve repo/worktree branch for {manifest_dir}"
-        );
+
+        let root = std::env::temp_dir().join(format!(
+            "owo-mux-status-bar-git-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let repo_dir = root.join("repo");
+        let nested_dir = repo_dir.join("crates/owo-mux-app");
+        let worktree_gitdir = root.join("worktree-meta");
+        let worktree_dir = root.join("worktree");
+        std::fs::create_dir_all(repo_dir.join(".git"))?;
+        std::fs::create_dir_all(&nested_dir)?;
+        std::fs::create_dir_all(&worktree_gitdir)?;
+        std::fs::create_dir_all(&worktree_dir)?;
+
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            std::fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/feature/demo\n")?;
+            assert_eq!(
+                read_local_git_branch(nested_dir.to_string_lossy().as_ref()).as_deref(),
+                Some("feature/demo")
+            );
+
+            std::fs::write(
+                repo_dir.join(".git/HEAD"),
+                "11fe005abcdef0123456789abcdef01234567890\n",
+            )?;
+            assert_eq!(
+                read_local_git_branch(nested_dir.to_string_lossy().as_ref()),
+                None
+            );
+
+            std::fs::write(
+                worktree_gitdir.join("HEAD"),
+                "ref: refs/heads/cde/743-status-bar-plain-metrics\n",
+            )?;
+            std::fs::write(
+                worktree_dir.join(".git"),
+                format!("gitdir: {}\n", worktree_gitdir.display()),
+            )?;
+            assert_eq!(
+                read_local_git_branch(worktree_dir.to_string_lossy().as_ref()).as_deref(),
+                Some("cde/743-status-bar-plain-metrics")
+            );
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&root);
+        result
     }
 
     #[test]
-    fn status_bar_monitor_pill_is_capsule_with_green_dot_and_no_floating_center_slot()
+    fn status_bar_system_metrics_is_plain_clickable_without_pill_chrome_or_monitor_label()
     -> Result<(), Box<dyn std::error::Error>> {
-        let colors = ThemeColors::from_preset(ThemePreset::OwoBrass);
+        assert_eq!(SYSTEM_METRICS_FALLBACK_LABEL, "CPU — · RAM — · Disk —");
         assert_eq!(
-            resolve_monitor_pill_dot_color(None, colors),
-            colors.status_running
-        );
-        assert_eq!(
-            resolve_monitor_pill_dot_color(Some(StatusBarTone::Green), colors),
-            colors.status_running
-        );
-        assert_eq!(
-            resolve_monitor_pill_dot_color(Some(StatusBarTone::Dim), colors),
-            colors.status_running
-        );
-        assert_eq!(
-            resolve_monitor_pill_dot_color(Some(StatusBarTone::Yellow), colors),
-            colors.context_warn
-        );
-        assert_eq!(
-            resolve_monitor_pill_dot_color(Some(StatusBarTone::Red), colors),
-            colors.status_error
-        );
-        assert_ne!(
-            resolve_monitor_pill_border_color(colors),
-            colors.bg_surface
+            SYSTEM_METRICS_FALLBACK_TOOLTIP,
+            "Click to open System Monitor (⌘S)"
         );
 
         let source = include_str!("status_bar.rs");
@@ -945,29 +928,54 @@ mod tests {
             !prod.contains("status-bar-center-group"),
             "Row 3 Col 2 must not render a floating center folder slot"
         );
-        let pill_start = prod
-            .find("\"status-bar-owo-monitor-trigger\"")
-            .ok_or("status-bar-owo-monitor-trigger should exist")?;
-        let pill_end = prod[pill_start..]
+        assert!(
+            !prod.contains("OwO Monitor"),
+            "Row 3 Col 2 must not render an OwO Monitor label"
+        );
+        assert!(
+            !prod.contains("status-bar-owo-monitor-trigger"),
+            "Row 3 Col 2 must not render the legacy OwO Monitor capsule trigger"
+        );
+        assert!(
+            !prod.contains("open_or_focus_owo_monitor_pty_session"),
+            "Row 3 Col 2 system metrics must toggle built-in System Monitor directly"
+        );
+
+        let metrics_start = prod
+            .find("\"status-bar-system-metrics\"")
+            .ok_or("status-bar-system-metrics should exist")?;
+        let metrics_end = prod[metrics_start..]
             .find("if let Some(pill) = metrics_pill")
-            .map(|offset| pill_start + offset)
-            .ok_or("capsule container setup should precede metrics branch")?;
-        let pill_header = &prod[pill_start..pill_end];
+            .map(|offset| metrics_start + offset)
+            .ok_or("metrics container setup should precede metrics branch")?;
+        let metrics_header = &prod[metrics_start..metrics_end];
         assert!(
-            pill_header.contains(".rounded(px(STATUS_BAR_CAPSULE_RADIUS_PX))"),
-            "Row 3 Col 2 OwO Monitor pill must use a 999px full-capsule radius"
+            !metrics_header.contains(".border_1()"),
+            "Row 3 Col 2 system metrics must not render a pill border"
         );
         assert!(
-            pill_header.contains(".border_1()"),
-            "Row 3 Col 2 OwO Monitor capsule pill must render a 1px border"
+            !metrics_header.contains(".bg(rgb(colors.bg_surface))"),
+            "Row 3 Col 2 system metrics must not render a pill surface background"
         );
         assert!(
-            pill_header.contains(".bg(rgb(colors.bg_surface))"),
-            "Row 3 Col 2 OwO Monitor capsule pill must use subtle surface fill"
+            !metrics_header.contains("rounded_full()"),
+            "Row 3 Col 2 system metrics must not render a capsule radius or leading status dot"
         );
         assert!(
-            pill_header.contains("bg(rgb(dot_color))"),
-            "Row 3 Col 2 OwO Monitor capsule pill must render a leading status dot"
+            metrics_header.contains(".cursor_pointer()"),
+            "Row 3 Col 2 system metrics must keep pointer cursor affordance"
+        );
+        assert!(
+            metrics_header.contains("colors.bg_surface_hover"),
+            "Row 3 Col 2 system metrics must keep subtle hover affordance"
+        );
+        assert!(
+            metrics_header.contains("shell.toggle_system_monitor(window, cx)"),
+            "Row 3 Col 2 system metrics click must call toggle_system_monitor"
+        );
+        assert!(
+            prod.contains("SYSTEM_METRICS_FALLBACK_LABEL"),
+            "Row 3 Col 2 must render a clickable fallback before metrics arrive"
         );
         assert!(
             prod.contains("\"status-bar-surface-health\""),
