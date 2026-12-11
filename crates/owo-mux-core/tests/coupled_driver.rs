@@ -58,24 +58,27 @@ fn all_twelve_coupled_surfaces_round_trip_and_map_from_urls() {
 
 #[test]
 fn coupled_driver_workspace_resolves_session_then_product_then_home_and_rejects_tmp() {
-    let sid = SessionId::new(42);
     let home = Path::new("/Users/tester");
 
     assert_eq!(
-        resolve_coupled_driver_workspace(sid, Some("/Users/tester/repo"), Some("/Users/tester/pixel"), Some(home)),
+        resolve_coupled_driver_workspace(Some("/Users/tester/repo"), Some("/Users/tester/pixel"), Some(home)),
         "/Users/tester/repo"
     );
     assert_eq!(
-        resolve_coupled_driver_workspace(sid, Some("/tmp/bad"), Some("/Users/tester/pixel"), Some(home)),
+        resolve_coupled_driver_workspace(Some("/tmp/bad"), Some("/Users/tester/pixel"), Some(home)),
         "/Users/tester/pixel"
     );
     assert_eq!(
-        resolve_coupled_driver_workspace(sid, Some("/private/tmp/bad"), Some("/tmp/also-bad"), Some(home)),
-        "/Users/tester/.owo/sessions/42"
+        resolve_coupled_driver_workspace(Some("/private/tmp/bad"), Some("/tmp/also-bad"), Some(home)),
+        "/Users/tester/.owo/sessions"
     );
     assert_eq!(
-        resolve_coupled_driver_workspace(sid, None, None, None),
-        "~/.owo/sessions/42"
+        resolve_coupled_driver_workspace(None, None, Some(Path::new("/tmp"))),
+        "~/.owo/sessions"
+    );
+    assert_eq!(
+        resolve_coupled_driver_workspace(None, None, None),
+        "~/.owo/sessions"
     );
 }
 
@@ -117,10 +120,7 @@ fn spawn_spec_injects_exact_env_vars_and_surface_specific_prompts() {
             spec.env.get(OWO_MUX_CONTROL_SOCK_ENV).map(String::as_str),
             Some("/Users/tester/.owo/mux/control.sock")
         );
-        assert_eq!(
-            spec.working_directory,
-            format!("/Users/tester/.owo/sessions/{}", sid.raw())
-        );
+        assert_eq!(spec.working_directory, "/Users/tester/.owo/sessions");
         assert!(spec.context_prompt.contains(&sid.raw().to_string()));
         assert!(spec.context_prompt.contains("browser.navigate"));
         assert!(spec.context_prompt.contains(expected_tool_hint));
