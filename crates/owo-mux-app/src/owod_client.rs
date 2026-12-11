@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 pub use owo_ctl::is_launchd_socket_activation_peer;
 use owo_ctl::{
     AbilitiesGetResult, AbilityManifest, BackoffConfig, ClientIdentity, CommandInvokeParams,
-    CommandInvokeResult, ComponentInfo, ComponentListParams, ComponentListResult,
-    ComponentStartParams, ComponentState, ConfigChangedParams, CtlClient, CtlError, DirWatcher,
+    CommandInvokeResult, ComponentInfo, ComponentListParams, ComponentListResult, ComponentState,
+    ConfigChangedParams, CtlClient, CtlError, DirWatcher,
     Envelope, ErrorCode, ErrorObject, EventEmitParams, EventLaggedParams, EventSubscribeParams,
     EventSubscribeResult, HANDSHAKE_TIMEOUT_MS, HealthReportParams, HelloParams, HubDrainingParams,
     MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
@@ -916,7 +916,7 @@ fn run_connected_session(
 
     if config.auto_start_installed_components && !*attempted_auto_start {
         *attempted_auto_start = true;
-        if let Err(exit) = auto_start_installed_components(&mut client) {
+        if let Err(exit) = auto_start_installed_components(&mut client, shutdown) {
             return exit;
         }
     }
@@ -1129,7 +1129,10 @@ fn run_connected_session(
     SessionExit::Shutdown
 }
 
-fn auto_start_installed_components(client: &mut CtlClient<UnixStream>) -> Result<(), SessionExit> {
+fn auto_start_installed_components(
+    client: &mut CtlClient<UnixStream>,
+    shutdown: &AtomicBool,
+) -> Result<(), SessionExit> {
     let list_params = ComponentListParams {
         include_stopped: true,
     };
@@ -1185,21 +1188,8 @@ fn auto_start_installed_components(client: &mut CtlClient<UnixStream>) -> Result
     };
 
     for service_id in select_auto_start_components(&parsed_list.components) {
-        let start_params = ComponentStartParams {
-            service_id: service_id.clone(),
-            timeout_ms: None,
-            force: false,
-            approval_token: None,
-        };
-        if let Err(err) = start_params.validate() {
-            owo_mux_core::log_event(
-                owo_mux_core::LogLevel::Warn,
-                "owod_client",
-                None,
-                None,
-                &format!("owo-mux: skipping invalid component.start target '{service_id}': {err}"),
-            );
-            continue;
+        if shutdown.load(Ordering::SeqCst) {
+            return Err(SessionExit::Shutdown);
         }
         let mut start_map = Map::new();
         start_map.insert("service_id".into(), Value::String(service_id.clone()));
