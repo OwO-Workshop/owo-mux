@@ -27,7 +27,7 @@ use owo_mux_core::{
 use crate::cockpit_shell::CockpitShell;
 use crate::gh_tickets::GhTicketSource;
 use crate::panels::{
-    STATUS_BAR_HEIGHT_PX, SessionSectionCollapseState, render_close_icon, render_refresh_icon,
+    SessionSectionCollapseState, render_close_icon, render_ticket_stub_icon,
     simple_tooltip_builder, status_color,
 };
 use crate::theme;
@@ -154,6 +154,9 @@ pub(crate) fn dispatch_agent_pill_entries(
 
 /// Diameter in logical pixels of section accent dots and linked-Session status indicators in the Tickets Panel (6 px balances `text_xs` headers).
 const TICKET_STATUS_DOT_PX: f32 = 6.0;
+
+/// Logical pixel size of the Page 17 vector icon rendered in the 40 px Tickets drawer sub-bar.
+const SUB_BAR_ICON_SIZE_PX: f32 = 14.0;
 
 /// Line height in logical pixels for unboxed inline Ticket header and runbook subtext rows (15 px keeps wrapped `text_xs` rows legible without overlapping titles).
 const TICKET_SUBTEXT_LINE_HEIGHT_PX: f32 = 15.0;
@@ -1233,12 +1236,12 @@ pub(crate) fn tickets_header_title(
     }
 }
 
-/// Renders the Tickets tab body (40 px mirrored sub-bar, calm per-Session collapsible lists with
-/// concise relative timestamps and status indicators, and compact pinned live sync status footer).
+/// Renders the Tickets tab body (40 px mirrored sub-bar and calm per-Session collapsible lists with
+/// concise relative timestamps and status indicators; sync telemetry lives in Row 3 Col 3).
 pub(crate) fn render_tickets_tab_content(
     controller: &CockpitController,
     state: &TicketsPanelState,
-    now_ms: u64,
+    _now_ms: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -1373,7 +1376,6 @@ pub(crate) fn render_tickets_tab_content(
 
             if is_expanded {
                 let mut tree_children = div()
-                    .w_full()
                     .min_w_0()
                     .flex_shrink_0()
                     .ml(px(TREE_RAIL_MARGIN_LEFT_PX))
@@ -1573,14 +1575,10 @@ pub(crate) fn render_tickets_tab_content(
                         .gap_1p5()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(colors.helper_accent))
-                                .child("\u{2611}"),
-                        )
+                        .child(render_ticket_stub_icon(
+                            colors.border_accent,
+                            SUB_BAR_ICON_SIZE_PX,
+                        ))
                         .child(
                             div()
                                 .min_w_0()
@@ -1600,85 +1598,6 @@ pub(crate) fn render_tickets_tab_content(
                                     .child(format!("{total_ticket_count}")),
                             )
                         }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .id("tickets-kanban-expand-button")
-                                .flex_shrink_0()
-                                .h(px(24.0))
-                                .px_2()
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgb(colors.bg_surface_hover))
-                                        .border_color(rgb(colors.border_accent))
-                                })
-                                .tooltip(simple_tooltip_builder(
-                                    "Open Tickets Kanban Board (⌘M)",
-                                    colors,
-                                ))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .whitespace_nowrap()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(colors.text_secondary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, window, cx| {
-                                        cx.stop_propagation();
-                                        shell.open_tickets_kanban(window, cx);
-                                    }),
-                                )
-                                .child("Board"),
-                        )
-                        .child(
-                            div()
-                                .id("tickets-refresh-button")
-                                .flex_shrink_0()
-                                .h(px(24.0))
-                                .px_1p5()
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                                .tooltip(simple_tooltip_builder("Refresh GitHub Issues", colors))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .whitespace_nowrap()
-                                .text_xs()
-                                .text_color(rgb(if state.loading {
-                                    colors.helper_text
-                                } else {
-                                    colors.text_secondary
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        shell.refresh_tickets(cx);
-                                    }),
-                                )
-                                .child(if state.loading {
-                                    div().child("…").into_any_element()
-                                } else {
-                                    render_refresh_icon(colors.text_secondary, 13.0)
-                                }),
-                        ),
                 ),
         )
         .when_some(state.dispatch_notice.as_ref(), |panel, notice| {
@@ -1691,137 +1610,6 @@ pub(crate) fn render_tickets_tab_content(
             )
         })
         .child(content)
-        .child(render_tickets_status_bar(
-            state,
-            watched_repos.len(),
-            now_ms,
-            colors,
-            cx,
-        ))
-}
-
-/// Builds the shared live sync indicator + truncated status label and optional clickable `Retry` button (`RULE-027`).
-fn render_tickets_sync_status_parts(
-    state: &TicketsPanelState,
-    watched_repo_count: usize,
-    now_ms: u64,
-    retry_button_id: &'static str,
-    retry_bg_color: u32,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> (gpui::AnyElement, Option<gpui::AnyElement>) {
-    let status = project_panel_tickets_status_bar(state, watched_repo_count, now_ms);
-
-    let dot_color = match status.tone {
-        TicketsStatusTone::Syncing => colors.border_accent,
-        TicketsStatusTone::Healthy => colors.status_running,
-        TicketsStatusTone::Idle => colors.status_stopped,
-        TicketsStatusTone::Error(_) => colors.status_error,
-    };
-    let text_color = match status.tone {
-        TicketsStatusTone::Error(_) => colors.status_error,
-        TicketsStatusTone::Syncing => colors.text_secondary,
-        TicketsStatusTone::Healthy | TicketsStatusTone::Idle => colors.text_muted,
-    };
-
-    let indicator = if let Some(spinner) = status.spinner_glyph {
-        div()
-            .flex_shrink_0()
-            .text_xs()
-            .text_color(rgb(colors.border_accent))
-            .child(spinner)
-            .into_any_element()
-    } else {
-        div()
-            .flex_shrink_0()
-            .size(px(TICKET_STATUS_DOT_PX))
-            .rounded_full()
-            .bg(rgb(dot_color))
-            .into_any_element()
-    };
-
-    let status_content = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .child(indicator)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(rgb(text_color))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(status.label),
-        )
-        .into_any_element();
-
-    let retry_button = status.show_retry.then(|| {
-        div()
-            .id(retry_button_id)
-            .flex_shrink_0()
-            .px_1p5()
-            .py_0p5()
-            .rounded_sm()
-            .cursor_pointer()
-            .bg(rgb(retry_bg_color))
-            .border_1()
-            .border_color(rgb(colors.status_error))
-            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(colors.status_error))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|shell, _, _window, cx| {
-                    cx.stop_propagation();
-                    shell.refresh_tickets(cx);
-                }),
-            )
-            .child("Retry")
-            .into_any_element()
-    });
-
-    (status_content, retry_button)
-}
-
-/// Renders the compact pinned bottom footer showing live sync phase/spinner, coarse relative age + scope, or classified error + `Retry`.
-fn render_tickets_status_bar(
-    state: &TicketsPanelState,
-    watched_repo_count: usize,
-    now_ms: u64,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let (status_content, retry_button) = render_tickets_sync_status_parts(
-        state,
-        watched_repo_count,
-        now_ms,
-        "tickets-status-retry-button",
-        colors.bg_surface,
-        colors,
-        cx,
-    );
-
-    div()
-        .id("tickets-status-bar")
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .h(px(STATUS_BAR_HEIGHT_PX))
-        .px_2p5()
-        .border_t_1()
-        .border_color(rgb(colors.border_subtle))
-        .bg(rgb(colors.bg_panel))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(status_content)
-        .when_some(retry_button, |container, button| container.child(button))
 }
 
 /// Renders a bordered error banner inside the Tickets Panel for config or `gh` sync errors.
@@ -3846,7 +3634,6 @@ prompt_args = ["--work", "{prompt}"]
     #[test]
     fn no_capsule_pills_or_truncate_remain_in_audited_ui_sources() {
         let allowed_dot_or_thumb_tokens = [
-            "ARTIFACT_STATUS_DOT_PX",
             "TICKET_STATUS_DOT_PX",
             "FOLDER_STATUS_DOT_PX",
             "SIDEBAR_STATUS_RING_PX",
@@ -4046,10 +3833,6 @@ prompt_args = ["--work", "{prompt}"]
         );
 
         assert!(
-            tickets_prod.contains("Open Tickets Kanban Board (⌘M)"),
-            "Tickets drawer Board button tooltip must advertise (⌘M)"
-        );
-        assert!(
             !tickets_prod.contains("(⌘B)"),
             "Tickets drawer must not leave stale (⌘B) tooltip references"
         );
@@ -4065,6 +3848,7 @@ prompt_args = ["--work", "{prompt}"]
             let window = lines[start..end].join("\n");
             let safe = window.contains(".flex_1()")
                 || window.contains(".w_full()")
+                || window.contains(".ml(px(TREE_RAIL_MARGIN_LEFT_PX))")
                 || (window.contains(".overflow_hidden()")
                     && window.contains(".whitespace_nowrap()"));
             if !safe {
@@ -4550,6 +4334,44 @@ prompt_args = ["--work", "{prompt}"]
         controller.close_session(s_mux_1)?;
         state.rebuild_grouped(&controller);
         assert!(!state.section_collapse.is_expanded(s_mux_1, false));
+        Ok(())
+    }
+
+    #[test]
+    fn tickets_drawer_parity_removes_tree_overflow_internal_footer_and_sub_bar_clutter()
+    -> Result<(), owo_mux_core::CoreError> {
+        let src = include_str!("tickets.rs");
+        let code_section = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        assert!(
+            !code_section.contains("tickets-status-bar"),
+            "duplicate internal Tickets footer must stay removed (Row 3 Col 3 owns footer telemetry)"
+        );
+        assert!(
+            !code_section.contains("tickets-kanban-expand-button"),
+            "Board clutter button must not appear in the 40 px Tickets sub-bar"
+        );
+        assert!(
+            !code_section.contains("tickets-refresh-button"),
+            "refresh clutter button must not appear in the 40 px Tickets sub-bar"
+        );
+        assert!(
+            !code_section.contains("\\u{2611}"),
+            "purple Unicode ballot box must be replaced by Page 17 vector icon"
+        );
+        assert!(
+            code_section.contains("render_ticket_stub_icon("),
+            "Tickets sub-bar must render the Page 17 ticket-stub vector icon"
+        );
+        let tree_block_start = code_section
+            .find("let mut tree_children = div()")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "tree_children container must exist")
+            })?;
+        let tree_block = &code_section[tree_block_start..tree_block_start + 220];
+        assert!(
+            !tree_block.contains(".w_full()"),
+            "tree_children must not combine .w_full() with .ml(px(TREE_RAIL_MARGIN_LEFT_PX))"
+        );
         Ok(())
     }
 }

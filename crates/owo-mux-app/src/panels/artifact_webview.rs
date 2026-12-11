@@ -13,7 +13,7 @@ use owo_mux_core::{ArtifactError, ArtifactResolver, DiscoveredArtifactKind};
 use owo_mux_core::{
     CockpitController, CoreError, DiscoveredArtifact, DiscoveredArtifactTarget, HostId,
     ResolvedArtifact, SessionId, ThemeColors, WebViewBounds, artifact_file_modified_epoch_secs,
-    format_artifacts_last_updated_label, format_compact_relative_age, is_degenerate_artifact_title,
+    format_compact_relative_age, is_degenerate_artifact_title,
 };
 use wry::WebView;
 
@@ -23,8 +23,8 @@ use crate::artifact_server::{ArtifactHotReloadHandle, ArtifactServer};
 use crate::artifact_share::{discovered_artifact_share_key, is_shareable_discovered_artifact};
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::{
-    STATUS_BAR_HEIGHT_PX, SessionSectionCollapseState, render_link_icon, render_pop_out_icon,
-    render_refresh_icon, simple_tooltip_builder,
+    SessionSectionCollapseState, render_document_page_vector_icon, render_link_icon,
+    render_pop_out_icon, simple_tooltip_builder,
 };
 #[cfg(test)]
 use crate::remote_artifact::{
@@ -39,8 +39,21 @@ const TREE_RAIL_MARGIN_LEFT_PX: f32 = 11.0;
 const TREE_RAIL_PADDING_LEFT_PX: f32 = 9.0;
 /// Vertical gap in logical pixels between consecutive rows inside a collapsible workspace tree (Treatment A).
 const TREE_RAIL_ROW_GAP_PX: f32 = 3.0;
-/// Diameter in logical pixels of status indicator dots in the Artifacts drawer footer.
-const ARTIFACT_STATUS_DOT_PX: f32 = 6.0;
+/// Logical pixel size of the Page 17 vector icon rendered in the 40 px Artifacts drawer sub-bar.
+const SUB_BAR_ICON_SIZE_PX: f32 = 14.0;
+/// Figma `06_drawer_artifacts.png` Pink/Rose role accent RGB for the Artifacts sub-bar icon on dark surfaces (`#E879A9`).
+const ARTIFACTS_SUB_BAR_ICON_DARK_RGB: u32 = 0xE879A9;
+/// High-contrast rose role accent RGB for the Artifacts sub-bar icon on light surfaces (`#BE185D`).
+const ARTIFACTS_SUB_BAR_ICON_LIGHT_RGB: u32 = 0xBE185D;
+
+/// Resolves the role-colored Pink/Rose RGB for the 40 px Artifacts sub-bar vector icon against `colors.bg_panel`.
+const fn artifacts_sub_bar_icon_color(colors: ThemeColors) -> u32 {
+    if theme::is_light_rgb(theme::rgb_from_u32(colors.bg_panel)) {
+        ARTIFACTS_SUB_BAR_ICON_LIGHT_RGB
+    } else {
+        ARTIFACTS_SUB_BAR_ICON_DARK_RGB
+    }
+}
 
 /// Empty-state heading rendered in the Artifacts tab when the active Session has zero valid artifacts (`PROG-051`).
 pub(crate) const EMPTY_ARTIFACTS_HEADING: &str = "No artifacts";
@@ -1022,7 +1035,7 @@ impl Default for ArtifactPanelHost {
 }
 
 /// Renders the workspace-grouped Artifacts drawer (40 px mirrored sub-bar, calm collapsible workspace
-/// lists with relative timestamps, optional bottom-pinned 16:10 hover preview, and concise `Last updated` footer).
+/// lists with relative timestamps, and optional bottom-pinned 16:10 hover preview; footer telemetry lives in Row 3 Col 3).
 ///
 /// Clicking any row opens/focuses the artifact in the center Unified Browser viewport.
 pub(crate) fn render_artifact_tab_content(
@@ -1037,10 +1050,6 @@ pub(crate) fn render_artifact_tab_content(
     let has_status_banner = loading_banner.is_some() || error_banner.is_some();
     let groups = group_artifacts_by_workspace(controller, list.items);
     let total_count: usize = groups.iter().map(|group| group.items.len()).sum();
-    let latest_epoch_secs = groups
-        .iter()
-        .flat_map(|group| group.items.iter().filter_map(|item| item.modified_epoch_secs))
-        .max();
     let now_epoch_secs = current_unix_epoch_secs();
     if cfg!(any()) {
         let _ = super::render_session_section_header(
@@ -1055,19 +1064,6 @@ pub(crate) fn render_artifact_tab_content(
             cx,
         );
     }
-    let footer_label = format_artifacts_last_updated_label(
-        latest_epoch_secs,
-        now_epoch_secs,
-        total_count,
-        list.is_refreshing,
-    );
-    let footer_dot_color = if list.is_refreshing {
-        colors.border_accent
-    } else if total_count > 0 {
-        colors.status_running
-    } else {
-        colors.status_stopped
-    };
 
     div()
         .id("docked-artifact-panel")
@@ -1102,14 +1098,10 @@ pub(crate) fn render_artifact_tab_content(
                         .gap_1p5()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(colors.helper_accent))
-                                .child("\u{25EB}"),
-                        )
+                        .child(render_document_page_vector_icon(
+                            artifacts_sub_bar_icon_color(colors),
+                            SUB_BAR_ICON_SIZE_PX,
+                        ))
                         .child(
                             div()
                                 .min_w_0()
@@ -1128,42 +1120,6 @@ pub(crate) fn render_artifact_tab_content(
                                     .text_color(rgb(colors.text_muted))
                                     .child(format!("{total_count}")),
                             )
-                        }),
-                )
-                .child(
-                    div()
-                        .id("artifacts-refresh-button")
-                        .flex_shrink_0()
-                        .h(px(24.0))
-                        .px_1p5()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .hover(move |style| style.bg(rgb(colors.bg_surface_hover)))
-                        .tooltip(simple_tooltip_builder("Refresh discovered artifacts", colors))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(rgb(if list.is_refreshing {
-                            colors.helper_text
-                        } else {
-                            colors.text_secondary
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, _window, cx| {
-                                cx.stop_propagation();
-                                shell.refresh_discovered_artifacts(cx);
-                            }),
-                        )
-                        .child(if list.is_refreshing {
-                            div().child("…").into_any_element()
-                        } else {
-                            render_refresh_icon(colors.text_secondary, 13.0)
                         }),
                 ),
         )
@@ -1258,38 +1214,6 @@ pub(crate) fn render_artifact_tab_content(
         .when_some(list.preview, |el, preview| {
             el.child(render_artifact_hover_preview_container(preview, colors))
         })
-        .child(
-            div()
-                .id("artifacts-status-bar")
-                .flex_shrink_0()
-                .w_full()
-                .min_w_0()
-                .h(px(STATUS_BAR_HEIGHT_PX))
-                .px_2p5()
-                .border_t_1()
-                .border_color(rgb(colors.border_subtle))
-                .bg(rgb(colors.bg_panel))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .size(px(ARTIFACT_STATUS_DOT_PX))
-                        .rounded_full()
-                        .bg(rgb(footer_dot_color)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .child(footer_label),
-                ),
-        )
 }
 
 /// Renders the bottom-pinned compact 16:10 hover preview card with slim 22 px header and native GPUI `RenderImage` desktop screenshot.
@@ -1570,7 +1494,6 @@ fn render_discovered_items_scroll_region(
 
         if is_expanded {
             let mut tree_children = div()
-                .w_full()
                 .min_w_0()
                 .flex_shrink_0()
                 .ml(px(TREE_RAIL_MARGIN_LEFT_PX))
@@ -2574,6 +2497,45 @@ mod tests {
         assert_eq!(
             owo_mux_core::format_artifacts_last_updated_label(Some(1_000), 1_010, 1, true),
             "Refreshing…"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn artifacts_drawer_parity_removes_tree_overflow_internal_footer_and_sub_bar_clutter()
+    -> Result<(), owo_mux_core::CoreError> {
+        let dark = owo_mux_core::ThemeColors::from_preset(owo_mux_core::ThemePreset::OwoBrass);
+        assert_eq!(super::artifacts_sub_bar_icon_color(dark), 0xE879A9);
+        let light = owo_mux_core::ThemeColors::from_preset(owo_mux_core::ThemePreset::SlateLight);
+        assert_eq!(super::artifacts_sub_bar_icon_color(light), 0xBE185D);
+
+        let src = include_str!("artifact_webview.rs");
+        let code_section = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        assert!(
+            !code_section.contains("artifacts-status-bar"),
+            "duplicate internal Artifacts footer must stay removed (Row 3 Col 3 owns footer telemetry)"
+        );
+        assert!(
+            !code_section.contains("artifacts-refresh-button"),
+            "refresh clutter button must not appear in the 40 px Artifacts sub-bar"
+        );
+        assert!(
+            !code_section.contains("\\u{25EB}"),
+            "purple Unicode square must be replaced by Page 17 vector icon"
+        );
+        assert!(
+            code_section.contains("render_document_page_vector_icon("),
+            "Artifacts sub-bar must render the Page 17 folded-doc vector icon"
+        );
+        let tree_block_start = code_section
+            .find("let mut tree_children = div()")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "tree_children container must exist")
+            })?;
+        let tree_block = &code_section[tree_block_start..tree_block_start + 220];
+        assert!(
+            !tree_block.contains(".w_full()"),
+            "tree_children must not combine .w_full() with .ml(px(TREE_RAIL_MARGIN_LEFT_PX))"
         );
         Ok(())
     }
