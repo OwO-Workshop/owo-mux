@@ -2087,6 +2087,76 @@ fn render_shortcut_strip(
     strip
 }
 
+/// Renders the Row 3 Col 1 compact `26 px` command strip beneath the Condensed Sessions card (`RULE-027`).
+fn render_condensed_shortcut_strip(
+    right_drawer_hidden: bool,
+    now_ms: u64,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement + use<> {
+    let tooltip = if right_drawer_hidden {
+        CMD_B_HIDDEN_DRAWER_TOOLTIP
+    } else {
+        "Cycle panels (⌘B)"
+    };
+    let mut chip = div()
+        .id("sidebar-condensed-cmd-b-chip")
+        .flex_1()
+        .min_w_0()
+        .whitespace_nowrap()
+        .h(px(SHORTCUT_STRIP_CHIP_HEIGHT_PX))
+        .rounded(px(6.0))
+        .border_1()
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(SHORTCUT_STRIP_FONT_PX))
+        .line_height(px(SHORTCUT_STRIP_LINE_HEIGHT_PX))
+        .tooltip(simple_tooltip_builder(tooltip, colors))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.cycle_panel_layout_panels(window, cx);
+            }),
+        );
+
+    chip = if right_drawer_hidden {
+        let breathing = resolve_cmd_b_breathing_colors(now_ms, colors);
+        chip.bg(rgb(breathing.bg))
+            .border_color(rgb(breathing.border))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(breathing.text))
+            .hover(|style| {
+                style
+                    .bg(rgb(colors.bg_surface_hover))
+                    .border_color(rgb(colors.border_accent))
+                    .text_color(rgb(colors.text_primary))
+            })
+    } else {
+        chip.bg(rgb(colors.bg_panel))
+            .border_color(rgb(colors.border_subtle))
+            .text_color(rgb(colors.text_muted))
+            .hover(|style| {
+                style
+                    .bg(rgb(colors.bg_surface_hover))
+                    .border_color(rgb(colors.border_accent))
+                    .text_color(rgb(colors.text_primary))
+            })
+    };
+
+    div()
+        .id("sidebar-condensed-command-bar")
+        .flex_shrink_0()
+        .w_full()
+        .h(px(STATUS_BAR_HEIGHT_PX))
+        .flex()
+        .flex_row()
+        .items_center()
+        .child(chip.child("⌘B"))
+}
+
 /// Pure geometric icon variant rendered inside Sidebar menu and app cards (`RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarMenuIconKind {
@@ -2838,6 +2908,71 @@ fn render_condensed_sidebar_panel(
         cx,
     );
 
+    let condensed_brand_card = div()
+        .id("sidebar-condensed-brand-card")
+        .flex_shrink_0()
+        .w_full()
+        .h(px(theme::PANEL_HEADER_HEIGHT_PX))
+        .rounded(px(theme::INSET_CARD_RADIUS_PX))
+        .border_1()
+        .border_color(rgb(colors.border_subtle))
+        .bg(rgb(colors.bg_panel))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(super::render_product_logo_badge_sized(
+            "owo-mux-condensed-product-logo",
+            super::PRODUCT_LOGO_SIZE_PX,
+        ));
+
+    let condensed_sub_bar = div()
+        .id("sidebar-condensed-sub-bar")
+        .flex_shrink_0()
+        .w_full()
+        .h(px(theme::ROW2_SUB_BAR_HEIGHT_PX))
+        .border_b_1()
+        .border_color(rgb(theme::top_bar_hairline_color(colors)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id("condensed-new-session-button")
+                .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
+                .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
+                .rounded(px(6.0))
+                .bg(rgba(theme::accent_soft_rgba(colors)))
+                .border_1()
+                .border_color(rgba(theme::accent_card_border_rgba(colors)))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.accent_primary))
+                })
+                .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(colors.accent_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        shell.open_sidebar_context_menu(
+                            SidebarContextMenuTarget::QuickOpenLauncher,
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .child("+"),
+        );
+
     let condensed_body = div()
         .flex_1()
         .min_w_0()
@@ -2846,71 +2981,7 @@ fn render_condensed_sidebar_panel(
         .flex()
         .flex_col()
         .items_center()
-        .child(
-            div()
-                .flex_shrink_0()
-                .w_full()
-                .h(px(theme::PANEL_HEADER_HEIGHT_PX))
-                .px_1()
-                .border_b_1()
-                .border_color(rgb(theme::top_bar_hairline_color(colors)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(super::render_product_logo_badge_sized(
-                    "owo-mux-condensed-product-logo",
-                    super::PRODUCT_LOGO_SIZE_PX,
-                )),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .w_full()
-                .py_1p5()
-                .border_b_1()
-                .border_color(rgb(colors.border_subtle))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .child(
-                    div()
-                        .id("condensed-new-session-button")
-                        .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(rgba(theme::accent_soft_rgba(colors)))
-                        .border_1()
-                        .border_color(rgba(theme::accent_card_border_rgba(colors)))
-                        .hover(|style| {
-                            style
-                                .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(colors.accent_primary))
-                        })
-                        .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.accent_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                shell.open_sidebar_context_menu(
-                                    SidebarContextMenuTarget::QuickOpenLauncher,
-                                    event.position,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child("+"),
-                ),
-        )
+        .child(condensed_sub_bar)
         .child(session_list)
         .when(!ecosystem_badges.is_empty(), |el| {
             el.child(render_condensed_ecosystem_status_strip(
@@ -2920,13 +2991,36 @@ fn render_condensed_sidebar_panel(
         })
         .child(footer_controls);
 
+    let condensed_sessions_card = div()
+        .id("sidebar-condensed-sessions-card")
+        .flex_1()
+        .w_full()
+        .min_w_0()
+        .min_h_0()
+        .rounded(px(theme::INSET_CARD_RADIUS_PX))
+        .border_1()
+        .border_color(rgba(theme::sidebar_card_border_rgba(colors)))
+        .bg(rgb(colors.bg_panel))
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .child(condensed_body)
+        .child(render_sidebar_edge_toggle_rail(
+            SidebarMode::Condensed,
+            colors,
+            cx,
+        ));
+
     div()
+        .id("sidebar-condensed-panel")
         .flex_shrink_0()
         .w(px(theme::SIDEBAR_CONDENSED_WIDTH_PX))
         .h_full()
+        .min_h_0()
+        .gap(px(theme::INSET_CANVAS_GAP_PX))
         .flex()
-        .flex_row()
-        .bg(rgb(colors.bg_panel))
+        .flex_col()
+        .bg(rgb(colors.canvas_bg))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
@@ -2939,9 +3033,11 @@ fn render_condensed_sidebar_panel(
                 );
             }),
         )
-        .child(condensed_body)
-        .child(render_sidebar_edge_toggle_rail(
-            SidebarMode::Condensed,
+        .child(condensed_brand_card)
+        .child(condensed_sessions_card)
+        .child(render_condensed_shortcut_strip(
+            right_drawer_hidden,
+            now_ms,
             colors,
             cx,
         ))
@@ -3920,7 +4016,7 @@ pub(crate) fn render_sidebar_panel(
                             .flex()
                             .flex_col()
                             .gap(px(TREE_RAIL_ROW_GAP_PX))
-                            .w_full()
+                            .min_w_0()
                             .flex_shrink_0()
                             .ml(px(TREE_RAIL_MARGIN_LEFT_PX))
                             .pl(px(TREE_RAIL_PADDING_LEFT_PX))
@@ -4106,21 +4202,21 @@ pub(crate) fn render_sidebar_panel(
                         .justify_center()
                         .rounded(px(6.0))
                         .cursor_pointer()
-                        .bg(rgb(colors.bg_surface))
+                        .bg(rgba(theme::accent_soft_rgba(colors)))
                         .border_1()
-                        .border_color(rgb(colors.border_subtle))
+                        .border_color(rgba(theme::accent_card_border_rgba(colors)))
                         .hover(|style| {
                             style
                                 .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(colors.border_accent))
-                                .text_color(rgb(colors.text_primary))
+                                .border_color(rgb(colors.accent_primary))
                         })
                         .tooltip(simple_tooltip_builder(
                             "Manage Workspaces & History (⌘⇧S)",
                             colors,
                         ))
                         .text_xs()
-                        .text_color(rgb(colors.text_secondary))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(colors.accent_primary))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|shell, _, window, cx| {
@@ -5502,10 +5598,11 @@ mod tests {
         assert!(
             expanded_group_window.contains(".flex()")
                 && expanded_group_window.contains(".flex_col()")
-                && expanded_group_window.contains(".w_full()")
+                && !expanded_group_window.contains(".w_full()")
+                && expanded_group_window.contains(".min_w_0()")
                 && expanded_group_window.contains(".flex_shrink_0()")
                 && expanded_group_window.contains(".border_l_1()"),
-            "expanded folder children container must be a flex_col w_full flex_shrink_0 continuous border_l_1 rail"
+            "expanded folder children container must be a flex_col min_w_0 (no w_full overflow) flex_shrink_0 continuous border_l_1 rail"
         );
         let condensed_group_idx = sidebar_prod
             .find(".children(folder_child_tiles)")
@@ -6428,5 +6525,58 @@ mod tests {
             ),
             Some(colors.status_error)
         );
+    }
+
+    #[test]
+    fn sidebar_condensed_inset_grid_tree_rail_padding_and_manage_brass_parity()
+    -> Result<(), owo_mux_core::CoreError> {
+        let sidebar_prod = include_str!("sidebar.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
+
+        let condensed_start = sidebar_prod
+            .find("fn render_condensed_sidebar_panel(")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing render_condensed_sidebar_panel")
+            })?;
+        let condensed_end = sidebar_prod[condensed_start..]
+            .find("fn render_expanded_ecosystem_status_strip(")
+            .map(|offset| condensed_start + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing end of condensed sidebar panel")
+            })?;
+        let condensed_fn = &sidebar_prod[condensed_start..condensed_end];
+        assert!(
+            condensed_fn.contains("\"sidebar-condensed-brand-card\"")
+                && condensed_fn.contains("\"sidebar-condensed-sessions-card\"")
+                && condensed_fn.contains("theme::PANEL_HEADER_HEIGHT_PX")
+                && condensed_fn.contains("theme::ROW2_SUB_BAR_HEIGHT_PX")
+                && condensed_fn.contains("theme::INSET_CARD_RADIUS_PX")
+                && condensed_fn.contains("theme::INSET_CANVAS_GAP_PX")
+                && condensed_fn.contains("render_condensed_shortcut_strip("),
+            "Condensed sidebar must render the 3-row Inset Canvas Grid aligned with Col 2 and Col 3"
+        );
+
+        let tree_rail_idx = sidebar_prod
+            .find(".ml(px(TREE_RAIL_MARGIN_LEFT_PX))")
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing tree rail block"))?;
+        let tree_rail_block = &sidebar_prod[tree_rail_idx.saturating_sub(200)..tree_rail_idx + 120];
+        assert!(
+            !tree_rail_block.contains(".w_full()"),
+            "Folder children container must omit .w_full() alongside .ml(px(TREE_RAIL_MARGIN_LEFT_PX)) to prevent right-edge clipping"
+        );
+
+        let manage_idx = sidebar_prod
+            .find("\"sidebar-session-tracker-button\"")
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing Manage button"))?;
+        let manage_block = &sidebar_prod[manage_idx..(manage_idx + 1300).min(sidebar_prod.len())];
+        assert!(
+            manage_block.contains(".bg(rgba(theme::accent_soft_rgba(colors)))")
+                && manage_block.contains(".border_color(rgba(theme::accent_card_border_rgba(colors)))")
+                && manage_block.contains(".text_color(rgb(colors.accent_primary))"),
+            "Manage button must use matching OwO Brass border and warm brass tint"
+        );
+        Ok(())
     }
 }
