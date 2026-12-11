@@ -15,8 +15,9 @@ use owo_mux_core::{
     NEEDS_TRIAGE_LABEL, READY_FOR_HUMAN_LABEL, RelativeSyncAgeBucket, RepoSlug, RunbookPopoverStep,
     RunbookProgressPopoverView, RunbookStepProgress, RunbookStepStatus, Session, SessionId,
     SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter, TicketId,
-    TicketRecord, TicketSource, TicketSyncPhase, TicketsConfig, TicketsStatusBarInput,
-    TicketsStatusBarView, TicketsStatusTone, decode_working_directory_path,
+    TicketRecord, TicketSource, TicketSyncErrorKind, TicketSyncPhase, TicketsConfig,
+    TicketsStatusBarInput, TicketsStatusBarView, TicketsStatusTone, classify_ticket_sync_error,
+    decode_working_directory_path,
     format_ticket_relative_updated_at, group_tickets, match_configured_repo_for_dir,
     merge_watched_repos, parse_iso8601_utc_epoch_secs, parse_runbook_step_label,
     plan_worktree_dispatch_with_registry, project_kanban_columns, project_runbook_progress_popover,
@@ -1305,6 +1306,8 @@ enum TicketsEmptyStateAction {
     NewSession,
     /// Re-sync GitHub Issues when watched repos are in a clean slate.
     Refresh,
+    /// Retry syncing GitHub Issues when an auth, config, or fetch error is active.
+    Retry,
 }
 
 /// Pure heading, subtext copy, and primary action rendered inside the Tickets drawer empty state (`RULE-024`, `RULE-027`).
@@ -1319,12 +1322,16 @@ struct TicketsEmptyStateCopy {
 }
 
 /// Resolves the Tickets drawer empty-state copy when no Tickets are visible and no sync is in flight.
+///
+/// Suppresses `"Clean slate"` whenever `active_error` is `Some(_)` so auth/fetch failures show one
+/// actionable error prompt instead of contradictory empty-state copy.
 fn tickets_empty_state_copy(
     effective_filter: TicketFilter,
     current_repo: Option<&RepoSlug>,
     has_watched_repos: bool,
     grouped_total_count: usize,
     loading: bool,
+    active_error: Option<&str>,
 ) -> Option<TicketsEmptyStateCopy> {
     if loading {
         return None;
@@ -1345,6 +1352,25 @@ fn tickets_empty_state_copy(
         });
     }
     if grouped_total_count == 0 {
+        if let Some(error) = active_error {
+            let heading = match classify_ticket_sync_error(error) {
+                TicketSyncErrorKind::AuthRequired => "GitHub authentication required",
+                TicketSyncErrorKind::RateLimited => "GitHub API rate limit reached",
+                TicketSyncErrorKind::Network => "Unable to reach GitHub",
+                TicketSyncErrorKind::Other => "Unable to load GitHub Issues",
+            };
+            let trimmed = error.trim();
+            let body = if trimmed.is_empty() {
+                "Run `gh auth login` or check your connection, then retry.".to_string()
+            } else {
+                trimmed.to_string()
+            };
+            return Some(TicketsEmptyStateCopy {
+                heading: Some(heading),
+                body,
+                action: TicketsEmptyStateAction::Retry,
+            });
+        }
         let body = if effective_filter == TicketFilter::CurrentRepo
             && let Some(repo) = current_repo
         {
@@ -1422,6 +1448,11 @@ pub(crate) fn render_tickets_tab_content(
     let now_epoch_secs = current_unix_epoch_secs();
     let total_ticket_count = state.global_context_ticket_count();
 
+    let active_error = state
+        .status_error
+        .as_deref()
+        .or(state.config_error.as_deref());
+
     let empty_state = if state.cached_workspace_groups.is_empty() {
         tickets_empty_state_copy(
             effective_filter,
@@ -1429,10 +1460,15 @@ pub(crate) fn render_tickets_tab_content(
             !watched_repos.is_empty(),
             grouped.total_count(),
             state.loading,
+            active_error,
         )
     } else {
         None
     };
+    let showing_error_empty_state = matches!(
+        &empty_state,
+        Some(copy) if copy.action == TicketsEmptyStateAction::Retry
+    );
     let bypass_scroll = empty_state.is_some();
 
     let mut content = div()
@@ -1445,9 +1481,11 @@ pub(crate) fn render_tickets_tab_content(
         .flex_col()
         .when(!bypass_scroll, |el| el.overflow_y_scroll().p_2().gap_2());
 
-    let has_top_banners = state.dispatch_launcher.is_some()
-        || state.config_error.is_some()
-        || state.status_error.is_some();
+    let show_top_status_error = !showing_error_empty_state && state.status_error.is_some();
+    let show_top_config_error =
+        (!showing_error_empty_state || state.status_error.is_some()) && state.config_error.is_some();
+    let has_top_banners =
+        state.dispatch_launcher.is_some() || show_top_config_error || show_top_status_error;
     if has_top_banners {
         if bypass_scroll {
             let mut banner_stack = div()
@@ -1470,10 +1508,10 @@ pub(crate) fn render_tickets_tab_content(
                     cx,
                 ));
             }
-            if let Some(config_err) = &state.config_error {
+            if show_top_config_error && let Some(config_err) = &state.config_error {
                 banner_stack = banner_stack.child(render_error_banner(config_err, colors));
             }
-            if let Some(status_err) = &state.status_error {
+            if show_top_status_error && let Some(status_err) = &state.status_error {
                 banner_stack = banner_stack.child(render_error_banner(status_err, colors));
             }
             content = content.child(banner_stack);
@@ -1489,10 +1527,10 @@ pub(crate) fn render_tickets_tab_content(
                     cx,
                 ));
             }
-            if let Some(config_err) = &state.config_error {
+            if show_top_config_error && let Some(config_err) = &state.config_error {
                 content = content.child(render_error_banner(config_err, colors));
             }
-            if let Some(status_err) = &state.status_error {
+            if show_top_status_error && let Some(status_err) = &state.status_error {
                 content = content.child(render_error_banner(status_err, colors));
             }
         }
@@ -1547,16 +1585,18 @@ pub(crate) fn render_tickets_tab_content(
                     .gap(px(TREE_RAIL_ROW_GAP_PX));
 
                 if group.grouped.total_count() == 0 {
+                    let empty_label = if active_error.is_some() {
+                        format!("Unable to load issues in {}.", group.workspace_label)
+                    } else {
+                        format!("Clean slate — no open issues in {}.", group.workspace_label)
+                    };
                     tree_children = tree_children.child(
                         div()
                             .px_2()
                             .py_1()
                             .text_xs()
                             .text_color(rgb(colors.text_muted))
-                            .child(format!(
-                                "Clean slate — no open issues in {}.",
-                                group.workspace_label
-                            )),
+                            .child(empty_label),
                     );
                 } else {
                     let scope_session = group.session_ids.first().copied();
@@ -1631,6 +1671,20 @@ pub(crate) fn render_tickets_tab_content(
                     action_label: "Refresh",
                     action_tooltip: "Refresh GitHub Issues",
                     action_border_color: None,
+                },
+                colors,
+                |shell, _window, cx| shell.refresh_tickets(cx),
+                cx,
+            ),
+            TicketsEmptyStateAction::Retry => super::render_empty_state_panel(
+                super::EmptyStatePanelSpec {
+                    id: "tickets-empty-state",
+                    heading,
+                    body,
+                    action_id: "tickets-empty-retry-button",
+                    action_label: "Retry",
+                    action_tooltip: "Retry syncing GitHub Issues",
+                    action_border_color: Some(colors.status_error),
                 },
                 colors,
                 |shell, _window, cx| shell.refresh_tickets(cx),
@@ -4285,11 +4339,11 @@ prompt_args = ["--work", "{prompt}"]
             action: super::TicketsEmptyStateAction::NewSession,
         });
         assert_eq!(
-            super::tickets_empty_state_copy(TicketFilter::CurrentRepo, None, true, 0, false),
+            super::tickets_empty_state_copy(TicketFilter::CurrentRepo, None, true, 0, false, None),
             expected_unlinked_empty
         );
         assert_eq!(
-            super::tickets_empty_state_copy(TicketFilter::CurrentRepo, None, false, 0, false),
+            super::tickets_empty_state_copy(TicketFilter::CurrentRepo, None, false, 0, false, None),
             expected_unlinked_empty
         );
         assert_eq!(
@@ -4298,7 +4352,8 @@ prompt_args = ["--work", "{prompt}"]
                 Some(&repo_a),
                 true,
                 0,
-                false
+                false,
+                None
             ),
             Some(super::TicketsEmptyStateCopy {
                 heading: None,
@@ -4307,7 +4362,59 @@ prompt_args = ["--work", "{prompt}"]
             })
         );
         assert_eq!(
-            super::tickets_empty_state_copy(TicketFilter::AllWatchedRepos, None, false, 0, false),
+            super::tickets_empty_state_copy(
+                TicketFilter::CurrentRepo,
+                Some(&repo_a),
+                true,
+                0,
+                false,
+                Some("GitHub CLI not authenticated — run `gh auth login`.")
+            ),
+            Some(super::TicketsEmptyStateCopy {
+                heading: Some("GitHub authentication required"),
+                body: "GitHub CLI not authenticated — run `gh auth login`.".to_string(),
+                action: super::TicketsEmptyStateAction::Retry,
+            })
+        );
+        assert_eq!(
+            super::tickets_empty_state_copy(
+                TicketFilter::AllWatchedRepos,
+                None,
+                true,
+                0,
+                false,
+                Some("HTTP 429 rate limit exceeded")
+            ),
+            Some(super::TicketsEmptyStateCopy {
+                heading: Some("GitHub API rate limit reached"),
+                body: "HTTP 429 rate limit exceeded".to_string(),
+                action: super::TicketsEmptyStateAction::Retry,
+            })
+        );
+        assert_eq!(
+            super::tickets_empty_state_copy(
+                TicketFilter::AllWatchedRepos,
+                None,
+                true,
+                0,
+                false,
+                Some("error connecting to api.github.com")
+            ),
+            Some(super::TicketsEmptyStateCopy {
+                heading: Some("Unable to reach GitHub"),
+                body: "error connecting to api.github.com".to_string(),
+                action: super::TicketsEmptyStateAction::Retry,
+            })
+        );
+        assert_eq!(
+            super::tickets_empty_state_copy(
+                TicketFilter::AllWatchedRepos,
+                None,
+                false,
+                0,
+                false,
+                None
+            ),
             Some(super::TicketsEmptyStateCopy {
                 heading: Some("No watched repositories yet"),
                 body: "Open a GitHub repo Session or add watched_repos to ~/.config/owo/mux.toml."
