@@ -3,6 +3,7 @@ mod ambient_sliver;
 mod ambient_vector;
 mod artifact_webview;
 mod buddies_sliver;
+mod buddy_vector;
 mod center_webview;
 mod command_palette;
 mod debug_hud;

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, Context, FontWeight, HighlightStyle, ImageSource, MouseButton, ScrollHandle,
-    SharedString, StyledText, div, img, prelude::*, px, rgb, rgba,
+    AnyElement, Context, FontWeight, HighlightStyle, MouseButton, ScrollHandle, SharedString,
+    StyledText, div, prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
     CockpitController, DEFAULT_MAX_PALETTE_RESULTS, OwOUiSurface, PaletteActionKind,
@@ -11,7 +11,9 @@ use owo_mux_core::{
 };
 
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::buddies_sliver::resolve_buddy_sprite_source;
+use crate::panels::buddies_sliver::{
+    ResolvedBuddyVisual, render_buddy_visual, resolve_buddy_visual,
+};
 use crate::panels::vector_icons::{
     render_document_page_vector_icon, render_helper_terminal_sparkle_icon, render_microphone_icon,
     render_pop_out_icon, render_refresh_icon, render_ticket_stub_icon,
@@ -200,8 +202,8 @@ pub(crate) struct CommandPaletteState {
     items: Vec<PaletteItem>,
     /// Cached ranked result list grouped in canonical 4-section Omni-Search order (`Sessions -> Tickets -> Artifacts -> Actions`).
     ranked_results: Vec<RankedPaletteItem>,
-    /// Pre-resolved OwO Buddy sprites keyed by live `SessionId` for borderless Session row icons.
-    session_buddy_sprites: HashMap<SessionId, ImageSource>,
+    /// Pre-resolved OwO Buddy visuals keyed by live `SessionId` for borderless Session row icons.
+    session_buddy_sprites: HashMap<SessionId, ResolvedBuddyVisual>,
 }
 
 impl CommandPaletteState {
@@ -228,8 +230,8 @@ impl CommandPaletteState {
         let projected = buddies.controller.project_buddies(controller, now_ms);
         self.session_buddy_sprites.clear();
         for buddy in &projected {
-            if let Some(source) = resolve_buddy_sprite_source(buddy, &mut buddies.sprites) {
-                self.session_buddy_sprites.insert(buddy.session_id, source);
+            if let Some(visual) = resolve_buddy_visual(buddy, &mut buddies.sprites) {
+                self.session_buddy_sprites.insert(buddy.session_id, visual);
             }
         }
     }
@@ -384,7 +386,7 @@ pub(crate) fn footer_match_legend(match_count: usize) -> String {
 /// Renders the borderless leading OwO Buddy sprite or Figma Page 17.2 vector icon for a Command Palette row.
 fn render_row_leading_icon(
     kind: &PaletteItemKind,
-    session_buddy_sprites: &HashMap<SessionId, ImageSource>,
+    session_buddy_sprites: &HashMap<SessionId, ResolvedBuddyVisual>,
     colors: ThemeColors,
     accent: PaletteAccentTokens,
 ) -> AnyElement {
@@ -393,14 +395,14 @@ fn render_row_leading_icon(
             session_id, status, ..
         } => {
             let dot_hex = status_color(*status, colors);
-            if let Some(sprite) = session_buddy_sprites.get(session_id) {
+            if let Some(visual) = session_buddy_sprites.get(session_id) {
                 div()
                     .relative()
                     .size(px(PALETTE_LEADING_ICON_SLOT_PX))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(img(sprite.clone()).size(px(PALETTE_BUDDY_ICON_PX)))
+                    .child(render_buddy_visual(visual, PALETTE_BUDDY_ICON_PX, colors))
                     .child(
                         div()
                             .absolute()

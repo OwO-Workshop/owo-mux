@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use gpui::{
-    Context, Entity, FontWeight, ImageSource, MouseButton, div, img, prelude::*, px, rgb, rgba,
+    Context, Entity, FontWeight, ImageSource, MouseButton, div, prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
     BuddyIconId, BuddyPose, CockpitController, CustomSpriteGrid, SessionStatus, ThemeColors,
@@ -9,7 +9,9 @@ use owo_mux_core::{
 
 use crate::buddy_sprites::{BUDDY_SPRITE_LOGICAL_PX, BuddySpriteAtlas};
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::buddies_sliver::resolve_icon_sprite_source;
+use crate::panels::buddies_sliver::{
+    ResolvedBuddyVisual, render_buddy_visual, resolve_icon_visual,
+};
 use crate::panels::{
     TerminalPane, render_helper_terminal_sparkle_icon, simple_tooltip_builder, status_color,
 };
@@ -100,23 +102,27 @@ pub(crate) const fn coupled_driver_status_dot_color(
     }
 }
 
-/// Resolves and caches the BGRA8 GPUI `ImageSource` for the Row 1 Col 3 coupled Buddy icon (`#723`).
-fn resolve_coupled_buddy_sprite_source(
+/// Resolves the Row 1 Col 3 coupled Buddy icon as either a native Vector Buddy or cached sprite (`#723`, `#736`).
+fn resolve_coupled_buddy_visual(
     driver: &CoupledBrowserDriverProps,
     colors: ThemeColors,
-) -> Option<ImageSource> {
+) -> Option<ResolvedBuddyVisual> {
     COUPLED_BUDDY_ATLAS.with(|cell| {
         let mut atlas = cell.borrow_mut();
         atlas.set_theme(colors);
         if let Some(custom_grid) = driver.custom_sprite.as_ref() {
             match atlas.custom_image(custom_grid) {
-                Ok(render_image) => return Some(ImageSource::Render(render_image)),
+                Ok(render_image) => {
+                    return Some(ResolvedBuddyVisual::Sprite(ImageSource::Render(
+                        render_image,
+                    )));
+                }
                 Err(err) => {
                     eprintln!("owo-mux failed to build coupled custom buddy sprite: {err}");
                 }
             }
         }
-        resolve_icon_sprite_source(
+        resolve_icon_visual(
             driver.buddy_icon,
             driver.buddy_pose,
             driver.buddy_frame_index,
@@ -133,10 +139,8 @@ pub(crate) fn render_coupled_driver_top_card(
 ) -> impl IntoElement {
     let dot_color = coupled_driver_status_dot_color(status, colors);
     let accent_fg = theme::contrasting_accent_fg(colors, colors.bg_panel);
-    let sprite_element = match resolve_coupled_buddy_sprite_source(driver, colors) {
-        Some(source) => img(source)
-            .size(px(BUDDY_SPRITE_LOGICAL_PX))
-            .into_any_element(),
+    let sprite_element = match resolve_coupled_buddy_visual(driver, colors) {
+        Some(visual) => render_buddy_visual(&visual, BUDDY_SPRITE_LOGICAL_PX, colors),
         None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
     };
     let buddy_avatar = div()
@@ -476,7 +480,7 @@ mod tests {
     use super::{
         CoupledBrowserDriverProps, coupled_driver_status_dot_color, format_coupled_driver_heading,
         format_coupled_driver_subtitle, format_helper_empty_state_copy,
-        resolve_coupled_buddy_sprite_source, right_column_card_border_rgba,
+        ResolvedBuddyVisual, resolve_coupled_buddy_visual, right_column_card_border_rgba,
     };
     use crate::theme;
     use owo_mux_core::{
@@ -546,7 +550,13 @@ mod tests {
             buddy_frame_index: 0,
             custom_sprite: None,
         };
-        assert!(resolve_coupled_buddy_sprite_source(&props, colors).is_some());
+        assert!(matches!(
+            resolve_coupled_buddy_visual(&props, colors),
+            Some(ResolvedBuddyVisual::Vector {
+                buddy: StandardBuddy::Spark,
+                ..
+            })
+        ));
     }
 
     #[test]
