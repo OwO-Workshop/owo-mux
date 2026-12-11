@@ -398,6 +398,13 @@ impl CockpitShell {
                         changed |= self.reconcile_remote_hosts_from_config(parsed.hosts, cx);
                     }
                     Err(err) => {
+                        owo_mux_core::log_event(
+                            owo_mux_core::LogLevel::Warn,
+                            "config.reload",
+                            None,
+                            None,
+                            &format!("config hot-reload hosts warning: {err}"),
+                        );
                         eprintln!("owo-mux: config hot-reload hosts warning: {err}");
                     }
                 }

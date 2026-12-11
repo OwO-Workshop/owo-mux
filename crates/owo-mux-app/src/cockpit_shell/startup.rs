@@ -933,6 +933,13 @@ impl CockpitShell {
         let loaded_config = match OwoMuxConfig::load_default() {
             Ok(config) => config,
             Err(err) => {
+                owo_mux_core::log_event(
+                    owo_mux_core::LogLevel::Warn,
+                    "config.load",
+                    None,
+                    None,
+                    &format!("failed to load mux.toml host config; falling back to defaults: {err}"),
+                );
                 last_error = Some(err.to_string());
                 OwoMuxConfig::default()
             }

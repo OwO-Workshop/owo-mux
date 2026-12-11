@@ -1533,3 +1533,128 @@ defaults.lazy_start_coupled_driver = false
     let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())
 }
+
+#[test]
+fn parses_canonical_mux_schema_v1_local_and_host_keys() -> Result<(), HostConfigError> {
+    let toml = r#"
+        schema_version = 1
+
+        [local]
+        default_shell = "/bin/zsh"
+        default_agent = "claude"
+        default_cwd = "/Users/example/workspace"
+        scrollback_lines = 25000
+        sticky_sessions = true
+        restore_on_launch = true
+        auto_respawn_local_pty = false
+
+        [[local.folders]]
+        id = "core"
+        name = "Core"
+        collapsed = false
+        color_token = "brass"
+
+        [hosts.buildbox]
+        hostname = "buildbox.example.internal"
+        user = "builder"
+        port = 2222
+        identity_file = "/Users/example/.ssh/id_ed25519"
+        control_persist_secs = 900
+        tmux_binary = "/opt/homebrew/bin/tmux"
+        macos_aqua_bootstrap = true
+        default_cwd = "/Volumes/Data/src"
+    "#;
+
+    let cfg = OwoMuxConfig::parse_toml(toml)?;
+    assert_eq!(cfg.resolved_local_host().id, HostId::new(DEFAULT_LOCAL_HOST_ID));
+    assert_eq!(cfg.hosts.len(), 1);
+    let host = &cfg.hosts[0];
+    assert_eq!(host.id, HostId::new("buildbox"));
+    assert_eq!(host.label, "buildbox");
+    assert_eq!(host.ssh_alias, "buildbox.example.internal");
+    assert_eq!(host.control_persist_secs, 900);
+    assert_eq!(
+        host.default_working_directory.as_deref(),
+        Some("/Volumes/Data/src")
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_conflicting_canonical_and_legacy_host_aliases() {
+    let both_host_aliases = r#"
+        [hosts.buildbox]
+        hostname = "buildbox"
+        ssh_alias = "buildbox"
+    "#;
+    assert!(matches!(
+        OwoMuxConfig::parse_toml(both_host_aliases),
+        Err(HostConfigError::Parse { .. })
+    ));
+
+    let both_host_aliases_reversed = r#"
+        [hosts.buildbox]
+        ssh_alias = "buildbox"
+        hostname = "other"
+    "#;
+    assert!(matches!(
+        OwoMuxConfig::parse_toml(both_host_aliases_reversed),
+        Err(HostConfigError::Parse { .. })
+    ));
+
+    let both_cwds = r#"
+        [hosts.buildbox]
+        hostname = "buildbox"
+        default_cwd = "/Volumes/Data/a"
+        default_working_directory = "/Volumes/Data/b"
+    "#;
+    assert!(matches!(
+        OwoMuxConfig::parse_toml(both_cwds),
+        Err(HostConfigError::Parse { .. })
+    ));
+}
+
+#[test]
+fn validates_canonical_schema_field_types_ranges_and_unknown_keys() {
+    for bad in [
+        "[hosts.buildbox]\nhostname = \"buildbox\"\nport = 0\n",
+        "[hosts.buildbox]\nhostname = \"buildbox\"\nport = 70000\n",
+        "[hosts.buildbox]\nhostname = \"buildbox\"\nport = \"22\"\n",
+        "[hosts.buildbox]\nhostname = \"buildbox\"\nuser = \"bad user\"\n",
+        "[hosts.buildbox]\nhostname = \"buildbox\"\nuser = \"\"\n",
+        "[hosts.buildbox]\nhostname = \"buildbox\"\nidentity_file = \"\"\n",
+        "[hosts.buildbox]\nhostname = \"buildbox\"\ntmux_binary = \"\"\n",
+        "[hosts.buildbox]\nhostname = \"buildbox\"\nmacos_aqua_bootstrap = \"yes\"\n",
+        "[hosts.buildbox]\nhostname = \"-badhost\"\n",
+        "[hosts.buildbox]\nhostname = \"buildbox\"\ndefault_cwd = \"\"\n",
+        "[hosts.buildbox]\nuser = \"builder\"\n",
+        "[local]\nscrollback_lines = 499\n",
+        "[local]\nscrollback_lines = 200001\n",
+        "[local]\ndefault_agent = \"BAD AGENT\"\n",
+        "[local]\ndefault_shell = \"\"\n",
+        "[local]\ndefault_cwd = \"\"\n",
+        "[local]\nsticky_sessions = \"true\"\n",
+        "[local]\nrestore_on_launch = 1\n",
+        "[local]\nauto_respawn_local_pty = \"no\"\n",
+    ] {
+        assert!(
+            OwoMuxConfig::parse_toml(bad).is_err(),
+            "expected validation error for:\n{bad}"
+        );
+    }
+
+    assert_eq!(
+        OwoMuxConfig::parse_toml("[local]\nnot_a_real_local_key = true\n"),
+        Err(HostConfigError::UnknownField {
+            host_id: "local".into(),
+            field: "not_a_real_local_key".into(),
+        })
+    );
+    assert_eq!(
+        OwoMuxConfig::parse_toml("[hosts.buildbox]\nhostname = \"buildbox\"\nnot_a_real_host_key = 1\n"),
+        Err(HostConfigError::UnknownField {
+            host_id: "buildbox".into(),
+            field: "not_a_real_host_key".into(),
+        })
+    );
+}
