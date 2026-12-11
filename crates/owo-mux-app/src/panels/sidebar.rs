@@ -1459,6 +1459,22 @@ pub(super) fn resolve_cmd_b_breathing_colors(
     }
 }
 
+/// Packs a 24-bit `0xRRGGBB` color into an opaque 32-bit `0xRRGGBBFF` RGBA value (`RULE-024`).
+const fn opaque_rgba(rgb_hex: u32) -> u32 {
+    (rgb_hex << 8) | 0xFF
+}
+
+/// Composites a 32-bit `0xRRGGBBAA` color over an opaque `0xRRGGBB` backdrop for dot cutouts and RGB blends (`RULE-024`).
+fn composite_rgba_over_rgb(fg_rgba: u32, backdrop_rgb: u32) -> u32 {
+    let alpha = (fg_rgba & 0xFF) as u8;
+    let fg_rgb = fg_rgba >> 8;
+    if alpha == 0xFF {
+        fg_rgb
+    } else {
+        theme::blend_rgb(backdrop_rgb, fg_rgb, f32::from(alpha) / 255.0)
+    }
+}
+
 /// Applies organic staggered-interval breathing outline and subtle surface tint to an unfocused Session needing attention (yellow), an unread-attention Session (yellow), or any Session in error (red) (`RULE-024`, `RULE-027`).
 ///
 /// Active focused `NeedsAttention` Sessions with `unread_attention == false` keep their steady active accent palette instead of breathing yellow.
@@ -1487,29 +1503,34 @@ fn apply_attention_breathing_palette(
         accent_color,
         ATTENTION_BREATH_REST_MIX,
     );
+    let base_bg_rgb = composite_rgba_over_rgb(palette.bg_rgba, colors.bg_panel);
     SessionItemPalette {
-        border_color: Some(theme::blend_rgb(dim_accent, accent_color, breath)),
-        bg_color: theme::blend_rgb(
-            palette.bg_color,
+        border_rgba: Some(opaque_rgba(theme::blend_rgb(
+            dim_accent,
+            accent_color,
+            breath,
+        ))),
+        bg_rgba: opaque_rgba(theme::blend_rgb(
+            base_bg_rgb,
             accent_color,
             ATTENTION_BREATH_BG_TINT_MAX * breath,
-        ),
+        )),
     }
 }
 
-/// Shared border highlight and background RGB colors for Expanded Sidebar rows and Condensed rail tiles (`RULE-027`).
+/// Shared border highlight and background RGBA colors (`0xRRGGBBAA`) for Expanded Sidebar rows and Condensed rail tiles (`RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SessionItemPalette {
-    /// Highlight border RGB hex color, or `None` when idle so Condensed tiles keep a transparent 2 px border.
-    border_color: Option<u32>,
-    /// Background RGB fill color for the Session row or Condensed tile.
-    bg_color: u32,
+    /// Highlight border RGBA hex color, or `None` when idle so Condensed tiles keep a transparent 2 px border.
+    border_rgba: Option<u32>,
+    /// Background RGBA fill color for the Session row or Condensed tile.
+    bg_rgba: u32,
 }
 
-/// Resolves border and background colors for a Session item across both Expanded and Condensed Sidebar modes (`RULE-027`).
+/// Resolves border and background RGBA colors for a Session item across both Expanded and Condensed Sidebar modes (`RULE-027`).
 ///
-/// Prioritizes `Error` (red) ahead of unfocused `NeedsAttention`/`unread_attention` (`status_attention`) and active/picker accent borders,
-/// while letting an active focused `NeedsAttention` Session (`!unread_attention`) render steady active blue (`border_accent`).
+/// Prioritizes `Error` (red) ahead of unfocused `NeedsAttention`/`unread_attention` (`status_attention`) and Satin Brass active/picker accent borders (`accent_card_border_rgba`),
+/// while letting an active focused `NeedsAttention` Session (`!unread_attention`) render steady Satin Brass (`accent_card_border_rgba` + `accent_soft_rgba`).
 const fn resolve_session_item_palette(
     is_active: bool,
     unread_attention: bool,
@@ -1519,23 +1540,23 @@ const fn resolve_session_item_palette(
 ) -> SessionItemPalette {
     let show_attention =
         unread_attention || (!is_active && matches!(status, SessionStatus::NeedsAttention));
-    let border_color = if matches!(status, SessionStatus::Error) {
-        Some(colors.status_error)
+    let border_rgba = if matches!(status, SessionStatus::Error) {
+        Some(opaque_rgba(colors.status_error))
     } else if show_attention {
-        Some(colors.status_attention)
+        Some(opaque_rgba(colors.status_attention))
     } else if is_active || is_picker_target {
-        Some(colors.border_accent)
+        Some(theme::accent_card_border_rgba(colors))
     } else {
         None
     };
-    let bg_color = if is_active {
-        colors.bg_surface_active
+    let bg_rgba = if is_active {
+        theme::accent_soft_rgba(colors)
     } else {
-        colors.bg_panel
+        opaque_rgba(colors.bg_panel)
     };
     SessionItemPalette {
-        border_color,
-        bg_color,
+        border_rgba,
+        bg_rgba,
     }
 }
 
@@ -1555,20 +1576,25 @@ fn apply_helper_session_palette(
     let has_urgent_border = matches!(status, SessionStatus::Error)
         || unread_attention
         || (!is_active && matches!(status, SessionStatus::NeedsAttention));
-    let border_color = if has_urgent_border {
-        palette.border_color
+    let border_rgba = if has_urgent_border {
+        palette.border_rgba
     } else {
-        Some(colors.helper_accent)
+        Some(opaque_rgba(colors.helper_accent))
     };
     let tint_alpha = if is_active {
         HELPER_ACTIVE_BG_TINT_ALPHA
     } else {
         HELPER_BG_TINT_ALPHA
     };
-    let bg_color = theme::blend_rgb(palette.bg_color, colors.helper_accent, tint_alpha);
+    let base_bg_rgb = composite_rgba_over_rgb(palette.bg_rgba, colors.bg_panel);
+    let bg_rgba = opaque_rgba(theme::blend_rgb(
+        base_bg_rgb,
+        colors.helper_accent,
+        tint_alpha,
+    ));
     SessionItemPalette {
-        border_color,
-        bg_color,
+        border_rgba,
+        bg_rgba,
     }
 }
 
@@ -2409,16 +2435,17 @@ fn render_condensed_sidebar_panel(
             session.status,
             colors,
         );
-        let effective_border = if is_group_target {
-            Some(colors.accent_primary)
+        let effective_border_rgba = if is_group_target {
+            Some(opaque_rgba(colors.accent_primary))
         } else {
-            palette.border_color
+            palette.border_rgba
         };
-        let effective_bg = if is_group_target {
-            drop_target_bg_color(colors)
+        let effective_bg_rgba = if is_group_target {
+            opaque_rgba(drop_target_bg_color(colors))
         } else {
-            palette.bg_color
+            palette.bg_rgba
         };
+        let effective_bg = composite_rgba_over_rgb(effective_bg_rgba, colors.bg_panel);
 
         let matching_buddy = projected_buddies
             .get(session_index)
@@ -2477,7 +2504,7 @@ fn render_condensed_sidebar_panel(
                 el.border(px(DROP_TARGET_BORDER_PX)).border_dashed()
             })
             .when(!is_group_target, |el| el.border_2())
-            .bg(rgb(effective_bg))
+            .bg(rgba(effective_bg_rgba))
             .when(session.is_helper && !is_group_target, |el| {
                 el.shadow(helper_session_glow_shadow(colors))
             })
@@ -2536,8 +2563,8 @@ fn render_condensed_sidebar_panel(
                 el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
             });
 
-        tile = match effective_border {
-            Some(hex) => tile.border_color(rgb(hex)),
+        tile = match effective_border_rgba {
+            Some(hex) => tile.border_color(rgba(hex)),
             None => tile.border_color(rgba(TRANSPARENT_RGBA)),
         };
         Some(tile.into_any_element())
@@ -2778,7 +2805,6 @@ fn render_condensed_sidebar_panel(
         colors,
         cx,
     );
-    let accent_foreground = theme::contrasting_foreground_for_bg(colors.accent_primary);
 
     let condensed_body = div()
         .flex_1()
@@ -2822,13 +2848,13 @@ fn render_condensed_sidebar_panel(
                         .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
                         .py_0p5()
                         .rounded_md()
-                        .bg(rgb(colors.accent_primary))
+                        .bg(rgba(theme::accent_soft_rgba(colors)))
                         .border_1()
-                        .border_color(rgb(colors.accent_primary))
+                        .border_color(rgba(theme::accent_card_border_rgba(colors)))
                         .hover(|style| {
                             style
-                                .bg(rgb(colors.accent_primary_hover))
-                                .border_color(rgb(colors.accent_primary_hover))
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.accent_primary))
                         })
                         .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
                         .cursor_pointer()
@@ -2837,7 +2863,7 @@ fn render_condensed_sidebar_panel(
                         .justify_center()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(accent_foreground))
+                        .text_color(rgb(colors.accent_primary))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|shell, _, window, cx| {
@@ -3148,18 +3174,21 @@ pub(crate) fn render_sidebar_panel(
             (*target == CloseHoldTarget::Session(session_id)).then_some(*progress)
         });
         let close_hold_tile_fill = close_hold_progress.map(normalize_session_close_hold_fill);
-        let row_border_color = if is_group_target {
-            colors.accent_primary
+        let row_border_rgba = if is_group_target {
+            opaque_rgba(colors.accent_primary)
         } else if close_hold_progress.is_some() {
-            colors.status_error
+            opaque_rgba(colors.status_error)
         } else {
-            palette.border_color.unwrap_or(colors.bg_panel)
+            palette
+                .border_rgba
+                .unwrap_or_else(|| opaque_rgba(colors.bg_panel))
         };
-        let row_bg_hex = if is_group_target {
-            drop_target_bg_color(colors)
+        let row_bg_rgba = if is_group_target {
+            opaque_rgba(drop_target_bg_color(colors))
         } else {
-            palette.bg_color
+            palette.bg_rgba
         };
+        let row_bg_hex = composite_rgba_over_rgb(row_bg_rgba, colors.bg_panel);
 
         let title_color = if session.status == SessionStatus::Stopped {
             colors.text_muted
@@ -3289,8 +3318,8 @@ pub(crate) fn render_sidebar_panel(
                 el.border(px(DROP_TARGET_BORDER_PX)).border_dashed()
             })
             .when(!is_group_target, |el| el.border_1())
-            .border_color(rgb(row_border_color))
-            .bg(rgb(row_bg_hex))
+            .border_color(rgba(row_border_rgba))
+            .bg(rgba(row_bg_rgba))
             .when(session.is_helper && !is_group_target, |el| {
                 el.shadow(helper_session_glow_shadow(colors))
             })
@@ -3986,10 +4015,11 @@ pub(crate) fn render_sidebar_panel(
                 )
                 .child(
                     div()
+                        .font_family("Menlo")
                         .text_size(px(10.5))
                         .text_color(rgb(colors.text_muted))
                         .whitespace_nowrap()
-                        .child(format!("({visible_session_count})")),
+                        .child(format!("{visible_session_count}")),
                 ),
         )
         .child(
@@ -4002,25 +4032,25 @@ pub(crate) fn render_sidebar_panel(
                     div()
                         .id("new-session-button")
                         .flex_shrink_0()
+                        .w(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
                         .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
-                        .px_2()
                         .flex()
                         .items_center()
                         .justify_center()
                         .rounded(px(6.0))
-                        .bg(rgb(colors.accent_primary))
+                        .bg(rgba(theme::accent_soft_rgba(colors)))
                         .border_1()
-                        .border_color(rgb(colors.accent_primary))
+                        .border_color(rgba(theme::accent_card_border_rgba(colors)))
                         .hover(|style| {
                             style
-                                .bg(rgb(colors.accent_primary_hover))
-                                .border_color(rgb(colors.accent_primary_hover))
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.accent_primary))
                         })
                         .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(accent_foreground))
+                        .text_color(rgb(colors.accent_primary))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|shell, _, window, cx| {
@@ -4561,22 +4591,22 @@ mod tests {
         assert_eq!(
             resolve_session_item_palette(true, true, SessionStatus::Error, false, colors),
             SessionItemPalette {
-                border_color: Some(colors.status_error),
-                bg_color: colors.bg_surface_active,
+                border_rgba: Some(super::opaque_rgba(colors.status_error)),
+                bg_rgba: theme::accent_soft_rgba(colors),
             }
         );
         assert_eq!(
             resolve_session_item_palette(true, false, SessionStatus::NeedsAttention, false, colors),
             SessionItemPalette {
-                border_color: Some(colors.border_accent),
-                bg_color: colors.bg_surface_active,
+                border_rgba: Some(theme::accent_card_border_rgba(colors)),
+                bg_rgba: theme::accent_soft_rgba(colors),
             }
         );
         assert_eq!(
             resolve_session_item_palette(true, true, SessionStatus::NeedsAttention, false, colors),
             SessionItemPalette {
-                border_color: Some(colors.status_attention),
-                bg_color: colors.bg_surface_active,
+                border_rgba: Some(super::opaque_rgba(colors.status_attention)),
+                bg_rgba: theme::accent_soft_rgba(colors),
             }
         );
         assert_eq!(
@@ -4588,44 +4618,52 @@ mod tests {
                 colors
             ),
             SessionItemPalette {
-                border_color: Some(colors.status_attention),
-                bg_color: colors.bg_panel,
+                border_rgba: Some(super::opaque_rgba(colors.status_attention)),
+                bg_rgba: super::opaque_rgba(colors.bg_panel),
             }
         );
         assert_eq!(
             resolve_session_item_palette(false, true, SessionStatus::Running, true, colors),
             SessionItemPalette {
-                border_color: Some(colors.status_attention),
-                bg_color: colors.bg_panel,
+                border_rgba: Some(super::opaque_rgba(colors.status_attention)),
+                bg_rgba: super::opaque_rgba(colors.bg_panel),
             }
         );
         assert_eq!(
             resolve_session_item_palette(true, false, SessionStatus::Running, false, colors),
             SessionItemPalette {
-                border_color: Some(colors.border_accent),
-                bg_color: colors.bg_surface_active,
+                border_rgba: Some(theme::accent_card_border_rgba(colors)),
+                bg_rgba: theme::accent_soft_rgba(colors),
             }
         );
         assert_eq!(
             resolve_session_item_palette(false, false, SessionStatus::Running, true, colors),
             SessionItemPalette {
-                border_color: Some(colors.border_accent),
-                bg_color: colors.bg_panel,
+                border_rgba: Some(theme::accent_card_border_rgba(colors)),
+                bg_rgba: super::opaque_rgba(colors.bg_panel),
             }
         );
         assert_eq!(
             resolve_session_item_palette(false, false, SessionStatus::Error, false, colors),
             SessionItemPalette {
-                border_color: Some(colors.status_error),
-                bg_color: colors.bg_panel,
+                border_rgba: Some(super::opaque_rgba(colors.status_error)),
+                bg_rgba: super::opaque_rgba(colors.bg_panel),
             }
         );
         assert_eq!(
             resolve_session_item_palette(false, false, SessionStatus::Running, false, colors),
             SessionItemPalette {
-                border_color: None,
-                bg_color: colors.bg_panel,
+                border_rgba: None,
+                bg_rgba: super::opaque_rgba(colors.bg_panel),
             }
+        );
+        assert_eq!(
+            super::composite_rgba_over_rgb(super::opaque_rgba(colors.bg_panel), colors.canvas_bg),
+            colors.bg_panel
+        );
+        assert_ne!(
+            super::composite_rgba_over_rgb(theme::accent_soft_rgba(colors), colors.bg_panel),
+            colors.bg_panel
         );
     }
 
@@ -5685,8 +5723,8 @@ mod tests {
         assert_eq!(
             active_focused_attention,
             SessionItemPalette {
-                border_color: Some(colors.border_accent),
-                bg_color: colors.bg_surface_active,
+                border_rgba: Some(theme::accent_card_border_rgba(colors)),
+                bg_rgba: theme::accent_soft_rgba(colors),
             }
         );
         for t in (0..12_000u64).step_by(50) {
@@ -5701,7 +5739,7 @@ mod tests {
                     colors,
                 ),
                 active_focused_attention,
-                "active focused NeedsAttention session without unread_attention must stay steady active blue"
+                "active focused NeedsAttention session without unread_attention must stay steady Satin Brass"
             );
         }
 
@@ -5725,11 +5763,11 @@ mod tests {
                 t,
                 colors,
             );
-            if modulated.border_color == Some(dim_attention) {
+            if modulated.border_rgba == Some(super::opaque_rgba(dim_attention)) {
                 saw_attention_rest = true;
-                assert_eq!(modulated.bg_color, attention_base.bg_color);
+                assert_eq!(modulated.bg_rgba, attention_base.bg_rgba);
             }
-            if modulated.border_color == Some(colors.status_attention) {
+            if modulated.border_rgba == Some(super::opaque_rgba(colors.status_attention)) {
                 saw_attention_bright = true;
             }
         }
@@ -5767,14 +5805,14 @@ mod tests {
                 t,
                 colors,
             );
-            if modulated_a.border_color == Some(dim_error) {
+            if modulated_a.border_rgba == Some(super::opaque_rgba(dim_error)) {
                 saw_error_rest = true;
-                assert_eq!(modulated_a.bg_color, error_base.bg_color);
+                assert_eq!(modulated_a.bg_rgba, error_base.bg_rgba);
             }
-            if modulated_a.border_color == Some(colors.status_error) {
+            if modulated_a.border_rgba == Some(super::opaque_rgba(colors.status_error)) {
                 saw_error_bright = true;
             }
-            if modulated_a.border_color != modulated_b.border_color {
+            if modulated_a.border_rgba != modulated_b.border_rgba {
                 saw_phase_difference = true;
             }
         }
@@ -5945,8 +5983,11 @@ mod tests {
             SessionStatus::Running,
             colors,
         );
-        assert_eq!(helper_idle.border_color, Some(colors.helper_accent));
-        assert_ne!(helper_idle.bg_color, base_idle.bg_color);
+        assert_eq!(
+            helper_idle.border_rgba,
+            Some(super::opaque_rgba(colors.helper_accent))
+        );
+        assert_ne!(helper_idle.bg_rgba, base_idle.bg_rgba);
 
         let non_helper = super::apply_helper_session_palette(
             base_idle,
@@ -5969,8 +6010,8 @@ mod tests {
             colors,
         );
         assert_eq!(
-            helper_error.border_color,
-            Some(colors.status_error),
+            helper_error.border_rgba,
+            Some(super::opaque_rgba(colors.status_error)),
             "error status border must stay highest priority on helper sessions"
         );
 
@@ -6040,11 +6081,25 @@ mod tests {
             "new-session-button (+) must sit to the left of Manage in the 40px sub-bar"
         );
         let plus_block = &sidebar_prod[plus_idx..history_idx];
+        let count_block = &sidebar_prod[sessions_header_idx..plus_idx];
         let manage_block = &sidebar_prod[history_idx..(history_idx + 900).min(sidebar_prod.len())];
         assert!(
             manage_block.contains(".h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))")
+                && plus_block.contains(".w(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))")
                 && plus_block.contains(".h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))"),
-            "Manage and + header buttons must share SESSIONS_HEADER_BUTTON_HEIGHT_PX"
+            "Manage and + header buttons must share SESSIONS_HEADER_BUTTON_HEIGHT_PX and + must be 24x24px"
+        );
+        assert!(
+            plus_block.contains(".bg(rgba(theme::accent_soft_rgba(colors)))")
+                && plus_block.contains(".border_color(rgba(theme::accent_card_border_rgba(colors)))")
+                && plus_block.contains(".text_color(rgb(colors.accent_primary))"),
+            "+ button must use recessed --accent-soft fill, --accent-border 1px border, and brass + glyph"
+        );
+        assert!(
+            count_block.contains("format!(\"{visible_session_count}\")")
+                && count_block.contains(".font_family(\"Menlo\")")
+                && !count_block.contains("format!(\"({visible_session_count})\")"),
+            "Sessions sub-bar count must render in muted monospace without parentheses"
         );
         assert!(sidebar_prod[history_idx..].contains("\"Manage\""));
         assert!(sidebar_prod[history_idx..].contains("\"Manage Workspaces & History (⌘⇧S)\""));
