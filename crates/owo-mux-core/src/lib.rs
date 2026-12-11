@@ -43,6 +43,7 @@ mod session_persistence;
 mod settings;
 mod simd;
 mod state_detector;
+mod suites;
 mod system_metrics;
 mod telemetry;
 mod terminal;
@@ -116,6 +117,13 @@ pub use assets::{
     validate_custom_ambient_id, validate_custom_palette_id,
 };
 pub use blake3::blake3_hex;
+pub use suites::{
+    MAX_SUITE_LABEL_LEN, MAX_SUITE_SESSIONS, MAX_SUITE_WORKSPACE_LEN, OWO_QUICK_OPEN_TOOLS,
+    OpenSuiteOutcome, OwoQuickOpenTool, OwoSuitesConfig, SuiteDefinition, SuiteSessionSlug,
+    builtin_suites, is_valid_suite_slug, load_suites_config_from_config_dir,
+    load_suites_config_from_path, parse_suites_config_toml, validate_suite_name,
+    validate_suite_workspace,
+};
 #[cfg(any(test, feature = "sim"))]
 pub use bridges::SimSpeakBridge;
 pub use bridges::{
@@ -190,7 +198,8 @@ pub use control::{
     handle_control_socket_line_with_health_and_origin,
     handle_control_socket_line_with_health_origin_and_session, is_built_in_surface_active,
     jsonrpc_error_line, mux_settings_session_ids, mux_settings_ui_state,
-    open_artifact_in_browser_response, open_ui_surface_response, parse_ambient_or_custom_arg,
+    open_artifact_in_browser_response, open_suite_response, open_ui_surface_response,
+    parse_ambient_or_custom_arg,
     parse_ambient_preset_arg, parse_attention_color_spec, parse_control_pty_stream_attach_request,
     parse_control_watch_stage_request, parse_default_sidebar_mode_arg, parse_mcp_config,
     parse_one_based_index_str, parse_panel_slot, parse_pty_stream_frame,

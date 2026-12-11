@@ -408,7 +408,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 128);
+    assert_eq!(opt_in_names.len(), 129);
     for orchestrate_tool in [
         "owo_mux_create_session",
         "owo_mux_dispatch_ticket",
@@ -422,6 +422,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "owo_mux_read_terminal",
         "owo_mux_capture_screenshot",
         "owo_mux_launch_preset",
+        "owo_mux_open_suite",
         "owo_mux_add_remote_host",
         "owo_mux_remove_remote_host",
         "owo_mux_manage_addon",
@@ -9940,8 +9941,8 @@ fn mcp_action_parity_tool_catalog_and_ability_manifest_match_exact_counts()
         .ok_or("missing manifest commands")?;
 
     assert_eq!(default_tools.len(), 94);
-    assert_eq!(full_tools.len(), 128);
-    assert_eq!(manifest_cmds.len(), 132);
+    assert_eq!(full_tools.len(), 129);
+    assert_eq!(manifest_cmds.len(), 133);
 
     assert_eq!(tool_tier_by_name("set_keep_alive_popover"), None);
     assert!(!full_tools.iter().any(|t| {

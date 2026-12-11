@@ -512,6 +512,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "capture_screenshot"
         | "launch_configured_app"
         | "launch_preset"
+        | "open_suite"
         | "add_remote_host"
         | "remove_remote_host"
         | "manage_addon"
@@ -2264,6 +2265,15 @@ pub enum ControlCommand {
         /// Allowlisted surface plus optional validated deep-link route.
         target: OwOUiWebViewTarget,
     },
+    /// Opens or focuses a multi-tool workspace suite inside a named sidebar folder (`#698`).
+    OpenSuite {
+        /// Canonical suite slug (`game`, `hardware`, `print`, or user `[suites.<slug>]`).
+        suite: String,
+        /// Optional working directory bound to the suite's Driver Terminal and Browser sessions.
+        workspace: Option<String>,
+        /// Optional sidebar folder name override (defaults to the suite's configured `folder_name`).
+        folder_name: Option<String>,
+    },
     /// Closes hosted `owo-ui://` WebView surface(s), or closes all UI surfaces/artifact tabs and hides GPUI windows without quitting.
     CloseUiSurface {
         /// Optional validated `surfaceId` slug to close (`None` when `all == true`).
@@ -2978,6 +2988,7 @@ impl ControlCommand {
             | Self::CaptureScreenshot { .. }
             | Self::LaunchConfiguredApp { .. }
             | Self::LaunchPreset { .. }
+            | Self::OpenSuite { .. }
             | Self::AddRemoteHost { .. }
             | Self::RemoveRemoteHost { .. }
             | Self::ManageAddon { .. }
@@ -3016,6 +3027,7 @@ impl ControlCommand {
             Self::OpenArtifact { .. } => "open_artifact",
             Self::CloseArtifact => "close_artifact",
             Self::OpenUiSurface { .. } => "open_ui_surface",
+            Self::OpenSuite { .. } => "open_suite",
             Self::CloseUiSurface { .. } => "close_ui_surface",
             Self::CloseCenterView => "close_center_view",
             Self::RegisterWasmPanel { .. } => "register_wasm_panel",
@@ -4016,6 +4028,46 @@ impl ControlCommand {
                     }
                 })?;
                 Ok(Self::OpenUiSurface { target })
+            }
+            "open_suite" => {
+                reject_unknown_keys(name, args, &["suite", "workspace", "folder_name"])?;
+                let raw_suite = require_non_empty_string(name, args, "suite")?;
+                let suite = raw_suite.trim().to_ascii_lowercase();
+                if !crate::suites::is_valid_suite_slug(&suite) {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: format!(
+                            "invalid suite slug `{raw_suite}` (expected lowercase [a-z0-9][a-z0-9_-]{{0,31}})"
+                        ),
+                    });
+                }
+                let workspace = match optional_non_empty_string(name, args, "workspace")? {
+                    Some(raw_ws) => Some(
+                        crate::suites::validate_suite_workspace(&raw_ws).map_err(|message| {
+                            ControlError::InvalidParams {
+                                tool: name.into(),
+                                message,
+                            }
+                        })?,
+                    ),
+                    None => None,
+                };
+                let folder_name = match optional_non_empty_string(name, args, "folder_name")? {
+                    Some(raw_folder) => Some(
+                        crate::suites::validate_suite_name(&raw_folder, "folder_name").map_err(
+                            |message| ControlError::InvalidParams {
+                                tool: name.into(),
+                                message,
+                            },
+                        )?,
+                    ),
+                    None => None,
+                };
+                Ok(Self::OpenSuite {
+                    suite,
+                    workspace,
+                    folder_name,
+                })
             }
             "close_ui_surface" => {
                 reject_unknown_keys(name, args, &["surface", "all"])?;
@@ -5826,6 +5878,19 @@ impl ControlCommand {
                 map.insert("surface".into(), target.surface.to_json());
                 if let Some(path) = &target.path {
                     map.insert("path".into(), JsonValue::String(path.clone()));
+                }
+            }
+            Self::OpenSuite {
+                suite,
+                workspace,
+                folder_name,
+            } => {
+                map.insert("suite".into(), JsonValue::String(suite.clone()));
+                if let Some(workspace) = workspace {
+                    map.insert("workspace".into(), JsonValue::String(workspace.clone()));
+                }
+                if let Some(folder_name) = folder_name {
+                    map.insert("folder_name".into(), JsonValue::String(folder_name.clone()));
                 }
             }
             Self::CloseUiSurface { surface, all } => {
@@ -12479,6 +12544,30 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             ),
         ),
         tool_descriptor(
+            "open_suite",
+            "Open or focus a built-in (game, hardware, print) or owo.toml [suites.<slug>] multi-tool workspace folder with linked Terminal (Driver) and Unified Browser sessions.",
+            json_object_schema(
+                &[
+                    (
+                        "suite",
+                        SchemaType::Scalar("string"),
+                        "Canonical suite slug (game, hardware, print, or user-defined [suites.<slug>])",
+                    ),
+                    (
+                        "workspace",
+                        SchemaType::Scalar("string"),
+                        "Optional working directory bound to the suite's Terminal (Driver) and Browser sessions",
+                    ),
+                    (
+                        "folder_name",
+                        SchemaType::Scalar("string"),
+                        "Optional sidebar folder name override grouping the suite's sessions",
+                    ),
+                ],
+                &["suite"],
+            ),
+        ),
+        tool_descriptor(
             "close_ui_surface",
             "Close hosted owo-ui:// WebView surface(s), or close all UI surfaces/artifact tabs and hide GPUI windows without quitting.",
             json_object_schema(
@@ -14371,6 +14460,65 @@ pub fn open_artifact_in_browser_response(
     JsonValue::Object(out)
 }
 
+/// Builds the shared `open_suite` result payload matching `owo-spec/products/owo-mux.md`.
+pub fn open_suite_response(outcome: &crate::suites::OpenSuiteOutcome) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("opened".into(), JsonValue::Bool(true));
+    out.insert("suite".into(), JsonValue::String(outcome.suite.clone()));
+    out.insert(
+        "folder_id".into(),
+        JsonValue::String(outcome.folder_id.clone()),
+    );
+    out.insert(
+        "folder".into(),
+        JsonValue::String(outcome.folder_name.clone()),
+    );
+    out.insert(
+        "workspace".into(),
+        match &outcome.workspace {
+            Some(ws) => JsonValue::String(ws.clone()),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "driver_session_id".into(),
+        match outcome.driver_session_id {
+            Some(id) => session_id_to_json(id),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "focused_session_id".into(),
+        match outcome.focused_session_id {
+            Some(id) => session_id_to_json(id),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "session_ids".into(),
+        JsonValue::Array(
+            outcome
+                .session_ids
+                .iter()
+                .copied()
+                .map(session_id_to_json)
+                .collect(),
+        ),
+    );
+    out.insert(
+        "created_session_ids".into(),
+        JsonValue::Array(
+            outcome
+                .created_session_ids
+                .iter()
+                .copied()
+                .map(session_id_to_json)
+                .collect(),
+        ),
+    );
+    JsonValue::Object(out)
+}
+
 /// Builds the shared `open_ui_surface` result: the webview Session, whether it was created, and the Center Stage view.
 pub fn open_ui_surface_response(
     session_id: SessionId,
@@ -14633,6 +14781,8 @@ pub struct SimControlServer {
     configured_apps: Vec<ConfiguredMuxApp>,
     /// Simulated `~/.config/owo/workspaces/<slug>.toml` presets exposed to `list_presets`, `launch_preset`, and `save_preset`.
     workspace_presets: BTreeMap<String, WorkspacePreset>,
+    /// Built-in and user-configured `[suites.<slug>]` definitions backing `open_suite`.
+    suites_config: crate::suites::OwoSuitesConfig,
     /// Latest simulated top-level cockpit error banner, if any.
     last_error: Option<String>,
     /// Simulated bottom-right toast queue backing `send_toast` and `dismiss_toasts`.
@@ -14733,6 +14883,7 @@ impl SimControlServer {
             agent_registry: AgentRegistry::builtin(),
             configured_apps: Vec::new(),
             workspace_presets: BTreeMap::new(),
+            suites_config: crate::suites::OwoSuitesConfig::default(),
             last_error: None,
             toasts: ToastCenter::new(),
             bell: SimBellPlayer::new(),
@@ -15890,6 +16041,23 @@ impl ControlServer for SimControlServer {
                     &target,
                     &self.effective_center_view(),
                 ))
+            }
+            ControlCommand::OpenSuite {
+                suite,
+                workspace,
+                folder_name,
+            } => {
+                let Some(definition) = self.suites_config.resolve(&suite).cloned() else {
+                    return Err(ControlError::InvalidParams {
+                        tool: "open_suite".into(),
+                        message: format!("unknown suite `{suite}`"),
+                    });
+                };
+                let outcome = self
+                    .runtime
+                    .open_suite(&definition, workspace, folder_name)?;
+                self.center_view = CenterStageView::Terminal;
+                Ok(open_suite_response(&outcome))
             }
             ControlCommand::CloseUiSurface { surface, all } => {
                 let target_ids: Vec<SessionId> = self

@@ -1478,15 +1478,23 @@ unknown_key = "ignored"
     )?;
     assert_eq!(parsed.default_coding_agent.as_deref(), Some("claude"));
     assert_eq!(parsed.default_model.as_deref(), Some("claude-sonnet-4-6"));
+    assert!(parsed.lazy_start_coupled_driver);
+
+    let eager = owo_mux_core::parse_shared_defaults_config_toml(
+        "[defaults]\nlazy_start_coupled_driver = false\n",
+    )?;
+    assert!(!eager.lazy_start_coupled_driver);
 
     let dotted = owo_mux_core::parse_shared_defaults_config_toml(
         r#"
 defaults.default_coding_agent = "agy"
 defaults.default_model = "gemini-4-neon-low"
+defaults.lazy_start_coupled_driver = false
 "#,
     )?;
     assert_eq!(dotted.default_coding_agent.as_deref(), Some("agy"));
     assert_eq!(dotted.default_model.as_deref(), Some("gemini-4-neon-low"));
+    assert!(!dotted.lazy_start_coupled_driver);
 
     for bad in [
         "[defaults]\ndefault_coding_agent = \"\"\n",
@@ -1494,6 +1502,7 @@ defaults.default_model = "gemini-4-neon-low"
         "[defaults]\ndefault_model = \"\"\n",
         "[defaults]\ndefault_model = \"--model\"\n",
         "[defaults]\ndefault_model = \"bad model\"\n",
+        "[defaults]\nlazy_start_coupled_driver = \"yes\"\n",
     ] {
         assert!(
             owo_mux_core::parse_shared_defaults_config_toml(bad).is_err(),

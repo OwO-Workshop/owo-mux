@@ -1486,16 +1486,41 @@ impl CockpitController {
             .map(|session| session.id)
     }
 
+    /// Returns the first live (non-exited, non-helper) Terminal PTY in the same sidebar folder
+    /// as `browser_session_id`, allowing suite Browser sessions to bind to their folder's Driver Terminal (`#698`).
+    pub fn folder_driver_terminal_session_id(
+        &self,
+        browser_session_id: SessionId,
+    ) -> Option<SessionId> {
+        let folder_id = self
+            .session(browser_session_id)?
+            .folder_id
+            .as_deref()?;
+        self.sessions
+            .iter()
+            .find(|session| {
+                session.id != browser_session_id
+                    && !session.is_helper
+                    && !session.pty_exited
+                    && !session.is_browser_session()
+                    && session.folder_id.as_deref() == Some(folder_id)
+            })
+            .map(|session| session.id)
+    }
+
     /// Returns the active right-panel Agent / Helper Session identifier: when the active Center Stage
     /// session is a Browser / Product session (or has a bound coupled driver), returns its dedicated
-    /// 1:1 coupled driver PTY; otherwise returns the global OwO Helper Session.
+    /// 1:1 coupled driver PTY or else the sibling Driver Terminal in the same sidebar folder;
+    /// otherwise returns the global OwO Helper Session.
     pub fn helper_session_id(&self) -> Option<SessionId> {
         if let Some(active_id) = self.active_session_id
             && let Some(active) = self.session(active_id)
             && (active.is_browser_session()
                 || self.coupled_driver_by_session.contains_key(&active_id))
         {
-            return self.coupled_driver_session_id(active_id);
+            return self
+                .coupled_driver_session_id(active_id)
+                .or_else(|| self.folder_driver_terminal_session_id(active_id));
         }
         self.global_helper_session_id()
     }
