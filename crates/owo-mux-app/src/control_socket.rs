@@ -37,7 +37,7 @@ use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
 use crate::macos_window::StageRectHub;
 use crate::owod_client::{
     ConfigChangedCallback, EchoSuppressor, EcosystemStateCallback, OwodClientConfig,
-    OwodClientHandle, should_auto_connect_owod, verify_and_consume_pty_stream_approval,
+    OwodClientHandle, SpeakEventCallback, should_auto_connect_owod, verify_and_consume_pty_stream_approval,
 };
 
 /// Strict POSIX file permissions for `control.sock` (`rw-------`, user-only).
@@ -514,6 +514,7 @@ impl UnixControlListener {
             echo_suppressor,
             on_config_changed,
             on_ecosystem_state,
+            None,
             dispatcher,
         )
     }
@@ -532,6 +533,7 @@ impl UnixControlListener {
         echo_suppressor: Arc<Mutex<EchoSuppressor>>,
         on_config_changed: Option<ConfigChangedCallback>,
         on_ecosystem_state: Option<EcosystemStateCallback>,
+        on_speak_event: Option<SpeakEventCallback>,
         dispatcher: F,
     ) -> Result<Self, ControlError>
     where
@@ -602,6 +604,7 @@ impl UnixControlListener {
             owod_config.echo_suppressor = echo_suppressor;
             owod_config.on_config_changed = on_config_changed;
             owod_config.on_ecosystem_state = on_ecosystem_state;
+            owod_config.on_speak_event = on_speak_event;
             match OwodClientHandle::spawn(owod_config) {
                 Ok(handle) => Some(handle),
                 Err(err) => {

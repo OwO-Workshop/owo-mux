@@ -5865,6 +5865,55 @@ fn build_launch_owo_speak_command_uses_zero_shell_background_open() {
 }
 
 #[test]
+fn speak_event_batch_and_live_dictation_deadline_drive_pill_waveform_and_commit_refresh() {
+    let mut panel = TranscriptsPanelState::default();
+    let start = SpeakEventUpdate {
+        kind: SpeakEventKind::StateChanged,
+        dictating: Some(true),
+        meeting_active: None,
+        record_id: None,
+        needs_refresh: true,
+    };
+    assert_eq!(apply_speak_event_batch(&mut panel, &[start], 1_000), (true, false));
+    assert!(panel.is_live_dictating());
+    assert_eq!(panel.listening_elapsed_ms(1_350), 350);
+    assert_eq!(
+        speak_live_dictation_deadline_ms(panel.is_live_dictating(), true, 1_350),
+        Some(1_350 + SPEAK_DICTATION_ANIM_FRAME_MS)
+    );
+    assert_eq!(
+        speak_live_dictation_deadline_ms(panel.is_live_dictating(), false, 1_350),
+        None
+    );
+
+    let committed = SpeakEventUpdate {
+        kind: SpeakEventKind::DictationCommitted,
+        dictating: None,
+        meeting_active: None,
+        record_id: Some("rec-99".into()),
+        needs_refresh: true,
+    };
+    assert_eq!(
+        apply_speak_event_batch(&mut panel, &[committed], 2_000),
+        (true, true)
+    );
+    assert!(!panel.is_live_dictating());
+    assert_eq!(
+        speak_live_dictation_deadline_ms(panel.is_live_dictating(), true, 2_000),
+        None
+    );
+
+    let lagged = SpeakEventUpdate {
+        kind: SpeakEventKind::Lagged,
+        dictating: None,
+        meeting_active: None,
+        record_id: None,
+        needs_refresh: true,
+    };
+    assert_eq!(apply_speak_event_batch(&mut panel, &[lagged], 2_500), (false, true));
+}
+
+#[test]
 fn terminal_error_banner_spec_formats_host_message_fallback_and_configure_flag()
 -> Result<(), CoreError> {
     let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));

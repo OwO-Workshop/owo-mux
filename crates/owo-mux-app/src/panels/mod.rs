@@ -446,7 +446,7 @@ pub(crate) fn render_right_drawer(
     let artifacts_loading = props.artifact_list.loading_status.is_some();
     let transcripts_loading = props.transcripts.loading;
     let dictation_connected = props.transcripts.status.is_some();
-    let dictation_listening = props.transcripts.listening;
+    let dictation_listening = props.transcripts.is_live_dictating();
     let dictation_listening_elapsed_ms = props.transcripts.listening_elapsed_ms(props.now_ms);
     let dictation_has_error = props.transcripts.security_error.is_some();
     let dictation_installed = props.addons.is_installed(OwOAddonId::Speak);

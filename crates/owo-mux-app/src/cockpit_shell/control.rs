@@ -90,6 +90,7 @@ impl CockpitShell {
         }
         let mut ui_changed = self.drain_config_reload_events(cx);
         ui_changed |= self.drain_ecosystem_state_events(cx);
+        ui_changed |= self.drain_speak_events(self.elapsed_ms(), cx);
         for request in pending {
             if self.control_rx.is_none() {
                 break;

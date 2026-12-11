@@ -2,9 +2,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
 use owo_mux_core::{
-    CmdODoubleTapDetector, OwOAddonId, SpeakSnippet, SpeakSpeaker, SpeakStatus,
-    SpeakTranscriptDetail, SpeakTranscriptMode, SpeakTranscriptSummary, ThemeColors,
-    format_speak_duration, format_speak_timestamp_ms,
+    CmdODoubleTapDetector, OwOAddonId, SpeakEventKind, SpeakEventUpdate, SpeakSnippet,
+    SpeakSpeaker, SpeakStatus, SpeakTranscriptDetail, SpeakTranscriptMode,
+    SpeakTranscriptSummary, ThemeColors, format_speak_duration, format_speak_timestamp_ms,
 };
 
 use crate::cockpit_shell::CockpitShell;
@@ -92,10 +92,14 @@ pub(crate) struct TranscriptsPanelState {
     pub(crate) generation: u64,
     /// Pure-Rust `⌘O` double-tap chord detector (hosted here to keep `cockpit_shell/mod.rs` untouched).
     pub(crate) cmd_o_detector: CmdODoubleTapDetector,
-    /// True while live voice dictation is armed/listening via `⌘O ×2` or the Start button.
+    /// True while live voice dictation is armed/listening via `⌘O ×2`.
     pub(crate) listening: bool,
-    /// Monotonic `elapsed_ms` when the active listening session started.
+    /// Monotonic `elapsed_ms` when the active `⌘O ×2` listening session started.
     pub(crate) listening_started_ms: Option<u64>,
+    /// True while OwO Speak's floating-pill dictation is actively recording (`speak.state.changed`).
+    pub(crate) pill_dictating: bool,
+    /// Monotonic `elapsed_ms` when the active floating-pill dictation session started.
+    pub(crate) pill_dictating_started_ms: Option<u64>,
     /// Optional live partial dictation text captured while listening.
     pub(crate) live_preview: Option<String>,
 }
@@ -117,6 +121,8 @@ impl TranscriptsPanelState {
         self.security_error = None;
         self.listening = false;
         self.listening_started_ms = None;
+        self.pill_dictating = false;
+        self.pill_dictating_started_ms = None;
         self.live_preview = None;
         self.generation = self.generation.wrapping_add(1);
     }
@@ -154,10 +160,57 @@ impl TranscriptsPanelState {
         self.live_preview.take()
     }
 
-    /// Computes elapsed listening milliseconds relative to monotonic `now_ms`.
+    /// Returns `true` when either `⌘O ×2` listening or OwO Speak floating-pill dictation is active.
+    pub(crate) const fn is_live_dictating(&self) -> bool {
+        self.listening || self.pill_dictating
+    }
+
+    /// Sets floating-pill dictation active state, preserving the initial start timestamp across repeated `true` updates.
+    pub(crate) fn set_pill_dictating(&mut self, active: bool, now_ms: u64) {
+        if active {
+            if !self.pill_dictating {
+                self.pill_dictating = true;
+                self.pill_dictating_started_ms = Some(now_ms);
+            }
+        } else {
+            self.pill_dictating = false;
+            self.pill_dictating_started_ms = None;
+        }
+    }
+
+    /// Applies one metadata-only `speak.*` event update from `owod`, returning `true` when live pill dictation state changed.
+    pub(crate) fn apply_speak_event(&mut self, update: &SpeakEventUpdate, now_ms: u64) -> bool {
+        let prev = self.pill_dictating;
+        match update.kind {
+            SpeakEventKind::StateChanged => {
+                if let Some(dictating) = update.dictating {
+                    self.set_pill_dictating(dictating, now_ms);
+                }
+            }
+            SpeakEventKind::DictationCommitted => {
+                self.set_pill_dictating(false, now_ms);
+            }
+            SpeakEventKind::MeetingState
+            | SpeakEventKind::MeetingDetected
+            | SpeakEventKind::Lagged => {
+                if let Some(dictating) = update.dictating {
+                    self.set_pill_dictating(dictating, now_ms);
+                }
+            }
+        }
+        self.pill_dictating != prev
+    }
+
+    /// Computes elapsed active dictation milliseconds relative to monotonic `now_ms`.
     pub(crate) fn listening_elapsed_ms(&self, now_ms: u64) -> u64 {
-        self.listening_started_ms
-            .map_or(0, |started| now_ms.saturating_sub(started))
+        let started = if self.listening {
+            self.listening_started_ms
+        } else if self.pill_dictating {
+            self.pill_dictating_started_ms
+        } else {
+            None
+        };
+        started.map_or(0, |started| now_ms.saturating_sub(started))
     }
 }
 
@@ -340,7 +393,7 @@ pub(crate) fn render_transcripts_tab_content(
                     ),
             )
             .into_any_element()
-    } else if state.status.is_none() && !state.loading && !state.listening {
+    } else if state.status.is_none() && !state.loading && !state.is_live_dictating() {
         let message = state
             .unavailable_message
             .clone()
@@ -600,14 +653,14 @@ fn render_speak_filter_strip(
     strip
 }
 
-/// Renders the live `⌘O ×2` Dictation card (listening waveform + `Done ⏎` when active, or calm ready card when idle).
+/// Renders the live Dictation card (animated waveform when `⌘O ×2` or OwO Speak pill dictation is active, or calm ready status when idle).
 fn render_live_dictation_card(
     state: &TranscriptsPanelState,
     now_ms: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    if !state.listening {
+    if !state.is_live_dictating() {
         let status_summary = if let Some(status) = &state.status {
             let mode = if status.encrypted {
                 "Encrypted"
@@ -631,58 +684,23 @@ fn render_live_dictation_card(
             .border_color(rgb(colors.border_subtle))
             .flex()
             .items_center()
-            .justify_between()
-            .gap_2()
+            .gap_1p5()
+            .min_w_0()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .flex_shrink_0()
-                            .bg(rgb(colors.status_running)),
-                    )
-                    .child(
-                        div()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(META_LABEL_FONT_PX))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(colors.text_secondary))
-                            .child(status_summary),
-                    ),
+                    .size(px(6.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(rgb(colors.status_running)),
             )
             .child(
                 div()
-                    .id("speak-dictation-start-btn")
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(colors.bg_surface_active))
-                    .border_1()
-                    .border_color(rgb(colors.status_running))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_size(px(META_LABEL_FONT_PX))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(colors.text_primary))
-                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                    .tooltip(simple_tooltip_builder(
-                        "Arm voice dictation (same as ⌘O ×2)",
-                        colors,
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _, window, cx| {
-                            cx.stop_propagation();
-                            shell.trigger_cmd_o_dictation(window, cx);
-                        }),
-                    )
-                    .child("Dictate"),
+                    .text_color(rgb(colors.text_secondary))
+                    .child(status_summary),
             )
             .into_any_element();
     }
@@ -710,15 +728,78 @@ fn render_live_dictation_card(
         );
     }
 
+    let is_cmd_o_armed = state.listening;
+    let header_label = if is_cmd_o_armed {
+        "● LISTENING · ⌘O (double-tap)"
+    } else {
+        "● DICTATING · OwO Speak"
+    };
     let preview_copy = state
         .live_preview
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map_or_else(
-            || "Speak now — inserts directly into the active terminal…".to_string(),
+            || {
+                if is_cmd_o_armed {
+                    "Speak now — inserts directly into the active terminal…".to_string()
+                } else {
+                    "OwO Speak pill active — transcript appears below when committed…".to_string()
+                }
+            },
             |text| format!("“{text}”"),
         );
+
+    let footer = if is_cmd_o_armed {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(META_LABEL_FONT_PX))
+                    .text_color(rgb(colors.text_muted))
+                    .child("⌘O again to stop & insert"),
+            )
+            .child(
+                div()
+                    .id("speak-dictation-done-btn")
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(colors.bg_surface_active))
+                    .border_1()
+                    .border_color(rgb(colors.status_running))
+                    .text_size(px(META_LABEL_FONT_PX))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.status_running))
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .tooltip(simple_tooltip_builder(
+                        "Stop listening and insert into focused terminal",
+                        colors,
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.stop_cmd_o_dictation_and_insert(window, cx);
+                        }),
+                    )
+                    .child("Done ⏎"),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .text_size(px(META_LABEL_FONT_PX))
+            .text_color(rgb(colors.text_muted))
+            .child("Finish in OwO Speak pill to commit")
+            .into_any_element()
+    };
 
     div()
         .id("speak-live-dictation-card")
@@ -745,7 +826,7 @@ fn render_live_dictation_card(
                         .text_size(px(META_LABEL_FONT_PX))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.status_running))
-                        .child("● LISTENING · ⌘O (double-tap)"),
+                        .child(header_label),
                 )
                 .child(
                     div()
@@ -763,48 +844,7 @@ fn render_live_dictation_card(
                 .text_color(rgb(colors.text_primary))
                 .child(preview_copy),
         )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(META_LABEL_FONT_PX))
-                        .text_color(rgb(colors.text_muted))
-                        .child("⌘O again to stop & insert"),
-                )
-                .child(
-                    div()
-                        .id("speak-dictation-done-btn")
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(rgb(colors.bg_surface_active))
-                        .border_1()
-                        .border_color(rgb(colors.status_running))
-                        .text_size(px(META_LABEL_FONT_PX))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.status_running))
-                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                        .tooltip(simple_tooltip_builder(
-                            "Stop listening and insert into focused terminal",
-                            colors,
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
-                                cx.stop_propagation();
-                                shell.stop_cmd_o_dictation_and_insert(window, cx);
-                            }),
-                        )
-                        .child("Done ⏎"),
-                ),
-        )
+        .child(footer)
         .into_any_element()
 }
 
@@ -1391,7 +1431,9 @@ fn render_transcript_detail_view(
 
 #[cfg(test)]
 mod tests {
-    use owo_mux_core::{SpeakTranscriptMode, SpeakTranscriptSummary};
+    use owo_mux_core::{
+        SpeakEventKind, SpeakEventUpdate, SpeakTranscriptMode, SpeakTranscriptSummary,
+    };
 
     use super::{
         SpeakFilterTab, TranscriptsPanelState, format_listening_elapsed, format_relative_timestamp,
@@ -1548,5 +1590,73 @@ mod tests {
             !sub_bar_block.contains("size(px(6.0))") && !prod.contains("status_dot_color"),
             "Col 3 Dictation sub-bar must not render the retired 6px status dot"
         );
+    }
+
+    #[test]
+    fn idle_dictation_card_omits_dictate_button_and_pill_events_drive_live_state() {
+        let source = include_str!("transcripts.rs");
+        let prod = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        assert!(
+            !prod.contains("speak-dictation-start-btn"),
+            "Dictation idle card must not render speak-dictation-start-btn"
+        );
+        assert!(
+            !prod.contains(".child(\"Dictate\")"),
+            "Dictation idle card must not render a Dictate button"
+        );
+
+        let mut state = TranscriptsPanelState::default();
+        assert!(!state.is_live_dictating());
+        assert_eq!(state.listening_elapsed_ms(1_000), 0);
+
+        let start = SpeakEventUpdate {
+            kind: SpeakEventKind::StateChanged,
+            dictating: Some(true),
+            meeting_active: None,
+            record_id: None,
+            needs_refresh: true,
+        };
+        assert!(state.apply_speak_event(&start, 2_000));
+        assert!(state.pill_dictating);
+        assert!(!state.listening);
+        assert!(state.is_live_dictating());
+        assert_eq!(state.listening_elapsed_ms(5_400), 3_400);
+
+        assert!(!state.apply_speak_event(&start, 4_000));
+        assert_eq!(state.listening_elapsed_ms(5_400), 3_400);
+
+        let stop = SpeakEventUpdate {
+            kind: SpeakEventKind::StateChanged,
+            dictating: Some(false),
+            meeting_active: None,
+            record_id: None,
+            needs_refresh: true,
+        };
+        assert!(state.apply_speak_event(&stop, 6_000));
+        assert!(!state.pill_dictating);
+        assert!(!state.is_live_dictating());
+        assert_eq!(state.listening_elapsed_ms(6_500), 0);
+
+        assert!(state.apply_speak_event(&start, 7_000));
+        assert!(state.is_live_dictating());
+        let committed = SpeakEventUpdate {
+            kind: SpeakEventKind::DictationCommitted,
+            dictating: None,
+            meeting_active: None,
+            record_id: Some("rec-42".into()),
+            needs_refresh: true,
+        };
+        assert!(state.apply_speak_event(&committed, 9_000));
+        assert!(!state.pill_dictating);
+        assert!(!state.is_live_dictating());
+        assert_eq!(state.listening_elapsed_ms(9_500), 0);
+
+        assert!(state.apply_speak_event(&start, 10_000));
+        state.clear();
+        assert!(!state.pill_dictating);
+        assert_eq!(state.pill_dictating_started_ms, None);
     }
 }

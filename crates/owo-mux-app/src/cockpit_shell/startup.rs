@@ -688,6 +688,7 @@ pub(super) fn start_control_socket_listener(
     echo_suppressor: Arc<Mutex<EchoSuppressor>>,
     on_config_changed: Option<ConfigChangedCallback>,
     on_ecosystem_state: Option<EcosystemStateCallback>,
+    on_speak_event: Option<SpeakEventCallback>,
 ) -> (
     Option<mpsc::Receiver<PendingControlRequest>>,
     Option<UnixControlListener>,
@@ -806,6 +807,7 @@ pub(super) fn start_control_socket_listener(
         echo_suppressor,
         on_config_changed,
         on_ecosystem_state,
+        on_speak_event,
         move |command| {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let timed_out = Arc::new(AtomicBool::new(false));
@@ -1506,6 +1508,12 @@ impl CockpitShell {
             let _ = ecosystem_state_tx.send(cache.project_badges(Some("mux")));
             owod_ecosystem_wakeup.signal();
         });
+        let (speak_event_tx, speak_event_rx) = mpsc::channel::<SpeakEventUpdate>();
+        let owod_speak_wakeup = control_wakeup_signal.clone();
+        let on_speak_event: SpeakEventCallback = Arc::new(move |update| {
+            let _ = speak_event_tx.send(update.clone());
+            owod_speak_wakeup.signal();
+        });
         let (control_rx, control_listener, control_error) = start_control_socket_listener(
             &options,
             Arc::clone(&shared_policy),
@@ -1517,6 +1525,7 @@ impl CockpitShell {
             Arc::clone(&echo_suppressor),
             Some(on_config_changed),
             Some(on_ecosystem_state),
+            Some(on_speak_event),
         );
         let config_watcher = default_owo_config_dir().and_then(|config_dir| {
             let kq_reload_tx = config_reload_tx.clone();
@@ -1771,6 +1780,7 @@ impl CockpitShell {
             echo_suppressor,
             config_reload_rx: Some(config_reload_rx),
             ecosystem_state_rx: Some(ecosystem_state_rx),
+            speak_event_rx: Some(speak_event_rx),
             ecosystem_badges: Vec::new(),
             last_owod_live_state: None,
             _config_watcher: config_watcher,

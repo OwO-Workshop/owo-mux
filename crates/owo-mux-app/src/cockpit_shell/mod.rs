@@ -103,7 +103,7 @@ use owo_mux_core::{
     serialize_settings_state_payload, serialize_terminal_themes_payload, serialize_tickets_payload,
     serialize_tickets_state_payload, session_id_to_json, should_auto_adopt_discovered_remote_pane,
     should_auto_refresh_stale_tickets, should_auto_refresh_visible_tickets,
-    should_probe_speak_bridge, speak_next_deadline_ms,
+    should_probe_speak_bridge, SpeakEventKind, SpeakEventUpdate, speak_next_deadline_ms,
     tickets_next_deadline_ms, validate_font_family,
 };
 
@@ -158,7 +158,9 @@ use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_enviro
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
 use crate::mouse_coalesce::MouseReport;
-use crate::owod_client::{ConfigChangedCallback, EchoSuppressor, EcosystemStateCallback};
+use crate::owod_client::{
+    ConfigChangedCallback, EchoSuppressor, EcosystemStateCallback, SpeakEventCallback,
+};
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::panels::ArtifactPreviewStatus;
 use crate::panels::{
@@ -828,6 +830,8 @@ pub struct CockpitShell {
     config_reload_rx: Option<mpsc::Receiver<ConfigReloadEvent>>,
     /// Receiving end of live open-world `owod` `state.watch` / `state.delta` ecosystem badge updates.
     ecosystem_state_rx: Option<mpsc::Receiver<Vec<EcosystemStatusBadge>>>,
+    /// Receiving end of live metadata-only `owod` `speak.*` dictation and transcript events.
+    speak_event_rx: Option<mpsc::Receiver<SpeakEventUpdate>>,
     /// Cached live sibling OwO product badges rendered generically in sidebar and status bar.
     ecosystem_badges: Vec<EcosystemStatusBadge>,
     /// Last `MuxLiveStateSnapshot` handed to `owod` `state.publish`, avoiding hot-path JSON/lock work on unchanged ticks.
@@ -1110,6 +1114,7 @@ impl CockpitShell {
         if self.sync_last_error_toast(now_ms) {
             inputs.toast_changed = true;
         }
+        self.drain_speak_events(now_ms, cx);
         self.sync_terminal_bridge(now_ms);
 
         route_panel_dirty_mask(inputs)
@@ -1180,7 +1185,7 @@ impl CockpitShell {
         let with_speak = if self.sim_mode {
             with_bridge
         } else {
-            match speak_next_deadline_ms(
+            let base_speak = match speak_next_deadline_ms(
                 self.is_speak_tab_active(),
                 self.should_probe_speak_bridge(),
                 self.speak_fetch_in_flight,
@@ -1191,7 +1196,13 @@ impl CockpitShell {
             ) {
                 Some(speak_deadline) => with_bridge.min(speak_deadline),
                 None => with_bridge,
-            }
+            };
+            speak_live_dictation_deadline_ms(
+                self.transcripts_panel.is_live_dictating(),
+                self.is_speak_tab_active(),
+                now_ms,
+            )
+            .map_or(base_speak, |anim| base_speak.min(anim))
         };
         let with_breathing = if self.window_is_active {
             let right_drawer_hidden = self.is_right_drawer_hidden();
