@@ -14,21 +14,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AbilityManifest, BackoffConfig, CommandInvokeParams, ConfigChangedParams, CtlServerSession,
-    CtlUnixListener, Envelope, ErrorCode, EventEmitParams, EventSubscribeParams,
-    EventSubscribeResult, HealthReportParams, HelloSnapshot, HubDrainingParams, HubDrainingReason,
-    HubHandoffMode, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, RegisterParams, RegisterResult,
-    ServerConfig, StateDeltaParams, StateEntry, StatePublishParams, StateWatchParams,
-    StateWatchResult, SummaryState, ThemePreset as CtlThemePreset, ThemeSetParams,
-    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, read_frame,
-    write_frame,
+    AbilityManifest, BackoffConfig, CommandInvokeParams, ComponentActionResult, ComponentInfo,
+    ComponentListParams, ComponentListResult, ComponentStartParams, ComponentState,
+    ConfigChangedParams, CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode,
+    ErrorObject, EventEmitParams, EventSubscribeParams, EventSubscribeResult, HealthReportParams,
+    HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode, MAX_EVENT_PAYLOAD_BYTES,
+    MAX_FRAME_BYTES, RegisterParams, RegisterResult, ServerConfig, StateDeltaParams, StateEntry,
+    StatePublishParams, StateWatchParams, StateWatchResult, SummaryState,
+    ThemePreset as CtlThemePreset, ThemeSetParams, UpdateDrainParams, UpdateDrainResult,
+    UpdatePrepareParams, UpdatePrepareResult, read_frame, write_frame,
 };
 use owo_mux_app::control_socket::UnixControlListener;
 use owo_mux_app::owod_client::{
     EchoSuppressor, MuxSessionAttentionEvent, OwodClientConfig, OwodClientHandle, OwodClientState,
     SPEAK_EVENT_SUBSCRIPTION_TOPIC, build_mux_session_attention_event,
     build_mux_state_publish_params, contains_secret_in_json, is_data_plane_forbidden_action,
-    mux_ability_manifest, should_auto_connect_owod,
+    is_launchd_socket_activation_peer, is_security_halt_error, mux_ability_manifest,
+    select_auto_start_components, should_auto_connect_owod,
 };
 use owo_mux_core::{
     ActivePtyPidSnapshot, ActiveWorkspaceMetadata, ApprovalDecision, ControlCommand, JsonValue,
@@ -254,6 +256,7 @@ fn make_test_config(
     };
     cfg.drain_reconnect_ms = (40, 80);
     cfg.parent_pid_lookup = Arc::new(|_pid| Some(1));
+    cfg.auto_start_installed_components = false;
     cfg
 }
 
@@ -2239,6 +2242,459 @@ fn lifecycle_quit_flushes_ack_before_teardown_delay_and_exit() -> TestResult {
     // After CONTROL_QUIT_FLUSH_DELAY elapses, teardown completes cleanly.
     thread::sleep(Duration::from_millis(80));
     assert!(teardown_executed.load(Ordering::SeqCst));
+
+    drop(stream);
+    drop(handle);
+    Ok(())
+}
+
+fn sample_component(
+    service_id: &str,
+    state: ComponentState,
+    cold_start_supported: bool,
+) -> ComponentInfo {
+    ComponentInfo {
+        service_id: service_id.into(),
+        display_name: format!("OwO {service_id}"),
+        state,
+        version: Some("0.1.0".into()),
+        pid: (state == ComponentState::Running).then_some(4242),
+        cold_start_supported,
+        manifest_path: None,
+    }
+}
+
+fn accept_hello_and_register_only(
+    listener: &CtlUnixListener,
+) -> TestResult<(UnixStream, RegisterParams)> {
+    let (stream, peer) = listener.accept_verified()?;
+    let mut session = CtlServerSession::new(stream, peer);
+    let server_cfg = ServerConfig::default();
+    let snapshot = HelloSnapshot {
+        theme_preset: CtlThemePreset::OwoBrass,
+        config_rev: 1,
+    };
+    let _hello = session.accept_hello(&server_cfg, "ses_0123456789abcdef".into(), snapshot)?;
+    let mut stream = session.into_inner();
+
+    let reg_env = read_frame(&mut stream, MAX_FRAME_BYTES)?;
+    let (reg_id, reg_params) = match reg_env {
+        Envelope::Req { id, method, params } => {
+            assert_eq!(method, "register");
+            let parsed: RegisterParams = serde_json::from_value(Value::Object(params))?;
+            (id, parsed)
+        }
+        other => return Err(format!("expected register Req, got {other:?}").into()),
+    };
+    let reg_res = RegisterResult {
+        registered: true,
+        service_id: reg_params.service_id.clone(),
+        registry_rev: 1,
+    };
+    let Value::Object(res_map) = serde_json::to_value(&reg_res)? else {
+        return Err("RegisterResult did not serialize to object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::ResOk {
+            id: reg_id,
+            result: res_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    Ok((stream, reg_params))
+}
+
+fn finish_subscribe_watch_and_health(
+    stream: &mut UnixStream,
+    initial_snapshot: Vec<StateEntry>,
+) -> TestResult<HealthReportParams> {
+    let sub_env = read_frame(stream, MAX_FRAME_BYTES)?;
+    let (sub_id, sub_params) = match sub_env {
+        Envelope::Req { id, method, params } => {
+            assert_eq!(method, "event.subscribe");
+            let parsed: EventSubscribeParams = serde_json::from_value(Value::Object(params))?;
+            assert_eq!(parsed.topics, vec![SPEAK_EVENT_SUBSCRIPTION_TOPIC]);
+            (id, parsed)
+        }
+        other => return Err(format!("expected event.subscribe Req, got {other:?}").into()),
+    };
+    let sub_res = EventSubscribeResult {
+        subscribed: sub_params.topics,
+    };
+    let Value::Object(sub_map) = serde_json::to_value(&sub_res)? else {
+        return Err("EventSubscribeResult did not serialize to object".into());
+    };
+    write_frame(
+        stream,
+        &Envelope::ResOk {
+            id: sub_id,
+            result: sub_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    let watch_env = read_frame(stream, MAX_FRAME_BYTES)?;
+    let watch_id = match watch_env {
+        Envelope::Req { id, method, params } => {
+            assert_eq!(method, "state.watch");
+            let parsed: StateWatchParams = serde_json::from_value(Value::Object(params))?;
+            parsed.validate()?;
+            id
+        }
+        other => return Err(format!("expected state.watch Req, got {other:?}").into()),
+    };
+    let watch_res = StateWatchResult {
+        subscribed: true,
+        snapshot: initial_snapshot,
+    };
+    let Value::Object(watch_map) = serde_json::to_value(&watch_res)? else {
+        return Err("StateWatchResult did not serialize to object".into());
+    };
+    write_frame(
+        stream,
+        &Envelope::ResOk {
+            id: watch_id,
+            result: watch_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    let health_env = read_frame(stream, MAX_FRAME_BYTES)?;
+    match health_env {
+        Envelope::Notify { method, params, .. } => {
+            assert_eq!(method, "health.report");
+            Ok(serde_json::from_value::<HealthReportParams>(Value::Object(
+                params,
+            ))?)
+        }
+        other => Err(format!("expected health.report Notify, got {other:?}").into()),
+    }
+}
+
+#[test]
+fn launchd_socket_activation_peer_policy_accepts_pid_1_and_halts_non_pid_1_root() {
+    assert!(is_launchd_socket_activation_peer(0, 1));
+    assert!(!is_launchd_socket_activation_peer(0, 2));
+    assert!(!is_launchd_socket_activation_peer(0, 0));
+    assert!(!is_launchd_socket_activation_peer(0, -1));
+    assert!(!is_launchd_socket_activation_peer(501, 1));
+    assert!(!is_launchd_socket_activation_peer(501, 501));
+
+    assert!(is_security_halt_error(&CtlError::PeerUidMismatch {
+        peer_uid: 0,
+        expected_uid: 501,
+    }));
+    assert!(is_security_halt_error(&CtlError::PeerAuth(
+        "rejected INVALID_AUDIT_TOKEN".into(),
+    )));
+
+    let default_cfg = OwodClientConfig::with_defaults(
+        Arc::new(McpPolicy::default),
+        Arc::new(UiHeartbeat::new_now()),
+        Arc::new(|| None),
+        Arc::new(Mutex::new(McpApprovalQueue::new())),
+        None,
+        Arc::new(|_| Ok(JsonValue::Null)),
+    );
+    assert!(
+        default_cfg.auto_start_installed_components,
+        "OwodClientConfig::with_defaults must enable auto_start_installed_components for GUI startup"
+    );
+}
+
+#[test]
+fn select_auto_start_components_filters_stopped_cold_start_non_mux_only() {
+    let components = vec![
+        sample_component("mux", ComponentState::Stopped, true),
+        sample_component("speak", ComponentState::Stopped, true),
+        sample_component("brain", ComponentState::Running, true),
+        sample_component("legacy", ComponentState::Stopped, false),
+        sample_component("buddies", ComponentState::Stopped, true),
+    ];
+    assert_eq!(
+        select_auto_start_components(&components),
+        vec!["speak".to_owned(), "buddies".to_owned()]
+    );
+}
+
+#[test]
+fn auto_start_starts_stopped_cold_start_non_mux_once_and_skips_on_reconnect() -> TestResult {
+    let dir = TempDirGuard(temp_test_dir("autostrt")?);
+    let sock_path = dir.0.join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let mut cfg = make_test_config(
+        sock_path,
+        McpPolicy::default(),
+        dir.0.join("approvals"),
+        Arc::new(Mutex::new(Vec::new())),
+        HashSet::new(),
+    );
+    cfg.auto_start_installed_components = true;
+    let handle = OwodClientHandle::spawn(cfg)?;
+
+    let (mut stream, _reg) = accept_hello_and_register_only(&listener)?;
+
+    // Expect component.list with { "include_stopped": true }.
+    let list_env = read_frame(&mut stream, MAX_FRAME_BYTES)?;
+    let list_id = match list_env {
+        Envelope::Req { id, method, params } => {
+            assert_eq!(method, "component.list");
+            let parsed: ComponentListParams = serde_json::from_value(Value::Object(params))?;
+            assert!(parsed.include_stopped);
+            id
+        }
+        other => return Err(format!("expected component.list Req, got {other:?}").into()),
+    };
+    let list_res = ComponentListResult {
+        components: vec![
+            sample_component("mux", ComponentState::Stopped, true),
+            sample_component("speak", ComponentState::Stopped, true),
+            sample_component("brain", ComponentState::Running, true),
+            sample_component("legacy", ComponentState::Stopped, false),
+            sample_component("buddies", ComponentState::Stopped, true),
+        ],
+    };
+    let Value::Object(list_map) = serde_json::to_value(&list_res)? else {
+        return Err("ComponentListResult did not serialize to object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::ResOk {
+            id: list_id,
+            result: list_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    // Expect component.start ONLY for speak and buddies (in order).
+    let mut started_ids = Vec::new();
+    for expected_id in ["speak", "buddies"] {
+        let start_env = read_frame(&mut stream, MAX_FRAME_BYTES)?;
+        let (start_req_id, parsed) = match start_env {
+            Envelope::Req { id, method, params } => {
+                assert_eq!(method, "component.start");
+                let parsed: ComponentStartParams = serde_json::from_value(Value::Object(params))?;
+                (id, parsed)
+            }
+            other => return Err(format!("expected component.start Req, got {other:?}").into()),
+        };
+        assert_eq!(parsed.service_id, expected_id);
+        started_ids.push(parsed.service_id.clone());
+        let start_res = ComponentActionResult {
+            service_id: parsed.service_id,
+            state: ComponentState::Running,
+            pid: Some(7777),
+            previous_state: Some(ComponentState::Stopped),
+        };
+        let Value::Object(start_map) = serde_json::to_value(&start_res)? else {
+            return Err("ComponentActionResult did not serialize to object".into());
+        };
+        write_frame(
+            &mut stream,
+            &Envelope::ResOk {
+                id: start_req_id,
+                result: start_map,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+    }
+    assert_eq!(started_ids, vec!["speak", "buddies"]);
+
+    let _health = finish_subscribe_watch_and_health(&mut stream, Vec::new())?;
+    wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
+    assert!(handle.is_state_watch_subscribed());
+
+    // Trigger hub.draining so the same OwodClientHandle reconnects.
+    let drain = HubDrainingParams {
+        target_version: "0.2.0".into(),
+        reason: HubDrainingReason::SelfUpdate,
+        deadline_ms: 2_000,
+        reconnect_after_ms: 40,
+        handoff_mode: HubHandoffMode::LaunchdFd,
+    };
+    let Value::Object(drain_map) = serde_json::to_value(&drain)? else {
+        return Err("HubDrainingParams did not serialize to object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::Notify {
+            method: "hub.draining".into(),
+            seq: None,
+            ts_ms: Some(current_epoch_ms()),
+            params: drain_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    drop(stream);
+
+    // Reconnect: after hello + register, client MUST go straight to event.subscribe
+    // (NOT component.list or component.start).
+    let (mut stream2, _reg2) = accept_hello_and_register_only(&listener)?;
+    let _health2 = finish_subscribe_watch_and_health(&mut stream2, Vec::new())?;
+    wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
+
+    drop(stream2);
+    drop(handle);
+    Ok(())
+}
+
+#[test]
+fn auto_start_disabled_skips_component_list_and_start() -> TestResult {
+    let dir = TempDirGuard(temp_test_dir("noautost")?);
+    let sock_path = dir.0.join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let mut cfg = make_test_config(
+        sock_path,
+        McpPolicy::default(),
+        dir.0.join("approvals"),
+        Arc::new(Mutex::new(Vec::new())),
+        HashSet::new(),
+    );
+    cfg.auto_start_installed_components = false;
+    let handle = OwodClientHandle::spawn(cfg)?;
+
+    // accept_and_register asserts event.subscribe immediately follows register (no component.list).
+    let (stream, _reg, _health) = accept_and_register(&listener)?;
+    wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
+    assert!(handle.is_state_watch_subscribed());
+
+    drop(stream);
+    drop(handle);
+    Ok(())
+}
+
+#[test]
+fn auto_start_per_component_errors_continue_and_preserve_session_health() -> TestResult {
+    let dir = TempDirGuard(temp_test_dir("autostrte")?);
+    let sock_path = dir.0.join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = make_test_config(
+        sock_path,
+        McpPolicy::default(),
+        dir.0.join("approvals"),
+        Arc::clone(&recorded),
+        HashSet::new(),
+    );
+    cfg.auto_start_installed_components = true;
+    let handle = OwodClientHandle::spawn(cfg)?;
+
+    let (mut stream, _reg) = accept_hello_and_register_only(&listener)?;
+
+    let list_env = read_frame(&mut stream, MAX_FRAME_BYTES)?;
+    let list_id = match list_env {
+        Envelope::Req { id, method, .. } => {
+            assert_eq!(method, "component.list");
+            id
+        }
+        other => return Err(format!("expected component.list Req, got {other:?}").into()),
+    };
+    let list_res = ComponentListResult {
+        components: vec![
+            sample_component("alpha", ComponentState::Stopped, true),
+            sample_component("beta", ComponentState::Stopped, true),
+            sample_component("gamma", ComponentState::Stopped, true),
+            sample_component("delta", ComponentState::Stopped, true),
+            sample_component("epsilon", ComponentState::Stopped, true),
+        ],
+    };
+    let Value::Object(list_map) = serde_json::to_value(&list_res)? else {
+        return Err("ComponentListResult did not serialize to object".into());
+    };
+    write_frame(
+        &mut stream,
+        &Envelope::ResOk {
+            id: list_id,
+            result: list_map,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+
+    let responses: [(&str, Option<ErrorCode>); 5] = [
+        ("alpha", Some(ErrorCode::PolicyDenied)),
+        ("beta", Some(ErrorCode::ApprovalRequired)),
+        ("gamma", Some(ErrorCode::Unavailable)),
+        ("delta", Some(ErrorCode::Timeout)),
+        ("epsilon", None),
+    ];
+    for (expected_id, err_code) in responses {
+        let start_env = read_frame(&mut stream, MAX_FRAME_BYTES)?;
+        let (req_id, parsed) = match start_env {
+            Envelope::Req { id, method, params } => {
+                assert_eq!(method, "component.start");
+                let parsed: ComponentStartParams = serde_json::from_value(Value::Object(params))?;
+                (id, parsed)
+            }
+            other => return Err(format!("expected component.start Req, got {other:?}").into()),
+        };
+        assert_eq!(parsed.service_id, expected_id);
+        let reply = match err_code {
+            Some(code) => Envelope::ResErr {
+                id: req_id,
+                error: ErrorObject::new(code, format!("simulated {expected_id} failure")),
+            },
+            None => {
+                let start_res = ComponentActionResult {
+                    service_id: parsed.service_id,
+                    state: ComponentState::Running,
+                    pid: Some(9001),
+                    previous_state: Some(ComponentState::Stopped),
+                };
+                let Value::Object(map) = serde_json::to_value(&start_res)? else {
+                    return Err("ComponentActionResult did not serialize to object".into());
+                };
+                Envelope::ResOk {
+                    id: req_id,
+                    result: map,
+                }
+            }
+        };
+        write_frame(&mut stream, &reply, MAX_FRAME_BYTES)?;
+    }
+
+    // Session MUST proceed cleanly to event.subscribe, state.watch, health.report, and theme.set.
+    let mut payload = Map::new();
+    payload.insert("active".into(), Value::Bool(true));
+    let snapshot_entries = vec![StateEntry {
+        service_id: "epsilon".into(),
+        key: "status".into(),
+        summary_state: Some(SummaryState::Idle),
+        payload,
+        updated_at_unix_ms: current_epoch_ms(),
+    }];
+    let _health = finish_subscribe_watch_and_health(&mut stream, snapshot_entries)?;
+    wait_for_state(&handle, &OwodClientState::Connected, Duration::from_secs(3))?;
+    assert!(handle.is_state_watch_subscribed());
+    assert!(
+        !handle.ecosystem_state_snapshot().is_empty(),
+        "state.watch snapshot must populate after per-component component.start errors"
+    );
+
+    let theme_params = ThemeSetParams {
+        preset: CtlThemePreset::Nord,
+        follow_system: None,
+        accent_hex: None,
+        generation: Some(1),
+        blake3: None,
+    };
+    let Value::Object(theme_map) = serde_json::to_value(&theme_params)? else {
+        return Err("ThemeSetParams did not serialize to object".into());
+    };
+    let theme_res = send_req_and_await_res(&mut stream, 50, "theme.set", theme_map)?;
+    assert!(matches!(theme_res, Envelope::ResOk { .. }));
+    let recorded_guard = recorded.lock().map_err(|_| "recorded commands lock poisoned")?;
+    assert!(recorded_guard.iter().any(|cmd| matches!(
+        cmd,
+        ControlCommand::SetTheme {
+            preset: Some(ThemePreset::Nord),
+            ..
+        }
+    )));
+    drop(recorded_guard);
 
     drop(stream);
     drop(handle);

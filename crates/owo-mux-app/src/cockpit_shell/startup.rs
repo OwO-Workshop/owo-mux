@@ -808,6 +808,7 @@ pub(super) fn start_control_socket_listener(
         on_config_changed,
         on_ecosystem_state,
         on_speak_event,
+        !options.headless,
         move |command| {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let timed_out = Arc::new(AtomicBool::new(false));
