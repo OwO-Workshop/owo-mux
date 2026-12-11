@@ -666,7 +666,8 @@ impl CockpitShell {
         }
     }
 
-    /// Reconciles active Session local and remote artifacts against disk/SSH existence, pruning confirmed missing files and auto-restoring archived files that reappear (`#284`).
+    /// Reconciles active Session local and remote artifacts against disk/SSH existence, scans all open Session viewports,
+    /// indexes recent local store artifacts, and prunes/restores confirmed missing files (`#284`, `#749`).
     pub(super) fn reconcile_active_session_artifacts(
         &mut self,
         force: bool,
@@ -675,12 +676,22 @@ impl CockpitShell {
         if self.sim_mode {
             return;
         }
+        let mut discovery_changed = false;
+        match self.runtime.scan_all_session_artifact_viewports() {
+            Ok(updated) => discovery_changed |= updated,
+            Err(err) => self.set_last_error("cockpit.artifacts", err.to_string()),
+        }
+        discovery_changed |= self.runtime.index_local_artifact_store();
+
         let Some(session_id) = self.runtime.controller().active_session_id() else {
+            if discovery_changed {
+                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            }
             return;
         };
 
         let local_outcome = reconcile_local_session_artifacts(&mut self.runtime, session_id);
-        let mut local_changed = local_outcome.restored_count > 0;
+        let mut local_changed = discovery_changed || local_outcome.restored_count > 0;
         for pruned in local_outcome.pruned {
             local_changed = true;
             let key = ArtifactPreviewKey::from_artifact(&pruned);

@@ -1633,7 +1633,8 @@ impl CockpitShell {
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
         let was_tickets_visible = self.tickets_was_visible;
         self.tickets_was_visible = tickets_visible;
-        let artifacts_visible = controller.is_panel_visible(PanelSlot::Artifact);
+        let artifacts_visible = controller.is_panel_visible(PanelSlot::Artifact)
+            && self.active_context_override.is_none();
         let was_artifacts_visible = self.artifacts_was_visible;
         self.artifacts_was_visible = artifacts_visible;
         let right_drawer_hidden = controller.active_right_drawer_tab().is_none();

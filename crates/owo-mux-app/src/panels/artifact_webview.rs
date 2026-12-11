@@ -1995,7 +1995,7 @@ mod tests {
         };
         assert_eq!(
             artifact_row_subtitle(&remote_pull_item, &local_host),
-            "devbox \u{00B7} ~/context/artifacts/owo-mux-audits.html"
+            "devbox \u{00B7} ~/.owo/artifacts/owo-mux-audits.html"
         );
 
         let untitled_remote_pull = DiscoveredArtifact {
@@ -2013,7 +2013,7 @@ mod tests {
         };
         assert_eq!(
             artifact_row_subtitle(&untitled_remote_pull, &local_host),
-            "devbox \u{00B7} ~/context/artifacts/latest.html"
+            "devbox \u{00B7} ~/.owo/artifacts/latest.html"
         );
 
         let mut host = ArtifactPanelHost::new();
