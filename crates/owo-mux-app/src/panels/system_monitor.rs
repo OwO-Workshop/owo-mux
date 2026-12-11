@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use owo_mux_core::{CockpitController, CpuTicksSample, HostId, SessionId, SystemMetricsSnapshot};
 
@@ -23,22 +24,61 @@ pub(crate) fn find_live_owo_monitor_session(controller: &CockpitController) -> O
         .map(|session| session.id)
 }
 
-/// Resolves the `owo-monitor` binary path across standard macOS/Cargo install locations, falling back to `PATH`.
-pub(crate) fn resolve_owo_monitor_binary() -> String {
-    let mut candidates = Vec::with_capacity(4);
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        candidates.push(PathBuf::from(home).join(".cargo/bin").join(OWO_MONITOR_BINARY_NAME));
+/// Returns `true` when `path` resolves to an existing regular file with execute permission.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
     }
-    candidates.push(PathBuf::from("/opt/homebrew/bin").join(OWO_MONITOR_BINARY_NAME));
-    candidates.push(PathBuf::from("/usr/local/bin").join(OWO_MONITOR_BINARY_NAME));
-    for candidate in candidates {
-        if candidate.is_file() {
-            return candidate.to_string_lossy().into_owned();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves an executable `owo-monitor` binary across `home/.cargo/bin`, `standard_dirs`, and `path_env`.
+fn resolve_owo_monitor_binary_in(
+    home: Option<&OsStr>,
+    standard_dirs: &[&Path],
+    path_env: Option<&OsStr>,
+) -> Option<String> {
+    let mut candidate_dirs = Vec::new();
+    if let Some(home) = home
+        && !home.is_empty()
+        && home.to_str().is_none_or(|value| !value.trim().is_empty())
+    {
+        candidate_dirs.push(PathBuf::from(home).join(".cargo/bin"));
+    }
+    candidate_dirs.extend(standard_dirs.iter().map(|dir| dir.to_path_buf()));
+    if let Some(path_env) = path_env {
+        candidate_dirs.extend(
+            std::env::split_paths(path_env).filter(|dir| !dir.as_os_str().is_empty()),
+        );
+    }
+    for dir in candidate_dirs {
+        let candidate = dir.join(OWO_MONITOR_BINARY_NAME);
+        if is_executable_file(&candidate) {
+            return Some(candidate.to_string_lossy().into_owned());
         }
     }
-    OWO_MONITOR_BINARY_NAME.to_string()
+    None
+}
+
+/// Resolves an executable `owo-monitor` binary on disk across standard macOS/Cargo install locations and `PATH`.
+pub(crate) fn resolve_owo_monitor_binary() -> Option<String> {
+    let standard_dirs = [Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")];
+    resolve_owo_monitor_binary_in(
+        std::env::var_os("HOME").as_deref(),
+        &standard_dirs,
+        std::env::var_os("PATH").as_deref(),
+    )
 }
 
 /// Live per-Host metrics state backing the built-in `owo-mux://system-monitor` WebView Session.
@@ -225,7 +265,100 @@ mod tests {
             super::find_live_owo_monitor_session(&controller),
             Some(live_id)
         );
-        assert!(!super::resolve_owo_monitor_binary().is_empty());
+        if let Some(path) = super::resolve_owo_monitor_binary() {
+            assert!(super::is_executable_file(std::path::Path::new(&path)));
+        }
         Ok(())
+    }
+
+    #[test]
+    fn resolve_owo_monitor_binary_returns_none_when_absent_or_non_executable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "owo-mux-monitor-resolve-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let cargo_bin = home.join(".cargo/bin");
+        let std_dir = root.join("std_bin");
+        let path_dir = root.join("path_bin");
+        std::fs::create_dir_all(&cargo_bin)?;
+        std::fs::create_dir_all(&std_dir)?;
+        std::fs::create_dir_all(&path_dir)?;
+
+        let cleanup = || {
+            let _ = std::fs::remove_dir_all(&root);
+        };
+
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            assert_eq!(
+                super::resolve_owo_monitor_binary_in(
+                    Some(home.as_os_str()),
+                    &[std_dir.as_path()],
+                    Some(path_dir.as_os_str()),
+                ),
+                None
+            );
+
+            let dir_collision = path_dir.join(super::OWO_MONITOR_BINARY_NAME);
+            std::fs::create_dir(&dir_collision)?;
+            assert_eq!(
+                super::resolve_owo_monitor_binary_in(
+                    Some(home.as_os_str()),
+                    &[std_dir.as_path()],
+                    Some(path_dir.as_os_str()),
+                ),
+                None
+            );
+            std::fs::remove_dir(&dir_collision)?;
+
+            let non_exec = path_dir.join(super::OWO_MONITOR_BINARY_NAME);
+            std::fs::write(&non_exec, b"#!/bin/sh\n")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))?;
+                assert_eq!(
+                    super::resolve_owo_monitor_binary_in(
+                        Some(home.as_os_str()),
+                        &[std_dir.as_path()],
+                        Some(path_dir.as_os_str()),
+                    ),
+                    None
+                );
+                std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o755))?;
+            }
+            assert_eq!(
+                super::resolve_owo_monitor_binary_in(
+                    Some(home.as_os_str()),
+                    &[std_dir.as_path()],
+                    Some(path_dir.as_os_str()),
+                ),
+                Some(non_exec.to_string_lossy().into_owned())
+            );
+
+            let cargo_bin_file = cargo_bin.join(super::OWO_MONITOR_BINARY_NAME);
+            std::fs::write(&cargo_bin_file, b"#!/bin/sh\n")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&cargo_bin_file, std::fs::Permissions::from_mode(0o755))?;
+            }
+            assert_eq!(
+                super::resolve_owo_monitor_binary_in(
+                    Some(home.as_os_str()),
+                    &[std_dir.as_path()],
+                    Some(path_dir.as_os_str()),
+                ),
+                Some(cargo_bin_file.to_string_lossy().into_owned())
+            );
+            Ok(())
+        })();
+
+        cleanup();
+        result
     }
 }
