@@ -2880,6 +2880,42 @@ command = "mybot-cli"
             ..
         } if label == "New Session (Shell)"
     ));
+    assert!(matches!(
+        &bg_entries[3],
+        SidebarContextMenuEntry::Action {
+            label,
+            action: SidebarContextMenuAction::NewBrowser,
+            ..
+        } if label == "New Browser"
+    ));
+    for suite in super::coupled_driver::load_active_suites_config().suites {
+        let expected = format!("Launch Suite: {}", suite.label);
+        assert!(
+            bg_entries.iter().any(|entry| matches!(
+                entry,
+                SidebarContextMenuEntry::Action {
+                    label,
+                    action: SidebarContextMenuAction::LaunchSuite(slug),
+                    ..
+                } if label == &expected && slug == &suite.slug
+            )),
+            "missing `{expected}` in PanelBackground menu"
+        );
+    }
+    for tool in owo_mux_core::OWO_QUICK_OPEN_TOOLS {
+        let expected = format!("Open {}", tool.label);
+        assert!(
+            bg_entries.iter().any(|entry| matches!(
+                entry,
+                SidebarContextMenuEntry::Action {
+                    label,
+                    action: SidebarContextMenuAction::OpenUiSurface(surface),
+                    ..
+                } if label == &expected && *surface == tool.surface
+            )),
+            "missing `{expected}` in PanelBackground menu"
+        );
+    }
     assert!(bg_entries.iter().any(|entry| matches!(
         entry,
         SidebarContextMenuEntry::Action {
@@ -3006,8 +3042,12 @@ command = "mybot-cli"
         } if label == "Remove from Folder" && *sid == s1
     )));
     assert!(
+        estimate_sidebar_context_menu_height(&bg_entries)
+            > estimate_sidebar_context_menu_height(&foldered_session_entries)
+    );
+    assert!(
         estimate_sidebar_context_menu_height(&foldered_session_entries)
-            > estimate_sidebar_context_menu_height(&bg_entries)
+            > estimate_sidebar_context_menu_height(&expanded_folder_entries)
     );
     Ok(())
 }

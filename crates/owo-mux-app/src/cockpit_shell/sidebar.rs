@@ -412,6 +412,35 @@ pub(super) fn collect_secondary_context_menu_agents(
     extra
 }
 
+/// Appends configured Suites and OwO quick-open tool sections shared by `QuickOpenLauncher` and `PanelBackground` (`RULE-024`).
+fn append_quick_open_suite_and_tool_entries(
+    entries: &mut Vec<SidebarContextMenuEntry>,
+    suites: Vec<owo_mux_core::SuiteDefinition>,
+) {
+    if !suites.is_empty() {
+        entries.push(SidebarContextMenuEntry::Divider);
+        for suite in suites {
+            entries.push(SidebarContextMenuEntry::Action {
+                id: "sidebar-launcher-suite",
+                label: format!("Launch Suite: {}", suite.label),
+                destructive: false,
+                action: SidebarContextMenuAction::LaunchSuite(suite.slug),
+            });
+        }
+    }
+    if !owo_mux_core::OWO_QUICK_OPEN_TOOLS.is_empty() {
+        entries.push(SidebarContextMenuEntry::Divider);
+        for tool in owo_mux_core::OWO_QUICK_OPEN_TOOLS {
+            entries.push(SidebarContextMenuEntry::Action {
+                id: "sidebar-launcher-tool",
+                label: format!("Open {}", tool.label),
+                destructive: false,
+                action: SidebarContextMenuAction::OpenUiSurface(tool.surface),
+            });
+        }
+    }
+}
+
 /// Projects the menu items for a right-click on Sidebar empty space, a Folder header, or a Session row (`RULE-024`).
 pub(super) fn build_sidebar_context_menu_entries(
     target: &SidebarContextMenuTarget,
@@ -438,26 +467,9 @@ pub(super) fn build_sidebar_context_menu_entries(
                     destructive: false,
                     action: SidebarContextMenuAction::NewBrowser,
                 },
-                SidebarContextMenuEntry::Divider,
             ];
             let suites_config = super::coupled_driver::load_active_suites_config();
-            for suite in suites_config.suites {
-                entries.push(SidebarContextMenuEntry::Action {
-                    id: "sidebar-launcher-suite",
-                    label: format!("Launch Suite: {}", suite.label),
-                    destructive: false,
-                    action: SidebarContextMenuAction::LaunchSuite(suite.slug),
-                });
-            }
-            entries.push(SidebarContextMenuEntry::Divider);
-            for tool in owo_mux_core::OWO_QUICK_OPEN_TOOLS {
-                entries.push(SidebarContextMenuEntry::Action {
-                    id: "sidebar-launcher-tool",
-                    label: format!("Open {}", tool.label),
-                    destructive: false,
-                    action: SidebarContextMenuAction::OpenUiSurface(tool.surface),
-                });
-            }
+            append_quick_open_suite_and_tool_entries(&mut entries, suites_config.suites);
             entries
         }
         SidebarContextMenuTarget::PanelBackground => {
@@ -483,6 +495,12 @@ pub(super) fn build_sidebar_context_menu_entries(
                     destructive: false,
                     action: SidebarContextMenuAction::CreateSession,
                 },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-launcher-new-browser",
+                    label: "New Browser".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::NewBrowser,
+                },
             ];
             let extra_agents = collect_secondary_context_menu_agents(
                 agents,
@@ -503,6 +521,8 @@ pub(super) fn build_sidebar_context_menu_entries(
                     });
                 }
             }
+            let suites_config = super::coupled_driver::load_active_suites_config();
+            append_quick_open_suite_and_tool_entries(&mut entries, suites_config.suites);
             entries
         }
         SidebarContextMenuTarget::Folder(folder_id) => {
@@ -710,21 +730,44 @@ fn split_popover_label_and_shortcut(
     (label.to_string(), shortcut)
 }
 
-/// Resolves the subtle uppercase section header for `section_index` within `target` (`RULE-024`).
+/// Resolves the subtle uppercase section header for `section_index` and `first_action` within `target` (`RULE-024`).
 const fn sidebar_popover_section_title(
     target: &SidebarContextMenuTarget,
     section_index: usize,
+    first_action: &SidebarContextMenuAction,
 ) -> Option<&'static str> {
-    match (target, section_index) {
-        (SidebarContextMenuTarget::QuickOpenLauncher, 0) => Some("CREATE"),
-        (SidebarContextMenuTarget::QuickOpenLauncher, 1) => Some("SUITES"),
-        (SidebarContextMenuTarget::QuickOpenLauncher, 2) => Some("OWO TOOLS"),
-        (SidebarContextMenuTarget::PanelBackground, 0) => Some("NEW"),
-        (SidebarContextMenuTarget::PanelBackground, 1) => Some("AGENTS"),
-        (SidebarContextMenuTarget::Folder(_), 0) => Some("FOLDER"),
-        (SidebarContextMenuTarget::Session(_), 0) => Some("SESSION"),
-        (SidebarContextMenuTarget::Session(_), 1) => Some("FOLDERS"),
-        (SidebarContextMenuTarget::Session(_), 2) => Some("NEW"),
+    match (target, section_index, first_action) {
+        (SidebarContextMenuTarget::QuickOpenLauncher, 0, _) => Some("CREATE"),
+        (
+            SidebarContextMenuTarget::QuickOpenLauncher,
+            _,
+            SidebarContextMenuAction::LaunchSuite(_),
+        ) => Some("SUITES"),
+        (
+            SidebarContextMenuTarget::QuickOpenLauncher,
+            _,
+            SidebarContextMenuAction::OpenUiSurface(_),
+        ) => Some("OWO TOOLS"),
+        (SidebarContextMenuTarget::PanelBackground, 0, _) => Some("NEW"),
+        (
+            SidebarContextMenuTarget::PanelBackground,
+            _,
+            SidebarContextMenuAction::CreateAgent { .. },
+        ) => Some("AGENTS"),
+        (
+            SidebarContextMenuTarget::PanelBackground,
+            _,
+            SidebarContextMenuAction::LaunchSuite(_),
+        ) => Some("SUITES"),
+        (
+            SidebarContextMenuTarget::PanelBackground,
+            _,
+            SidebarContextMenuAction::OpenUiSurface(_),
+        ) => Some("OWO TOOLS"),
+        (SidebarContextMenuTarget::Folder(_), 0, _) => Some("FOLDER"),
+        (SidebarContextMenuTarget::Session(_), 0, _) => Some("SESSION"),
+        (SidebarContextMenuTarget::Session(_), 1, _) => Some("FOLDERS"),
+        (SidebarContextMenuTarget::Session(_), 2, _) => Some("NEW"),
         _ => None,
     }
 }
@@ -753,7 +796,9 @@ pub(super) fn build_sidebar_popover_rows(
                 action,
             } => {
                 if section_header_pending {
-                    if let Some(title) = sidebar_popover_section_title(target, section_index) {
+                    if let Some(title) =
+                        sidebar_popover_section_title(target, section_index, action)
+                    {
                         rows.push(SidebarPopoverRow::SectionHeader(title));
                     }
                     section_header_pending = false;
@@ -2415,5 +2460,165 @@ mod popover_tests {
         assert_eq!(shadows.len(), 1);
         assert_eq!(f32::from(shadows[0].offset.y), 20.0);
         assert_eq!(f32::from(shadows[0].blur_radius), 48.0);
+    }
+
+    #[test]
+    fn panel_background_popover_includes_quick_open_options_accurate_headers_and_clamps_cleanly() {
+        let controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let active_suites = super::super::coupled_driver::load_active_suites_config().suites;
+
+        // Without secondary agents: NEW, (SUITES if configured), OWO TOOLS — never AGENTS.
+        let entries_no_extra = build_sidebar_context_menu_entries(
+            &SidebarContextMenuTarget::PanelBackground,
+            &controller,
+            AgentRegistry::builtin_ref(),
+            "claude",
+            &HashSet::new(),
+        );
+        assert!(entries_no_extra.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::NewBrowser,
+                ..
+            } if label == "New Browser"
+        )));
+        for suite in &active_suites {
+            let expected = format!("Launch Suite: {}", suite.label);
+            assert!(
+                entries_no_extra.iter().any(|entry| matches!(
+                    entry,
+                    SidebarContextMenuEntry::Action {
+                        label,
+                        action: SidebarContextMenuAction::LaunchSuite(slug),
+                        ..
+                    } if label == &expected && slug == &suite.slug
+                )),
+                "missing suite `{expected}` in PanelBackground menu"
+            );
+        }
+        for tool in owo_mux_core::OWO_QUICK_OPEN_TOOLS {
+            let expected = format!("Open {}", tool.label);
+            assert!(
+                entries_no_extra.iter().any(|entry| matches!(
+                    entry,
+                    SidebarContextMenuEntry::Action {
+                        label,
+                        action: SidebarContextMenuAction::OpenUiSurface(surface),
+                        ..
+                    } if label == &expected && *surface == tool.surface
+                )),
+                "missing OwO tool `{expected}` in PanelBackground menu"
+            );
+        }
+
+        let rows_no_extra = build_sidebar_popover_rows(
+            &SidebarContextMenuTarget::PanelBackground,
+            &entries_no_extra,
+        );
+        let headers_no_extra: Vec<&str> = rows_no_extra
+            .iter()
+            .filter_map(|row| match row {
+                SidebarPopoverRow::SectionHeader(title) => Some(*title),
+                _ => None,
+            })
+            .collect();
+        let expected_headers_no_extra = if active_suites.is_empty() {
+            vec!["NEW", "OWO TOOLS"]
+        } else {
+            vec!["NEW", "SUITES", "OWO TOOLS"]
+        };
+        assert_eq!(headers_no_extra, expected_headers_no_extra);
+        assert!(
+            !rows_no_extra
+                .windows(2)
+                .any(|pair| matches!(pair, [SidebarPopoverRow::Divider, SidebarPopoverRow::Divider])),
+            "unexpected consecutive dividers in PanelBackground popover"
+        );
+
+        // With secondary agents: NEW, AGENTS, (SUITES if configured), OWO TOOLS.
+        let installed = HashSet::from(["claude".to_string(), "codex".to_string()]);
+        let entries_with_extra = build_sidebar_context_menu_entries(
+            &SidebarContextMenuTarget::PanelBackground,
+            &controller,
+            AgentRegistry::builtin_ref(),
+            "claude",
+            &installed,
+        );
+        let rows_with_extra = build_sidebar_popover_rows(
+            &SidebarContextMenuTarget::PanelBackground,
+            &entries_with_extra,
+        );
+        let headers_with_extra: Vec<&str> = rows_with_extra
+            .iter()
+            .filter_map(|row| match row {
+                SidebarPopoverRow::SectionHeader(title) => Some(*title),
+                _ => None,
+            })
+            .collect();
+        let expected_headers_with_extra = if active_suites.is_empty() {
+            vec!["NEW", "AGENTS", "OWO TOOLS"]
+        } else {
+            vec!["NEW", "AGENTS", "SUITES", "OWO TOOLS"]
+        };
+        assert_eq!(headers_with_extra, expected_headers_with_extra);
+
+        // Empty-suites edge case: shared helper omits SUITES divider and section headers stay accurate.
+        let mut entries_without_suites = vec![SidebarContextMenuEntry::Action {
+            id: "sidebar-context-new-folder",
+            label: "New Folder".into(),
+            destructive: false,
+            action: SidebarContextMenuAction::CreateFolder,
+        }];
+        append_quick_open_suite_and_tool_entries(&mut entries_without_suites, Vec::new());
+        let rows_without_suites = build_sidebar_popover_rows(
+            &SidebarContextMenuTarget::PanelBackground,
+            &entries_without_suites,
+        );
+        let headers_without_suites: Vec<&str> = rows_without_suites
+            .iter()
+            .filter_map(|row| match row {
+                SidebarPopoverRow::SectionHeader(title) => Some(*title),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers_without_suites, vec!["NEW", "OWO TOOLS"]);
+        assert!(
+            !rows_without_suites
+                .windows(2)
+                .any(|pair| matches!(pair, [SidebarPopoverRow::Divider, SidebarPopoverRow::Divider])),
+            "unexpected consecutive dividers when suites are empty"
+        );
+
+        entries_without_suites[0] = SidebarContextMenuEntry::Action {
+            id: "sidebar-launcher-new-terminal",
+            label: "New Terminal (⌘N)".into(),
+            destructive: false,
+            action: SidebarContextMenuAction::CreateSession,
+        };
+        let quick_open_rows_without_suites = build_sidebar_popover_rows(
+            &SidebarContextMenuTarget::QuickOpenLauncher,
+            &entries_without_suites,
+        );
+        let quick_open_headers_without_suites: Vec<&str> = quick_open_rows_without_suites
+            .iter()
+            .filter_map(|row| match row {
+                SidebarPopoverRow::SectionHeader(title) => Some(*title),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(quick_open_headers_without_suites, vec!["CREATE", "OWO TOOLS"]);
+
+        // Viewport clamping for the taller PanelBackground popover.
+        let estimated_height = estimate_sidebar_popover_height(&rows_with_extra);
+        assert!(estimated_height > estimate_sidebar_context_menu_height(&entries_with_extra));
+        for viewport_h in [720.0_f32, 480.0_f32] {
+            let max_menu_h = (viewport_h - 24.0).max(160.0);
+            let clamped_h = estimated_height.min(max_menu_h);
+            let menu_w = SIDEBAR_CONTEXT_MENU_WIDTH_PX.max(SIDEBAR_POPOVER_MIN_WIDTH_PX);
+            let (x, y) = clamp_menu_origin(40.0, viewport_h - 20.0, menu_w, clamped_h, 1280.0, viewport_h);
+            assert!(x >= 8.0 && x + menu_w <= 1280.0 - 8.0);
+            assert!(y >= 8.0 && y + clamped_h <= viewport_h - 8.0);
+        }
     }
 }
