@@ -5078,6 +5078,70 @@ fn resolve_helper_session_spawn_command_loads_owo_skill_or_falls_back_to_shell()
 }
 
 #[test]
+fn helper_agent_and_model_take_precedence_over_shared_defaults() {
+    let agents = AgentRegistry::builtin();
+    let local_host = Host::local(HostId::new("local"), "Local");
+
+    // Regression (#746): explicit [dispatch].helper_agent = "agy" + helper_model = "gemini-4-neon-low"
+    // must win over shared_defaults.default_coding_agent = "claude" (default_model = None).
+    let shared_claude = OwoSharedDefaultsConfig {
+        default_coding_agent: Some("claude".to_string()),
+        default_model: None,
+        ..OwoSharedDefaultsConfig::default()
+    };
+    let mut tickets_agy = TicketsConfig::default();
+    tickets_agy.helper_agent = Some("agy".to_string());
+    tickets_agy.helper_model = Some("gemini-4-neon-low".to_string());
+    let (agent, model) = resolve_helper_agent_and_model(&tickets_agy, &shared_claude, "claude");
+    assert_eq!(agent, "agy");
+    assert_eq!(model, Some("gemini-4-neon-low"));
+
+    let (resolved_profile, spawn) = resolve_helper_session_spawn_command(
+        &agents,
+        &agent,
+        model,
+        None,
+        None,
+        false,
+        &local_host,
+        "/bin/zsh",
+    );
+    assert_eq!(resolved_profile.as_deref(), Some("agy"));
+    let joined = spawn.args.join(" ");
+    assert!(
+        joined.contains("'agy'")
+            && joined.contains("--model")
+            && joined.contains("gemini-4-neon-low"),
+        "expected agy with gemini-4-neon-low, got: {joined}"
+    );
+    assert!(
+        !joined.contains("'claude'"),
+        "helper spawn must not launch claude when helper_agent = agy: {joined}"
+    );
+
+    // Explicit helper_agent without helper_model must not inherit an incompatible shared default_model.
+    let shared_claude_with_model = OwoSharedDefaultsConfig {
+        default_coding_agent: Some("claude".to_string()),
+        default_model: Some("claude-sonnet-4-6".to_string()),
+        ..OwoSharedDefaultsConfig::default()
+    };
+    let mut tickets_agy_no_model = TicketsConfig::default();
+    tickets_agy_no_model.helper_agent = Some("agy".to_string());
+    tickets_agy_no_model.helper_model = None;
+    let (agent_no_model, model_no_model) =
+        resolve_helper_agent_and_model(&tickets_agy_no_model, &shared_claude_with_model, "claude");
+    assert_eq!(agent_no_model, "agy");
+    assert_eq!(model_no_model, None);
+
+    // When [dispatch].helper_agent and helper_model are unset, fall back to shared defaults.
+    let tickets_unset = TicketsConfig::default();
+    let (fallback_agent, fallback_model) =
+        resolve_helper_agent_and_model(&tickets_unset, &shared_claude_with_model, "codex");
+    assert_eq!(fallback_agent, "claude");
+    assert_eq!(fallback_model, Some("claude-sonnet-4-6"));
+}
+
+#[test]
 fn restore_startup_sessions_forwards_helper_model_and_effort_to_helper_spawn()
 -> Result<(), Box<dyn std::error::Error>> {
     let local_id = HostId::new("local");

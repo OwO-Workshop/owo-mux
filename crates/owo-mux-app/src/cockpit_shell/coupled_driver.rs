@@ -25,6 +25,39 @@ pub(super) fn load_active_suites_config() -> OwoSuitesConfig {
         .unwrap_or_default()
 }
 
+/// Resolves the Coupled Driver agent profile and optional `--model` override.
+/// Canonical `[defaults]` from `owo.toml` take precedence over `[dispatch]` helper settings,
+/// while avoiding inheriting `[dispatch].helper_model` when `default_coding_agent` selects a
+/// different agent than `[dispatch].helper_agent`.
+pub(super) fn resolve_coupled_driver_agent_and_model<'a>(
+    shared_defaults: &'a OwoSharedDefaultsConfig,
+    tickets_config: &'a TicketsConfig,
+    fallback_agent: &str,
+) -> (String, Option<&'a str>) {
+    let agent_id = shared_defaults
+        .default_coding_agent
+        .clone()
+        .or_else(|| tickets_config.helper_agent.clone())
+        .unwrap_or_else(|| fallback_agent.to_string());
+    let model_override = shared_defaults.default_model.as_deref().or_else(|| {
+        let uses_different_shared_agent = shared_defaults
+            .default_coding_agent
+            .as_deref()
+            .is_some_and(|default_agent| {
+                tickets_config
+                    .helper_agent
+                    .as_deref()
+                    .is_none_or(|helper| !helper.eq_ignore_ascii_case(default_agent))
+            });
+        if uses_different_shared_agent {
+            None
+        } else {
+            tickets_config.helper_model.as_deref()
+        }
+    });
+    (agent_id, model_override)
+}
+
 /// Resolves the local spawn command for a 1:1 session-scoped Coupled Agent PTY, using canonical
 /// `[defaults]` (`default_coding_agent`, `default_model`) from `owo.toml` and passing the
 /// surface-specific `context_prompt` and resolved `working_directory`.
@@ -273,17 +306,12 @@ impl CockpitShell {
         let spec = build_coupled_driver_spawn_spec(&context, home_dir.as_deref());
         let _ = std::fs::create_dir_all(&spec.working_directory);
 
-        let agent_id = self
-            .shared_defaults
-            .default_coding_agent
-            .clone()
-            .or_else(|| self.tickets.config.helper_agent.clone())
-            .unwrap_or_else(|| self.tickets.resolved_default_agent());
-        let model_override = self
-            .shared_defaults
-            .default_model
-            .as_deref()
-            .or(self.tickets.config.helper_model.as_deref());
+        let fallback_agent = self.tickets.resolved_default_agent();
+        let (agent_id, model_override) = resolve_coupled_driver_agent_and_model(
+            &self.shared_defaults,
+            &self.tickets.config,
+            &fallback_agent,
+        );
         let login_shell = LocalPtySessionBackend::default_login_shell();
         let owo_cli_binary = resolve_owo_cli_binary();
         let (profile_id, spawn_command) = resolve_coupled_driver_spawn_command(
@@ -564,6 +592,21 @@ mod tests {
             joined_args.contains("Coupled Agent Driver for session 42"),
             "expected coupled context prompt in spawn args, got {joined_args:?}"
         );
+    }
+
+    #[test]
+    fn coupled_driver_does_not_leak_helper_model_onto_different_shared_default_agent() {
+        let shared = OwoSharedDefaultsConfig {
+            default_coding_agent: Some("claude".to_string()),
+            default_model: None,
+            ..OwoSharedDefaultsConfig::default()
+        };
+        let mut tickets = TicketsConfig::default();
+        tickets.helper_agent = Some("agy".to_string());
+        tickets.helper_model = Some("gemini-4-neon-low".to_string());
+        let (agent, model) = resolve_coupled_driver_agent_and_model(&shared, &tickets, "claude");
+        assert_eq!(agent, "claude");
+        assert_eq!(model, None);
     }
 
     #[test]
