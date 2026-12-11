@@ -185,16 +185,13 @@ impl CockpitShell {
         }
     }
 
-    /// Toggles the `Artifacts` tab inside the unified right drawer (`Cmd+Shift+A`).
+    /// Switches the unified right drawer to the `Artifacts` tab without hiding the drawer (`Cmd+Shift+A`).
     pub(crate) fn toggle_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_context_override = None;
         self.focus_center_terminal(window, cx);
-        match self.runtime.toggle_panel(PanelSlot::Artifact) {
-            Ok(visible) => {
+        match self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
+            Ok(_) => {
                 self.sync_right_drawer_side_effects(cx);
-                if !visible {
-                    self.focus_center_terminal(window, cx);
-                }
                 self.last_error = None;
             }
             Err(err) => {

@@ -434,22 +434,6 @@ impl CockpitShell {
                 kind: PaletteActionKind::JumpNextAttention,
             },
             QuickActionSpec {
-                id: "action:toggle-sidebar",
-                title: "Toggle Sidebar",
-                subtitle: "Switch Left Sessions Sidebar between Expanded and Condensed".into(),
-                keywords: "sidebar panel condense expand rail",
-                shortcut: Some("⌘\\"),
-                kind: PaletteActionKind::ToggleSidebar,
-            },
-            QuickActionSpec {
-                id: "action:cycle-panel-layout",
-                title: "Cycle Panels",
-                subtitle: "Cycle Left Sidebar and Right Drawer across all 4 layouts".into(),
-                keywords: "cycle panels layout sidebar drawer right left sliver",
-                shortcut: Some("⌘B"),
-                kind: PaletteActionKind::CyclePanelLayout,
-            },
-            QuickActionSpec {
                 id: "action:toggle-borderless-fullscreen",
                 title: "Toggle Borderless Full Screen",
                 subtitle: "Fill the active display on the current Desktop Space without Mission Control swipe".into(),
@@ -458,17 +442,9 @@ impl CockpitShell {
                 kind: PaletteActionKind::ToggleBorderlessFullScreen,
             },
             QuickActionSpec {
-                id: "action:toggle-right-drawer",
-                title: "Toggle Right Drawer",
-                subtitle: "Show or hide the Tickets / Artifacts right drawer".into(),
-                keywords: "drawer right panel tickets artifacts",
-                shortcut: None,
-                kind: PaletteActionKind::ToggleRightDrawer,
-            },
-            QuickActionSpec {
                 id: "action:toggle-tickets",
-                title: "Toggle Tickets Panel",
-                subtitle: "Open or close the Tickets tab in the right drawer".into(),
+                title: "Show Tickets Panel",
+                subtitle: "Switch the right drawer to the Tickets tab".into(),
                 keywords: "tickets issues github drawer",
                 shortcut: Some("⌘⇧T"),
                 kind: PaletteActionKind::ToggleTicketsPanel,
@@ -484,8 +460,8 @@ impl CockpitShell {
             },
             QuickActionSpec {
                 id: "action:toggle-artifacts",
-                title: "Toggle Artifacts Panel",
-                subtitle: "Open or close the Artifacts tab in the right drawer".into(),
+                title: "Show Artifacts Panel",
+                subtitle: "Switch the right drawer to the Artifacts tab".into(),
                 keywords: "artifacts webview preview drawer",
                 shortcut: Some("⌘⇧A"),
                 kind: PaletteActionKind::ToggleArtifactsPanel,
@@ -1061,9 +1037,11 @@ impl CockpitShell {
                     }
                 }
                 PaletteActionKind::OpenSessionTracker => self.open_session_tracker(window, cx),
-                PaletteActionKind::ToggleSidebar => self.toggle_sidebar_condensed(window, cx),
-                PaletteActionKind::CyclePanelLayout => self.cycle_panel_layout_panels(window, cx),
-                PaletteActionKind::ToggleRightDrawer => self.toggle_right_drawer(window, cx),
+                PaletteActionKind::ToggleSidebar
+                | PaletteActionKind::CyclePanelLayout
+                | PaletteActionKind::ToggleRightDrawer => {
+                    self.cycle_panel_layout_panels_inner(Some(window), cx);
+                }
                 PaletteActionKind::ToggleTicketsPanel => self.toggle_tickets_panel(window, cx),
                 PaletteActionKind::OpenTicketsKanban => self.open_tickets_kanban(window, cx),
                 PaletteActionKind::ToggleArtifactsPanel => self.toggle_artifact_panel(window, cx),

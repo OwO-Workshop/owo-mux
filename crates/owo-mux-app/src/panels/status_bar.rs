@@ -686,7 +686,7 @@ pub(crate) fn render_status_bar(
         .flex_shrink_0()
         .w_full()
         .h(px(STATUS_BAR_HEIGHT_PX))
-        .px_1()
+        .px_0()
         .text_size(px(STATUS_BAR_FONT_SIZE_PX))
         .line_height(px(STATUS_BAR_LINE_HEIGHT_PX))
         .text_color(rgb(colors.text_muted))

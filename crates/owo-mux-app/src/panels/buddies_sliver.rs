@@ -1,18 +1,11 @@
-use gpui::{AnyElement, Context, FontWeight, ImageSource, MouseButton, div, img, prelude::*, px, rgb};
+use gpui::{AnyElement, ImageSource, img, prelude::*, px};
 use owo_mux_core::{
     BuddyIconId, BuddyPose, BuddyStateController, BuddyViewState, CockpitController, PanelSlot,
     StandardBuddy, ThemeColors,
 };
 
 use crate::buddy_sprites::BuddySpriteAtlas;
-use crate::cockpit_shell::CockpitShell;
 use crate::panels::buddy_vector::render_vector_buddy;
-use crate::panels::sidebar::{CMD_B_HIDDEN_DRAWER_TOOLTIP, resolve_cmd_b_breathing_colors};
-use crate::panels::simple_tooltip_builder;
-use crate::theme;
-
-/// Hover opacity applied to the Condensed unread attention badge so GPUI 0.2.2 refreshes tooltip dismissal on mouse-leave.
-const CONDENSED_BADGE_HOVER_OPACITY: f32 = 0.85;
 
 /// Returns `true` only when inline Sidebar Buddy sprites are visible with active Sessions to animate.
 fn should_poll_inline_buddies(cockpit: &CockpitController, window_is_active: bool) -> bool {
@@ -211,209 +204,14 @@ pub(crate) fn resolve_icon_sprite_source(
     }
 }
 
-/// Action triggered by clicking one of the Condensed Left Sessions Sidebar footer icon buttons (`RULE-027`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidebarFooterAction {
-    /// Toggles the built-in multi-Host System Monitor WebView Session (`⌘S`).
-    ToggleSystemMonitor,
-    /// Cycles Left Sidebar and Right Drawer across all 4 panel layout states (`⌘B`).
-    CyclePanelLayout,
-    /// Toggles the 4-column Tickets Kanban Board modal (`⌘M`).
-    ToggleTicketsKanban,
-    /// Refreshes all Sessions, Tickets, and forces a terminal redraw (`⌘R`).
-    ReloadAll,
-}
-
-/// Static UI copy, element identifier, and click action for one Condensed Left Sidebar footer button (`PROG-051`, `RULE-027`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SidebarFooterControlSpec {
-    /// Stable GPUI element identifier for the Condensed icon footer button.
-    condensed_id: &'static str,
-    /// Compact glyph displayed inside the Condensed square footer button.
-    condensed_glyph: &'static str,
-    /// Hover tooltip copy shown on the Condensed footer button.
-    tooltip: &'static str,
-    /// Shell action dispatched on left click.
-    action: SidebarFooterAction,
-}
-
-/// Single source of truth for the Condensed Left Sidebar bottom icon dock (`System`, `Cycle Panels`, `Kanban Board`, `Reload`).
-const SIDEBAR_FOOTER_CONTROLS: [SidebarFooterControlSpec; 4] = [
-    SidebarFooterControlSpec {
-        condensed_id: "condensed-system-monitor",
-        condensed_glyph: "◈",
-        tooltip: "System Monitor (⌘S)",
-        action: SidebarFooterAction::ToggleSystemMonitor,
-    },
-    SidebarFooterControlSpec {
-        condensed_id: "condensed-cycle-panels",
-        condensed_glyph: "◫",
-        tooltip: "Cycle Panels (⌘B)",
-        action: SidebarFooterAction::CyclePanelLayout,
-    },
-    SidebarFooterControlSpec {
-        condensed_id: "condensed-kanban-board",
-        condensed_glyph: "▦",
-        tooltip: "Kanban Board (⌘M)",
-        action: SidebarFooterAction::ToggleTicketsKanban,
-    },
-    SidebarFooterControlSpec {
-        condensed_id: "condensed-reload-all",
-        condensed_glyph: "↻",
-        tooltip: "Reload All (⌘R)",
-        action: SidebarFooterAction::ReloadAll,
-    },
-];
-
-/// Dispatches a clicked Condensed Left Sidebar footer control action to `shell` (`RULE-027`).
-fn dispatch_sidebar_footer_action(
-    shell: &mut CockpitShell,
-    action: SidebarFooterAction,
-    window: &mut gpui::Window,
-    cx: &mut Context<CockpitShell>,
-) {
-    match action {
-        SidebarFooterAction::ToggleSystemMonitor => shell.toggle_system_monitor(window, cx),
-        SidebarFooterAction::CyclePanelLayout => shell.cycle_panel_layout_panels(window, cx),
-        SidebarFooterAction::ToggleTicketsKanban => shell.toggle_tickets_kanban(window, cx),
-        SidebarFooterAction::ReloadAll => shell.refresh_all_and_redraw_terminal(cx),
-    }
-}
-
-/// Formats the hover tooltip for the Condensed rail unread attention badge (`"{N} waiting — click to jump"`).
-fn condensed_unread_attention_tooltip(unread_count: usize) -> String {
-    format!("{unread_count} waiting — click to jump")
-}
-
-/// Computes the WCAG-contrasting foreground text color for the Condensed unread attention badge.
-fn condensed_unread_attention_text_color(colors: ThemeColors) -> u32 {
-    theme::contrasting_foreground_for_bg(colors.status_attention)
-}
-
-/// Renders compact icon-only footer controls for the 60 px Condensed Sessions rail:
-/// optional unread attention jump badge and stacked `System (⌘S)`, `Cycle Panels (⌘B)`, `Kanban Board (⌘M)`, and `Reload All (⌘R)` icon buttons.
-pub(super) fn render_condensed_sidebar_footer_controls(
-    controller: &CockpitController,
-    right_drawer_hidden: bool,
-    now_ms: u64,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement + use<> {
-    let unread_count = controller.unread_attention_count();
-
-    let mut stack = div()
-        .flex_shrink_0()
-        .w_full()
-        .py_2()
-        .border_t_1()
-        .border_color(rgb(colors.border_subtle))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap_1()
-        .when(unread_count > 0, |el| {
-            el.child(
-                div()
-                    .id("condensed-unread-attention-badge")
-                    .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(rgb(colors.status_attention))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(condensed_unread_attention_text_color(colors)))
-                    .hover(|style| style.opacity(CONDENSED_BADGE_HOVER_OPACITY))
-                    .tooltip(simple_tooltip_builder(
-                        condensed_unread_attention_tooltip(unread_count),
-                        colors,
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _, window, cx| {
-                            cx.stop_propagation();
-                            shell.jump_next_attention_session(window, cx);
-                        }),
-                    )
-                    .child(format!("{unread_count}")),
-            )
-        });
-
-    for control in SIDEBAR_FOOTER_CONTROLS {
-        let action = control.action;
-        let is_breathing_cmd_b =
-            right_drawer_hidden && action == SidebarFooterAction::CyclePanelLayout;
-        let (bg_color, border_color, text_color, tooltip) = if is_breathing_cmd_b {
-            let breathing = resolve_cmd_b_breathing_colors(now_ms, colors);
-            (
-                breathing.bg,
-                breathing.border,
-                breathing.text,
-                CMD_B_HIDDEN_DRAWER_TOOLTIP,
-            )
-        } else {
-            (
-                colors.bg_surface,
-                colors.border_subtle,
-                colors.text_primary,
-                control.tooltip,
-            )
-        };
-        stack = stack.child(
-            div()
-                .id(control.condensed_id)
-                .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgb(bg_color))
-                .border_1()
-                .border_color(rgb(border_color))
-                .hover(|style| {
-                    style
-                        .bg(rgb(colors.bg_surface_hover))
-                        .border_color(rgb(colors.border_accent))
-                })
-                .tooltip(simple_tooltip_builder(tooltip, colors))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, _, window, cx| {
-                        cx.stop_propagation();
-                        dispatch_sidebar_footer_action(shell, action, window, cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(text_color))
-                        .child(control.condensed_glyph),
-                ),
-        );
-    }
-
-    stack
-}
-
 #[cfg(test)]
 mod tests {
     use owo_mux_core::{
         BuddyPose, BuddySpecies, CockpitController, Host, HostId, PanelSlot, SessionStatus,
-        TYPING_FRAME_DURATION_MS, ThemeColors, ThemePreset,
+        TYPING_FRAME_DURATION_MS,
     };
 
-    use super::{
-        BuddiesSliverState, SIDEBAR_FOOTER_CONTROLS, SidebarFooterAction,
-        condensed_unread_attention_text_color, condensed_unread_attention_tooltip,
-        should_poll_inline_buddies,
-    };
-    use crate::theme;
+    use super::{BuddiesSliverState, should_poll_inline_buddies};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -540,29 +338,6 @@ mod tests {
     }
 
     #[test]
-    fn condensed_unread_attention_badge_uses_wcag_contrasting_foreground_for_custom_colors() {
-        let light_attention = ThemeColors::resolve(ThemePreset::MonochromeLight, Some(0xFDE047));
-        assert_eq!(
-            condensed_unread_attention_text_color(light_attention),
-            theme::contrasting_foreground_for_bg(light_attention.status_attention)
-        );
-        assert_eq!(
-            condensed_unread_attention_text_color(light_attention),
-            0x0F172A
-        );
-
-        let dark_attention = ThemeColors::resolve(ThemePreset::Midnight, Some(0x1E3A8A));
-        assert_eq!(
-            condensed_unread_attention_text_color(dark_attention),
-            theme::contrasting_foreground_for_bg(dark_attention.status_attention)
-        );
-        assert_eq!(
-            condensed_unread_attention_text_color(dark_attention),
-            0xFFFFFF
-        );
-    }
-
-    #[test]
     fn inline_buddies_project_all_poses_metadata_and_valid_sprites() -> TestResult {
         let mut controller = build_controller_with_local_and_remote_hosts()?;
         let mut buddies = BuddiesSliverState::new();
@@ -621,53 +396,6 @@ mod tests {
     }
 
     #[test]
-    fn condensed_sidebar_footer_exposes_system_cycle_board_and_reload_controls() {
-        let actions: Vec<SidebarFooterAction> =
-            SIDEBAR_FOOTER_CONTROLS.iter().map(|c| c.action).collect();
-        let condensed_ids: Vec<&str> = SIDEBAR_FOOTER_CONTROLS
-            .iter()
-            .map(|c| c.condensed_id)
-            .collect();
-        let tooltips: Vec<&str> = SIDEBAR_FOOTER_CONTROLS.iter().map(|c| c.tooltip).collect();
-
-        assert_eq!(
-            actions,
-            vec![
-                SidebarFooterAction::ToggleSystemMonitor,
-                SidebarFooterAction::CyclePanelLayout,
-                SidebarFooterAction::ToggleTicketsKanban,
-                SidebarFooterAction::ReloadAll,
-            ]
-        );
-        assert_eq!(
-            condensed_ids,
-            vec![
-                "condensed-system-monitor",
-                "condensed-cycle-panels",
-                "condensed-kanban-board",
-                "condensed-reload-all",
-            ]
-        );
-        assert_eq!(
-            tooltips,
-            vec![
-                "System Monitor (⌘S)",
-                "Cycle Panels (⌘B)",
-                "Kanban Board (⌘M)",
-                "Reload All (⌘R)",
-            ]
-        );
-        assert_eq!(SIDEBAR_FOOTER_CONTROLS[3].condensed_glyph, "↻");
-
-        for control in SIDEBAR_FOOTER_CONTROLS {
-            assert!(!control.condensed_glyph.is_empty());
-            assert!(!control.tooltip.contains("Ambient"));
-            assert!(!control.tooltip.contains("Hide Panel"));
-            assert!(!control.tooltip.contains("Show Panel"));
-        }
-    }
-
-    #[test]
     fn next_frame_deadline_returns_none_when_occluded_hidden_or_empty_and_exact_boundary_when_active()
     -> TestResult {
         let mut controller = build_controller_with_local_and_remote_hosts()?;
@@ -699,25 +427,6 @@ mod tests {
         controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
         assert_eq!(buddies.next_frame_deadline_ms(&controller, true, 100), None);
         Ok(())
-    }
-
-    #[test]
-    fn condensed_footer_tooltips_include_waiting_count_and_footer_shortcuts() {
-        assert_eq!(
-            condensed_unread_attention_tooltip(3),
-            "3 waiting — click to jump"
-        );
-        let tooltips: Vec<&str> = SIDEBAR_FOOTER_CONTROLS.iter().map(|c| c.tooltip).collect();
-        assert_eq!(
-            tooltips,
-            vec![
-                "System Monitor (⌘S)",
-                "Cycle Panels (⌘B)",
-                "Kanban Board (⌘M)",
-                "Reload All (⌘R)",
-            ]
-        );
-        assert_eq!(SIDEBAR_FOOTER_CONTROLS[3].condensed_glyph, "↻");
     }
 
     #[test]

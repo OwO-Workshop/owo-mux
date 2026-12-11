@@ -11,14 +11,13 @@ use gpui::{
 use owo_mux_core::{
     CockpitController, ContextUsageLevel, EcosystemStatusBadge, HostId, HostKind, PanelSlot,
     Session, SessionId, SessionIndicator, SessionStatus, SidebarMenuItem, SidebarMenuTarget,
-    SidebarMode, ThemeColors, parse_hex_rgb_color,
+    ThemeColors, parse_hex_rgb_color,
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
 use crate::cockpit_shell::{CloseHoldTarget, CockpitShell};
 use crate::panels::buddies_sliver::{
-    ResolvedBuddyVisual, render_buddy_visual, render_condensed_sidebar_footer_controls,
-    resolve_buddy_visual,
+    ResolvedBuddyVisual, render_buddy_visual, resolve_buddy_visual,
 };
 use crate::panels::{
     BuddiesSliverState, STATUS_BAR_HEIGHT_PX, context_usage_color, render_close_icon,
@@ -77,18 +76,10 @@ pub(crate) const DEFAULT_NEW_FOLDER_NAME: &str = "New Folder";
 const DROP_EDGE_BAND_FRACTION: f32 = 0.25;
 /// Diameter in logical pixels of the aggregate status indicator dot shown on collapsed Sidebar folders.
 const FOLDER_STATUS_DOT_PX: f32 = 7.0;
-/// Logical height in pixels of a compact clickable folder tile in the Condensed icon rail.
-const CONDENSED_FOLDER_TILE_HEIGHT_PX: f32 = 30.0;
 /// Shared logical height in pixels for the `SESSIONS` header action buttons (`Manage` and `+`).
 const SESSIONS_HEADER_BUTTON_HEIGHT_PX: f32 = 24.0;
-/// Logical width and height in pixels of the centered subtle horizontal divider above menu buttons in the Condensed rail.
-const CONDENSED_MENU_DIVIDER_WIDTH_PX: f32 = 22.0;
-/// Logical width and height in pixels of each menu/app icon button inside the Condensed rail list.
-const CONDENSED_MENU_BUTTON_SIZE_PX: f32 = 30.0;
 /// Logical width and height in pixels of the crisp geometric icon centered inside Sidebar menu/app items.
 const SIDEBAR_MENU_ICON_SIZE_PX: f32 = 14.0;
-/// Top-left inset in logical pixels for the pulsing recording indicator dot inside a 44×44 Condensed Sidebar tile.
-const RECORDING_DOT_CONDENSED_INSET_PX: f32 = 2.0;
 /// Diameter in logical pixels of the centered crimson radial hold-to-close button & ring (`#678`).
 const CLOSE_HOLD_RING_SIZE_PX: f32 = 20.0;
 /// Stroke width in logical pixels of the centered crimson radial progress ring around `×` (`#678`).
@@ -1183,21 +1174,6 @@ fn render_folder_status_dot(
     )
 }
 
-/// Formats the hover tooltip for a Condensed rail folder tile with name, child count, and expand/collapse hint.
-fn format_condensed_folder_tooltip(name: &str, child_count: usize, collapsed: bool) -> String {
-    let session_word = if child_count == 1 {
-        "session"
-    } else {
-        "sessions"
-    };
-    let action_hint = if collapsed {
-        "click to expand"
-    } else {
-        "click to collapse"
-    };
-    format!("{name}\n{child_count} {session_word} {SIDEBAR_META_SEPARATOR} {action_hint}")
-}
-
 /// Font size in logical pixels for the single-line Expanded Sidebar shortcut chips (10.5 px fits all 7 chips inside 243 px without wrapping).
 const SHORTCUT_STRIP_FONT_PX: f32 = 10.5;
 /// Line height in logical pixels for the single-line Expanded Sidebar shortcut chips (14 px gives crisp vertical centering).
@@ -1212,8 +1188,8 @@ enum ShortcutStripAction {
     NewSession,
     /// Toggles the Cmd+K fuzzy search & command palette (`Cmd+K`).
     ToggleCommandPalette,
-    /// Cycles Left Sidebar and Right Drawer across all 4 panel layout states (`Cmd+B`).
-    CyclePanelLayout,
+    /// Toggles the built-in multi-Host System Monitor WebView Session (`⌘S`).
+    ToggleSystemMonitor,
     /// Refreshes all Sessions, Tickets, and forces a terminal redraw (`Cmd+R`).
     ReloadAll,
 }
@@ -1233,7 +1209,7 @@ struct ShortcutStripItem {
     action: Option<ShortcutStripAction>,
 }
 
-/// Single source of truth for the Row 3 Col 1 5-column command bar (`[⌘↑↓][⌘N][⌘K][⌘B][⌘R]`).
+/// Single source of truth for the Row 3 Col 1 5-column command bar (`[⌘↑↓][⌘N][⌘K][⌘S][⌘R]`).
 const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 5] = [
     ShortcutStripItem {
         id: "sidebar-shortcut-switch-sessions",
@@ -1257,11 +1233,11 @@ const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 5] = [
         action: Some(ShortcutStripAction::ToggleCommandPalette),
     },
     ShortcutStripItem {
-        id: "sidebar-shortcut-cycle-panels",
-        key_label: "⌘B",
-        tooltip: "Cycle Panels (⌘B)",
+        id: "sidebar-shortcut-system-monitor",
+        key_label: "⌘S",
+        tooltip: "System Monitor (⌘S)",
         highlighted: false,
-        action: Some(ShortcutStripAction::CyclePanelLayout),
+        action: Some(ShortcutStripAction::ToggleSystemMonitor),
     },
     ShortcutStripItem {
         id: "sidebar-shortcut-reload-all",
@@ -1420,44 +1396,10 @@ fn build_sidebar_row_subtitle(
     }
 }
 
-/// Hover tooltip copy shown on the `⌘B` panel-cycle control while the Context Drawer is hidden (`0 px`).
-pub(super) const CMD_B_HIDDEN_DRAWER_TOOLTIP: &str = "Show Context Drawer · Cycle Panels (⌘B)";
 /// Resting fraction of `status_attention` mixed with `border_subtle` at the trough of an organic attention breath (`PROG-051`).
 const ATTENTION_BREATH_REST_MIX: f32 = 0.35;
 /// Subtle warm surface tint fraction blended into a `NeedsAttention` Session card at peak breath (`PROG-051`).
 const ATTENTION_BREATH_BG_TINT_MAX: f32 = 0.06;
-
-/// Resolved border, background, and foreground RGB colors for the breathing `⌘B` control while the Context Drawer is hidden (`RULE-024`, `RULE-027`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CmdBBreathingColors {
-    /// Smoothly breathing outline color between `border_subtle` and `border_accent`.
-    pub(super) border: u32,
-    /// Subtle surface fill breathing between `bg_surface` and `bg_surface_active`.
-    pub(super) bg: u32,
-    /// Label foreground breathing between `text_secondary` and `text_primary`.
-    pub(super) text: u32,
-}
-
-/// Computes smoothly breathing border, surface, and label RGB colors for the `⌘B` button while the Context Drawer is hidden (`RULE-024`).
-pub(super) fn resolve_cmd_b_breathing_colors(
-    now_ms: u64,
-    colors: ThemeColors,
-) -> CmdBBreathingColors {
-    let breath = theme::smooth_breathing_intensity(now_ms, theme::CMD_B_BREATH_PERIOD_MS);
-    CmdBBreathingColors {
-        border: theme::blend_rgb(
-            colors.border_subtle,
-            colors.border_accent,
-            0.25 + 0.75 * breath,
-        ),
-        bg: theme::blend_rgb(colors.bg_surface, colors.bg_surface_active, 0.45 * breath),
-        text: theme::blend_rgb(
-            colors.text_secondary,
-            colors.text_primary,
-            0.35 + 0.65 * breath,
-        ),
-    }
-}
 
 /// Packs a 24-bit `0xRRGGBB` color into an opaque 32-bit `0xRRGGBBFF` RGBA value (`RULE-024`).
 const fn opaque_rgba(rgb_hex: u32) -> u32 {
@@ -1614,88 +1556,6 @@ fn format_sidebar_subagent_badge(active_subagents: Option<u16>) -> Option<String
     active_subagents
         .filter(|&count| count > 0)
         .map(|count| format!("\u{26a1} {count}"))
-}
-
-/// Formats the rich hover tooltip for a Condensed rail Session tile by reusing `build_sidebar_row_subtitle`,
-/// `format_sidebar_subagent_badge`, and `SIDEBAR_META_SEPARATOR` so plain status and telemetry copy live in one place (`RULE-027`).
-fn format_condensed_session_tooltip(
-    title: &str,
-    status: SessionStatus,
-    host_id: &str,
-    context_used_percent: Option<u8>,
-    active_subagents: Option<u16>,
-    error_message: Option<&str>,
-    colors: ThemeColors,
-) -> String {
-    let subtitle = build_sidebar_row_subtitle(status, context_used_percent, None, None, colors);
-    let subagent_badge = format_sidebar_subagent_badge(active_subagents);
-    let mut parts: Vec<&str> = Vec::with_capacity(subtitle.segments.len() + 2);
-    let mut segments = subtitle.segments.iter().map(|seg| seg.text.as_ref());
-    if session_status_label(status).is_some()
-        && let Some(status_segment) = segments.next()
-    {
-        parts.push(status_segment);
-    }
-    parts.push(host_id);
-    parts.extend(segments);
-    if let Some(badge) = subagent_badge.as_deref() {
-        parts.push(badge);
-    }
-    let separator = format!(" {SIDEBAR_META_SEPARATOR} ");
-    let base = format!("{title}\n{}", parts.join(&separator));
-    if status == SessionStatus::Error
-        && let Some(detail) = error_message.map(str::trim).filter(|msg| !msg.is_empty())
-    {
-        format!("{base}\n{detail}")
-    } else {
-        base
-    }
-}
-
-/// Returns the hover tooltip for the interactive Left Sidebar right-edge toggle rail in `mode` (`RULE-027`).
-pub(crate) const fn sidebar_edge_toggle_tooltip(mode: SidebarMode) -> &'static str {
-    match mode {
-        SidebarMode::Expanded => "Click to condense Sidebar (⌘\\)",
-        SidebarMode::Condensed => "Click to expand Sidebar (⌘\\)",
-    }
-}
-
-/// Renders the interactive vertical right-edge rail along the Left Sidebar that highlights on hover
-/// and toggles `Expanded ↔ Condensed` on left click (`RULE-027`).
-fn render_sidebar_edge_toggle_rail(
-    mode: SidebarMode,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement + use<> {
-    let id = match mode {
-        SidebarMode::Expanded => "sidebar-edge-condense-rail",
-        SidebarMode::Condensed => "sidebar-edge-expand-rail",
-    };
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .w(px(theme::SIDEBAR_EDGE_RAIL_WIDTH_PX))
-        .h_full()
-        .cursor_pointer()
-        .bg(rgb(colors.bg_panel))
-        .border_r_1()
-        .border_color(rgb(colors.border_subtle))
-        .hover(|style| {
-            style
-                .border_color(rgb(colors.border_accent))
-                .bg(rgb(colors.bg_surface_hover))
-        })
-        .tooltip(simple_tooltip_builder(
-            sidebar_edge_toggle_tooltip(mode),
-            colors,
-        ))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|shell, _, window, cx| {
-                cx.stop_propagation();
-                shell.toggle_sidebar_condensed(window, cx);
-            }),
-        )
 }
 
 /// Applies the shared breathing-opacity pulse animation when a Session needs attention (`RULE-027`).
@@ -1987,8 +1847,6 @@ fn render_sidebar_row_subtitle(subtitle: SidebarRowSubtitle, colors: ThemeColors
 
 /// Renders the Row 3 Col 1 flush 5-column command bar (`[⌘↑↓][⌘N][⌘K][⌘B][⌘R]`) beneath the Sessions card (`RULE-027`).
 fn render_shortcut_strip(
-    right_drawer_hidden: bool,
-    now_ms: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
@@ -2004,13 +1862,6 @@ fn render_shortcut_strip(
         .gap(px(5.0));
 
     for item in SHORTCUT_STRIP_ITEMS {
-        let is_breathing_cmd_b =
-            right_drawer_hidden && item.action == Some(ShortcutStripAction::CyclePanelLayout);
-        let tooltip = if is_breathing_cmd_b {
-            CMD_B_HIDDEN_DRAWER_TOOLTIP
-        } else {
-            item.tooltip
-        };
         let mut chip = div()
             .id(item.id)
             .flex_1()
@@ -2024,21 +1875,9 @@ fn render_shortcut_strip(
             .justify_center()
             .text_size(px(SHORTCUT_STRIP_FONT_PX))
             .line_height(px(SHORTCUT_STRIP_LINE_HEIGHT_PX))
-            .tooltip(simple_tooltip_builder(tooltip, colors));
+            .tooltip(simple_tooltip_builder(item.tooltip, colors));
 
-        chip = if is_breathing_cmd_b {
-            let breathing = resolve_cmd_b_breathing_colors(now_ms, colors);
-            chip.bg(rgb(breathing.bg))
-                .border_color(rgb(breathing.border))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(breathing.text))
-                .hover(|style| {
-                    style
-                        .bg(rgb(colors.bg_surface_hover))
-                        .border_color(rgb(colors.border_accent))
-                        .text_color(rgb(colors.text_primary))
-                })
-        } else if item.highlighted {
+        chip = if item.highlighted {
             chip.bg(rgba(theme::accent_soft_rgba(colors)))
                 .border_color(rgba(theme::accent_card_border_rgba(colors)))
                 .font_weight(FontWeight::MEDIUM)
@@ -2066,8 +1905,8 @@ fn render_shortcut_strip(
                         ShortcutStripAction::ToggleCommandPalette => {
                             shell.toggle_command_palette(window, cx);
                         }
-                        ShortcutStripAction::CyclePanelLayout => {
-                            shell.cycle_panel_layout_panels(window, cx);
+                        ShortcutStripAction::ToggleSystemMonitor => {
+                            shell.toggle_system_monitor(window, cx);
                         }
                         ShortcutStripAction::ReloadAll => {
                             shell.refresh_all_and_redraw_terminal(cx);
@@ -2081,76 +1920,6 @@ fn render_shortcut_strip(
     }
 
     strip
-}
-
-/// Renders the Row 3 Col 1 compact `26 px` command strip beneath the Condensed Sessions card (`RULE-027`).
-fn render_condensed_shortcut_strip(
-    right_drawer_hidden: bool,
-    now_ms: u64,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement + use<> {
-    let tooltip = if right_drawer_hidden {
-        CMD_B_HIDDEN_DRAWER_TOOLTIP
-    } else {
-        "Cycle panels (⌘B)"
-    };
-    let mut chip = div()
-        .id("sidebar-condensed-cmd-b-chip")
-        .flex_1()
-        .min_w_0()
-        .whitespace_nowrap()
-        .h(px(SHORTCUT_STRIP_CHIP_HEIGHT_PX))
-        .rounded(px(6.0))
-        .border_1()
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(SHORTCUT_STRIP_FONT_PX))
-        .line_height(px(SHORTCUT_STRIP_LINE_HEIGHT_PX))
-        .tooltip(simple_tooltip_builder(tooltip, colors))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|shell, _, window, cx| {
-                cx.stop_propagation();
-                shell.cycle_panel_layout_panels(window, cx);
-            }),
-        );
-
-    chip = if right_drawer_hidden {
-        let breathing = resolve_cmd_b_breathing_colors(now_ms, colors);
-        chip.bg(rgb(breathing.bg))
-            .border_color(rgb(breathing.border))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(breathing.text))
-            .hover(|style| {
-                style
-                    .bg(rgb(colors.bg_surface_hover))
-                    .border_color(rgb(colors.border_accent))
-                    .text_color(rgb(colors.text_primary))
-            })
-    } else {
-        chip.bg(rgb(colors.bg_panel))
-            .border_color(rgb(colors.border_subtle))
-            .text_color(rgb(colors.text_muted))
-            .hover(|style| {
-                style
-                    .bg(rgb(colors.bg_surface_hover))
-                    .border_color(rgb(colors.border_accent))
-                    .text_color(rgb(colors.text_primary))
-            })
-    };
-
-    div()
-        .id("sidebar-condensed-command-bar")
-        .flex_shrink_0()
-        .w_full()
-        .h(px(STATUS_BAR_HEIGHT_PX))
-        .flex()
-        .flex_row()
-        .items_center()
-        .child(chip.child("⌘B"))
 }
 
 /// Pure geometric icon variant rendered inside Sidebar menu and app cards (`RULE-027`).
@@ -2364,683 +2133,9 @@ fn render_expanded_sidebar_menu_card(
         .into_any_element()
 }
 
-/// Renders one compact framed menu or configured app icon button inside the scrollable Condensed rail `session_list`.
-fn render_condensed_sidebar_menu_button(
-    item: &SidebarMenuItem,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> AnyElement {
-    let target = item.target.clone();
-    let active = item.active;
-    let icon_color = if active {
-        theme::contrasting_accent_ui(colors, colors.bg_surface_active)
-    } else {
-        colors.text_secondary
-    };
-
-    let button_bg_hex = if active {
-        colors.bg_surface_active
-    } else {
-        colors.bg_surface
-    };
-
-    div()
-        .id(SharedString::from(format!("condensed-{}", item.id)))
-        .relative()
-        .flex_shrink_0()
-        .size(px(CONDENSED_MENU_BUTTON_SIZE_PX))
-        .rounded_md()
-        .cursor_pointer()
-        .border_1()
-        .border_color(if active {
-            rgb(colors.border_accent)
-        } else {
-            rgb(colors.border_subtle)
-        })
-        .bg(rgb(button_bg_hex))
-        .hover(|style| {
-            style
-                .bg(rgb(colors.bg_surface_hover))
-                .border_color(rgb(colors.border_accent))
-        })
-        .tooltip(simple_tooltip_builder(item.tooltip.clone(), colors))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |shell, _, window, cx| {
-                cx.stop_propagation();
-                shell.activate_sidebar_menu_target(target.clone(), window, cx);
-            }),
-        )
-        .child(render_sidebar_menu_icon(&item.target, icon_color))
-        .into_any_element()
-}
-
-/// Renders the compact 60 px Condensed icon-only Sessions rail with a clean header expand toggle,
-/// dedicated blue `+` launch strip, collapsible folder tiles, centered 44×44 Buddy tiles with rich hover tooltips, and stacked icon footer.
-#[allow(clippy::too_many_arguments)]
-fn render_condensed_sidebar_panel(
-    controller: &CockpitController,
-    buddies_state: &mut BuddiesSliverState,
-    display_items: &[SidebarDisplayItem],
-    menu_items: &[SidebarMenuItem],
-    app_menu_items: &[SidebarMenuItem],
-    ecosystem_badges: &[EcosystemStatusBadge],
-    active_drag: Option<&SessionDragReorderState>,
-    item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
-    right_drawer_hidden: bool,
-    now_ms: u64,
-    colors: ThemeColors,
-    window: &mut Window,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement + use<> {
-    let active_id = controller.active_session_id();
-    let sessions = controller.sessions();
-    let active_visual_drag = active_drag.filter(|drag| drag.is_dragging);
-    let active_drop_target = active_visual_drag.and_then(|drag| drag.drop_target.as_ref());
-    let default_spawn_host = resolve_default_spawn_host(controller);
-    let quick_new_tooltip = format_quick_new_session_tooltip(
-        default_spawn_host.as_ref(),
-        is_local_host_target(controller, default_spawn_host.as_ref()),
-    );
-    let buddies_visible = controller.is_panel_visible(PanelSlot::BuddiesSliver);
-    let projected_buddies = if buddies_visible {
-        buddies_state.controller.project_buddies(controller, now_ms)
-    } else {
-        Vec::new()
-    };
-
-    let mut session_list = div()
-        .id("sidebar-session-list")
-        .w_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap_1p5()
-        .py_2()
-        .px_1()
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                shell.open_sidebar_context_menu(
-                    SidebarContextMenuTarget::PanelBackground,
-                    event.position,
-                    window,
-                    cx,
-                );
-            }),
-        );
-
-    let total_display_items = display_items.len();
-    let insertion_display_slot = drop_insertion_display_slot(active_drop_target);
-    let build_condensed_session_tile = |display_index: usize,
-                                        session_id: SessionId,
-                                        session_index: usize,
-                                        folder_id: &Option<String>,
-                                        buddies_state: &mut BuddiesSliverState,
-                                        cx: &mut Context<CockpitShell>|
-     -> Option<AnyElement> {
-        let session = sessions.get(session_index)?;
-        let show_drop_before = insertion_display_slot == Some(display_index);
-        let show_drop_after = insertion_display_slot.is_some_and(|display_slot| {
-            display_index + 1 == total_display_items && display_slot >= total_display_items
-        });
-        let is_active = active_id == Some(session_id);
-        let is_dragged_item =
-            active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
-        let is_group_target = matches!(
-            active_drop_target,
-            Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
-        );
-        let palette = apply_helper_session_palette(
-            apply_attention_breathing_palette(
-                resolve_session_item_palette(
-                    is_active,
-                    session.unread_attention,
-                    session.status,
-                    false,
-                    colors,
-                ),
-                session_id.raw(),
-                is_active,
-                session.unread_attention,
-                session.status,
-                now_ms,
-                colors,
-            ),
-            session.is_helper,
-            is_active,
-            session.unread_attention,
-            session.status,
-            colors,
-        );
-        let effective_border_rgba = if is_group_target {
-            Some(opaque_rgba(colors.accent_primary))
-        } else {
-            palette.border_rgba
-        };
-        let effective_bg_rgba = if is_group_target {
-            opaque_rgba(drop_target_bg_color(colors))
-        } else {
-            palette.bg_rgba
-        };
-        let effective_bg = composite_rgba_over_rgb(effective_bg_rgba, colors.bg_panel);
-
-        let matching_buddy = projected_buddies
-            .get(session_index)
-            .filter(|buddy| buddy.session_id == session_id);
-
-        let tile_content: AnyElement =
-            match resolve_sidebar_avatar_content(matching_buddy.is_some(), &session.title) {
-                SidebarAvatarContent::VectorBuddy => {
-                    let buddy_visual = matching_buddy
-                        .and_then(|buddy| resolve_buddy_visual(buddy, &mut buddies_state.sprites));
-                    let sprite_element = match buddy_visual {
-                        Some(visual) => {
-                            render_buddy_visual(&visual, BUDDY_SPRITE_LOGICAL_PX, colors)
-                        }
-                        None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
-                    };
-                    div()
-                        .relative()
-                        .size(px(BUDDY_SPRITE_LOGICAL_PX))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(sprite_element)
-                        .child(render_buddy_status_dot(
-                            session_id,
-                            session.status,
-                            effective_bg,
-                            colors,
-                        ))
-                        .into_any_element()
-                }
-                SidebarAvatarContent::MonogramTile(initial) => render_session_monogram_tile(
-                    session_id,
-                    &initial,
-                    session.status,
-                    SessionIndicator::None,
-                    effective_bg,
-                    now_ms,
-                    colors,
-                ),
-            };
-
-        let tooltip = format_condensed_session_tooltip(
-            &session.title,
-            session.status,
-            session.host_id.as_str(),
-            session.telemetry.context_used_percent,
-            session.telemetry.active_subagents,
-            session.error_message.as_deref(),
-            colors,
-        );
-
-        let mut tile = div()
-            .id(SharedString::from(format!(
-                "sidebar-session-{}",
-                session_id.raw()
-            )))
-            .relative()
-            .flex_shrink_0()
-            .size(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-            .rounded_md()
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(is_group_target, |el| {
-                el.border(px(DROP_TARGET_BORDER_PX)).border_dashed()
-            })
-            .when(!is_group_target, |el| el.border_2())
-            .bg(rgba(effective_bg_rgba))
-            .when(session.is_helper && !is_group_target, |el| {
-                el.shadow(helper_session_glow_shadow(colors))
-            })
-            .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
-            .when(!is_group_target, |el| {
-                el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-            })
-            .tooltip(simple_tooltip_builder(tooltip, colors))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    shell.handle_sidebar_session_mouse_down(
-                        session_id,
-                        session_index,
-                        f32::from(event.position.y),
-                        window,
-                        cx,
-                    );
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    shell.open_sidebar_context_menu(
-                        SidebarContextMenuTarget::Session(session_id),
-                        event.position,
-                        window,
-                        cx,
-                    );
-                }),
-            )
-            .child(render_item_span_recorder(
-                display_index,
-                SidebarSpanKind::SessionRow {
-                    session_id,
-                    session_index,
-                    folder_id: folder_id.clone(),
-                },
-                Rc::clone(item_spans),
-            ))
-            .child(tile_content)
-            .when(session.indicator == SessionIndicator::Recording, |el| {
-                el.child(render_recording_indicator_dot(
-                    effective_bg,
-                    RECORDING_DOT_CONDENSED_INSET_PX,
-                    now_ms,
-                    colors,
-                ))
-            })
-            .when(show_drop_before, |el| {
-                el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
-            })
-            .when(show_drop_after, |el| {
-                el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
-            });
-
-        tile = match effective_border_rgba {
-            Some(hex) => tile.border_color(rgba(hex)),
-            None => tile.border_color(rgba(TRANSPARENT_RGBA)),
-        };
-        Some(tile.into_any_element())
-    };
-
-    for group in group_sidebar_display_items(display_items) {
-        match group {
-            SidebarDisplayGroup::Single {
-                display_index,
-                item:
-                    SidebarDisplayItem::FolderHeader {
-                        folder_id,
-                        name,
-                        collapsed,
-                        child_count,
-                        aggregate_status,
-                        has_unread_attention,
-                    },
-            } => {
-                let show_drop_before = insertion_display_slot == Some(display_index);
-                let show_drop_after = insertion_display_slot.is_some_and(|display_slot| {
-                    display_index + 1 == total_display_items && display_slot >= total_display_items
-                });
-                let is_drop_into_folder = matches!(
-                    active_drop_target,
-                    Some(SidebarDropTarget::IntoFolder(target_id)) if target_id == folder_id
-                );
-                let is_dragged_folder =
-                    active_visual_drag.is_some_and(|drag| drag.is_dragging_folder(folder_id));
-                let border_color = if is_drop_into_folder {
-                    colors.accent_primary
-                } else if *collapsed && *has_unread_attention {
-                    colors.status_attention
-                } else {
-                    colors.border_subtle
-                };
-                let bg_color = if is_drop_into_folder {
-                    drop_target_bg_color(colors)
-                } else {
-                    colors.bg_surface
-                };
-                let chevron = if *collapsed { "▸" } else { "▾" };
-                let tooltip = format_condensed_folder_tooltip(name, *child_count, *collapsed);
-                let click_folder_id = folder_id.clone();
-                let menu_folder_id = folder_id.clone();
-
-                let folder_tile = div()
-                    .id(SharedString::from(format!(
-                        "sidebar-condensed-folder-{folder_id}"
-                    )))
-                    .relative()
-                    .flex_shrink_0()
-                    .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-                    .h(px(CONDENSED_FOLDER_TILE_HEIGHT_PX))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .when(is_drop_into_folder, |el| {
-                        el.border(px(DROP_TARGET_BORDER_PX))
-                    })
-                    .when(!is_drop_into_folder, |el| el.border_1())
-                    .border_color(rgb(border_color))
-                    .bg(rgb(bg_color))
-                    .when(is_dragged_folder, |el| el.opacity(DRAGGED_SESSION_OPACITY))
-                    .when(!is_drop_into_folder, |el| {
-                        el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                    })
-                    .tooltip(simple_tooltip_builder(tooltip, colors))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, event: &gpui::MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            shell.handle_sidebar_folder_mouse_down(
-                                &click_folder_id,
-                                f32::from(event.position.y),
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            shell.open_sidebar_context_menu(
-                                SidebarContextMenuTarget::Folder(menu_folder_id.clone()),
-                                event.position,
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .child(render_item_span_recorder(
-                        display_index,
-                        SidebarSpanKind::FolderHeader {
-                            folder_id: folder_id.clone(),
-                        },
-                        Rc::clone(item_spans),
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(colors.text_secondary))
-                            .child(format!("{chevron}{child_count}")),
-                    )
-                    .when(*collapsed, |el| {
-                        el.when_some(*aggregate_status, |el, status| {
-                            el.child(render_folder_status_dot(folder_id, status, colors))
-                        })
-                    })
-                    .when(show_drop_before, |el| {
-                        el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
-                    })
-                    .when(show_drop_after, |el| {
-                        el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
-                    });
-
-                session_list = session_list.child(folder_tile);
-            }
-            SidebarDisplayGroup::Single {
-                display_index,
-                item:
-                    SidebarDisplayItem::SessionRow {
-                        session_id,
-                        session_index,
-                        folder_id,
-                    },
-            } => {
-                if let Some(tile) = build_condensed_session_tile(
-                    display_index,
-                    *session_id,
-                    *session_index,
-                    folder_id,
-                    buddies_state,
-                    cx,
-                ) {
-                    session_list = session_list.child(tile);
-                }
-            }
-            SidebarDisplayGroup::FolderChildren { children, .. } => {
-                let mut folder_child_tiles = Vec::with_capacity(children.len());
-                for (display_index, child_item) in children {
-                    if let SidebarDisplayItem::SessionRow {
-                        session_id,
-                        session_index,
-                        folder_id,
-                    } = child_item
-                        && let Some(tile) = build_condensed_session_tile(
-                            display_index,
-                            *session_id,
-                            *session_index,
-                            folder_id,
-                            buddies_state,
-                            cx,
-                        )
-                    {
-                        folder_child_tiles.push(tile);
-                    }
-                }
-                if !folder_child_tiles.is_empty() {
-                    session_list = session_list.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_1p5()
-                            .w_full()
-                            .flex_shrink_0()
-                            .border_l_2()
-                            .border_color(rgb(colors.border_subtle))
-                            .children(folder_child_tiles),
-                    );
-                }
-            }
-        }
-    }
-
-    for evicted in buddies_state.sprites.drain_droppable_custom_images() {
-        cx.drop_image(evicted, Some(window));
-    }
-
-    if count_sidebar_sessions(sessions) == 0 {
-        session_list = session_list.child(
-            div()
-                .id("condensed-empty-new-session")
-                .flex_shrink_0()
-                .size(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-                .rounded_md()
-                .cursor_pointer()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                .tooltip(simple_tooltip_builder(
-                    "No active Sessions — click to start (⌘N)",
-                    colors,
-                ))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.text_secondary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.spawn_new_session(window, cx);
-                    }),
-                )
-                .child("+"),
-        );
-    }
-
-    if !menu_items.is_empty() || !app_menu_items.is_empty() {
-        session_list = session_list.child(
-            div()
-                .id("sidebar-condensed-menu-divider")
-                .flex_shrink_0()
-                .w(px(CONDENSED_MENU_DIVIDER_WIDTH_PX))
-                .h(px(1.0))
-                .my_1()
-                .bg(rgb(colors.border_subtle)),
-        );
-        for item in menu_items.iter().chain(app_menu_items.iter()) {
-            session_list =
-                session_list.child(render_condensed_sidebar_menu_button(item, colors, cx));
-        }
-    }
-
-    let footer_controls = render_condensed_sidebar_footer_controls(
-        controller,
-        right_drawer_hidden,
-        now_ms,
-        colors,
-        cx,
-    );
-
-    let condensed_brand_card = div()
-        .id("sidebar-condensed-brand-card")
-        .flex_shrink_0()
-        .w_full()
-        .h(px(theme::PANEL_HEADER_HEIGHT_PX))
-        .rounded(px(theme::INSET_CARD_RADIUS_PX))
-        .border_1()
-        .border_color(rgb(colors.border_subtle))
-        .bg(rgb(colors.bg_panel))
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(super::render_product_logo_badge_sized(
-            "owo-mux-condensed-product-logo",
-            super::PRODUCT_LOGO_SIZE_PX,
-        ));
-
-    let condensed_sub_bar = div()
-        .id("sidebar-condensed-sub-bar")
-        .flex_shrink_0()
-        .w_full()
-        .h(px(theme::ROW2_SUB_BAR_HEIGHT_PX))
-        .border_b_1()
-        .border_color(rgb(theme::top_bar_hairline_color(colors)))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .id("condensed-new-session-button")
-                .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-                .h(px(SESSIONS_HEADER_BUTTON_HEIGHT_PX))
-                .rounded(px(6.0))
-                .bg(rgba(theme::accent_soft_rgba(colors)))
-                .border_1()
-                .border_color(rgba(theme::accent_card_border_rgba(colors)))
-                .hover(|style| {
-                    style
-                        .bg(rgb(colors.bg_surface_hover))
-                        .border_color(rgb(colors.accent_primary))
-                })
-                .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(colors.accent_primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        shell.open_sidebar_context_menu(
-                            SidebarContextMenuTarget::QuickOpenLauncher,
-                            event.position,
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .child("+"),
-        );
-
-    let condensed_body = div()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .child(condensed_sub_bar)
-        .child(session_list)
-        .when(!ecosystem_badges.is_empty(), |el| {
-            el.child(render_condensed_ecosystem_status_strip(
-                ecosystem_badges,
-                colors,
-            ))
-        })
-        .child(footer_controls);
-
-    let condensed_sessions_card = div()
-        .id("sidebar-condensed-sessions-card")
-        .flex_1()
-        .w_full()
-        .min_w_0()
-        .min_h_0()
-        .rounded(px(theme::INSET_CARD_RADIUS_PX))
-        .border_1()
-        .border_color(rgba(theme::sidebar_card_border_rgba(colors)))
-        .bg(rgb(colors.bg_panel))
-        .overflow_hidden()
-        .flex()
-        .flex_row()
-        .child(condensed_body)
-        .child(render_sidebar_edge_toggle_rail(
-            SidebarMode::Condensed,
-            colors,
-            cx,
-        ));
-
-    div()
-        .id("sidebar-condensed-panel")
-        .flex_shrink_0()
-        .w(px(theme::SIDEBAR_CONDENSED_WIDTH_PX))
-        .h_full()
-        .min_h_0()
-        .gap(px(theme::INSET_CANVAS_GAP_PX))
-        .flex()
-        .flex_col()
-        .bg(rgb(colors.canvas_bg))
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                shell.open_sidebar_context_menu(
-                    SidebarContextMenuTarget::PanelBackground,
-                    event.position,
-                    window,
-                    cx,
-                );
-            }),
-        )
-        .child(condensed_brand_card)
-        .child(condensed_sessions_card)
-        .child(render_condensed_shortcut_strip(
-            right_drawer_hidden,
-            now_ms,
-            colors,
-            cx,
-        ))
-}
-
 /// Diameter in logical pixels of live ecosystem status dots in the sidebar strip.
 const ECOSYSTEM_STATUS_DOT_PX: f32 = 6.0;
 
-/// Renders the open-world live ecosystem status strip above the expanded sidebar shortcut strip.
 fn render_expanded_ecosystem_status_strip(
     badges: &[EcosystemStatusBadge],
     colors: ThemeColors,
@@ -3103,57 +2198,16 @@ fn render_expanded_ecosystem_status_strip(
     strip
 }
 
-/// Renders compact live ecosystem status dots above the condensed sidebar footer controls.
-fn render_condensed_ecosystem_status_strip(
-    badges: &[EcosystemStatusBadge],
-    colors: ThemeColors,
-) -> impl IntoElement + use<> {
-    let mut strip = div()
-        .id("sidebar-condensed-ecosystem-strip")
-        .flex_shrink_0()
-        .w_full()
-        .px_1()
-        .py_1()
-        .border_t_1()
-        .border_color(rgb(colors.border_subtle))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_center()
-        .gap_1();
-
-    for badge in badges.iter().take(6) {
-        let dot_color = parse_hex_rgb_color(badge.dot_color_hex).unwrap_or(colors.text_muted);
-        let id = SharedString::from(format!(
-            "sidebar-condensed-ecosystem-dot-{}",
-            badge.service_id
-        ));
-        strip = strip.child(
-            div()
-                .id(id)
-                .w(px(ECOSYSTEM_STATUS_DOT_PX))
-                .h(px(ECOSYSTEM_STATUS_DOT_PX))
-                .rounded_full()
-                .bg(rgb(dot_color))
-                .hover(|style| style.opacity(0.8))
-                .tooltip(simple_tooltip_builder(badge.tooltip.clone(), colors)),
-        );
-    }
-
-    strip
-}
-
 /// Maps `CloseButtonHoldState::progress_at` (`0.5..=1.0`) to a full-tile `0.0..=1.0` sweep.
 fn normalize_session_close_hold_fill(progress: f32) -> f32 {
     ((progress - 0.5) * 2.0).clamp(0.0, 1.0)
 }
 
-/// Renders the Left Sidebar Panel in either `Expanded` (`264 px`) or `Condensed` (`60 px` icon rail) mode.
+/// Renders the always-expanded Left Sidebar Panel (`268 px`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_sidebar_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
-    sidebar_mode: SidebarMode,
     menu_items: &[SidebarMenuItem],
     app_menu_items: &[SidebarMenuItem],
     ecosystem_badges: &[EcosystemStatusBadge],
@@ -3161,7 +2215,6 @@ pub(crate) fn render_sidebar_panel(
     active_drag: Option<&SessionDragReorderState>,
     active_close_hold: Option<(CloseHoldTarget, f32)>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
-    right_drawer_hidden: bool,
     now_ms: u64,
     colors: ThemeColors,
     window: &mut Window,
@@ -3191,24 +2244,6 @@ pub(crate) fn render_sidebar_panel(
         );
     }
 
-    if sidebar_mode == SidebarMode::Condensed {
-        return render_condensed_sidebar_panel(
-            controller,
-            buddies_state,
-            &display_items,
-            menu_items,
-            app_menu_items,
-            ecosystem_badges,
-            active_drag,
-            item_spans,
-            right_drawer_hidden,
-            now_ms,
-            colors,
-            window,
-            cx,
-        )
-        .into_any_element();
-    }
     let active_id = controller.active_session_id();
     let sessions = controller.sessions();
     let active_visual_drag = active_drag.filter(|drag| drag.is_dragging);
@@ -4307,12 +3342,7 @@ pub(crate) fn render_sidebar_panel(
                         colors,
                     ))
                 }),
-        )
-        .child(render_sidebar_edge_toggle_rail(
-            SidebarMode::Expanded,
-            colors,
-            cx,
-        ));
+        );
 
     div()
         .flex_shrink_0()
@@ -4337,12 +3367,7 @@ pub(crate) fn render_sidebar_panel(
         )
         .child(brand_card)
         .child(sessions_card)
-        .child(render_shortcut_strip(
-            right_drawer_hidden,
-            now_ms,
-            colors,
-            cx,
-        ))
+        .child(render_shortcut_strip(colors, cx))
         .into_any_element()
 }
 
@@ -4351,8 +3376,7 @@ mod tests {
     use std::collections::HashSet;
 
     use owo_mux_core::{
-        CockpitController, Host, HostId, SessionId, SessionStatus, SidebarMode, ThemeColors,
-        ThemePreset,
+        CockpitController, Host, HostId, SessionId, SessionStatus, ThemeColors, ThemePreset,
     };
 
     use super::{
@@ -4362,11 +3386,10 @@ mod tests {
         SidebarDropTarget, SidebarItemSpan, SidebarSpanKind, aggregate_folder_status,
         build_sidebar_display_items, build_sidebar_row_subtitle, compute_sidebar_drop_target,
         compute_sidebar_folder_drop_target, count_sidebar_sessions, drop_slot_to_target_index,
-        format_condensed_folder_tooltip, format_condensed_session_tooltip,
         format_expanded_session_error_tooltip, format_quick_new_session_tooltip,
         format_sidebar_subagent_badge,
         group_sidebar_display_items, is_local_host_target, normalize_sidebar_note,
-        resolve_default_spawn_host, resolve_session_item_palette, sidebar_edge_toggle_tooltip,
+        resolve_default_spawn_host, resolve_session_item_palette,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
     use crate::theme::{self, session_status_label};
@@ -4554,7 +3577,7 @@ mod tests {
             .iter()
             .map(|item| item.key_label)
             .collect();
-        assert_eq!(keys, vec!["⌘↑↓", "⌘N", "⌘K", "⌘B", "⌘R"]);
+        assert_eq!(keys, vec!["⌘↑↓", "⌘N", "⌘K", "⌘S", "⌘R"]);
         for key in &keys {
             assert!(!key.contains("1..9"));
             assert!(!key.contains("⇧U"));
@@ -4570,7 +3593,7 @@ mod tests {
                 None,
                 Some(ShortcutStripAction::NewSession),
                 Some(ShortcutStripAction::ToggleCommandPalette),
-                Some(ShortcutStripAction::CyclePanelLayout),
+                Some(ShortcutStripAction::ToggleSystemMonitor),
                 Some(ShortcutStripAction::ReloadAll),
             ]
         );
@@ -4585,7 +3608,7 @@ mod tests {
                 "Switch Sessions (⌘↑↓)",
                 "New Session (⌘N)",
                 "Search & Commands (⌘K)",
-                "Cycle Panels (⌘B)",
+                "System Monitor (⌘S)",
                 "Reload All (⌘R)",
             ]
         );
@@ -4609,13 +3632,13 @@ mod tests {
                 owo_mux_core::CoreError::backend("test", "missing render_shortcut_strip")
             })?;
         let strip_end = sidebar_prod[strip_start..]
-            .find("\n/// Renders the compact 60 px")
+            .find("\n/// Pure geometric icon variant")
             .map(|offset| strip_start + offset)
             .ok_or_else(|| {
                 owo_mux_core::CoreError::backend("test", "missing end of render_shortcut_strip")
             })?;
         let strip_body = &sidebar_prod[strip_start..strip_end];
-        assert!(strip_body.contains(".rounded_sm()"));
+        assert!(strip_body.contains(".rounded(px(6.0))"));
         assert!(strip_body.contains(".whitespace_nowrap()"));
         assert!(strip_body.contains(".flex_shrink_0()"));
         assert!(!strip_body.contains(".rounded_full()"));
@@ -4625,25 +3648,12 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_edge_toggle_tooltip_describes_condense_and_expand_actions() {
-        assert_eq!(
-            sidebar_edge_toggle_tooltip(SidebarMode::Expanded),
-            "Click to condense Sidebar (⌘\\)"
-        );
-        assert_eq!(
-            sidebar_edge_toggle_tooltip(SidebarMode::Condensed),
-            "Click to expand Sidebar (⌘\\)"
-        );
-    }
-
-    #[test]
     fn buddy_sprite_slot_renders_bare_24px_without_icon_box() {
         assert_eq!(SIDEBAR_BUDDY_BUTTON_SIZE_PX, BUDDY_SPRITE_LOGICAL_PX);
         assert_eq!(BUDDY_SPRITE_LOGICAL_PX, 24.0);
         const {
             assert!(theme::SIDEBAR_META_FONT_PX == 11.0);
             assert!(theme::SIDEBAR_META_LINE_HEIGHT_PX == 14.0);
-            assert!(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX == 44.0);
             assert!(theme::SIDEBAR_BUDDY_STATUS_DOT_PX == 9.0);
         }
     }
@@ -4673,84 +3683,6 @@ mod tests {
         assert_eq!(
             super::resolve_sidebar_avatar_content(false, "   "),
             SidebarAvatarContent::MonogramTile("?".to_string())
-        );
-    }
-
-    #[test]
-    fn condensed_session_tooltip_includes_title_status_host_and_dot_joined_telemetry_without_lid_safe()
-     {
-        let colors = ThemeColors::from_preset(ThemePreset::Midnight);
-        assert_eq!(
-            format_condensed_session_tooltip(
-                "Backend API",
-                SessionStatus::Running,
-                "local",
-                None,
-                None,
-                None,
-                colors,
-            ),
-            "Backend API\nworking · local"
-        );
-        let remote_attention = format_condensed_session_tooltip(
-            "Remote Fuzzer",
-            SessionStatus::NeedsAttention,
-            "devbox",
-            Some(42),
-            Some(2),
-            None,
-            colors,
-        );
-        assert_eq!(remote_attention, "Remote Fuzzer\ndevbox · 42% · ⚡ 2");
-        assert!(!remote_attention.contains("lid-safe"));
-        assert_eq!(
-            format_condensed_session_tooltip(
-                "Waiting Local",
-                SessionStatus::NeedsAttention,
-                "local",
-                None,
-                None,
-                None,
-                colors,
-            ),
-            "Waiting Local\nlocal"
-        );
-        assert_eq!(
-            format_condensed_session_tooltip(
-                "Finished Build",
-                SessionStatus::Stopped,
-                "local",
-                Some(15),
-                Some(0),
-                None,
-                colors,
-            ),
-            "Finished Build\nidle · local · 15%"
-        );
-        let broken_remote = format_condensed_session_tooltip(
-            "Broken Runner",
-            SessionStatus::Error,
-            "devbox",
-            Some(95),
-            None,
-            None,
-            colors,
-        );
-        assert_eq!(broken_remote, "Broken Runner\nerror · devbox · 95%");
-        assert!(!broken_remote.contains("lid-safe"));
-
-        let broken_with_detail = format_condensed_session_tooltip(
-            "Broken Runner",
-            SessionStatus::Error,
-            "devbox",
-            None,
-            None,
-            Some("Process exited with code 1"),
-            colors,
-        );
-        assert_eq!(
-            broken_with_detail,
-            "Broken Runner\nerror · devbox\nProcess exited with code 1"
         );
     }
 
@@ -5370,19 +4302,11 @@ mod tests {
             &collapsed[1],
             SidebarDisplayItem::SessionRow { session_id, folder_id: None, .. } if *session_id == s3
         ));
-        assert_eq!(
-            format_condensed_folder_tooltip("Agents", 2, true),
-            "Agents\n2 sessions · click to expand"
-        );
-        assert_eq!(
-            format_condensed_folder_tooltip("Solo", 1, false),
-            "Solo\n1 session · click to collapse"
-        );
         Ok(())
     }
 
     #[test]
-    fn sidebar_and_condensed_waiting_badges_use_rounded_rectangles_not_pills()
+    fn sidebar_titles_use_overflow_hidden_without_truncate_or_unread_pills()
     -> Result<(), owo_mux_core::CoreError> {
         let sidebar_prod = include_str!("sidebar.rs")
             .split("\n#[cfg(test)]\nmod tests")
@@ -5416,29 +4340,6 @@ mod tests {
                 && session_window.contains(".whitespace_nowrap()")
                 && !session_window.contains(".truncate()"),
             "session title must use overflow_hidden + whitespace_nowrap instead of truncate()"
-        );
-
-        let sliver_prod = include_str!("buddies_sliver.rs")
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing buddies_sliver source")
-            })?;
-        let condensed_idx = sliver_prod
-            .find("condensed-unread-attention-badge")
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing condensed-unread-attention-badge")
-            })?;
-        let condensed_window =
-            &sliver_prod[condensed_idx..(condensed_idx + 240).min(sliver_prod.len())];
-        assert!(
-            condensed_window.contains(".rounded_sm()")
-                || condensed_window.contains(".rounded_md()"),
-            "condensed-unread-attention-badge must use rounded_sm/rounded_md"
-        );
-        assert!(
-            !condensed_window.contains(".rounded_full()"),
-            "condensed-unread-attention-badge must not use rounded_full()"
         );
         Ok(())
     }
@@ -5614,31 +4515,6 @@ mod tests {
                 && expanded_group_window.contains(".flex_shrink_0()")
                 && expanded_group_window.contains(".border_l_1()"),
             "expanded folder children container must be a flex_col min_w_0 (no w_full overflow) flex_shrink_0 continuous border_l_1 rail"
-        );
-        let condensed_group_idx = sidebar_prod
-            .find(".children(folder_child_tiles)")
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend(
-                    "test",
-                    "missing condensed folder_child_tiles mount",
-                )
-            })?;
-        let condensed_group_start = sidebar_prod[..condensed_group_idx]
-            .rfind("div()")
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend(
-                    "test",
-                    "missing condensed folder children container div() start",
-                )
-            })?;
-        let condensed_group_window = &sidebar_prod[condensed_group_start..condensed_group_idx];
-        assert!(
-            condensed_group_window.contains(".flex()")
-                && condensed_group_window.contains(".flex_col()")
-                && condensed_group_window.contains(".w_full()")
-                && condensed_group_window.contains(".flex_shrink_0()")
-                && condensed_group_window.contains(".border_l_2()"),
-            "condensed folder children container must be a flex_col w_full flex_shrink_0 continuous border_l_2 rail"
         );
         Ok(())
     }
@@ -5846,19 +4722,8 @@ mod tests {
     }
 
     #[test]
-    fn cmd_b_and_attention_breathing_helpers_modulate_outlines_and_preserve_non_attention_states() {
+    fn attention_breathing_helpers_modulate_outlines_and_preserve_non_attention_states() {
         let colors = ThemeColors::from_preset(ThemePreset::Midnight);
-        let trough = super::resolve_cmd_b_breathing_colors(0, colors);
-        let peak = super::resolve_cmd_b_breathing_colors(theme::CMD_B_BREATH_PERIOD_MS / 2, colors);
-        assert_eq!(peak.border, colors.border_accent);
-        assert_eq!(peak.text, colors.text_primary);
-        assert_ne!(trough.border, peak.border);
-        assert_ne!(trough.bg, peak.bg);
-        assert_eq!(
-            super::CMD_B_HIDDEN_DRAWER_TOOLTIP,
-            "Show Context Drawer · Cycle Panels (⌘B)"
-        );
-
         let running_palette =
             resolve_session_item_palette(true, false, SessionStatus::Running, false, colors);
         assert_eq!(
@@ -6037,8 +4902,6 @@ mod tests {
 
         const {
             assert!(super::SIDEBAR_BUDDY_BUTTON_SIZE_PX == 24.0);
-            assert!(super::CONDENSED_MENU_DIVIDER_WIDTH_PX == 22.0);
-            assert!(super::CONDENSED_MENU_BUTTON_SIZE_PX == 30.0);
         }
 
         let sidebar_prod = include_str!("sidebar.rs")
@@ -6064,10 +4927,6 @@ mod tests {
         assert!(
             sidebar_prod.contains("sidebar-menu-divider"),
             "Expanded session_list must include subtle thin menu divider"
-        );
-        assert!(
-            sidebar_prod.contains("sidebar-condensed-menu-divider"),
-            "Condensed session_list must include subtle centered menu divider"
         );
         assert!(
             sidebar_prod.contains(".child(\"›\")"),
@@ -6507,8 +5366,8 @@ mod tests {
             "recording indicator dot must anchor top-left, use colors.status_error, and pulse via recording_indicator_opacity"
         );
         assert!(
-            sidebar_prod.matches("render_recording_indicator_dot(").count() >= 4,
-            "recording indicator dot must be defined and rendered in expanded (buddy + ring) and condensed modes"
+            sidebar_prod.matches("render_recording_indicator_dot(").count() >= 3,
+            "recording indicator dot must be defined and rendered in expanded (buddy + ring) mode"
         );
         Ok(())
     }
@@ -6539,34 +5398,17 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_condensed_inset_grid_tree_rail_padding_and_manage_brass_parity()
+    fn sidebar_expanded_only_tree_rail_padding_and_manage_brass_parity()
     -> Result<(), owo_mux_core::CoreError> {
         let sidebar_prod = include_str!("sidebar.rs")
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
 
-        let condensed_start = sidebar_prod
-            .find("fn render_condensed_sidebar_panel(")
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing render_condensed_sidebar_panel")
-            })?;
-        let condensed_end = sidebar_prod[condensed_start..]
-            .find("fn render_expanded_ecosystem_status_strip(")
-            .map(|offset| condensed_start + offset)
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing end of condensed sidebar panel")
-            })?;
-        let condensed_fn = &sidebar_prod[condensed_start..condensed_end];
         assert!(
-            condensed_fn.contains("\"sidebar-condensed-brand-card\"")
-                && condensed_fn.contains("\"sidebar-condensed-sessions-card\"")
-                && condensed_fn.contains("theme::PANEL_HEADER_HEIGHT_PX")
-                && condensed_fn.contains("theme::ROW2_SUB_BAR_HEIGHT_PX")
-                && condensed_fn.contains("theme::INSET_CARD_RADIUS_PX")
-                && condensed_fn.contains("theme::INSET_CANVAS_GAP_PX")
-                && condensed_fn.contains("render_condensed_shortcut_strip("),
-            "Condensed sidebar must render the 3-row Inset Canvas Grid aligned with Col 2 and Col 3"
+            !sidebar_prod.contains("sidebar-condensed-panel")
+                && !sidebar_prod.contains("render_sidebar_edge_toggle_rail"),
+            "Condensed sidebar mode and right-edge toggle rail must be removed"
         );
 
         let tree_rail_idx = sidebar_prod
