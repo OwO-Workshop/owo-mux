@@ -12,12 +12,33 @@ use crate::cockpit_shell::CockpitShell;
 use crate::panels::status_color;
 use crate::theme;
 
-/// Semi-transparent dark scrim behind centered search modals (`~47%` alpha black).
-pub(crate) const PALETTE_BACKDROP_RGBA: u32 = 0x0000_0078;
+/// Semi-transparent dark scrim behind centered search modals (`~66%` alpha black).
+pub(crate) const PALETTE_BACKDROP_RGBA: u32 = 0x0000_00A8;
+/// Static shortcut badge displayed in the Command Palette input bar left slot.
+pub(crate) const PALETTE_INPUT_BADGE_LABEL: &str = "⌘K";
 /// Width in logical pixels of the focused text caret inside centered modal search inputs.
 pub(crate) const PALETTE_CARET_WIDTH_PX: f32 = 1.5;
 /// Height in logical pixels of the focused text caret inside centered modal search inputs (`text_sm`).
 pub(crate) const PALETTE_CARET_HEIGHT_PX: f32 = 15.0;
+/// Logical height in pixels of the Command Palette search input header row.
+const PALETTE_HEADER_HEIGHT_PX: f32 = 44.0;
+/// Logical height in pixels of the Command Palette prefix filter chip strip.
+const PALETTE_CHIP_ROW_HEIGHT_PX: f32 = 36.0;
+/// Logical height in pixels of the Command Palette bottom keyboard hint footer.
+const PALETTE_FOOTER_HEIGHT_PX: f32 = 30.0;
+/// Combined top and bottom 1 px border height on `#command-palette-modal`.
+const PALETTE_MODAL_BORDER_Y_PX: f32 = 2.0;
+/// Total vertical chrome height reserved by header, chip row, footer, and modal borders.
+const PALETTE_MODAL_CHROME_HEIGHT_PX: f32 = PALETTE_HEADER_HEIGHT_PX
+    + PALETTE_CHIP_ROW_HEIGHT_PX
+    + PALETTE_FOOTER_HEIGHT_PX
+    + PALETTE_MODAL_BORDER_Y_PX;
+/// Uniform logical height in pixels of each Command Palette result row.
+pub(crate) const PALETTE_ROW_HEIGHT_PX: f32 = 48.0;
+/// Vertical gap in logical pixels between consecutive Command Palette result rows.
+pub(crate) const PALETTE_ROW_GAP_PX: f32 = 2.0;
+/// Top and bottom inner padding in logical pixels inside `#command-palette-results`.
+pub(crate) const PALETTE_RESULTS_PAD_Y_PX: f32 = 6.0;
 /// Minimum modal card width in logical pixels on very narrow windows.
 const PALETTE_MIN_WIDTH_PX: f32 = 300.0;
 /// Absolute floor width in logical pixels when the window itself is narrower than `PALETTE_MIN_WIDTH_PX`.
@@ -166,6 +187,47 @@ pub(crate) fn compute_palette_dimensions(
     (width, max_height)
 }
 
+/// Snaps the results viewport height to an exact integer number of `PALETTE_ROW_HEIGHT_PX` rows
+/// plus vertical padding so the bottom visible row is never sliced in half above the footer.
+pub(crate) fn compute_results_max_height_px(modal_max_height_px: f32) -> f32 {
+    let budget = (modal_max_height_px - PALETTE_MODAL_CHROME_HEIGHT_PX).max(0.0);
+    let min_one_row = PALETTE_ROW_HEIGHT_PX + 2.0 * PALETTE_RESULTS_PAD_Y_PX;
+    if budget < min_one_row {
+        return budget.max(PALETTE_ROW_HEIGHT_PX);
+    }
+    let row_stride = PALETTE_ROW_HEIGHT_PX + PALETTE_ROW_GAP_PX;
+    let visible_rows = ((budget - 2.0 * PALETTE_RESULTS_PAD_Y_PX + PALETTE_ROW_GAP_PX)
+        / row_stride)
+        .floor()
+        .max(1.0);
+    visible_rows * PALETTE_ROW_HEIGHT_PX
+        + (visible_rows - 1.0) * PALETTE_ROW_GAP_PX
+        + 2.0 * PALETTE_RESULTS_PAD_Y_PX
+}
+
+/// Resolved OwO Brass accent colors for Command Palette chrome, active chips, caret, and selected rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PaletteAccentTokens {
+    /// Translucent Brass border used on the modal card, `⌘K` badge, and active/hovered prefix chips.
+    pub(crate) border_rgba: u32,
+    /// Soft Brass tint used on active prefix chips, `⌘K` badge, and the selected result row.
+    pub(crate) soft_fill_rgba: u32,
+    /// Solid primary Brass accent used for the text caret and selected-row leading accent bar.
+    pub(crate) primary_rgb: u32,
+    /// WCAG-AA contrasting Brass foreground used for active chip labels and fuzzy-match highlights.
+    pub(crate) text_rgb: u32,
+}
+
+/// Resolves OwO Brass accent tokens for the Command Palette from `colors`.
+pub(crate) fn palette_accent_tokens(colors: ThemeColors) -> PaletteAccentTokens {
+    PaletteAccentTokens {
+        border_rgba: theme::accent_card_border_rgba(colors),
+        soft_fill_rgba: theme::accent_soft_rgba(colors),
+        primary_rgb: colors.accent_primary,
+        text_rgb: theme::contrasting_accent_fg(colors, colors.bg_panel),
+    }
+}
+
 /// Builds a GPUI `StyledText` highlighting matched character indices with bold accent styling (`RULE-027`).
 pub(crate) fn render_highlighted_text(
     text: &str,
@@ -241,6 +303,8 @@ pub(crate) fn render_command_palette(
 ) -> impl IntoElement + use<> {
     let (modal_width_px, modal_max_height_px) =
         compute_palette_dimensions(viewport_width_px, viewport_height_px);
+    let results_max_height_px = compute_results_max_height_px(modal_max_height_px);
+    let accent = palette_accent_tokens(colors);
     let query_text = state.input.query().to_string();
     let query_is_empty = query_text.is_empty();
     let selected_all = state.input.is_all_selected();
@@ -252,8 +316,8 @@ pub(crate) fn render_command_palette(
 
     let mut chip_row = div()
         .flex_shrink_0()
+        .h(px(PALETTE_CHIP_ROW_HEIGHT_PX))
         .px_3()
-        .py_1p5()
         .border_b_1()
         .border_color(rgb(colors.border_subtle))
         .bg(rgb(colors.bg_window))
@@ -276,19 +340,19 @@ pub(crate) fn render_command_palette(
                 .cursor_pointer()
                 .border_1()
                 .border_color(if is_active {
-                    rgb(colors.border_accent)
+                    rgba(accent.border_rgba)
                 } else {
                     rgb(colors.border_subtle)
                 })
                 .bg(if is_active {
-                    rgb(colors.bg_surface_active)
+                    rgba(accent.soft_fill_rgba)
                 } else {
                     rgb(colors.bg_surface)
                 })
                 .hover(|style| {
                     style
                         .bg(rgb(colors.bg_surface_hover))
-                        .border_color(rgb(colors.border_accent))
+                        .border_color(rgba(accent.border_rgba))
                 })
                 .text_xs()
                 .font_weight(if is_active {
@@ -297,7 +361,7 @@ pub(crate) fn render_command_palette(
                     FontWeight::NORMAL
                 })
                 .text_color(if is_active {
-                    rgb(colors.text_primary)
+                    rgb(accent.text_rgb)
                 } else {
                     rgb(colors.text_secondary)
                 })
@@ -316,14 +380,15 @@ pub(crate) fn render_command_palette(
 
     let mut results_list = div()
         .id("command-palette-results")
-        .flex_1()
+        .max_h(px(results_max_height_px))
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(&state.scroll_handle)
-        .p_1p5()
+        .px_1p5()
+        .py(px(PALETTE_RESULTS_PAD_Y_PX))
         .flex()
         .flex_col()
-        .gap_0p5();
+        .gap(px(PALETTE_ROW_GAP_PX));
 
     if state.ranked_results.is_empty() {
         let empty_copy = if parsed_filter == PalettePrefixFilter::TerminalText && parsed_terms_empty
@@ -353,13 +418,13 @@ pub(crate) fn render_command_palette(
             let title_styled = render_highlighted_text(
                 &ranked.item.title,
                 &ranked.title_matched_indices,
-                colors.border_accent,
+                accent.text_rgb,
             );
             let subtitle_styled = (!ranked.item.subtitle.is_empty()).then(|| {
                 render_highlighted_text(
                     &ranked.item.subtitle,
                     &ranked.subtitle_matched_indices,
-                    colors.border_accent,
+                    accent.text_rgb,
                 )
             });
 
@@ -383,18 +448,19 @@ pub(crate) fn render_command_palette(
             let row = div()
                 .id(SharedString::from(format!("palette-row-{idx}")))
                 .w_full()
+                .h(px(PALETTE_ROW_HEIGHT_PX))
+                .flex_shrink_0()
                 .px_2p5()
-                .py_1p5()
                 .rounded_md()
                 .cursor_pointer()
                 .border_l_2()
                 .border_color(rgb(if is_selected {
-                    colors.border_accent
+                    accent.primary_rgb
                 } else {
                     colors.bg_panel
                 }))
                 .bg(if is_selected {
-                    rgb(colors.bg_surface_active)
+                    rgba(accent.soft_fill_rgba)
                 } else {
                     rgb(colors.bg_panel)
                 })
@@ -507,7 +573,7 @@ pub(crate) fn render_command_palette(
         .rounded_lg()
         .bg(rgb(colors.bg_panel))
         .border_1()
-        .border_color(rgb(colors.border_accent))
+        .border_color(rgba(accent.border_rgba))
         .shadow_lg()
         .overflow_hidden()
         .flex()
@@ -527,8 +593,8 @@ pub(crate) fn render_command_palette(
         .child(
             div()
                 .flex_shrink_0()
+                .h(px(PALETTE_HEADER_HEIGHT_PX))
                 .px_3()
-                .py_2p5()
                 .border_b_1()
                 .border_color(rgb(colors.border_subtle))
                 .flex()
@@ -536,17 +602,18 @@ pub(crate) fn render_command_palette(
                 .gap_2()
                 .child(
                     div()
+                        .id("command-palette-shortcut-badge")
                         .flex_shrink_0()
                         .px_1p5()
                         .py_0p5()
                         .rounded_sm()
-                        .bg(rgb(colors.bg_surface_active))
+                        .bg(rgba(accent.soft_fill_rgba))
                         .border_1()
-                        .border_color(rgb(colors.border_accent))
+                        .border_color(rgba(accent.border_rgba))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.text_primary))
-                        .child(parsed_filter.badge_label().unwrap_or("⌘K")),
+                        .text_color(rgb(accent.text_rgb))
+                        .child(PALETTE_INPUT_BADGE_LABEL),
                 )
                 .child(
                     div()
@@ -562,7 +629,7 @@ pub(crate) fn render_command_palette(
                                     .mr_0p5()
                                     .w(px(PALETTE_CARET_WIDTH_PX))
                                     .h(px(PALETTE_CARET_HEIGHT_PX))
-                                    .bg(rgb(colors.border_accent)),
+                                    .bg(rgb(accent.primary_rgb)),
                             )
                         })
                         .child(
@@ -597,7 +664,7 @@ pub(crate) fn render_command_palette(
                                     .ml_0p5()
                                     .w(px(PALETTE_CARET_WIDTH_PX))
                                     .h(px(PALETTE_CARET_HEIGHT_PX))
-                                    .bg(rgb(colors.border_accent)),
+                                    .bg(rgb(accent.primary_rgb)),
                             )
                         }),
                 )
@@ -630,8 +697,8 @@ pub(crate) fn render_command_palette(
         .child(
             div()
                 .flex_shrink_0()
+                .h(px(PALETTE_FOOTER_HEIGHT_PX))
                 .px_3()
-                .py_1p5()
                 .border_t_1()
                 .border_color(rgb(colors.border_subtle))
                 .bg(rgb(colors.bg_window))
@@ -655,6 +722,7 @@ pub(crate) fn render_command_palette(
         .occlude()
         .absolute()
         .inset_0()
+        .size_full()
         .bg(rgba(PALETTE_BACKDROP_RGBA))
         .flex()
         .justify_center()
@@ -681,11 +749,15 @@ pub(crate) fn render_command_palette(
 mod tests {
     use owo_mux_core::{
         HostId, PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem,
-        PaletteItemKind, PalettePrefixFilter, SessionId, SessionStatus, TicketId,
+        PaletteItemKind, PalettePrefixFilter, SessionId, SessionStatus, ThemeColors, ThemePreset,
+        TicketId,
     };
 
     use super::{
-        CommandPaletteState, PREFIX_FILTER_CHIPS, compute_palette_dimensions, footer_action_hint,
+        CommandPaletteState, PALETTE_BACKDROP_RGBA, PALETTE_INPUT_BADGE_LABEL,
+        PALETTE_MODAL_CHROME_HEIGHT_PX, PALETTE_RESULTS_PAD_Y_PX, PALETTE_ROW_GAP_PX,
+        PALETTE_ROW_HEIGHT_PX, PREFIX_FILTER_CHIPS, compute_palette_dimensions,
+        compute_results_max_height_px, footer_action_hint, palette_accent_tokens,
     };
     use crate::theme;
 
@@ -915,6 +987,63 @@ mod tests {
             PaletteItemKind::TerminalText {
                 session_id: SessionId::new(7),
             }
+        );
+    }
+
+    #[test]
+    fn results_viewport_height_snaps_to_exact_integer_rows_without_clipping() {
+        for modal_max_height in [
+            theme::COMMAND_PALETTE_MAX_HEIGHT_PX,
+            400.0,
+            320.0,
+            240.0,
+            220.0,
+        ] {
+            let results_h = compute_results_max_height_px(modal_max_height);
+            assert!(
+                results_h + PALETTE_MODAL_CHROME_HEIGHT_PX <= modal_max_height,
+                "results ({results_h}) + chrome ({PALETTE_MODAL_CHROME_HEIGHT_PX}) must fit inside {modal_max_height}"
+            );
+            let inner = results_h - 2.0 * PALETTE_RESULTS_PAD_Y_PX;
+            let row_stride = PALETTE_ROW_HEIGHT_PX + PALETTE_ROW_GAP_PX;
+            let row_count = (inner + PALETTE_ROW_GAP_PX) / row_stride;
+            assert!(
+                (row_count - row_count.round()).abs() < 1e-4 && row_count >= 1.0,
+                "modal_max_height={modal_max_height} snapped to non-integer row count {row_count}"
+            );
+        }
+        assert_eq!(
+            compute_results_max_height_px(theme::COMMAND_PALETTE_MAX_HEIGHT_PX),
+            7.0 * PALETTE_ROW_HEIGHT_PX + 6.0 * PALETTE_ROW_GAP_PX + 2.0 * PALETTE_RESULTS_PAD_Y_PX
+        );
+    }
+
+    #[test]
+    fn palette_visual_parity_uses_brass_tokens_static_cmd_k_badge_and_dimming_scrim() {
+        assert_eq!(PALETTE_INPUT_BADGE_LABEL, "⌘K");
+        assert_eq!(
+            PALETTE_BACKDROP_RGBA & 0xFFFF_FF00,
+            0x0000_0000,
+            "backdrop scrim must be black"
+        );
+        let scrim_alpha = PALETTE_BACKDROP_RGBA & 0xFF;
+        assert!(
+            (0x99..0xFF).contains(&scrim_alpha),
+            "backdrop scrim alpha {scrim_alpha:#x} must visibly dim underlying content without being opaque"
+        );
+
+        let brass_colors = ThemeColors::from_preset(ThemePreset::OwoBrass);
+        let tokens = palette_accent_tokens(brass_colors);
+        assert_eq!(
+            tokens.border_rgba,
+            theme::accent_card_border_rgba(brass_colors)
+        );
+        assert_eq!(tokens.soft_fill_rgba, theme::accent_soft_rgba(brass_colors));
+        assert_eq!(tokens.primary_rgb, brass_colors.accent_primary);
+        assert_ne!(tokens.primary_rgb, brass_colors.border_accent);
+        assert_eq!(
+            tokens.text_rgb,
+            theme::contrasting_accent_fg(brass_colors, brass_colors.bg_panel)
         );
     }
 }
