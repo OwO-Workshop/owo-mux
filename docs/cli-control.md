@@ -567,7 +567,7 @@ owo mux settings terminal-themes
     "cursor_opacity_percent": 65,
     "cursor_style": "block",
     "cursor_text_color": null,
-    "font_family": "Menlo",
+    "font_family": "0xProto",
     "font_features": [],
     "font_ligatures": false,
     "font_size_px": 16,

@@ -227,11 +227,13 @@ COMPONENT_MANIFEST_TEMPLATE="${REPO_ROOT}/packaging/owo-component.json"
 MUX_CONFIG_SCHEMA_TEMPLATE="${REPO_ROOT}/.owo-spec/schemas/v1/mux.schema.json"
 ICON_GENERATOR="${REPO_ROOT}/scripts/icon.swift"
 UNINSTALL_SCRIPT="${REPO_ROOT}/scripts/uninstall.sh"
+BUNDLED_FONTS_DIR="${REPO_ROOT}/crates/owo-mux-app/assets/fonts"
 [[ -f "${INFO_PLIST_TEMPLATE}" ]] || { echo "error: missing template plist: ${INFO_PLIST_TEMPLATE}" >&2; exit 1; }
 [[ -f "${COMPONENT_MANIFEST_TEMPLATE}" ]] || { echo "error: missing component manifest: ${COMPONENT_MANIFEST_TEMPLATE}" >&2; exit 1; }
 [[ -f "${MUX_CONFIG_SCHEMA_TEMPLATE}" ]] || { echo "error: missing mux config schema: ${MUX_CONFIG_SCHEMA_TEMPLATE}" >&2; exit 1; }
 [[ -f "${ICON_GENERATOR}" ]] || { echo "error: missing icon generator: ${ICON_GENERATOR}" >&2; exit 1; }
 [[ -f "${UNINSTALL_SCRIPT}" ]] || { echo "error: missing uninstall script: ${UNINSTALL_SCRIPT}" >&2; exit 1; }
+[[ -d "${BUNDLED_FONTS_DIR}" ]] || { echo "error: missing bundled fonts dir: ${BUNDLED_FONTS_DIR}" >&2; exit 1; }
 
 resolve_cargo_bin() {
     if [[ -n "${OWO_MUX_CARGO_BIN:-}" ]]; then
@@ -377,7 +379,7 @@ RW_DMG="${WORK_DIR}/rw.dmg"
 DMG_NAME="${DMG_PREFIX}-${PLIST_VERSION}-arm64.dmg"
 DMG_STAGE="${WORK_DIR}/${DMG_NAME}"
 
-mkdir -p "${ASSETS_DIR}" "${MODCACHE_DIR}" "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+mkdir -p "${ASSETS_DIR}" "${MODCACHE_DIR}" "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources" "${APP_BUNDLE}/Contents/Resources/Fonts"
 
 ICON_MODE_FLAG="--ad-hoc"
 if [[ "${SIGNED_MODE}" -eq 1 ]]; then
@@ -399,6 +401,8 @@ cp "${COMPONENT_MANIFEST_TEMPLATE}" "${APP_BUNDLE}/Contents/Resources/owo-compon
 chmod 0644 "${APP_BUNDLE}/Contents/Resources/owo-component.json"
 cp "${MUX_CONFIG_SCHEMA_TEMPLATE}" "${APP_BUNDLE}/Contents/Resources/mux.schema.json"
 chmod 0644 "${APP_BUNDLE}/Contents/Resources/mux.schema.json"
+cp "${BUNDLED_FONTS_DIR}"/*.ttf "${BUNDLED_FONTS_DIR}"/OFL-0xProto.txt "${APP_BUNDLE}/Contents/Resources/Fonts/"
+chmod 0644 "${APP_BUNDLE}/Contents/Resources/Fonts/"*
 python3 - "${APP_BUNDLE}/Contents/Resources/owo-component.json" "${APP_BUNDLE}/Contents/Resources/mux.schema.json" <<'PY'
 import json
 import sys

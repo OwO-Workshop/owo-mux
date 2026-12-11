@@ -131,7 +131,7 @@ body {
   margin-bottom: 6px;
 }
 h1 { font-size: 15px; font-weight: 600; }
-.meta { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 11px; color: #8c8f96; font-family: ui-monospace, Menlo, monospace; }
+.meta { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 11px; color: #8c8f96; font-family: var(--owo-font-mono, '0xProto', ui-monospace, "SF Mono", Menlo, monospace); }
 canvas {
   width: 100%;
   aspect-ratio: 1 / 1;

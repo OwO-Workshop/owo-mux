@@ -41,6 +41,7 @@ mod theme;
 pub mod wakeup;
 mod worktree_dispatch;
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -389,6 +390,19 @@ pub fn launch_app_with_options(options: LaunchOptions) {
         });
     }
     app.run(move |cx: &mut App| {
+        if let Err(err) = cx.text_system().add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../assets/fonts/0xProto-Regular.ttf")),
+            Cow::Borrowed(include_bytes!("../assets/fonts/0xProto-Bold.ttf")),
+            Cow::Borrowed(include_bytes!("../assets/fonts/0xProto-Italic.ttf")),
+        ]) {
+            owo_mux_core::log_event(
+                owo_mux_core::LogLevel::Warn,
+                "startup.fonts",
+                None,
+                None,
+                &format!("failed to register bundled 0xProto fonts: {err}"),
+            );
+        }
         bind_app_keys(cx);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
         let initial_presets = owo_mux_core::default_workspace_presets_dir()

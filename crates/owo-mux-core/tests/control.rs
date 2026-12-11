@@ -5614,7 +5614,7 @@ fn mcp_terminal_settings_get_update_reset_and_mirroring() -> TestResult {
         .ok_or("missing terminal object in get_settings")?;
     assert_eq!(
         initial_term.get("font_family").and_then(JsonValue::as_str),
-        Some("Menlo")
+        Some("0xProto")
     );
     assert_eq!(
         initial_term.get("font_size_px").and_then(JsonValue::as_i64),
@@ -5830,7 +5830,7 @@ fn mcp_terminal_settings_get_update_reset_and_mirroring() -> TestResult {
             .get("terminal")
             .and_then(|t| t.get("font_family"))
             .and_then(JsonValue::as_str),
-        Some("Menlo")
+        Some("0xProto")
     );
 
     let wire_args = parse_json(
@@ -5904,7 +5904,7 @@ fn mcp_terminal_settings_fail_closed_validation_and_conflict_rejection() -> Test
             .get("terminal")
             .and_then(|t| t.get("font_family"))
             .and_then(JsonValue::as_str),
-        Some("Menlo")
+        Some("0xProto")
     );
     assert_eq!(
         after
@@ -6066,7 +6066,7 @@ fn mcp_import_ghostty_config_content_path_dry_run_and_symlink_rejection() -> Tes
             .get("terminal")
             .and_then(|t| t.get("font_family"))
             .and_then(JsonValue::as_str),
-        Some("Menlo")
+        Some("0xProto")
     );
 
     let applied_resp = call_mcp(
