@@ -335,12 +335,12 @@ pub(super) fn sync_last_error_toast_into<B: owo_mux_core::BellPlayer>(
     toasts.push(request, notifications, now_ms, bell).shown
 }
 
-/// Computes bottom-right toast clearance above the terminal-scoped status bar when no open Right Drawer covers the bottom-right corner.
+/// Computes bottom-right toast clearance above Row 3 whenever either Col 2's status bar or Col 3's right-drawer footer occupies the bottom-right band.
 pub(super) const fn resolve_toast_bottom_inset_px(
     status_bar_visible: bool,
     right_drawer_open: bool,
 ) -> f32 {
-    if status_bar_visible && !right_drawer_open {
+    if status_bar_visible || right_drawer_open {
         STATUS_BAR_HEIGHT_PX
     } else {
         0.0
@@ -2411,8 +2411,24 @@ impl CockpitShell {
             None,
             quota_pool_badge,
         )?;
-        view.folder_name = project_status_bar_folder_name(
-            active_session.and_then(|session| session.working_directory.as_deref()),
+        let active_cwd = active_session.and_then(|session| session.working_directory.as_deref());
+        let is_local_host = controller
+            .hosts()
+            .iter()
+            .find(|host| host.id == active_host_id)
+            .is_some_and(|host| matches!(host.kind, owo_mux_core::HostKind::Local));
+        let home_dir = is_local_host
+            .then(|| std::env::var("HOME").ok())
+            .flatten();
+        let git_branch = if is_local_host {
+            active_cwd.and_then(crate::panels::read_local_git_branch)
+        } else {
+            None
+        };
+        view.folder_name = crate::panels::format_status_bar_context_path(
+            active_cwd,
+            home_dir.as_deref(),
+            git_branch.as_deref(),
             effective_status_bar.show_folder,
         );
         view.audit_pill = self.active_status_bar_audit_pill();

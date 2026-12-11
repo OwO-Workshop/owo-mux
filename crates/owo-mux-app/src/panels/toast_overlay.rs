@@ -82,6 +82,19 @@ pub(crate) fn error_should_offer_configure_hosts(message: &str) -> bool {
         || lower.contains("tmux")
 }
 
+/// Computes the absolute bottom offset (in logical px) for the bottom-right toast stack (`RULE-024`).
+///
+/// Always adds `TOAST_EDGE_MARGIN_PX` above any finite positive `bottom_inset_px` so Row 3 footers
+/// (`26 px`) get `42 px` (`>= 34 px`) of bottom clearance.
+pub(crate) fn resolve_toast_stack_bottom_px(bottom_inset_px: f32) -> f32 {
+    let safe_bottom_inset = if bottom_inset_px.is_finite() && bottom_inset_px > 0.0 {
+        bottom_inset_px
+    } else {
+        0.0
+    };
+    TOAST_EDGE_MARGIN_PX + safe_bottom_inset
+}
+
 /// Renders the bottom-right toast stack over the cockpit (elevated by `bottom_inset_px` above any visible bottom bar), returning `None` when empty so zero pointer events are intercepted.
 pub(crate) fn render_toast_overlay(
     toasts: &[Toast],
@@ -94,16 +107,10 @@ pub(crate) fn render_toast_overlay(
         return None;
     }
 
-    let safe_bottom_inset = if bottom_inset_px.is_finite() && bottom_inset_px > 0.0 {
-        bottom_inset_px
-    } else {
-        0.0
-    };
-
     let mut stack = div()
         .id("toast-overlay-stack")
         .absolute()
-        .bottom(px(TOAST_EDGE_MARGIN_PX + safe_bottom_inset))
+        .bottom(px(resolve_toast_stack_bottom_px(bottom_inset_px)))
         .right_4()
         .w(px(TOAST_CARD_WIDTH_PX))
         .flex()
@@ -293,7 +300,21 @@ mod tests {
 
     use super::{
         TOAST_CARD_WIDTH_PX, detect_completed_tickets, error_should_offer_configure_hosts,
+        resolve_toast_stack_bottom_px,
     };
+
+    #[test]
+    fn toast_stack_bottom_offset_clears_row3_footer_band() {
+        let with_row3 = resolve_toast_stack_bottom_px(crate::panels::STATUS_BAR_HEIGHT_PX);
+        assert!(
+            with_row3 >= 34.0,
+            "toast bottom offset ({with_row3}px) must sit >= 34px above window bottom to clear Row 3"
+        );
+        assert_eq!(with_row3, 42.0);
+        assert_eq!(resolve_toast_stack_bottom_px(0.0), 16.0);
+        assert_eq!(resolve_toast_stack_bottom_px(-10.0), 16.0);
+        assert_eq!(resolve_toast_stack_bottom_px(f32::NAN), 16.0);
+    }
 
     fn sample_ticket(repo: &RepoSlug, number: u64, title: &str) -> TicketRecord {
         TicketRecord {

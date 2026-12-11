@@ -67,7 +67,9 @@ pub(crate) use sidebar::{
     count_sidebar_sessions, drop_slot_to_target_index, render_sidebar_panel,
     resolve_default_spawn_host,
 };
-pub(crate) use status_bar::{STATUS_BAR_HEIGHT_PX, render_status_bar};
+pub(crate) use status_bar::{
+    STATUS_BAR_HEIGHT_PX, format_status_bar_context_path, read_local_git_branch, render_status_bar,
+};
 pub(crate) use system_monitor::{
     OWO_MONITOR_SESSION_TITLE, SystemMonitorState, find_live_owo_monitor_session,
     resolve_owo_monitor_binary,
@@ -553,27 +555,21 @@ pub(crate) fn render_right_drawer(
         }
     };
 
-    let (footer_left, footer_right): (String, &'static str) =
-        if let Some(driver) = coupled_driver.as_ref() {
-            let driver_name = driver.driver_label.trim();
-            let left = if driver_name.is_empty() {
-                "⇄ coupled".to_string()
-            } else {
-                format!("⇄ coupled: {driver_name}")
-            };
-            (left, if helper_running { "ready" } else { "idle" })
-        } else {
-            match &props.active_plugin {
-                ContextPluginId::Helper => (
-                    "global helper".to_string(),
-                    if helper_running { "ready" } else { "idle" },
-                ),
-                ContextPluginId::Tickets => ("Tickets · synced".to_string(), "⌘B"),
-                ContextPluginId::Artifacts => ("Artifacts · local".to_string(), "⌘B"),
-                ContextPluginId::Dictation => ("Dictation · ⌘O ×2".to_string(), "⌘B"),
-                ContextPluginId::Wasm(_) => ("WASM · sandbox".to_string(), "⌘B"),
-            }
-        };
+    let (footer_left, footer_right) = resolve_right_drawer_footer_labels(&RightDrawerFooterInputs {
+        active_plugin: &props.active_plugin,
+        coupled_driver_label: coupled_driver.as_ref().map(|d| d.driver_label.as_str()),
+        helper_running,
+        tickets_syncing,
+        tickets_has_error,
+        tickets_last_synced_at_ms: props.tickets.effective_last_synced_at_ms(),
+        now_ms: props.now_ms,
+        artifacts_loading,
+        artifacts_count: global_discovered_count,
+        dictation_installed,
+        dictation_connected,
+        dictation_loading: transcripts_loading,
+        dictation_has_error,
+    });
     let right_footer = div()
         .id("right-drawer-footer")
         .flex_shrink_0()
@@ -655,6 +651,107 @@ pub(crate) fn render_right_drawer(
                 )
                 .child(right_footer),
         )
+}
+
+/// Inputs used to project passive left/right telemetry strings for the Row 3 Col 3 drawer footer.
+struct RightDrawerFooterInputs<'a> {
+    /// Active Context Drawer plugin tab.
+    active_plugin: &'a ContextPluginId,
+    /// Optional coupled browser driver label when a coupled browser Session is active.
+    coupled_driver_label: Option<&'a str>,
+    /// Whether the persistent Helper PTY is currently live.
+    helper_running: bool,
+    /// Whether Tickets are currently syncing from GitHub.
+    tickets_syncing: bool,
+    /// Whether Tickets currently have a sync or configuration error.
+    tickets_has_error: bool,
+    /// Monotonic timestamp (ms) of the last successful Tickets sync for the active scope.
+    tickets_last_synced_at_ms: Option<u64>,
+    /// Current monotonic timestamp (ms) for computing relative sync age.
+    now_ms: u64,
+    /// Whether artifact discovery is currently scanning.
+    artifacts_loading: bool,
+    /// Total discovered artifacts across live Sessions.
+    artifacts_count: usize,
+    /// Whether the OwO Speak add-on is installed.
+    dictation_installed: bool,
+    /// Whether the OwO Speak daemon is connected.
+    dictation_connected: bool,
+    /// Whether dictation transcripts are currently loading.
+    dictation_loading: bool,
+    /// Whether dictation has an active security/connection error.
+    dictation_has_error: bool,
+}
+
+/// Resolves passive `(left, right)` monospace telemetry copy for Row 3 Col 3 (`right-drawer-footer`, `RULE-024`).
+///
+/// Never emits redundant keyboard shortcuts such as `⌘B` (which belongs to Row 3 Col 1).
+fn resolve_right_drawer_footer_labels(inputs: &RightDrawerFooterInputs<'_>) -> (String, String) {
+    if let Some(driver_label) = inputs.coupled_driver_label {
+        let driver_name = driver_label.trim();
+        let left = if driver_name.is_empty() {
+            "\u{21c4} coupled".to_string()
+        } else {
+            format!("\u{21c4} coupled: {driver_name}")
+        };
+        let right = if inputs.helper_running {
+            "ready"
+        } else {
+            "idle"
+        };
+        return (left, right.to_string());
+    }
+    match inputs.active_plugin {
+        ContextPluginId::Helper => (
+            "global helper".to_string(),
+            if inputs.helper_running {
+                "ready"
+            } else {
+                "idle"
+            }
+            .to_string(),
+        ),
+        ContextPluginId::Tickets => {
+            let right = if inputs.tickets_syncing {
+                "syncing\u{2026}".to_string()
+            } else if inputs.tickets_has_error {
+                "sync error".to_string()
+            } else if let Some(synced_at_ms) = inputs.tickets_last_synced_at_ms {
+                format!(
+                    "synced {}",
+                    owo_mux_core::format_relative_sync_age(synced_at_ms, inputs.now_ms)
+                )
+            } else {
+                "idle".to_string()
+            };
+            ("Tickets".to_string(), right)
+        }
+        ContextPluginId::Artifacts => {
+            let right = if inputs.artifacts_loading {
+                "scanning\u{2026}"
+            } else if inputs.artifacts_count > 0 {
+                "ready"
+            } else {
+                "idle"
+            };
+            ("Artifacts \u{00b7} local".to_string(), right.to_string())
+        }
+        ContextPluginId::Dictation => {
+            let right = if inputs.dictation_has_error {
+                "error"
+            } else if inputs.dictation_loading {
+                "syncing\u{2026}"
+            } else if inputs.dictation_connected {
+                "ready"
+            } else if !inputs.dictation_installed {
+                "not installed"
+            } else {
+                "idle"
+            };
+            ("Dictation \u{00b7} \u{2318}O \u{00d7}2".to_string(), right.to_string())
+        }
+        ContextPluginId::Wasm(_) => ("WASM \u{00b7} sandbox".to_string(), "ready".to_string()),
+    }
 }
 
 /// Returns the stable GPUI element id for a Context Drawer plugin tile.
@@ -1071,9 +1168,67 @@ mod tests {
 
     use super::{
         CONTEXT_TILE_HEIGHT_PX, CONTEXT_TILE_ICON_SIZE_PX, ContextTileIconKind,
-        PRODUCT_LOGO_SIZE_PX, SimpleTooltip, cached_product_logo_image, context_plugin_tile_colors,
-        context_plugin_tile_element_id, context_tile_icon_kind, vector_icons,
+        PRODUCT_LOGO_SIZE_PX, RightDrawerFooterInputs, SimpleTooltip, cached_product_logo_image,
+        context_plugin_tile_colors, context_plugin_tile_element_id, context_tile_icon_kind,
+        resolve_right_drawer_footer_labels, vector_icons,
     };
+
+    #[test]
+    fn right_drawer_footer_emits_passive_telemetry_without_redundant_cmd_b() {
+        let base = RightDrawerFooterInputs {
+            active_plugin: &ContextPluginId::Tickets,
+            coupled_driver_label: None,
+            helper_running: false,
+            tickets_syncing: false,
+            tickets_has_error: false,
+            tickets_last_synced_at_ms: Some(10_000),
+            now_ms: 24_000,
+            artifacts_loading: false,
+            artifacts_count: 3,
+            dictation_installed: true,
+            dictation_connected: true,
+            dictation_loading: false,
+            dictation_has_error: false,
+        };
+        let (left, right) = resolve_right_drawer_footer_labels(&base);
+        assert_eq!(left, "Tickets");
+        assert!(right.starts_with("synced "));
+        assert_ne!(right, "⌘B");
+
+        let (_, syncing_right) = resolve_right_drawer_footer_labels(&RightDrawerFooterInputs {
+            tickets_syncing: true,
+            ..base
+        });
+        assert_eq!(syncing_right, "syncing…");
+
+        let (art_left, art_right) = resolve_right_drawer_footer_labels(&RightDrawerFooterInputs {
+            active_plugin: &ContextPluginId::Artifacts,
+            ..base
+        });
+        assert_eq!(art_left, "Artifacts · local");
+        assert_eq!(art_right, "ready");
+
+        let (_, dict_right) = resolve_right_drawer_footer_labels(&RightDrawerFooterInputs {
+            active_plugin: &ContextPluginId::Dictation,
+            ..base
+        });
+        assert_eq!(dict_right, "ready");
+
+        let (_, wasm_right) = resolve_right_drawer_footer_labels(&RightDrawerFooterInputs {
+            active_plugin: &ContextPluginId::Wasm("perf-hud".into()),
+            ..base
+        });
+        assert_eq!(wasm_right, "ready");
+
+        let (coupled_left, coupled_right) =
+            resolve_right_drawer_footer_labels(&RightDrawerFooterInputs {
+                coupled_driver_label: Some("Chrome"),
+                helper_running: true,
+                ..base
+            });
+        assert_eq!(coupled_left, "⇄ coupled: Chrome");
+        assert_eq!(coupled_right, "ready");
+    }
     use crate::theme;
 
     #[test]
