@@ -1249,7 +1249,7 @@ impl CockpitShell {
         );
     }
 
-    /// Clears target-bound sidebar overlays (`sidebar_context_menu`, `buddy_picker`) whose target
+    /// Clears target-bound sidebar overlays (`sidebar_context_menu`) whose target
     /// Session or Folder no longer exists so stale overlays cannot disable terminal IME input.
     pub(super) fn prune_stale_target_overlays(&mut self) {
         let controller = self.runtime.controller();
@@ -1267,11 +1267,6 @@ impl CockpitShell {
             if !still_valid {
                 self.sidebar_context_menu = None;
             }
-        }
-        if let Some(picker) = &self.buddy_picker
-            && controller.session(picker.session_id).is_none()
-        {
-            self.buddy_picker = None;
         }
     }
 
@@ -1316,7 +1311,6 @@ impl CockpitShell {
     ) {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
-        self.buddy_picker = None;
         match result {
             Ok(session_id) => {
                 if let Some(host_id) = self
@@ -1373,7 +1367,6 @@ impl CockpitShell {
     ) -> Result<(), CoreError> {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
-        self.buddy_picker = None;
         self.sidebar_drag = None;
         self.close_button_hold = None;
         self.dismiss_artifact_hover_preview_internal();
@@ -1656,7 +1649,6 @@ impl CockpitShell {
         if let Err(err) = self.runtime.focus_session(session_id) {
             self.sidebar_rename = None;
             self.sidebar_context_menu = None;
-            self.buddy_picker = None;
             self.set_last_error("cockpit.sessions", err.to_string());
         } else if let Some(surface_target) = self
             .runtime

@@ -401,7 +401,6 @@ impl CockpitShell {
         if self.sim_mode {
             return;
         }
-        self.buddy_picker = None;
         self.tickets.refresh_sweep_generation =
             self.tickets.refresh_sweep_generation.wrapping_add(1);
         let sweep_generation = self.tickets.refresh_sweep_generation;

@@ -37,7 +37,7 @@ enum SmokeShotId {
     SystemMonitor,
     CommandPalette,
     SessionTracker,
-    BuddyPicker,
+    BuddiesOff,
     AmbientPopover,
     ArtifactHoverPreview,
     TerminalStyled,
@@ -125,10 +125,10 @@ const SMOKE_SHOT_PLAN: &[SmokeShotSpec] = &[
         verification: SmokeShotVerification::Delta(ShotDeltaKind::FullWindowModal),
     },
     SmokeShotSpec {
-        id: SmokeShotId::BuddyPicker,
-        name: "10-buddy-picker",
-        file: "10-buddy-picker.png",
-        verification: SmokeShotVerification::Delta(ShotDeltaKind::BuddyPickerPopover),
+        id: SmokeShotId::BuddiesOff,
+        name: "10-buddies-off",
+        file: "10-buddies-off.png",
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::BuddiesOffMonogram),
     },
     SmokeShotSpec {
         id: SmokeShotId::AmbientPopover,
@@ -330,31 +330,19 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                     .map_err(|err| format!("failed to open session tracker session: {err}"))?;
                 Ok(())
             }
-            SmokeShotId::BuddyPicker => {
+            SmokeShotId::BuddiesOff => {
                 shell
                     .sim_navigate_ui(UiNavigationTarget::SessionTracker { open: false }, cx)
                     .map_err(|err| format!("failed to close session tracker session: {err}"))?;
                 shell
-                    .sim_navigate_ui(
-                        UiNavigationTarget::IconPicker {
-                            open: true,
-                            session_id: None,
-                        },
-                        cx,
-                    )
-                    .map_err(|err| format!("failed to open buddy character picker: {err}"))?;
+                    .sim_toggle_panel(PanelSlot::BuddiesSliver, cx)
+                    .map_err(|err| format!("failed to toggle buddies OFF: {err}"))?;
                 Ok(())
             }
             SmokeShotId::AmbientPopover => {
                 shell
-                    .sim_navigate_ui(
-                        UiNavigationTarget::IconPicker {
-                            open: false,
-                            session_id: None,
-                        },
-                        cx,
-                    )
-                    .map_err(|err| format!("failed to close buddy character picker: {err}"))?;
+                    .sim_toggle_panel(PanelSlot::BuddiesSliver, cx)
+                    .map_err(|err| format!("failed to restore buddies ON: {err}"))?;
                 shell
                     .sim_navigate_ui(UiNavigationTarget::AmbientPicker { open: true }, cx)
                     .map_err(|err| format!("failed to open ambient style popover: {err}"))?;
@@ -955,7 +943,7 @@ mod tests {
         );
         assert_eq!(
             SMOKE_SHOT_PLAN[9].verification,
-            SmokeShotVerification::Delta(ShotDeltaKind::BuddyPickerPopover)
+            SmokeShotVerification::Delta(ShotDeltaKind::BuddiesOffMonogram)
         );
         assert_eq!(
             SMOKE_SHOT_PLAN[10].verification,

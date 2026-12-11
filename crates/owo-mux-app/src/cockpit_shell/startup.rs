@@ -1311,7 +1311,6 @@ impl CockpitShell {
                 shell.sidebar_drag = None;
                 shell.close_button_hold = None;
                 shell.sidebar_context_menu = None;
-                shell.buddy_picker = None;
                 shell.tickets.dismiss_runbook_popover();
                 shell.dismiss_artifact_hover_preview_internal();
                 if shell.right_drawer_resize.end_drag() {
@@ -1680,8 +1679,6 @@ impl CockpitShell {
             sidebar_rename: None,
             sidebar_mode,
             sidebar_context_menu: None,
-            buddy_picker: None,
-            easter_egg_clicks: EasterEggClickTracker::new(),
             sidebar_drag: None,
             sidebar_item_spans: Rc::new(RefCell::new(Vec::new())),
             sessions_state_path,
@@ -1724,7 +1721,6 @@ impl CockpitShell {
             custom_palette_id,
             custom_buddy_characters,
             local_buddy_packs,
-            pack_reload_generation: 0,
             remote_artifact_cache: None,
             cached_remote_artifacts: HashMap::new(),
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),

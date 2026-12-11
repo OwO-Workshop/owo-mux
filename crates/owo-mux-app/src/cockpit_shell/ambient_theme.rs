@@ -262,9 +262,6 @@ impl CockpitShell {
             Ok(_) => {
                 self.last_error = None;
                 self.app_settings.show_inline_buddies = visible;
-                if !visible {
-                    self.buddy_picker = None;
-                }
                 self.persist_settings_now();
                 self.reschedule_deadline_timer(cx);
             }
@@ -665,7 +662,6 @@ impl CockpitShell {
         self.set_ambient_preset(next, cx);
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
-        self.buddy_picker = None;
         if let Some(window) = window {
             self.focus_center_terminal(window, cx);
         }

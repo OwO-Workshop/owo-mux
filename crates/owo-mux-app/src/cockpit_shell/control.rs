@@ -3964,7 +3964,7 @@ impl CockpitShell {
                 .then(|| self.selected_kanban_ticket_id.clone())
                 .flatten(),
             command_palette_open: self.command_palette.is_some(),
-            icon_picker_open: self.buddy_picker.is_some(),
+            icon_picker_open: false,
             ambient_picker_open,
             system_monitor_open: is_built_in_surface_active(
                 self.runtime.controller(),
@@ -4227,43 +4227,15 @@ impl CockpitShell {
                     true,
                 )
             }
-            UiNavigationTarget::IconPicker { open, session_id } => {
+            UiNavigationTarget::IconPicker { open, .. } => {
                 if open {
-                    let target_id = match resolve_target_session_id(
-                        self.runtime.controller(),
-                        session_id,
-                        "no active session for icon picker",
-                    ) {
-                        Ok(id) => id,
-                        Err(err) => return (Err(err), false),
-                    };
-                    self.close_full_window_modals_immediately(cx);
-                    self.dismiss_transient_overlays(cx);
-                    let row_index = self
-                        .runtime
-                        .controller()
-                        .sessions()
-                        .iter()
-                        .position(|session| session.id == target_id)
-                        .unwrap_or(0);
-                    let anchor_y_px = 96.0 + (row_index as f32) * 56.0;
-                    let initial_pack = active_builtin_icon_for_session(
-                        self.runtime.controller(),
-                        &self.buddies.controller,
-                        target_id,
-                    )
-                    .map_or_else(|| self.buddies.controller.active_pack(), BuddyIconId::pack);
-                    self.buddy_picker = Some(BuddyCharacterPickerState {
-                        session_id: target_id,
-                        anchor_y_px,
-                        selected_pack: initial_pack,
-                        custom_tab_selected: false,
-                        selected_local_pack_id: None,
-                    });
-                    self.dismiss_artifact_hover_preview_internal();
-                    self.reschedule_deadline_timer_if_sooner(cx);
-                } else {
-                    self.buddy_picker = None;
+                    return (
+                        Err(ControlError::InvalidParams {
+                            tool: "navigate_ui".into(),
+                            message: "buddy character picker has been removed; toggle buddies_sliver instead".into(),
+                        }),
+                        false,
+                    );
                 }
                 self.pending_terminal_focus = true;
                 cx.notify();
@@ -4395,7 +4367,6 @@ impl CockpitShell {
                     self.sidebar_drag = None;
                     self.close_button_hold = None;
                     self.sidebar_context_menu = None;
-                    self.buddy_picker = None;
                     let _ = self.dismiss_all_terminal_context_menus(cx);
                     self.dismiss_artifact_hover_preview_internal();
                     if !self.tickets.open_runbook_popover(

@@ -44,8 +44,8 @@ const SIDEBAR_TITLE_LINE_HEIGHT_PX: f32 = 17.0;
 const SIDEBAR_BUDDY_BUTTON_SIZE_PX: f32 = BUDDY_SPRITE_LOGICAL_PX;
 /// Transparent RGBA hex value used for idle transparent borders on Sidebar rows and headers.
 const TRANSPARENT_RGBA: u32 = 0x0000_0000;
-/// Hover tooltip copy explaining that clicking a Session's Buddy sprite opens the character picker.
-const BUDDY_SPRITE_TOOLTIP: &str = "Click to change icon";
+/// Font size in logical pixels for the uppercase first-letter monogram shown when Buddies are OFF.
+const SIDEBAR_MONOGRAM_FONT_PX: f32 = 12.0;
 /// Minimum vertical pointer travel in logical pixels before a Sidebar Session or Folder press promotes into a reorder drag (`PROG-051`).
 pub(crate) const SESSION_DRAG_THRESHOLD_PX: f32 = 5.0;
 /// Hover duration (`400 ms`) over a collapsed Sidebar folder during drag before it auto-expands (`#678`).
@@ -1724,39 +1724,81 @@ fn apply_attention_pulse(
     }
 }
 
-/// Renders a color-coded Sidebar status ring when inline Buddy sprites are hidden:
-/// emerald (`Running`), pulsing amber (`NeedsAttention`), dimmed hollow ring (`Stopped`), or red (`Error`).
-fn render_status_ring(
+/// Extracts the uppercase first Unicode character of a trimmed Session title, falling back to `"?"` when empty.
+pub(crate) fn session_monogram_initial(title: &str) -> String {
+    title
+        .trim()
+        .chars()
+        .next()
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// Selects whether a Sidebar Session avatar renders its canonical vector Buddy or its first-letter monogram tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SidebarAvatarContent {
+    /// Buddies ON: canonical vector Buddy sprite with bottom-right status dot.
+    VectorBuddy,
+    /// Buddies OFF: rounded first-letter monogram tile with bottom-right status dot.
+    MonogramTile(String),
+}
+
+/// Pure helper deciding between canonical vector Buddy (ON) and first-letter monogram tile (OFF).
+pub(crate) fn resolve_sidebar_avatar_content(
+    buddies_visible: bool,
+    session_title: &str,
+) -> SidebarAvatarContent {
+    if buddies_visible {
+        SidebarAvatarContent::VectorBuddy
+    } else {
+        SidebarAvatarContent::MonogramTile(session_monogram_initial(session_title))
+    }
+}
+
+/// Renders a clean `24×24 px` rounded monogram tile showing the Session's uppercase first letter
+/// with the bottom-right status dot and optional pulsing red top-left recording dot when Buddies are OFF.
+#[allow(clippy::too_many_arguments)]
+fn render_session_monogram_tile(
     session_id: SessionId,
+    initial: &str,
     status: SessionStatus,
+    indicator: SessionIndicator,
+    row_bg_hex: u32,
+    now_ms: u64,
     colors: ThemeColors,
 ) -> AnyElement {
-    let ring_color = status_color(status, colors);
-    let base_ring = div()
+    div()
+        .id(SharedString::from(format!(
+            "sidebar-session-monogram-{}",
+            session_id.raw()
+        )))
+        .relative()
         .flex_shrink_0()
-        .size(px(theme::SIDEBAR_STATUS_RING_PX))
-        .rounded_full()
-        .border_2()
-        .border_color(rgb(ring_color));
-
-    if status == SessionStatus::Stopped {
-        return base_ring
-            .opacity(theme::STOPPED_RING_OPACITY)
-            .into_any_element();
-    }
-
-    let filled_ring = base_ring.flex().items_center().justify_center().child(
-        div()
-            .size(px(theme::SIDEBAR_STATUS_CORE_PX))
-            .rounded_full()
-            .bg(rgb(ring_color)),
-    );
-
-    apply_attention_pulse(
-        filled_ring,
-        format!("attention-ring-pulse-{}", session_id.raw()),
-        status,
-    )
+        .size(px(SIDEBAR_BUDDY_BUTTON_SIZE_PX))
+        .rounded_md()
+        .bg(rgb(colors.bg_surface_active))
+        .border_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_size(px(SIDEBAR_MONOGRAM_FONT_PX))
+                .line_height(px(SIDEBAR_MONOGRAM_FONT_PX))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(colors.text_primary))
+                .child(initial.to_string()),
+        )
+        .when(indicator == SessionIndicator::Recording, |el| {
+            el.child(render_recording_indicator_dot(
+                row_bg_hex, 0.0, now_ms, colors,
+            ))
+        })
+        .child(render_buddy_status_dot(
+            session_id, status, row_bg_hex, colors,
+        ))
+        .into_any_element()
 }
 
 /// Renders the `9×9 px` semantic status dot with a `2 px` panel-colored cutout anchored at the Buddy's bottom-right corner (`#678`).
@@ -1848,8 +1890,7 @@ fn render_recording_indicator_dot(
 }
 
 /// Renders a bare borderless `24×24 px` Vector Buddy with a `9×9 px` bottom-right status dot
-/// (`2 px` panel-colored cutout), optional pulsing red top-left recording dot, and click handler
-/// opening or toggling the floating Buddy character picker (`#678`).
+/// (`2 px` panel-colored cutout) and optional pulsing red top-left recording dot.
 #[allow(clippy::too_many_arguments)]
 fn render_inline_buddy_sprite(
     session_id: SessionId,
@@ -1857,10 +1898,8 @@ fn render_inline_buddy_sprite(
     indicator: SessionIndicator,
     sprite_source: Option<ImageSource>,
     row_bg_hex: u32,
-    is_picker_target: bool,
     now_ms: u64,
     colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
     let sprite_element = match sprite_source {
         Some(source) => img(source)
@@ -1881,24 +1920,6 @@ fn render_inline_buddy_sprite(
         .justify_center()
         .size(px(SIDEBAR_BUDDY_BUTTON_SIZE_PX))
         .rounded_md()
-        .cursor_pointer()
-        .when(is_picker_target, |el| {
-            el.bg(rgb(colors.bg_surface_active))
-        })
-        .hover(|style| style.opacity(0.88))
-        .tooltip(simple_tooltip_builder(BUDDY_SPRITE_TOOLTIP, colors))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                shell.toggle_buddy_character_picker(
-                    session_id,
-                    f32::from(event.position.y),
-                    window,
-                    cx,
-                );
-            }),
-        )
         .child(sprite_element)
         .when(indicator == SessionIndicator::Recording, |el| {
             el.child(render_recording_indicator_dot(
@@ -2343,7 +2364,6 @@ fn render_condensed_sidebar_panel(
     menu_items: &[SidebarMenuItem],
     app_menu_items: &[SidebarMenuItem],
     ecosystem_badges: &[EcosystemStatusBadge],
-    active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
     right_drawer_hidden: bool,
@@ -2408,7 +2428,6 @@ fn render_condensed_sidebar_panel(
             display_index + 1 == total_display_items && display_slot >= total_display_items
         });
         let is_active = active_id == Some(session_id);
-        let is_picker_target = active_picker_session_id == Some(session_id);
         let is_dragged_item =
             active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
         let is_group_target = matches!(
@@ -2421,7 +2440,7 @@ fn render_condensed_sidebar_panel(
                     is_active,
                     session.unread_attention,
                     session.status,
-                    is_picker_target,
+                    false,
                     colors,
                 ),
                 session_id.raw(),
@@ -2453,31 +2472,42 @@ fn render_condensed_sidebar_panel(
             .get(session_index)
             .filter(|buddy| buddy.session_id == session_id);
 
-        let tile_content: AnyElement = if let Some(buddy) = matching_buddy {
-            let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
-            let sprite_element = match sprite_source {
-                Some(source) => img(source)
-                    .size(px(BUDDY_SPRITE_LOGICAL_PX))
-                    .into_any_element(),
-                None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
-            };
-            div()
-                .relative()
-                .size(px(BUDDY_SPRITE_LOGICAL_PX))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(sprite_element)
-                .child(render_buddy_status_dot(
+        let tile_content: AnyElement =
+            match resolve_sidebar_avatar_content(matching_buddy.is_some(), &session.title) {
+                SidebarAvatarContent::VectorBuddy => {
+                    let sprite_source = matching_buddy
+                        .and_then(|buddy| resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites));
+                    let sprite_element = match sprite_source {
+                        Some(source) => img(source)
+                            .size(px(BUDDY_SPRITE_LOGICAL_PX))
+                            .into_any_element(),
+                        None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
+                    };
+                    div()
+                        .relative()
+                        .size(px(BUDDY_SPRITE_LOGICAL_PX))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(sprite_element)
+                        .child(render_buddy_status_dot(
+                            session_id,
+                            session.status,
+                            effective_bg,
+                            colors,
+                        ))
+                        .into_any_element()
+                }
+                SidebarAvatarContent::MonogramTile(initial) => render_session_monogram_tile(
                     session_id,
+                    &initial,
                     session.status,
+                    SessionIndicator::None,
                     effective_bg,
+                    now_ms,
                     colors,
-                ))
-                .into_any_element()
-        } else {
-            render_status_ring(session_id, session.status, colors)
-        };
+                ),
+            };
 
         let tooltip = format_condensed_session_tooltip(
             &session.title,
@@ -3038,7 +3068,6 @@ pub(crate) fn render_sidebar_panel(
     app_menu_items: &[SidebarMenuItem],
     ecosystem_badges: &[EcosystemStatusBadge],
     active_rename: Option<&InlineSidebarRename>,
-    active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
     active_close_hold: Option<(CloseHoldTarget, f32)>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
@@ -3080,7 +3109,6 @@ pub(crate) fn render_sidebar_panel(
             menu_items,
             app_menu_items,
             ecosystem_badges,
-            active_picker_session_id,
             active_drag,
             item_spans,
             right_drawer_hidden,
@@ -3207,36 +3235,31 @@ pub(crate) fn render_sidebar_panel(
             .get(session_index)
             .filter(|buddy| buddy.session_id == session_id);
 
-        let is_recording = session.indicator == SessionIndicator::Recording;
-        let leading_indicator = if let Some(buddy) = matching_buddy {
-            let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
-            render_inline_buddy_sprite(
-                session_id,
-                session.status,
-                session.indicator,
-                sprite_source,
-                row_bg_hex,
-                active_picker_session_id == Some(session_id),
-                now_ms,
-                colors,
-                cx,
-            )
-        } else if is_recording {
-            div()
-                .relative()
-                .flex_shrink_0()
-                .size(px(SIDEBAR_BUDDY_BUTTON_SIZE_PX))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(render_status_ring(session_id, session.status, colors))
-                .child(render_recording_indicator_dot(
-                    row_bg_hex, 0.0, now_ms, colors,
-                ))
-                .into_any_element()
-        } else {
-            render_status_ring(session_id, session.status, colors)
-        };
+        let leading_indicator =
+            match resolve_sidebar_avatar_content(matching_buddy.is_some(), &session.title) {
+                SidebarAvatarContent::VectorBuddy => {
+                    let sprite_source = matching_buddy
+                        .and_then(|buddy| resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites));
+                    render_inline_buddy_sprite(
+                        session_id,
+                        session.status,
+                        session.indicator,
+                        sprite_source,
+                        row_bg_hex,
+                        now_ms,
+                        colors,
+                    )
+                }
+                SidebarAvatarContent::MonogramTile(initial) => render_session_monogram_tile(
+                    session_id,
+                    &initial,
+                    session.status,
+                    session.indicator,
+                    row_bg_hex,
+                    now_ms,
+                    colors,
+                ),
+            };
 
         let external_subtitle = session
             .external_app
@@ -4226,8 +4249,8 @@ mod tests {
     };
 
     use super::{
-        BUDDY_SPRITE_TOOLTIP, SESSION_DRAG_THRESHOLD_PX, SHORTCUT_STRIP_ITEMS,
-        SIDEBAR_BUDDY_BUTTON_SIZE_PX, SessionDragReorderState, SessionItemPalette,
+        SESSION_DRAG_THRESHOLD_PX, SHORTCUT_STRIP_ITEMS, SIDEBAR_BUDDY_BUTTON_SIZE_PX,
+        SessionDragReorderState, SessionItemPalette, SidebarAvatarContent,
         ShortcutStripAction, SidebarDisplayGroup, SidebarDisplayItem, SidebarDragSource,
         SidebarDropTarget, SidebarItemSpan, SidebarSpanKind, aggregate_folder_status,
         build_sidebar_display_items, build_sidebar_row_subtitle, compute_sidebar_drop_target,
@@ -4508,7 +4531,6 @@ mod tests {
 
     #[test]
     fn buddy_sprite_slot_renders_bare_24px_without_icon_box() {
-        assert_eq!(BUDDY_SPRITE_TOOLTIP, "Click to change icon");
         assert_eq!(SIDEBAR_BUDDY_BUTTON_SIZE_PX, BUDDY_SPRITE_LOGICAL_PX);
         assert_eq!(BUDDY_SPRITE_LOGICAL_PX, 24.0);
         const {
@@ -4517,6 +4539,34 @@ mod tests {
             assert!(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX == 44.0);
             assert!(theme::SIDEBAR_BUDDY_STATUS_DOT_PX == 9.0);
         }
+    }
+
+    #[test]
+    fn session_monogram_initial_handles_normal_whitespace_empty_lowercase_and_unicode() {
+        assert_eq!(super::session_monogram_initial("Backend API"), "B");
+        assert_eq!(super::session_monogram_initial("  alpha"), "A");
+        assert_eq!(super::session_monogram_initial("\t\nzed  "), "Z");
+        assert_eq!(super::session_monogram_initial(""), "?");
+        assert_eq!(super::session_monogram_initial("   \t\n  "), "?");
+        assert_eq!(super::session_monogram_initial("école"), "É");
+        assert_eq!(super::session_monogram_initial("ßeta"), "SS");
+        assert_eq!(super::session_monogram_initial("🚀 launch"), "🚀");
+    }
+
+    #[test]
+    fn resolve_sidebar_avatar_content_switches_between_vector_buddy_and_monogram_tile() {
+        assert_eq!(
+            super::resolve_sidebar_avatar_content(true, "Backend API"),
+            SidebarAvatarContent::VectorBuddy
+        );
+        assert_eq!(
+            super::resolve_sidebar_avatar_content(false, "backend api"),
+            SidebarAvatarContent::MonogramTile("B".to_string())
+        );
+        assert_eq!(
+            super::resolve_sidebar_avatar_content(false, "   "),
+            SidebarAvatarContent::MonogramTile("?".to_string())
+        );
     }
 
     #[test]

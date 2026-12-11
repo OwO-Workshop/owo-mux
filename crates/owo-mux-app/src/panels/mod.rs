@@ -50,12 +50,7 @@ pub(crate) use artifact_webview::{
     PREVIEW_HOVER_LEAVE_GRACE_MS, artifact_row_subtitle, compute_artifact_preview_layout,
     filter_valid_artifacts, render_artifact_tab_content, uses_link_card_preview,
 };
-pub(crate) use buddies_sliver::{
-    BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
-    active_builtin_icon_for_session, apply_buddy_picker_sprite, render_buddy_character_picker,
-    select_buddy_picker_custom_tab, select_buddy_picker_local_pack, select_buddy_picker_pack,
-    toggle_buddy_character_picker_with_local_pack,
-};
+pub(crate) use buddies_sliver::BuddiesSliverState;
 pub(crate) use center_webview::{CenterStageWebViewHost, render_center_stage_webview_panel};
 pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
 pub(crate) use debug_hud::{render_debug_hud_left_overlay, render_debug_hud_right_overlay};

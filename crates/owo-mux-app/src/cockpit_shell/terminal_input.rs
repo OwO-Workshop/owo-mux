@@ -1690,7 +1690,6 @@ impl CockpitShell {
         self.focus_pane(role, window, cx);
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
-        self.buddy_picker = None;
         self.tickets.dismiss_runbook_popover();
         cx.stop_propagation();
     }
@@ -1828,7 +1827,6 @@ impl CockpitShell {
         request_terminal_focus: bool,
         cx: &mut Context<Self>,
     ) {
-        self.buddy_picker = None;
         for role in [TerminalPaneRole::Center, TerminalPaneRole::Helper] {
             self.pane_entity(role).update(cx, |pane, _| {
                 pane.selection.end_drag();
@@ -2260,37 +2258,6 @@ impl CockpitShell {
             }
         }
 
-        let has_live_buddy_picker = self.buddy_picker.as_ref().is_some_and(|picker| {
-            let controller = self.runtime.controller();
-            controller.is_panel_visible(PanelSlot::Sidebar)
-                && controller.session(picker.session_id).is_some()
-        });
-        if has_live_buddy_picker {
-            match handle_buddy_picker_key(
-                &mut self.buddy_picker,
-                keystroke.key.as_str(),
-                KeyModifiers {
-                    control: modifiers.control,
-                    alt: modifiers.alt,
-                    shift: modifiers.shift,
-                    platform: modifiers.platform,
-                },
-            ) {
-                BuddyPickerKeyOutcome::Dismissed => {
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                BuddyPickerKeyOutcome::Consumed => {
-                    cx.stop_propagation();
-                    return;
-                }
-                BuddyPickerKeyOutcome::PassThrough => {}
-            }
-        } else if self.buddy_picker.take().is_some() {
-            cx.notify();
-        }
-
         if self.tickets.has_open_runbook_popover() {
             match route_floating_picker_key(
                 true,
@@ -2384,7 +2351,6 @@ impl CockpitShell {
             ) {
                 cx.stop_propagation();
             } else if !dispatch_launcher_open
-                && !has_live_buddy_picker
                 && !self.has_open_overlay(cx)
             {
                 let input = TerminalKeyInput {
@@ -2532,7 +2498,6 @@ impl CockpitShell {
     ) {
         if self.command_palette.is_some()
             || self.sidebar_rename.is_some()
-            || self.buddy_picker.is_some()
             || self.has_open_overlay(cx)
             || event.keystroke.modifiers.platform
         {

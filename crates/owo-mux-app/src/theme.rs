@@ -49,10 +49,6 @@ const RIGHT_DRAWER_RESET_CLICK_COUNT: usize = 2;
 pub const DEFAULT_WINDOW_WIDTH_PX: f32 = 1360.0;
 /// Default desktop window height in logical pixels (sized for 14-inch laptop displays).
 pub const DEFAULT_WINDOW_HEIGHT_PX: f32 = 860.0;
-/// Outer diameter of color-coded live status rings inside the Sidebar Panel when inline Buddies are hidden (12 px aligns with `text_sm` row height).
-pub const SIDEBAR_STATUS_RING_PX: f32 = 12.0;
-/// Inner core dot diameter inside Sidebar live status rings (5 px leaves a 2 px border and visible gap inside the 12 px ring).
-pub const SIDEBAR_STATUS_CORE_PX: f32 = 5.0;
 /// Outer diameter of the compact pulsing status indicator badge anchored to each inline Sidebar Buddy sprite (9 px stays legible at 1x/2x without obscuring the 24x24 pet body).
 pub const SIDEBAR_BUDDY_STATUS_DOT_PX: f32 = 9.0;
 /// Full breathing cycle duration for pulsing `NeedsAttention` Sidebar status indicators (1.2 s reads as calm urgency without flickering).
