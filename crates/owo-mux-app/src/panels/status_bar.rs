@@ -16,8 +16,10 @@ pub const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
 const STATUS_BAR_FONT_SIZE_PX: f32 = 10.5;
 /// Line height in logical pixels paired with `STATUS_BAR_FONT_SIZE_PX` inside the 24 px bar.
 const STATUS_BAR_LINE_HEIGHT_PX: f32 = 13.0;
-/// Compact height in logical pixels of the right-hand clickable System Monitor stats control inside the 24 px bar.
-const STATUS_BAR_PILL_HEIGHT_PX: f32 = 16.0;
+/// Compact height in logical pixels of the right-hand clickable System Monitor capsule pill inside the 26 px bar.
+const STATUS_BAR_PILL_HEIGHT_PX: f32 = 18.0;
+/// Full-capsule corner radius in logical pixels (`999px`, matching Figma Page 17.3 Status Pill & Monitor ↗).
+const STATUS_BAR_CAPSULE_RADIUS_PX: f32 = 999.0;
 /// Maximum logical width in pixels for the leading active Host name inside the telemetry pill so narrow viewports never clip CPU / RAM / Disk.
 const STATUS_BAR_HOST_LABEL_MAX_WIDTH_PX: f32 = 112.0;
 /// Diameter in logical pixels of the live ecosystem status dot inside the bottom status bar pill.
@@ -226,6 +228,25 @@ pub(crate) const fn status_bar_tone_color(tone: StatusBarTone, colors: ThemeColo
     }
 }
 
+/// Resolves the leading status dot color inside the Row 3 Col 2 `OwO Monitor ↗` capsule pill (`RULE-024`).
+pub(crate) const fn resolve_monitor_pill_dot_color(
+    tone: Option<StatusBarTone>,
+    colors: ThemeColors,
+) -> u32 {
+    match tone {
+        Some(StatusBarTone::Yellow) => colors.context_warn,
+        Some(StatusBarTone::Red) => colors.status_error,
+        Some(StatusBarTone::Green | StatusBarTone::Dim | StatusBarTone::Neutral) | None => {
+            colors.status_running
+        }
+    }
+}
+
+/// Computes the subtle 1 px capsule border color for the Row 3 Col 2 `OwO Monitor ↗` pill (`RULE-024`).
+pub(crate) fn resolve_monitor_pill_border_color(colors: ThemeColors) -> u32 {
+    theme::blend_rgb(colors.border_subtle, colors.border_accent, 0.35)
+}
+
 /// Renders one telemetry or plan-quota segment inline (`prefix`, tone-colored `value`, and optional dim `suffix`).
 fn render_status_bar_segment(segment: &StatusBarSegment, colors: ThemeColors) -> impl IntoElement {
     let value_color = status_bar_tone_color(segment.tone, colors);
@@ -331,22 +352,75 @@ pub(crate) fn render_status_bar(
         left_strip = left_strip.child(render_status_bar_segment(segment, colors));
     }
 
-    let system_pill = view.system_pill.as_ref().map(|pill| {
-        let tooltip = pill.tooltip.clone();
-        let mut container = div()
-            .id("status-bar-system-pill")
+    let surface_health_pill = view
+        .system_pill
+        .as_ref()
+        .filter(|pill| pill.metrics.is_empty() && !pill.label.is_empty());
+
+    let surface_health = surface_health_pill.map(|pill| {
+        let dot_color = status_bar_tone_color(pill.tone, colors);
+        div()
+            .id("status-bar-surface-health")
             .flex_shrink_0()
             .overflow_hidden()
             .whitespace_nowrap()
             .h(px(STATUS_BAR_PILL_HEIGHT_PX))
-            .px_1()
-            .rounded_sm()
+            .px_1p5()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .tooltip(simple_tooltip_builder(pill.tooltip.clone(), colors))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(ECOSYSTEM_STATUS_DOT_PX))
+                    .h(px(ECOSYSTEM_STATUS_DOT_PX))
+                    .rounded_full()
+                    .bg(rgb(dot_color)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_color(rgb(colors.text_muted))
+                    .child(pill.label.clone()),
+            )
+    });
+
+    let monitor_capsule = if surface_health_pill.is_some() {
+        None
+    } else {
+        let metrics_pill = view
+            .system_pill
+            .as_ref()
+            .filter(|pill| !pill.metrics.is_empty());
+        let tooltip = metrics_pill
+            .map(|pill| pill.tooltip.clone())
+            .unwrap_or_else(|| "Open or focus native OwO Monitor PTY session".to_string());
+        let dot_color = resolve_monitor_pill_dot_color(metrics_pill.map(|pill| pill.tone), colors);
+        let pill_border = resolve_monitor_pill_border_color(colors);
+        let mut container = div()
+            .id("status-bar-owo-monitor-trigger")
+            .flex_shrink_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .h(px(STATUS_BAR_PILL_HEIGHT_PX))
+            .px_2()
+            .rounded(px(STATUS_BAR_CAPSULE_RADIUS_PX))
+            .border_1()
+            .border_color(rgb(pill_border))
+            .bg(rgb(colors.bg_surface))
             .cursor_pointer()
             .flex()
             .flex_row()
             .items_center()
-            .gap_1()
-            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+            .gap_1p5()
+            .hover(|style| {
+                style
+                    .bg(rgb(colors.bg_surface_hover))
+                    .border_color(rgb(colors.border_accent))
+            })
             .tooltip(simple_tooltip_builder(tooltip, colors))
             .on_mouse_down(
                 MouseButton::Left,
@@ -354,19 +428,17 @@ pub(crate) fn render_status_bar(
                     cx.stop_propagation();
                     shell.open_or_focus_owo_monitor_pty_session(window, cx);
                 }),
-            );
-
-        if pill.metrics.is_empty() {
-            let fallback_color = status_bar_tone_color(pill.tone, colors);
-            container = container.child(
+            )
+            .child(
                 div()
                     .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(fallback_color))
-                    .child(pill.label.clone()),
+                    .w(px(ECOSYSTEM_STATUS_DOT_PX))
+                    .h(px(ECOSYSTEM_STATUS_DOT_PX))
+                    .rounded_full()
+                    .bg(rgb(dot_color)),
             );
-        } else {
+
+        if let Some(pill) = metrics_pill {
             if let Some(host_label) = pill
                 .host_label
                 .as_deref()
@@ -429,10 +501,26 @@ pub(crate) fn render_status_bar(
                         ),
                 );
             }
+            container = container.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_color(rgb(colors.text_muted))
+                    .child("\u{00b7}"),
+            );
         }
 
-        container
-    });
+        Some(
+            container.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.text_secondary))
+                    .child("OwO Monitor \u{2197}"),
+            ),
+        )
+    };
 
     let audit_pill = view.audit_pill.as_ref().map(|pill| {
         let palette = resolve_audit_pill_breathing_colors(pill.urgency, breathing_now_ms, colors);
@@ -623,36 +711,6 @@ pub(crate) fn render_status_bar(
             )
     });
 
-    let owo_monitor_trigger = div()
-        .id("status-bar-owo-monitor-trigger")
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .h(px(STATUS_BAR_PILL_HEIGHT_PX))
-        .px_1p5()
-        .rounded_sm()
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .text_color(rgb(colors.text_muted))
-        .hover(|style| {
-            style
-                .bg(rgb(colors.bg_surface_hover))
-                .text_color(rgb(colors.accent_primary))
-        })
-        .tooltip(simple_tooltip_builder(
-            "Open or focus native OwO Monitor PTY session",
-            colors,
-        ))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|shell, _, window, cx| {
-                cx.stop_propagation();
-                shell.open_or_focus_owo_monitor_pty_session(window, cx);
-            }),
-        )
-        .child("OwO Monitor \u{2197}");
-
     let right_group = div()
         .id("status-bar-right-group")
         .flex_shrink_0()
@@ -662,8 +720,8 @@ pub(crate) fn render_status_bar(
         .gap_1p5()
         .when_some(ecosystem_pill, |el, pill| el.child(pill))
         .when_some(debug_badge, |el, badge| el.child(badge))
-        .when_some(system_pill, |el, pill| el.child(pill))
-        .child(owo_monitor_trigger);
+        .when_some(surface_health, |el, health| el.child(health))
+        .when_some(monitor_capsule, |el, pill| el.child(pill));
 
     div()
         .id("bottom-status-bar")
@@ -695,6 +753,7 @@ mod tests {
     use super::{
         STATUS_BAR_HEIGHT_PX, StatusBarLeftChild, format_status_bar_context_path,
         parse_git_head_branch, read_local_git_branch, resolve_audit_pill_breathing_colors,
+        resolve_monitor_pill_border_color, resolve_monitor_pill_dot_color,
         status_bar_debug_badge_label, status_bar_layout_slots, status_bar_tone_color,
     };
 
@@ -849,8 +908,34 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_system_telemetry_is_borderless_and_has_no_floating_center_slot()
+    fn status_bar_monitor_pill_is_capsule_with_green_dot_and_no_floating_center_slot()
     -> Result<(), Box<dyn std::error::Error>> {
+        let colors = ThemeColors::from_preset(ThemePreset::OwoBrass);
+        assert_eq!(
+            resolve_monitor_pill_dot_color(None, colors),
+            colors.status_running
+        );
+        assert_eq!(
+            resolve_monitor_pill_dot_color(Some(StatusBarTone::Green), colors),
+            colors.status_running
+        );
+        assert_eq!(
+            resolve_monitor_pill_dot_color(Some(StatusBarTone::Dim), colors),
+            colors.status_running
+        );
+        assert_eq!(
+            resolve_monitor_pill_dot_color(Some(StatusBarTone::Yellow), colors),
+            colors.context_warn
+        );
+        assert_eq!(
+            resolve_monitor_pill_dot_color(Some(StatusBarTone::Red), colors),
+            colors.status_error
+        );
+        assert_ne!(
+            resolve_monitor_pill_border_color(colors),
+            colors.bg_surface
+        );
+
         let source = include_str!("status_bar.rs");
         let prod = source
             .split("\n#[cfg(test)]\nmod tests")
@@ -861,20 +946,32 @@ mod tests {
             "Row 3 Col 2 must not render a floating center folder slot"
         );
         let pill_start = prod
-            .find("\"status-bar-system-pill\"")
-            .ok_or("status-bar-system-pill should exist")?;
+            .find("\"status-bar-owo-monitor-trigger\"")
+            .ok_or("status-bar-owo-monitor-trigger should exist")?;
         let pill_end = prod[pill_start..]
-            .find("if pill.metrics.is_empty()")
+            .find("if let Some(pill) = metrics_pill")
             .map(|offset| pill_start + offset)
-            .ok_or("pill container setup should precede metrics branch")?;
+            .ok_or("capsule container setup should precede metrics branch")?;
         let pill_header = &prod[pill_start..pill_end];
         assert!(
-            !pill_header.contains(".border_1()"),
-            "Row 3 Col 2 system telemetry strip must be borderless"
+            pill_header.contains(".rounded(px(STATUS_BAR_CAPSULE_RADIUS_PX))"),
+            "Row 3 Col 2 OwO Monitor pill must use a 999px full-capsule radius"
         );
         assert!(
-            !pill_header.contains(".bg(rgb(colors.bg_surface))"),
-            "Row 3 Col 2 system telemetry strip must not render a bordered card background"
+            pill_header.contains(".border_1()"),
+            "Row 3 Col 2 OwO Monitor capsule pill must render a 1px border"
+        );
+        assert!(
+            pill_header.contains(".bg(rgb(colors.bg_surface))"),
+            "Row 3 Col 2 OwO Monitor capsule pill must use subtle surface fill"
+        );
+        assert!(
+            pill_header.contains("bg(rgb(dot_color))"),
+            "Row 3 Col 2 OwO Monitor capsule pill must render a leading status dot"
+        );
+        assert!(
+            prod.contains("\"status-bar-surface-health\""),
+            "Row 3 Col 2 must render a dedicated surface health strip for non-terminal surfaces"
         );
         assert!(
             prod.contains("\\u{25c6}"),
