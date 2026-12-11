@@ -1892,7 +1892,7 @@ impl CockpitShell {
         self.finish_session_spawn(result, window, cx);
     }
 
-    /// Opens or focuses the native PTY `owo-monitor` TUI session triggered from the Row 3 footer (`OwO Monitor ↗`).
+    /// Opens or focuses the native PTY `owo-monitor` TUI session triggered from the Row 3 footer (`OwO Monitor ↗`), falling back to the built-in System Monitor when `owo-monitor` is absent or fails to spawn.
     pub(crate) fn open_or_focus_owo_monitor_pty_session(
         &mut self,
         window: &mut Window,
@@ -1904,16 +1904,27 @@ impl CockpitShell {
             self.focus_session_by_id(existing_id, window, cx);
             return;
         }
+        let Some(program) = crate::panels::resolve_owo_monitor_binary() else {
+            self.toggle_system_monitor(window, cx);
+            return;
+        };
         let local_host_id = self.runtime.local_host_id().clone();
-        let program = crate::panels::resolve_owo_monitor_binary();
         let result = self.runtime.spawn_session(
             &local_host_id,
             crate::panels::OWO_MONITOR_SESSION_TITLE.to_string(),
-            Some(program),
+            Some(program.clone()),
             Vec::new(),
             None,
         );
-        self.finish_session_spawn(result, window, cx);
+        match result {
+            Ok(session_id) => self.finish_session_spawn(Ok(session_id), window, cx),
+            Err(err) => {
+                eprintln!(
+                    "owo-mux failed to spawn `{program}` ({err}); falling back to built-in System Monitor"
+                );
+                self.open_system_monitor(window, cx);
+            }
+        }
     }
 
     /// Persists a validated remote SSH Host into `config.toml` and hot-registers its live `tmux` backend so it appears immediately in the Sidebar Host carousel.
