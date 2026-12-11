@@ -13,6 +13,7 @@ mod terminal_pane;
 mod tickets;
 mod toast_overlay;
 mod transcripts;
+mod vector_icons;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -89,25 +90,18 @@ pub(crate) use toast_overlay::{
 pub(crate) use transcripts::{
     SpeakFilterTab, TranscriptsPanelState, render_transcripts_tab_content,
 };
+pub(crate) use vector_icons::{
+    render_close_icon, render_document_page_vector_icon, render_helper_terminal_sparkle_icon,
+    render_link_icon, render_microphone_icon, render_pop_out_icon, render_refresh_icon,
+    render_ticket_stub_icon,
+};
 
 /// Diameter in logical pixels of the status indicator dot on Context Drawer plugin tiles (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
 const DRAWER_TAB_INDICATOR_DOT_PX: f32 = 6.0;
 /// Fixed height in logical pixels of each icon-first Context Drawer plugin tile (`30px` in Row 1 Col 3 4-up grid).
 const CONTEXT_TILE_HEIGHT_PX: f32 = 30.0;
-/// Width and height in logical pixels of the custom GPUI geometric icon box inside each Context Drawer tile.
-const CONTEXT_TILE_ICON_SIZE_PX: f32 = 14.0;
-/// Horizontal bar widths in logical pixels for the 3-row `Tickets` checklist icon inside the 14×14 px icon box.
-const TICKETS_ICON_BAR_WIDTHS_PX: [f32; 3] = [10.0, 8.0, 9.0];
-/// Outer width in logical pixels of the folded-page `Artifacts` document icon inside the 14×14 px icon box.
-const DOCUMENT_ICON_WIDTH_PX: f32 = 11.0;
-/// Outer height in logical pixels of the folded-page `Artifacts` document icon inside the 14×14 px icon box.
-const DOCUMENT_ICON_HEIGHT_PX: f32 = 13.0;
-/// Corner fold size in logical pixels for the top-right dog-ear of the `DocumentPage` icon.
-const DOCUMENT_ICON_FOLD_SIZE_PX: f32 = 4.0;
-/// Horizontal line widths in logical pixels for the 2-line `Artifacts` document icon inside the 9 px page interior.
-const DOCUMENT_ICON_LINE_WIDTHS_PX: [f32; 2] = [6.0, 4.0];
-/// Vertical bar heights in logical pixels for the 4-bar `Dictation` audio waveform icon inside the 14×14 px icon box.
-const DICTATION_WAVEFORM_BAR_HEIGHTS_PX: [f32; 4] = [6.0, 12.0, 9.0, 5.0];
+/// Width and height in logical pixels of the custom GPUI vector icon box inside each Context Drawer tile.
+const CONTEXT_TILE_ICON_SIZE_PX: f32 = 15.0;
 /// Font size in logical pixels for micro-labels such as the WASM plugin revision badge.
 const CONTEXT_MICRO_LABEL_FONT_PX: f32 = 10.5;
 /// Canonical OwO Mux product icon embedded from `.owo-spec/assets/product-icons/png/owo-mux.png`
@@ -147,17 +141,14 @@ pub(super) fn render_product_logo_badge_sized(id: &'static str, size_px: f32) ->
         )
 }
 
-/// Renders the crisp `#owo-mux-product-logo` `24×24px` framed OwO emblem for the Row 1 Col 1 Brand Card.
-pub(super) fn render_product_logo_badge(colors: ThemeColors) -> Stateful<Div> {
+/// Renders the crisp `#owo-mux-product-logo` `24×24px` canonical Page 17.1 OwO Mux squircle emblem for the Row 1 Col 1 Brand Card.
+pub(super) fn render_product_logo_badge(_colors: ThemeColors) -> Stateful<Div> {
     div()
         .id("owo-mux-product-logo")
         .flex_shrink_0()
         .w(px(PRODUCT_LOGO_SIZE_PX))
         .h(px(PRODUCT_LOGO_SIZE_PX))
         .rounded(px(6.0))
-        .bg(rgb(colors.bg_surface))
-        .border_1()
-        .border_color(gpui::rgba(theme::accent_card_border_rgba(colors)))
         .overflow_hidden()
         .flex()
         .items_center()
@@ -678,28 +669,28 @@ fn context_plugin_tile_element_id(id: &ContextPluginId) -> SharedString {
     }
 }
 
-/// Geometric icon variant rendered inside each icon-first Context Drawer plugin tile.
+/// Vector icon variant rendered inside each icon-first Context Drawer plugin tile (Figma Page 17.2 Row A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContextTileIconKind {
-    /// 3-row checklist/issue-list icon (`Tickets`).
-    Checklist,
-    /// Folded-page document icon (`Artifacts`).
+    /// Ticket-stub vector icon (`Tickets`).
+    TicketStub,
+    /// Folded-page document vector icon (`Artifacts`).
     DocumentPage,
-    /// 4-bar audio waveform icon (`Dictation`).
-    Waveform,
-    /// 4-point spark icon (`Helper`).
-    HelperSpark,
+    /// Microphone vector icon (`Dictation`).
+    Microphone,
+    /// Terminal-prompt (`>_`) + sparkle vector icon (`Helper`).
+    HelperPrompt,
     /// 2×2 module grid icon (custom Rust -> WASM plugins).
     ModuleGrid,
 }
 
-/// Maps a `ContextPluginId` to its pixel-aligned geometric icon variant.
+/// Maps a `ContextPluginId` to its Figma Page 17.2 Row A vector icon variant.
 const fn context_tile_icon_kind(id: &ContextPluginId) -> ContextTileIconKind {
     match id {
-        ContextPluginId::Tickets => ContextTileIconKind::Checklist,
+        ContextPluginId::Tickets => ContextTileIconKind::TicketStub,
         ContextPluginId::Artifacts => ContextTileIconKind::DocumentPage,
-        ContextPluginId::Dictation => ContextTileIconKind::Waveform,
-        ContextPluginId::Helper => ContextTileIconKind::HelperSpark,
+        ContextPluginId::Dictation => ContextTileIconKind::Microphone,
+        ContextPluginId::Helper => ContextTileIconKind::HelperPrompt,
         ContextPluginId::Wasm(_) => ContextTileIconKind::ModuleGrid,
     }
 }
@@ -716,109 +707,9 @@ fn context_plugin_tile_colors(selected: bool, colors: ThemeColors) -> (u32, u32)
     }
 }
 
-/// Renders the shared 14×14 px 3-row geometric checklist icon (`Tickets` and `OwO Harness`).
-pub(super) fn render_checklist_icon(color: u32) -> gpui::Div {
-    let mut rows = div()
-        .flex_shrink_0()
-        .size(px(CONTEXT_TILE_ICON_SIZE_PX))
-        .flex()
-        .flex_col()
-        .justify_center()
-        .gap(px(2.0));
-    for bar_width in TICKETS_ICON_BAR_WIDTHS_PX {
-        rows = rows.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .child(div().flex_shrink_0().size(px(2.0)).bg(rgb(color)))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(bar_width))
-                        .h(px(2.0))
-                        .rounded(px(1.0))
-                        .bg(rgb(color)),
-                ),
-        );
-    }
-    rows
-}
-
-/// Renders the shared 14×14 px folded-page geometric document icon (`Artifacts`).
-pub(super) fn render_document_page_icon(color: u32) -> gpui::Div {
-    let mut lines = div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .justify_end()
-        .px(px(1.5))
-        .pt(px(5.0))
-        .pb(px(1.5))
-        .gap(px(1.5));
-    for line_width in DOCUMENT_ICON_LINE_WIDTHS_PX {
-        lines = lines.child(
-            div()
-                .flex_shrink_0()
-                .w(px(line_width))
-                .h(px(1.5))
-                .rounded(px(1.0))
-                .bg(rgb(color)),
-        );
-    }
-
-    div()
-        .flex_shrink_0()
-        .size(px(CONTEXT_TILE_ICON_SIZE_PX))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .relative()
-                .w(px(DOCUMENT_ICON_WIDTH_PX))
-                .h(px(DOCUMENT_ICON_HEIGHT_PX))
-                .rounded(px(2.0))
-                .border_1()
-                .border_color(rgb(color))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .size(px(DOCUMENT_ICON_FOLD_SIZE_PX))
-                        .border_l_1()
-                        .border_b_1()
-                        .border_color(rgb(color)),
-                )
-                .child(lines),
-        )
-}
-
-/// Renders the shared 14×14 px 4-bar geometric audio waveform icon (`Dictation` and `OwO Speak`).
-pub(super) fn render_waveform_icon(color: u32) -> gpui::Div {
-    let mut bars = div()
-        .flex_shrink_0()
-        .size(px(CONTEXT_TILE_ICON_SIZE_PX))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(2.0));
-    for bar_height in DICTATION_WAVEFORM_BAR_HEIGHTS_PX {
-        bars = bars.child(
-            div()
-                .flex_shrink_0()
-                .w(px(2.0))
-                .h(px(bar_height))
-                .rounded_sm()
-                .bg(rgb(color)),
-        );
-    }
-    bars
+/// Renders the shared folded-page vector document icon (`Artifacts` and Sidebar).
+pub(super) fn render_document_page_icon(color: u32) -> gpui::AnyElement {
+    render_document_page_vector_icon(color, CONTEXT_TILE_ICON_SIZE_PX)
 }
 
 /// Renders the shared 14×14 px 2×2 geometric module grid icon (`Control` and WASM plugins).
@@ -844,41 +735,20 @@ pub(super) fn render_module_grid_icon(color: u32) -> gpui::Div {
     grid
 }
 
-/// Renders the 14×14 px geometric 4-point spark icon (`Helper`).
-fn render_helper_spark_icon(color: u32) -> gpui::Div {
-    div()
-        .flex_shrink_0()
-        .size(px(CONTEXT_TILE_ICON_SIZE_PX))
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(div().w(px(2.0)).h(px(12.0)).rounded(px(1.0)).bg(rgb(color)))
-        .child(
-            div()
-                .absolute()
-                .w(px(12.0))
-                .h(px(2.0))
-                .rounded(px(1.0))
-                .bg(rgb(color)),
-        )
-        .child(
-            div()
-                .absolute()
-                .size(px(6.0))
-                .rounded(px(1.5))
-                .bg(rgb(color)),
-        )
-}
-
-/// Renders a crisp 14×14 px pixel-aligned pure-GPUI geometric icon for a Context Drawer plugin tile.
-fn render_context_plugin_icon(kind: ContextTileIconKind, color: u32) -> impl IntoElement {
+/// Renders a crisp Figma Page 17.2 Row A `1.5px` vector icon for a Context Drawer plugin tile.
+fn render_context_plugin_icon(kind: ContextTileIconKind, color: u32) -> gpui::AnyElement {
     match kind {
-        ContextTileIconKind::Checklist => render_checklist_icon(color),
-        ContextTileIconKind::DocumentPage => render_document_page_icon(color),
-        ContextTileIconKind::Waveform => render_waveform_icon(color),
-        ContextTileIconKind::HelperSpark => render_helper_spark_icon(color),
-        ContextTileIconKind::ModuleGrid => render_module_grid_icon(color),
+        ContextTileIconKind::TicketStub => {
+            render_ticket_stub_icon(color, CONTEXT_TILE_ICON_SIZE_PX)
+        }
+        ContextTileIconKind::DocumentPage => {
+            render_document_page_vector_icon(color, CONTEXT_TILE_ICON_SIZE_PX)
+        }
+        ContextTileIconKind::Microphone => render_microphone_icon(color, CONTEXT_TILE_ICON_SIZE_PX),
+        ContextTileIconKind::HelperPrompt => {
+            render_helper_terminal_sparkle_icon(color, CONTEXT_TILE_ICON_SIZE_PX)
+        }
+        ContextTileIconKind::ModuleGrid => render_module_grid_icon(color).into_any_element(),
     }
 }
 
@@ -1200,10 +1070,8 @@ mod tests {
 
     use super::{
         CONTEXT_TILE_HEIGHT_PX, CONTEXT_TILE_ICON_SIZE_PX, ContextTileIconKind,
-        DICTATION_WAVEFORM_BAR_HEIGHTS_PX, DOCUMENT_ICON_FOLD_SIZE_PX, DOCUMENT_ICON_HEIGHT_PX,
-        DOCUMENT_ICON_LINE_WIDTHS_PX, DOCUMENT_ICON_WIDTH_PX, PRODUCT_LOGO_SIZE_PX, SimpleTooltip,
-        TICKETS_ICON_BAR_WIDTHS_PX, cached_product_logo_image, context_plugin_tile_colors,
-        context_plugin_tile_element_id, context_tile_icon_kind,
+        PRODUCT_LOGO_SIZE_PX, SimpleTooltip, cached_product_logo_image, context_plugin_tile_colors,
+        context_plugin_tile_element_id, context_tile_icon_kind, vector_icons,
     };
     use crate::theme;
 
@@ -1288,7 +1156,7 @@ mod tests {
     fn context_tile_icon_kind_and_colors_cover_all_plugins_and_fit_icon_box() {
         assert_eq!(
             context_tile_icon_kind(&ContextPluginId::Tickets),
-            ContextTileIconKind::Checklist
+            ContextTileIconKind::TicketStub
         );
         assert_eq!(
             context_tile_icon_kind(&ContextPluginId::Artifacts),
@@ -1296,11 +1164,11 @@ mod tests {
         );
         assert_eq!(
             context_tile_icon_kind(&ContextPluginId::Dictation),
-            ContextTileIconKind::Waveform
+            ContextTileIconKind::Microphone
         );
         assert_eq!(
             context_tile_icon_kind(&ContextPluginId::Helper),
-            ContextTileIconKind::HelperSpark
+            ContextTileIconKind::HelperPrompt
         );
         assert_eq!(
             context_tile_icon_kind(&ContextPluginId::Wasm("perf-hud".into())),
@@ -1330,30 +1198,10 @@ mod tests {
 
         const {
             assert!(CONTEXT_TILE_HEIGHT_PX == 30.0);
-            assert!(CONTEXT_TILE_ICON_SIZE_PX == 14.0);
+            assert!(CONTEXT_TILE_ICON_SIZE_PX == 15.0);
+            assert!(vector_icons::UTILITY_ICON_STROKE_PX == 1.5);
+            assert!(vector_icons::ACTION_ICON_STROKE_PX == 1.75);
         }
-        assert!(
-            TICKETS_ICON_BAR_WIDTHS_PX
-                .iter()
-                .all(|&w| 2.0 + 2.0 + w <= CONTEXT_TILE_ICON_SIZE_PX)
-        );
-        assert!(
-            DICTATION_WAVEFORM_BAR_HEIGHTS_PX
-                .iter()
-                .all(|&h| h > 0.0 && h <= CONTEXT_TILE_ICON_SIZE_PX)
-        );
-        const {
-            assert!(DOCUMENT_ICON_WIDTH_PX == 11.0);
-            assert!(DOCUMENT_ICON_HEIGHT_PX == 13.0);
-            assert!(DOCUMENT_ICON_FOLD_SIZE_PX == 4.0);
-            assert!(DOCUMENT_ICON_WIDTH_PX <= CONTEXT_TILE_ICON_SIZE_PX);
-            assert!(DOCUMENT_ICON_HEIGHT_PX <= CONTEXT_TILE_ICON_SIZE_PX);
-        }
-        assert!(
-            DOCUMENT_ICON_LINE_WIDTHS_PX
-                .iter()
-                .all(|&w| w > 0.0 && w <= DOCUMENT_ICON_WIDTH_PX - 2.0)
-        );
     }
 
     #[test]
