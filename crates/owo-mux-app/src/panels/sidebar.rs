@@ -21,8 +21,8 @@ use crate::panels::buddies_sliver::{
     resolve_buddy_visual,
 };
 use crate::panels::{
-    BuddiesSliverState, STATUS_BAR_HEIGHT_PX, context_usage_color, simple_tooltip_builder,
-    status_color,
+    BuddiesSliverState, STATUS_BAR_HEIGHT_PX, context_usage_color, render_close_icon,
+    simple_tooltip_builder, status_color,
 };
 use crate::sidebar_rename::{InlineSidebarRename, SidebarRenameTarget};
 use crate::theme::{self, session_status_label};
@@ -2230,16 +2230,14 @@ fn render_expanded_sidebar_menu_card(
     let trailing_action: AnyElement = if is_closable {
         div()
             .id(SharedString::from(close_button_id))
+            .flex()
+            .items_center()
+            .justify_center()
             .flex_shrink_0()
             .px_1()
+            .py_0p5()
             .rounded_sm()
-            .text_xs()
-            .text_color(rgb(colors.text_muted))
-            .hover(|style| {
-                style
-                    .bg(rgb(colors.bg_surface))
-                    .text_color(rgb(colors.text_primary))
-            })
+            .hover(|style| style.bg(rgb(colors.bg_surface)))
             .tooltip(simple_tooltip_builder("Close tab", colors))
             .on_mouse_down(
                 MouseButton::Left,
@@ -2248,7 +2246,7 @@ fn render_expanded_sidebar_menu_card(
                     shell.close_sidebar_menu_tab(close_target.clone(), window, cx);
                 }),
             )
-            .child("×")
+            .child(render_close_icon(colors.text_muted, 11.0))
             .into_any_element()
     } else {
         div()
@@ -3640,7 +3638,14 @@ pub(crate) fn render_sidebar_panel(
                                     colors.status_error,
                                 ))
                             })
-                            .child(div().relative().child("×")),
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(render_close_icon(close_glyph_color, 11.0)),
+                            ),
                     ),
             )
             .when(is_group_target, |el| {
@@ -3947,7 +3952,17 @@ pub(crate) fn render_sidebar_panel(
                                             colors.status_error,
                                         ))
                                     })
-                                    .child(div().relative().child("×")),
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(render_close_icon(
+                                                folder_close_glyph_color,
+                                                11.0,
+                                            )),
+                                    ),
                             ),
                     )
                     .when(is_drop_into_folder, |el| {
@@ -5826,7 +5841,7 @@ mod tests {
         assert!(close_window.contains("CloseHoldTarget::Folder("));
         assert!(close_window.contains("shell.finish_close_button_release"));
         assert!(close_window.contains("shell.cancel_close_button_hold"));
-        assert!(close_window.contains(".child(\"×\")"));
+        assert!(close_window.contains("render_close_icon("));
         Ok(())
     }
 

@@ -7,7 +7,7 @@ use owo_mux_core::{
 };
 
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::simple_tooltip_builder;
+use crate::panels::{render_close_icon, simple_tooltip_builder};
 
 /// Logical width in pixels of each bottom-right toast card (`340 px` fits headlines and `"Configure"` cleanly without crowding the terminal).
 pub const TOAST_CARD_WIDTH_PX: f32 = 340.0;
@@ -198,7 +198,7 @@ pub(crate) fn render_toast_overlay(
                                     shell.dismiss_toast_by_id(toast_id, cx);
                                 }),
                             )
-                            .child("×"),
+                            .child(render_close_icon(colors.text_muted, 11.0)),
                     ),
             )
             .when_some(body_text, |el, body| {

@@ -6,7 +6,7 @@ use owo_mux_core::{
 };
 
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::simple_tooltip_builder;
+use crate::panels::{render_close_icon, simple_tooltip_builder};
 use crate::theme::AMBIENT_SLIVER_HEIGHT_PX;
 
 /// Alpha channel for the translucent F3 Debug HUD outer backdrop (`92%` opacity).
@@ -317,19 +317,17 @@ pub(crate) fn render_debug_hud_left_overlay(
                 .child(
                     div()
                         .id("debug-hud-close-btn")
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .flex_shrink_0()
                         .px_1()
+                        .py_0p5()
                         .rounded_sm()
                         .border_1()
                         .border_color(rgba(hud_border_rgba))
                         .cursor_pointer()
-                        .text_size(px(DEBUG_HUD_COMPACT_FONT_PX))
-                        .text_color(rgb(colors.text_secondary))
-                        .hover(|style| {
-                            style
-                                .bg(rgb(colors.bg_surface_hover))
-                                .text_color(rgb(colors.text_primary))
-                        })
+                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                         .tooltip(simple_tooltip_builder("Close Debug HUD (F3)", colors))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -338,7 +336,7 @@ pub(crate) fn render_debug_hud_left_overlay(
                                 shell.set_debug_hud_open(false, cx);
                             }),
                         )
-                        .child("×"),
+                        .child(render_close_icon(colors.text_secondary, 11.0)),
                 ),
         )
         .child(

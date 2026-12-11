@@ -81,7 +81,8 @@ pub use logging::{
 pub use model::{
     AbilitiesGet, AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ApprovalCancel,
     ApprovalCancelParams, ApprovalCancelResult, ApprovalState, ApprovalStatus,
-    ApprovalStatusParams, ApprovalStatusResult, ArtifactRef, ClientIdentity, CommandInvoke,
+    ApprovalStatusParams, ApprovalStatusResult, ArtifactRef, CAPABILITY_LIFECYCLE, ClientIdentity,
+    CommandInvoke,
     CommandInvokeParams, CommandInvokeResult, CommandSpec, ComponentActionParams,
     ComponentActionResult, ComponentInfo, ComponentList, ComponentListParams, ComponentListResult,
     ComponentRestartParams, ComponentStartParams, ComponentState, ComponentStopParams,
@@ -93,13 +94,15 @@ pub use model::{
     HealthReport, HealthReportParams, Hello, HelloParams, HelloResult, HelloSnapshot, HubDraining,
     HubDrainingParams, HubDrainingReason, HubHandoffMode, JobCancel, JobCancelParams,
     JobCancelResult, JobProgress, JobProgressParams, JobState, JobStatus, JobStatusParams,
-    JobStatusResult, LastError, MIN_NEGOTIATED_FRAME_BYTES, PeerRole, ProductAbilitiesRecord,
+    JobStatusResult, LastError, LifecycleCloseWindows, LifecycleCloseWindowsParams,
+    LifecycleCloseWindowsResult, LifecycleQuit, LifecycleQuitParams, LifecycleQuitResult,
+    MIN_NEGOTIATED_FRAME_BYTES, PeerRole, ProductAbilitiesRecord,
     ReadinessState, Register, RegisterParams, RegisterResult, RiskTier, ServiceHealthStatus,
     StateDelta, StateDeltaParams, StateEntry, StateGet, StateGetParams, StateGetResult,
     StatePublish, StatePublishParams, StateWatch, StateWatchParams, StateWatchResult,
     SubsystemHealth, SummaryState, SurfaceSpec, ThemePreset, ThemeSet, ThemeSetParams,
-    ThemeSetResult, UiActiveSurface, UiActiveSurfaceParams, UiActiveSurfaceResult, UiMode, UiOpen,
-    UiOpenParams, UiOpenResult, UpdateApply, UpdateApplyOutcome, UpdateApplyParams,
+    ThemeSetResult, UiActiveSurface, UiActiveSurfaceParams, UiActiveSurfaceResult, UiClose,
+    UiCloseParams, UiCloseResult, UiMode, UiOpen, UiOpenParams, UiOpenResult, UpdateApply, UpdateApplyOutcome, UpdateApplyParams,
     UpdateApplyResult, UpdateApplyServiceResult, UpdateChannel, UpdateCheck, UpdateCheckMode,
     UpdateCheckParams, UpdateCheckResult, UpdateDrain, UpdateDrainParams, UpdateDrainResult,
     UpdatePrepare, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
@@ -112,8 +115,9 @@ pub use model::{
 };
 pub use peer::{
     AuditToken, CallerOrigin, INVALID_AUDIT_TOKEN, MAX_PID_ANCESTRY_HOPS, PeerAuthPolicy,
-    PeerCodeSigningIdentity, VerifiedPeer, is_pid_descendant_of, parent_pid,
-    validate_audit_token_fields, validate_peer_code_signing, verify_peer, verify_peer_with_policy,
+    PeerCodeSigningIdentity, VerifiedPeer, is_launchd_socket_activation_peer, is_pid_descendant_of,
+    parent_pid, validate_audit_token_fields, validate_peer_code_signing,
+    verify_client_peer_with_policy, verify_peer, verify_peer_with_policy,
 };
 pub use reconnect::{BackoffConfig, ReconnectMachine, ReconnectState};
 pub use server::{CtlServerSession, ServerConfig, negotiate_hello};
